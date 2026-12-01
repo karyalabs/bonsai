@@ -1,7 +1,12 @@
 //! The detail pane's diff: loads a patch in the background and shows it with
 //! GPUI Kit's diff, unified or side by side.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bonsai_git::{
     ApplyMode, CommitDetails, DiffOptions, DiffOutput, DiffTarget, FileVersion, LfsPointer,
@@ -12,7 +17,7 @@ use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Window,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task, Window,
     component::diff::{DiffFile, DiffLineRange, DiffMode, DiffSide, DiffState},
     div, img,
     prelude::FluentBuilder as _,
@@ -23,6 +28,7 @@ use crate::{
     blame_view::{BlameEvent, BlameView},
     confirm::{self, Confirm},
     file_icon::file_icon,
+    hosted::{Checks, HostedEnv, check_color, check_icon, checks_summary},
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
@@ -216,8 +222,27 @@ pub struct DiffPane {
     blame: Option<(Entity<BlameView>, Subscription)>,
     /// Ignores results for a target that has since changed.
     generation: u64,
+    /// Where accounts are, for reading a commit's CI checks.
+    hosted: Option<HostedEnv>,
+    /// CI checks by commit, and when they were read.
+    checks: HashMap<String, (Checks, Instant)>,
+    /// Lists each check under the summary.
+    checks_open: bool,
+    /// Checks being read, by commit.
+    checks_tasks: HashMap<String, Task<()>>,
+    /// Reads the shown commit's checks again while some are still running.
+    checks_poll: Option<Task<()>>,
     _events: Subscription,
 }
+
+fn any_running(checks: &[bonsai_providers::Check]) -> bool {
+    checks
+        .iter()
+        .any(|c| c.state == bonsai_providers::CheckState::Pending)
+}
+
+/// How long to wait before reading running checks again.
+const CHECKS_POLL: Duration = Duration::from_secs(20);
 
 impl DiffPane {
     pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
@@ -239,6 +264,12 @@ impl DiffPane {
             };
             if reload {
                 this.load(false, cx);
+            }
+            // Remotes are known once the first snapshot is read.
+            if let (RepositoryEvent::SnapshotChanged, Some(DiffTarget::Commit(oid))) =
+                (event, this.target.clone())
+            {
+                this.load_checks(&oid, cx);
             }
         });
         Self {
@@ -262,8 +293,80 @@ impl DiffPane {
             more: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(240.))),
             blame: None,
             generation: 0,
+            hosted: None,
+            checks: HashMap::new(),
+            checks_open: false,
+            checks_tasks: HashMap::new(),
+            checks_poll: None,
             _events: events,
         }
+    }
+
+    /// Lets the pane read commits' CI checks from the repository's host.
+    pub fn set_hosted_env(&mut self, env: HostedEnv) {
+        self.hosted = Some(env);
+    }
+
+    /// A commit's CI checks, once read.
+    #[must_use]
+    pub fn commit_checks(&self, oid: &Oid) -> Option<&Checks> {
+        self.checks.get(oid.as_str()).map(|(checks, _)| checks)
+    }
+
+    /// Reads the shown commit's CI checks the first time it is shown, and
+    /// again while some are still running.
+    fn load_checks(&mut self, oid: &Oid, cx: &mut Context<Self>) {
+        let sha = oid.as_str().to_owned();
+        let fresh = match self.checks.get(&sha) {
+            Some((Checks::Loaded(checks), at)) => {
+                !any_running(checks) || at.elapsed() < CHECKS_POLL
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if fresh || self.checks_tasks.contains_key(&sha) {
+            return;
+        }
+        let Some(env) = self.hosted.clone() else {
+            return;
+        };
+        let Some((full_name, api, provider)) =
+            crate::hosted::read_session(self.model.read(cx).snapshot(), &env)
+        else {
+            return;
+        };
+        self.checks
+            .entry(sha.clone())
+            .or_insert_with(|| (Checks::Loading, Instant::now()));
+        let task = cx.spawn({
+            let sha = sha.clone();
+            let shown = oid.clone();
+            async move |this, cx| {
+                let result = provider.checks(&api, &full_name, &sha).await;
+                let _ = this.update(cx, |this, cx| {
+                    let running = result.as_ref().is_ok_and(|checks| any_running(checks));
+                    let checks = match result {
+                        Ok(checks) => Checks::Loaded(checks),
+                        // A commit the host hasn't seen has no checks to show.
+                        Err(error) => Checks::Failed(error.to_string().into()),
+                    };
+                    this.checks.insert(sha.clone(), (checks, Instant::now()));
+                    this.checks_tasks.remove(&sha);
+                    if running {
+                        this.checks_poll = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(CHECKS_POLL).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.target == Some(DiffTarget::Commit(shown.clone())) {
+                                    this.load_checks(&shown, cx);
+                                }
+                            });
+                        }));
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self.checks_tasks.insert(sha, task);
     }
 
     #[must_use]
@@ -301,6 +404,9 @@ impl DiffPane {
     fn load(&mut self, any_size: bool, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
+        if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
+            self.load_checks(&oid, cx);
+        }
         let Some(target) = self.target.clone() else {
             self.status = PaneStatus::Nothing;
             self.state
@@ -788,6 +894,7 @@ impl DiffPane {
                 .text_xs()
                 .child(text)
         };
+        let checks = self.render_checks(&details.oid, theme, cx);
         let files = self.state.read(cx).files().to_vec();
         let file_rows = files.iter().enumerate().map(|(ix, file)| {
             let path = file.path().clone();
@@ -1030,6 +1137,7 @@ impl DiffPane {
                         )
                     }),
             )
+            .children(checks)
             .when(files.len() > 1, |this| {
                 this.child(
                     div()
@@ -1059,6 +1167,121 @@ impl DiffPane {
                         ),
                 )
             })
+    }
+
+    /// The commit's CI checks: one line that says how they went, and each
+    /// check under it when opened. Nothing while there are none to show.
+    fn render_checks(
+        &self,
+        oid: &Oid,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let c = &theme.colors;
+        let Some(Checks::Loaded(checks)) = self.commit_checks(oid) else {
+            return None;
+        };
+        if checks.is_empty() {
+            return None;
+        }
+        let (state, summary) = checks_summary(checks);
+        let open = self.checks_open;
+        let header = div()
+            .id("diff.commit.checks")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_xs()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.checks_open = !this.checks_open;
+                cx.notify();
+            }))
+            .child(
+                lucide(check_icon(state))
+                    .size(px(14.))
+                    .text_color(check_color(state, cx)),
+            )
+            .child(
+                div()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child(summary),
+            )
+            .child(div().text_color(c.muted_foreground).child(format!(
+                "· {} {}",
+                checks.len(),
+                if checks.len() == 1 { "check" } else { "checks" }
+            )))
+            .child(
+                lucide(if open {
+                    LucideIcon::ChevronUp
+                } else {
+                    LucideIcon::ChevronDown
+                })
+                .size(px(12.))
+                .text_color(c.muted_foreground),
+            );
+        let rows = checks.iter().enumerate().map(|(ix, check)| {
+            let url = check.url.clone();
+            div()
+                .id(("diff.commit.check", ix))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(6.))
+                .h(px(24.))
+                .rounded(px(4.))
+                .text_xs()
+                .when(url.is_some(), |this| {
+                    this.cursor_pointer()
+                        .hover(|this| this.bg(c.muted))
+                        .tooltip(|_, cx| text_tooltip("Open in Browser".into(), cx))
+                })
+                .on_click(move |_, _, cx| {
+                    if let Some(url) = &url {
+                        cx.open_url(url);
+                    }
+                })
+                .child(
+                    lucide(check_icon(check.state))
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .text_color(check_color(check.state, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(check.name.clone()),
+                )
+                .when(check.url.is_some(), |this| {
+                    this.child(
+                        lucide(LucideIcon::ExternalLink)
+                            .size(px(11.))
+                            .flex_shrink_0()
+                            .text_color(c.muted_foreground),
+                    )
+                })
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(header)
+                .when(open, |this| {
+                    this.child(
+                        div()
+                            .id("diff.commit.checks.list")
+                            .flex()
+                            .flex_col()
+                            .max_h(px(170.))
+                            .overflow_y_scroll()
+                            .children(rows),
+                    )
+                }),
+        )
     }
 
     /// The file (or commit) on the left; navigation, view options and the

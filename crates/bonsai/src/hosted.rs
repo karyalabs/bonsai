@@ -119,6 +119,32 @@ fn availability(snapshot: Option<&Snapshot>, accounts: &[Connected]) -> Availabi
     first_host.map_or(Availability::NoRemote, Availability::NoAccount)
 }
 
+/// The hosted repository, its API credential and its provider, for reading
+/// things like a commit's checks; `None` without a hosted remote and an
+/// account on its host.
+#[must_use]
+pub fn read_session(
+    snapshot: Option<&Snapshot>,
+    env: &HostedEnv,
+) -> Option<(String, String, Box<dyn Provider>)> {
+    let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+    let Availability::Ready(target) = availability(snapshot, accounts.list()) else {
+        return None;
+    };
+    let token = match accounts.token(&target.connected) {
+        Some(token) => token,
+        None if crate::http::replaying() => Secret::new(""),
+        None => return None,
+    };
+    let api = target.connected.api_token(&token);
+    let provider = provider(
+        target.connected.account.kind,
+        &target.connected.account.host,
+        env.client.clone(),
+    );
+    Some((target.full_name, api, provider))
+}
+
 /// Where a release of this repository goes: the hosted remote with an
 /// account, or why there is none.
 pub fn release_target(
@@ -434,7 +460,7 @@ pub enum Checks {
 
 /// One line for a set of checks, and the state it stands for: any failure,
 /// else anything pending, else success.
-fn checks_summary(checks: &[Check]) -> (CheckState, String) {
+pub(crate) fn checks_summary(checks: &[Check]) -> (CheckState, String) {
     let count = |state| checks.iter().filter(|c| c.state == state).count();
     let (failed, pending, passed) = (
         count(CheckState::Failure),
@@ -459,7 +485,7 @@ fn checks_summary(checks: &[Check]) -> (CheckState, String) {
     }
 }
 
-fn check_icon(state: CheckState) -> LucideIcon {
+pub(crate) fn check_icon(state: CheckState) -> LucideIcon {
     match state {
         CheckState::Success => LucideIcon::CircleCheck,
         CheckState::Failure => LucideIcon::CircleX,
@@ -468,7 +494,7 @@ fn check_icon(state: CheckState) -> LucideIcon {
     }
 }
 
-fn check_color(state: CheckState, cx: &App) -> gpui_kit::Hsla {
+pub(crate) fn check_color(state: CheckState, cx: &App) -> gpui_kit::Hsla {
     let c = &UiTheme::read(cx).colors;
     match state {
         CheckState::Success => c.success,
