@@ -1056,6 +1056,49 @@ impl<C: HttpClient> Provider for GitHub<C> {
         true
     }
 
+    fn can_set_draft(&self) -> bool {
+        true
+    }
+
+    fn set_draft<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            // Only GraphQL changes a pull request's draft state.
+            let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
+            let found: serde_json::Value = self
+                .graphql(
+                    token,
+                    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }",
+                    json!({ "owner": owner, "name": name, "number": number }),
+                )
+                .await?;
+            let id = found["repository"]["pullRequest"]["id"]
+                .as_str()
+                .ok_or(Error::NotFound)?
+                .to_owned();
+            let mutation = if draft {
+                "convertPullRequestToDraft"
+            } else {
+                "markPullRequestReadyForReview"
+            };
+            let _: serde_json::Value = self
+                .graphql(
+                    token,
+                    &format!(
+                        "mutation($id: ID!) {{ {mutation}(input: {{pullRequestId: $id}}) {{ clientMutationId }} }}"
+                    ),
+                    json!({ "id": id }),
+                )
+                .await?;
+            Ok(None)
+        })
+    }
+
     fn set_assignees<'a>(
         &'a self,
         token: &'a str,

@@ -419,6 +419,8 @@ pub struct HostedView {
     assignees_menu_for: Option<(u64, Vec<String>)>,
     /// The item whose assignees are being changed.
     assigning: Option<u64>,
+    /// The pull request being made a draft, or ready for review.
+    drafting: Option<u64>,
     tasks: Vec<Task<()>>,
 }
 
@@ -632,6 +634,7 @@ impl HostedView {
             assignees_menu,
             assignees_menu_for: None,
             assigning: None,
+            drafting: None,
             tasks: Vec::new(),
         }
     }
@@ -1220,6 +1223,68 @@ impl HostedView {
                     Err(error) => {
                         this.action_error =
                             Some((number, format!("Couldn't change assignees: {error}").into()));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Whether this account can make pull requests drafts, or ready.
+    #[must_use]
+    pub fn can_set_draft(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_set_draft())
+    }
+
+    /// Makes the selected pull request a draft, or marks it ready for
+    /// review.
+    pub fn set_draft(&mut self, draft: bool, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let number = item.number;
+        if item.pull.is_none() || self.drafting.is_some() {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        self.drafting = Some(number);
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .set_draft(&api, &target.full_name, number, draft)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.drafting = None;
+                match result {
+                    Ok(title) => {
+                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                            item.state = if draft {
+                                ItemState::Draft
+                            } else {
+                                ItemState::Open
+                            };
+                            if let Some(title) = title {
+                                item.title = title;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let what = if draft {
+                            "make this a draft"
+                        } else {
+                            "mark this ready for review"
+                        };
+                        this.action_error =
+                            Some((number, format!("Couldn't {what}: {error}").into()));
                     }
                 }
                 cx.notify();
@@ -2517,6 +2582,45 @@ impl HostedView {
             ),
             _ => None,
         };
+        let can_set_draft = item.pull.is_some() && this.can_set_draft();
+        let drafting = this.drafting == Some(item.number);
+        let draft_row = (can_set_draft && item.state == ItemState::Draft).then(|| {
+            let ready = view.clone();
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.border)
+                .child(
+                    lucide(LucideIcon::GitPullRequestDraft)
+                        .size(px(16.))
+                        .text_color(c.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .child("This pull request is still a draft."),
+                )
+                .child(
+                    Button::new("hosted.ready")
+                        .size(ButtonSize::Sm)
+                        .label(if drafting {
+                            "Marking…"
+                        } else {
+                            "Ready for Review"
+                        })
+                        .disabled(drafting)
+                        .on_click(move |_, _, cx| {
+                            ready.update(cx, |this, cx| this.set_draft(false, cx));
+                        }),
+                )
+        });
+        let to_draft = view.clone();
         let mergeable = item.pull.is_some() && item.state == ItemState::Open;
         let merging = this.merging == Some(item.number);
         let merge_method = this.merge_method;
@@ -2569,6 +2673,7 @@ impl HostedView {
             let on_merge = view.clone();
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .p(px(10.))
@@ -2770,6 +2875,7 @@ impl HostedView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(8.))
                     .when(item.pull.is_some(), |this| {
                         this.child(
@@ -2845,6 +2951,27 @@ impl HostedView {
                                 }),
                         )
                     })
+                    .when(can_set_draft && item.state == ItemState::Open, |this| {
+                        this.child(
+                            Button::new("hosted.to-draft")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .child(
+                                    lucide(LucideIcon::GitPullRequestDraft)
+                                        .size(px(14.))
+                                        .text_color(c.foreground),
+                                )
+                                .label(if drafting {
+                                    "Converting…"
+                                } else {
+                                    "Convert to Draft"
+                                })
+                                .disabled(drafting)
+                                .on_click(move |_, _, cx| {
+                                    to_draft.update(cx, |this, cx| this.set_draft(true, cx));
+                                }),
+                        )
+                    })
                     .when(can_change_state, |this| {
                         this.child(
                             Button::new("hosted.toggle-open")
@@ -2857,6 +2984,7 @@ impl HostedView {
                     }),
             )
             .children(checks_box)
+            .children(draft_row)
             .children(merge_row)
             .when_some(action_error, |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))

@@ -1202,6 +1202,64 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn marks_a_draft_ready_and_back(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let draft = pull(6, "layout", "ada/engine", true);
+        // Both GraphQL calls get this answer: the pull request's id, then
+        // the mutation's result.
+        let client = Canned(vec![
+            (
+                "/graphql",
+                r#"{"data":{"repository":{"pullRequest":{"id":"PR_6"}},"done":{}}}"#.to_owned(),
+            ),
+            ("/repos/ada/engine/pulls?", format!("[{draft}]")),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(6, cx));
+        let state = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| view.selected().unwrap().state)
+        };
+        assert_eq!(state(cx), ItemState::Draft);
+        assert!(view.read_with(cx, |view, _| view.can_set_draft()));
+        view.update(cx, |view, cx| view.set_draft(false, cx));
+        cx.run_until_parked();
+        assert_eq!(state(cx), ItemState::Open);
+        view.update(cx, |view, cx| view.set_draft(true, cx));
+        cx.run_until_parked();
+        assert_eq!(state(cx), ItemState::Draft);
+    }
+
+    #[gpui_kit::test]
     fn assigns_issues_and_filters_to_mine(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

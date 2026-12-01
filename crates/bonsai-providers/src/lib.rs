@@ -24,6 +24,6 @@ pub use types::{
     ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod,
     NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider, ProviderKind,
     PullRequest, Release, RemoteRepository, RepositoryQuery, Result, StateFilter, Verdict,
-    count_lines,
+    count_lines, draft_title,
 };
 pub use web_links::WebRepository;

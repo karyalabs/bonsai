@@ -9,7 +9,7 @@ use crate::{
     HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
     MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
     ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, StateFilter, Verdict, count_lines, github::next_link, percent_encode,
+    Result, StateFilter, Verdict, count_lines, draft_title, github::next_link, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -850,6 +850,28 @@ impl<C: HttpClient> Provider for Gitea<C> {
         true
     }
 
+    fn can_set_draft(&self) -> bool {
+        true
+    }
+
+    fn set_draft<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            // Gitea and Forgejo mark drafts with a `WIP:` title.
+            let url = format!("{}/pulls/{number}", self.repo_url(full_name)?);
+            let current: Titled = self.get(token, url.clone()).await?;
+            let title = draft_title(&current.title, draft, "WIP: ");
+            self.send_json(Request::patch, token, url, &json!({ "title": title }))
+                .await?;
+            Ok(Some(title))
+        })
+    }
+
     fn set_assignees<'a>(
         &'a self,
         token: &'a str,
@@ -903,6 +925,11 @@ struct User {
     login: String,
     full_name: Option<String>,
     avatar_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Titled {
+    title: String,
 }
 
 /// The usernames in a list Gitea may send as `null`.
