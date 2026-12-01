@@ -779,6 +779,27 @@ impl Workspace {
         cx.notify();
     }
 
+    fn on_open_recent(
+        &mut self,
+        action: &commands::OpenRecent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.welcome = false;
+        self.open_recent(&action.0, cx);
+    }
+
+    fn on_clear_recents(
+        &mut self,
+        _: &commands::ClearRecents,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.recents.clear();
+        self.save_session();
+        cx.notify();
+    }
+
     fn forget_recent(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.session.forget(path);
         self.save_session();
@@ -3443,6 +3464,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_reveal))
             .on_action(cx.listener(Self::on_open_editor))
             .on_action(cx.listener(Self::on_copy_path))
+            .on_action(cx.listener(Self::on_open_recent))
+            .on_action(cx.listener(Self::on_clear_recents))
             .size_full()
             .flex()
             .flex_col()

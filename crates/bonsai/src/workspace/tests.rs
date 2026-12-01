@@ -442,6 +442,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.reveal",
         "repository.editor",
         "repository.copy-path",
+        "file.clear-recents",
     ];
     // The app handles these itself (lib.rs), with or without a window.
     let app = [
@@ -1817,5 +1818,22 @@ fn a_first_launch_says_nothing_about_updates(cx: &mut TestAppContext) {
         w.greet_update(cx);
         assert!(w.session().last_version.is_some());
         assert!(!w.toasts.read(cx).contains("workspace.updated"));
+    });
+}
+
+#[gpui_kit::test]
+fn open_recent_and_clear_recents(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = repository(dir.path(), "alpha");
+    let session = Session {
+        recents: vec![alpha.clone()],
+        ..Session::default()
+    };
+    let (workspace, cx) = setup(cx, session, None);
+    cx.dispatch_action(commands::OpenRecent(alpha));
+    workspace.read_with(cx, |w, _| assert_eq!(w.tab_titles(), ["alpha"]));
+    cx.dispatch_action(commands::ClearRecents);
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.session().recents, Vec::<std::path::PathBuf>::new());
     });
 }

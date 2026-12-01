@@ -137,6 +137,9 @@ impl Workspace {
         if key == self.repo_menu_key {
             return;
         }
+        if key.recents != self.repo_menu_key.recents && self.watch {
+            commands::set_recents(&key.recents, cx);
+        }
         let this = cx.entity().downgrade();
         let mut items = Vec::new();
         if !self.tabs.is_empty() {
