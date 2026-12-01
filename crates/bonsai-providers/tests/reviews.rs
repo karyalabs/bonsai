@@ -1013,3 +1013,57 @@ fn edits_titles_and_labels_on_each_provider() {
     assert!(matches!(refused, Err(Error::Rejected(_))));
     assert!(bitbucket_client.finished());
 }
+
+#[test]
+fn runs_failed_checks_again_on_github_and_gitlab() {
+    let github_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/commits/abc123/check-runs?per_page=100",
+            json(
+                200,
+                r#"{"total_count":4,"check_runs":[
+                  {"name":"core","status":"completed","conclusion":"success","html_url":"https://github.com/ada/engine/actions/runs/40/job/1"},
+                  {"name":"lint","status":"completed","conclusion":"failure","html_url":"https://github.com/ada/engine/actions/runs/41/job/2","details_url":"https://github.com/ada/engine/actions/runs/41/job/2"},
+                  {"name":"test","status":"completed","conclusion":"timed_out","html_url":"https://github.com/ada/engine/actions/runs/41/job/3"},
+                  {"name":"external","status":"completed","conclusion":"failure","html_url":"https://ci.example/build/9"}]}"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://api.github.com/repos/ada/engine/actions/runs/41/rerun-failed-jobs",
+            json(201, "{}"),
+        ),
+    ]);
+    let github = GitHub::new(&github_client);
+    assert!(github.can_rerun_checks());
+    let started = block_on(github.rerun_failed_checks("t", "ada/engine", "abc123")).unwrap();
+    assert_eq!(started, 1);
+    assert!(github_client.finished());
+
+    let gitlab_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/pipelines?sha=abc123&per_page=20",
+            json(
+                200,
+                r#"[{"id":90,"status":"failed"},{"id":89,"status":"success"}]"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/pipelines/90/retry",
+            json(201, r#"{"id":90,"status":"pending"}"#),
+        ),
+    ]);
+    let started =
+        block_on(GitLab::new(&gitlab_client).rerun_failed_checks("t", "team/engine", "abc123"))
+            .unwrap();
+    assert_eq!(started, 1);
+    assert!(gitlab_client.finished());
+
+    let bitbucket_client = Recorded::new(Vec::new());
+    let bitbucket = Bitbucket::new(&bitbucket_client);
+    assert!(!bitbucket.can_rerun_checks());
+    assert!(block_on(bitbucket.rerun_failed_checks("t", "analytical/engine", "abc123")).is_err());
+}

@@ -232,6 +232,12 @@ pub struct DiffPane {
     checks_tasks: HashMap<String, Task<()>>,
     /// Reads the shown commit's checks again while some are still running.
     checks_poll: Option<Task<()>>,
+    /// The commit whose failed checks are being started again, and why the
+    /// last attempt failed.
+    rerunning: Option<String>,
+    rerun_error: Option<(String, SharedString)>,
+    /// Commits whose checks are read again however fresh they are.
+    checks_stale: std::collections::HashSet<String>,
     _events: Subscription,
 }
 
@@ -242,6 +248,9 @@ fn any_running(checks: &[bonsai_providers::Check]) -> bool {
 }
 
 /// How long to wait before reading running checks again.
+/// How long after starting checks again they are read, so the host has
+/// queued them by then.
+const RERUN_SETTLE: Duration = Duration::from_secs(3);
 const CHECKS_POLL: Duration = Duration::from_secs(20);
 
 impl DiffPane {
@@ -298,6 +307,9 @@ impl DiffPane {
             checks_open: false,
             checks_tasks: HashMap::new(),
             checks_poll: None,
+            rerunning: None,
+            rerun_error: None,
+            checks_stale: std::collections::HashSet::new(),
             _events: events,
         }
     }
@@ -318,6 +330,7 @@ impl DiffPane {
     fn load_checks(&mut self, oid: &Oid, cx: &mut Context<Self>) {
         let sha = oid.as_str().to_owned();
         let fresh = match self.checks.get(&sha) {
+            _ if self.checks_stale.remove(&sha) => false,
             Some((Checks::Loaded(checks), at)) => {
                 !any_running(checks) || at.elapsed() < CHECKS_POLL
             }
@@ -367,6 +380,65 @@ impl DiffPane {
             }
         });
         self.checks_tasks.insert(sha, task);
+    }
+
+    /// Starts a commit's failed checks again, then reads them once the
+    /// host has queued them.
+    pub(crate) fn rerun_failed_checks(&mut self, oid: &Oid, cx: &mut Context<Self>) {
+        let sha = oid.as_str().to_owned();
+        if self.rerunning.is_some() {
+            return;
+        }
+        let Some(env) = self.hosted.clone() else {
+            return;
+        };
+        let Some((full_name, api, provider)) =
+            crate::hosted::read_session(self.model.read(cx).snapshot(), &env)
+        else {
+            return;
+        };
+        self.rerunning = Some(sha.clone());
+        self.rerun_error = None;
+        cx.notify();
+        let shown = oid.clone();
+        self.checks_poll = Some(cx.spawn(async move |this, cx| {
+            let result = provider.rerun_failed_checks(&api, &full_name, &sha).await;
+            let ok = result.is_ok();
+            let _ = this.update(cx, |this, cx| {
+                this.rerunning = None;
+                if let Err(error) = result {
+                    this.rerun_error = Some((sha.clone(), error.to_string().into()));
+                }
+                cx.notify();
+            });
+            if !ok {
+                return;
+            }
+            cx.background_executor().timer(RERUN_SETTLE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.checks_stale.insert(sha);
+                if this.target == Some(DiffTarget::Commit(shown.clone())) {
+                    this.load_checks(&shown, cx);
+                }
+            });
+        }));
+    }
+
+    /// Why starting a commit's failed checks again failed, if it did.
+    #[must_use]
+    pub fn rerun_error(&self, oid: &Oid) -> Option<&SharedString> {
+        self.rerun_error
+            .as_ref()
+            .filter(|(sha, _)| sha == oid.as_str())
+            .map(|(_, error)| error)
+    }
+
+    /// Whether the hosted remote can start failed checks again.
+    fn can_rerun_checks(&self, cx: &gpui_kit::App) -> bool {
+        self.hosted.as_ref().is_some_and(|env| {
+            crate::hosted::read_session(self.model.read(cx).snapshot(), env)
+                .is_some_and(|(_, _, provider)| provider.can_rerun_checks())
+        })
     }
 
     #[must_use]
@@ -1186,6 +1258,34 @@ impl DiffPane {
         }
         let (state, summary) = checks_summary(checks);
         let open = self.checks_open;
+        let sha = oid.as_str();
+        let rerun = (state == bonsai_providers::CheckState::Failure && self.can_rerun_checks(cx))
+            .then(|| {
+                let rerunning = self.rerunning.as_deref() == Some(sha);
+                let oid = oid.clone();
+                Button::new("diff.commit.checks.rerun")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Xs)
+                    .child(
+                        lucide(LucideIcon::RotateCcw)
+                            .size(px(12.))
+                            .text_color(c.muted_foreground),
+                    )
+                    .label(if rerunning {
+                        "Starting…"
+                    } else {
+                        "Re-run Failed"
+                    })
+                    .disabled(rerunning)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rerun_failed_checks(&oid, cx);
+                    }))
+            });
+        let rerun_error = self
+            .rerun_error
+            .as_ref()
+            .filter(|(failed, _)| failed == sha)
+            .map(|(_, error)| error.clone());
         let header = div()
             .id("diff.commit.checks")
             .flex()
@@ -1221,6 +1321,13 @@ impl DiffPane {
                 .size(px(12.))
                 .text_color(c.muted_foreground),
             );
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(header)
+            .children(rerun);
         let rows = checks.iter().enumerate().map(|(ix, check)| {
             let url = check.url.clone();
             div()
@@ -1270,6 +1377,9 @@ impl DiffPane {
                 .flex_col()
                 .gap(px(4.))
                 .child(header)
+                .when_some(rerun_error, |this, error| {
+                    this.child(div().text_xs().text_color(c.destructive).child(error))
+                })
                 .when(open, |this| {
                     this.child(
                         div()

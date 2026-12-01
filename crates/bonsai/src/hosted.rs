@@ -331,6 +331,10 @@ pub struct HostedView {
     conversations: std::collections::HashMap<u64, Conversation>,
     /// Each pull request's CI checks, by number, loaded with its comments.
     checks: std::collections::HashMap<u64, Checks>,
+    /// Reads the selected pull request's checks again while some run.
+    checks_poll: Option<Task<()>>,
+    /// The pull request whose failed checks are being started again.
+    rerunning: Option<u64>,
     /// Each pull request's changed files, loaded when Files is first shown.
     files: std::collections::HashMap<u64, Files>,
     /// Each pull request's line comments, loaded with its files.
@@ -443,6 +447,12 @@ pub fn line_numbers(patch: &str) -> Vec<(Option<u32>, Option<u32>)> {
 /// Lines of one file's diff shown before pointing to the browser.
 const PATCH_LINES: usize = 400;
 
+/// How often running checks are read again.
+const CHECKS_POLL: Duration = Duration::from_secs(20);
+/// How long after starting checks again they are read, so the host has
+/// queued them by then.
+const RERUN_SETTLE: Duration = Duration::from_secs(3);
+
 fn file_icon(change: FileChange) -> LucideIcon {
     match change {
         FileChange::Added => LucideIcon::FilePlus,
@@ -537,6 +547,8 @@ impl HostedView {
             started: false,
             conversations: std::collections::HashMap::new(),
             checks: std::collections::HashMap::new(),
+            checks_poll: None,
+            rerunning: None,
             files: std::collections::HashMap::new(),
             line_comments: std::collections::HashMap::new(),
             line_composer: None,
@@ -727,13 +739,22 @@ impl HostedView {
         if self.checks.contains_key(&number) {
             return;
         }
+        self.checks.insert(number, Checks::Loading);
+        self.fetch_checks(number, sha, cx);
+    }
+
+    /// Reads a pull request's checks, and again every little while as long
+    /// as some are running and it is still selected.
+    fn fetch_checks(&mut self, number: u64, sha: String, cx: &mut Context<Self>) {
         let Ok((target, api, provider)) = self.session() else {
             return;
         };
-        self.checks.insert(number, Checks::Loading);
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.checks(&api, &target.full_name, &sha).await;
             let _ = this.update(cx, |this, cx| {
+                let running = result
+                    .as_ref()
+                    .is_ok_and(|checks| checks.iter().any(|c| c.state == CheckState::Pending));
                 this.checks.insert(
                     number,
                     match result {
@@ -741,6 +762,66 @@ impl HostedView {
                         Err(error) => Checks::Failed(error.to_string().into()),
                     },
                 );
+                if running && this.selected == Some(number) {
+                    this.poll_checks(number, sha, CHECKS_POLL, cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn poll_checks(&mut self, number: u64, sha: String, after: Duration, cx: &mut Context<Self>) {
+        self.checks_poll = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected == Some(number) {
+                    this.fetch_checks(number, sha, cx);
+                }
+            });
+        }));
+    }
+
+    /// Whether the selected pull request's host can start failed checks
+    /// again.
+    fn can_rerun_checks(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_rerun_checks())
+    }
+
+    /// Starts the selected pull request's failed checks again, then reads
+    /// them once the host has queued them.
+    pub fn rerun_failed_checks(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let number = item.number;
+        let Some(sha) = item.pull.as_ref().and_then(|p| p.head_sha.clone()) else {
+            return;
+        };
+        if self.rerunning.is_some() {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        self.rerunning = Some(number);
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .rerun_failed_checks(&api, &target.full_name, &sha)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.rerunning = None;
+                match result {
+                    Ok(_) => this.poll_checks(number, sha, RERUN_SETTLE, cx),
+                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                }
                 cx.notify();
             });
         }));
@@ -1892,6 +1973,9 @@ impl HostedView {
                 .child(Textarea::new(&composer).aria_label("New comment"))
                 .child(buttons)
         });
+        let can_rerun = this.can_rerun_checks();
+        let this_rerunning = this.rerunning == Some(item.number);
+        let rerun_icon = c.foreground;
         let checks_box = match this.checks(item.number) {
             Some(Checks::Loaded(checks)) if !checks.is_empty() => {
                 let (state, summary) = checks_summary(checks);
@@ -1915,7 +1999,32 @@ impl HostedView {
                                     .size(px(16.))
                                     .text_color(check_color(state, cx)),
                             )
-                            .child(summary),
+                            .child(div().flex_1().child(summary))
+                            .when(state == CheckState::Failure && can_rerun, |this| {
+                                let rerunning = this_rerunning;
+                                this.child(
+                                    Button::new("hosted.checks.rerun")
+                                        .child(
+                                            lucide(LucideIcon::RotateCcw)
+                                                .size(px(13.))
+                                                .text_color(rerun_icon),
+                                        )
+                                        .label(if rerunning {
+                                            "Starting…"
+                                        } else {
+                                            "Re-run Failed"
+                                        })
+                                        .size(ButtonSize::Sm)
+                                        .variant(ButtonVariant::Outline)
+                                        .disabled(rerunning)
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, _, cx| {
+                                                view.update(cx, Self::rerun_failed_checks);
+                                            }
+                                        }),
+                                )
+                            }),
                     );
                 for (i, check) in checks.iter().enumerate() {
                     let url = check.url.clone();
