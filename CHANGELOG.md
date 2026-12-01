@@ -5,6 +5,44 @@ notes come from its section here, so a version bump must add one (see
 docs/releasing.md). Write for people using Bonsai: what they can do now and
 what got fixed, grouped by feature, with the pull requests in brackets.
 
+## 0.26.0 (2026-12-01)
+
+A release about seeing your project at a glance and getting set up faster.
+
+### Insights
+
+- **Insights view.** A new sidebar view (⌘9) shows who works on the
+  current branch, when, and on what, for the last 30 days, the last year
+  or all time: totals, contributors and the most changed files ranked
+  with bars, a year of activity as a calendar, commits per day, month or
+  year, and a weekday-by-hour chart of when commits happen. Click any
+  contributor, file, day or bar to see those commits in History. (#130)
+
+### Accounts
+
+- **Connect with one click.** Connect GitHub or Connect GitLab now finds a
+  sign-in your Mac already has, from the GitHub CLI, the GitLab CLI or
+  Git's own saved HTTPS credentials, and offers it as Use It. Bonsai checks
+  it with the host and keeps a copy in your Keychain. Nothing prompts, and
+  pasting a token still works. (#130)
+
+### Committing
+
+- **Git's merge message next to your draft.** When a merge or cherry-pick
+  prepares a commit message while you have a draft in the commit box,
+  Bonsai keeps your draft and offers Git's message beside it, with Use It
+  and Keep Mine. This now also works when the merge stops on conflicts or
+  was started in a terminal. (#130)
+
+### Changes and sidebar
+
+- **Buttons where you look.** The selected file keeps its stage and discard
+  buttons in view, and the Staged, Unstaged and Untracked headings always
+  show Stage All, Unstage All and Discard All. (#130)
+- **Fold sidebar sections.** Click Branches, Worktrees, Submodules,
+  Remotes, Tags or Stashes to fold it away. A folded section shows how many
+  items it holds. (#130)
+
 ## 0.25.0 (2026-11-28)
 
 A release about making everyday Git feel effortless, from a close look at

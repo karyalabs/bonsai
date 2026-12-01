@@ -15,6 +15,7 @@ mod conflict;
 mod diff;
 mod error;
 mod files;
+mod insights;
 mod integrate;
 mod lfs;
 mod log;
@@ -51,6 +52,10 @@ pub use diff::{
 };
 pub use error::{Error, Result};
 pub use files::{GrepHit, GrepResults};
+pub use insights::{
+    CHURN_LIMIT, ChurnCommit, Insights, InsightsAuthor, InsightsCommit, civil_from_days,
+    days_from_civil,
+};
 pub use integrate::{Integration, MergeMode, OperationAction, ResetMode, Side};
 pub use lfs::{LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_patch, parse_lfs_pointer};
 pub use log::{

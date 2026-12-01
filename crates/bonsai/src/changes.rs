@@ -641,6 +641,11 @@ impl ChangesView {
         Targets::from_rows(self.selected_rows())
     }
 
+    /// Ids of the selected change rows, for rendering.
+    fn selected_ids(&self) -> Rc<std::collections::HashSet<SharedString>> {
+        Rc::new(self.selected_rows().map(|row| row.id.clone()).collect())
+    }
+
     /// The selected change rows; in the tree, a selected folder stands for
     /// every change under it.
     fn selected_rows(&self) -> impl Iterator<Item = &ChangeRow> {
@@ -1139,6 +1144,7 @@ impl ChangesView {
         row: &ChangeRow,
         theme: &UiTheme,
         show_folder: bool,
+        selected: bool,
         count: Option<LineCount>,
         view: &WeakEntity<Self>,
     ) -> gpui_kit::AnyElement {
@@ -1172,8 +1178,6 @@ impl ChangesView {
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .opacity(0.)
-                .group_hover("change-row", |s| s.opacity(1.))
                 .map(|this| match group {
                     Group::Staged => this.child(action_button(
                         "changes.heading.unstage".into(),
@@ -1241,8 +1245,12 @@ impl ChangesView {
             .flex()
             .items_center()
             .gap(px(2.))
-            .opacity(0.)
-            .group_hover("change-row", |s| s.opacity(1.));
+            // The selected row keeps its buttons in view; the rest show
+            // theirs on hover.
+            .when(!selected, |this| {
+                this.opacity(0.)
+                    .group_hover("change-row", |s| s.opacity(1.))
+            });
         match row.group {
             Group::Staged => {
                 actions = actions.child(action_button(
@@ -1383,6 +1391,7 @@ impl ChangesView {
         let view = cx.entity().downgrade();
         let row_view = view.clone();
         let counts = self.counts.clone();
+        let selected = self.selected_ids();
         Tree::new(
             "changes.tree",
             "Changes",
@@ -1393,6 +1402,7 @@ impl ChangesView {
                         change,
                         &row_theme,
                         false,
+                        selected.contains(&change.id),
                         row_count(&counts, change),
                         &row_view,
                     );
@@ -1530,6 +1540,7 @@ impl Render for ChangesView {
         let view = cx.entity().downgrade();
         let row_view = view.clone();
         let counts = self.counts.clone();
+        let selected = self.selected_ids();
         let list = VirtualList::new(
             "changes.list",
             "Changes",
@@ -1537,7 +1548,16 @@ impl Render for ChangesView {
             move |row: &ListRow, _, _| {
                 rows.get(row.index).map_or_else(
                     || div().into_any_element(),
-                    |r| Self::render_row(r, &row_theme, true, row_count(&counts, r), &row_view),
+                    |r| {
+                        Self::render_row(
+                            r,
+                            &row_theme,
+                            true,
+                            selected.contains(&r.id),
+                            row_count(&counts, r),
+                            &row_view,
+                        )
+                    },
                 )
             },
         )

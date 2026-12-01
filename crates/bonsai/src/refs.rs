@@ -14,8 +14,9 @@ use bonsai_git::{
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, SharedString, Styled, Subscription,
-    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -188,6 +189,8 @@ pub struct RefsPanel {
     /// The files Stash Changes stashes; all changes when empty.
     stash_paths: Vec<PathBuf>,
     collapsed_remotes: BTreeSet<String>,
+    /// Sidebar sections folded down to their heading.
+    collapsed_sections: BTreeSet<&'static str>,
     _events: Subscription,
 }
 
@@ -224,6 +227,7 @@ impl RefsPanel {
             },
             stash_paths: Vec::new(),
             collapsed_remotes: BTreeSet::new(),
+            collapsed_sections: BTreeSet::new(),
             _events: events,
         }
     }
@@ -1994,13 +1998,15 @@ impl RefsPanel {
         let c = &theme.colors;
         let this = cx.entity().downgrade();
         let root = canonical(&self.root(cx));
+        let listed = snapshot.worktrees.iter().filter(|w| !w.bare).count();
+        let listed = if listed <= 1 { 0 } else { listed };
         let mut list = div().flex().flex_col().child(
             div()
                 .mt(px(12.))
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(sidebar_group_label("WORKTREES", cx))
+                .child(self.section_label("worktrees", "WORKTREES", listed, cx))
                 .child(
                     Button::new("refs.add-worktree")
                         .variant(ButtonVariant::Ghost)
@@ -2023,7 +2029,12 @@ impl RefsPanel {
         // A repository with just its own work tree has nothing to list; the
         // heading's + is the way in.
         let alone = snapshot.worktrees.iter().filter(|w| !w.bare).count() <= 1;
-        for worktree in snapshot.worktrees.iter().filter(|w| !w.bare && !alone) {
+        let shown = !self.collapsed_sections.contains("worktrees");
+        for worktree in snapshot
+            .worktrees
+            .iter()
+            .filter(|w| shown && !w.bare && !alone)
+        {
             let current = canonical(&worktree.path) == root;
             let label = match (&worktree.branch, &worktree.head) {
                 (Some(branch), _) => branch.clone(),
@@ -2114,7 +2125,12 @@ impl RefsPanel {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(sidebar_group_label("SUBMODULES", cx))
+                .child(self.section_label(
+                    "submodules",
+                    "SUBMODULES",
+                    snapshot.submodules.len(),
+                    cx,
+                ))
                 .child(
                     div()
                         .flex()
@@ -2145,7 +2161,8 @@ impl RefsPanel {
                         ),
                 ),
         );
-        for submodule in &snapshot.submodules {
+        let shown = !self.collapsed_sections.contains("submodules");
+        for submodule in snapshot.submodules.iter().filter(|_| shown) {
             let (icon, color, trailing) = match submodule.state {
                 SubmoduleState::NotInitialized => (
                     LucideIcon::PackageOpen,
@@ -2276,6 +2293,66 @@ fn copy_item(name: String) -> MenuItem {
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(name.clone())))
 }
 
+impl RefsPanel {
+    /// A section heading that folds its section away on click, showing
+    /// how many items it holds while folded.
+    fn section_label(
+        &self,
+        key: &'static str,
+        label: &'static str,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let collapsed = self.collapsed_sections.contains(key);
+        div()
+            .id(SharedString::from(format!("refs.section.{key}")))
+            .flex_1()
+            .min_w_0()
+            .cursor_pointer()
+            .child(
+                sidebar_group_label(label, cx)
+                    .gap(px(4.))
+                    .child(
+                        lucide(if collapsed {
+                            LucideIcon::ChevronRight
+                        } else {
+                            LucideIcon::ChevronDown
+                        })
+                        .size(px(10.))
+                        .text_color(c.muted_foreground),
+                    )
+                    .when(collapsed && count > 0, |this| {
+                        this.child(
+                            div()
+                                .px(px(5.))
+                                .rounded(px(6.))
+                                .bg(c.muted)
+                                .child(count.to_string()),
+                        )
+                    }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_section(key, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// Folds or unfolds a sidebar section.
+    pub fn toggle_section(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if !self.collapsed_sections.remove(key) {
+            self.collapsed_sections.insert(key);
+        }
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn is_section_collapsed(&self, key: &str) -> bool {
+        self.collapsed_sections.contains(key)
+    }
+}
+
 impl Render for RefsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
@@ -2297,7 +2374,7 @@ impl Render for RefsPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(sidebar_group_label("BRANCHES", cx))
+                    .child(self.section_label("branches", "BRANCHES", snapshot.branches.len(), cx))
                     .child(
                         Button::new("refs.add-branch")
                             .variant(ButtonVariant::Ghost)
@@ -2312,7 +2389,8 @@ impl Render for RefsPanel {
                             })),
                     ),
             );
-            for branch in &snapshot.branches {
+            let shown = !self.collapsed_sections.contains("branches");
+            for branch in snapshot.branches.iter().filter(|_| shown) {
                 let mut item = SidebarItem::new(
                     SharedString::from(format!("branch:{}", branch.name)),
                     branch.name.clone(),
@@ -2391,7 +2469,7 @@ impl Render for RefsPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(sidebar_group_label("REMOTES", cx))
+                    .child(self.section_label("remotes", "REMOTES", remotes.len(), cx))
                     .child(
                         Button::new("refs.add-remote")
                             .variant(ButtonVariant::Ghost)
@@ -2406,7 +2484,8 @@ impl Render for RefsPanel {
                             })),
                     ),
             );
-            for remote in remotes {
+            let shown = !self.collapsed_sections.contains("remotes");
+            for remote in remotes.into_iter().filter(|_| shown) {
                 let collapsed = self.collapsed_remotes.contains(remote);
                 let key = remote.to_owned();
                 let menu_remote = remote.to_owned();
@@ -2481,11 +2560,15 @@ impl Render for RefsPanel {
             }
 
             if !snapshot.tags.is_empty() {
-                list = list
-                    .child(div().h(px(12.)))
-                    .child(sidebar_group_label("TAGS", cx));
+                list = list.child(div().h(px(12.))).child(self.section_label(
+                    "tags",
+                    "TAGS",
+                    snapshot.tags.len(),
+                    cx,
+                ));
             }
-            for tag in &snapshot.tags {
+            let shown = !self.collapsed_sections.contains("tags");
+            for tag in snapshot.tags.iter().filter(|_| shown) {
                 let name = tag.name.clone();
                 let snap = snapshot.clone();
                 list = list.child(
@@ -2513,7 +2596,7 @@ impl Render for RefsPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(sidebar_group_label("STASHES", cx))
+                    .child(self.section_label("stashes", "STASHES", snapshot.stashes.len(), cx))
                     .child(
                         Button::new("refs.add-stash")
                             .variant(ButtonVariant::Ghost)
@@ -2528,7 +2611,8 @@ impl Render for RefsPanel {
                             })),
                     ),
             );
-            for stash in &snapshot.stashes {
+            let shown = !self.collapsed_sections.contains("stashes");
+            for stash in snapshot.stashes.iter().filter(|_| shown) {
                 let (menu_stash, view_stash) = (stash.clone(), stash.clone());
                 list = list.child(
                     div()

@@ -14,6 +14,7 @@ use gpui_kit::{
 
 use crate::{
     accounts::{Accounts, Connected, SignInMethod, default_host, provider},
+    existing_sign_in::{Finder, Found},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         dialog::{dialog_description, dialog_footer, dialog_title},
@@ -21,6 +22,16 @@ use crate::{
         theme::UiTheme,
     },
 };
+
+#[cfg(not(test))]
+fn default_finder() -> Finder {
+    crate::existing_sign_in::system_finder()
+}
+
+#[cfg(test)]
+fn default_finder() -> Finder {
+    crate::existing_sign_in::no_finder()
+}
 
 /// Bonsai's GitHub OAuth app, set at build time. Without it, GitHub signs
 /// in with a personal access token only.
@@ -60,6 +71,11 @@ pub struct AccountsSheet {
     /// The pasted token, never shown.
     token: Option<Secret>,
     error: Option<SharedString>,
+    /// Looks for a sign-in this Mac already has (gh, glab, Git's helper).
+    finder: Finder,
+    /// What the finder found for `kind` on the host typed in.
+    found: Option<Found>,
+    lookup: Option<Task<()>>,
     tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -75,7 +91,7 @@ impl AccountsSheet {
     ) -> Self {
         let host = cx.new(|cx| InputState::new(window, cx).placeholder("github.com"));
         let email = cx.new(|cx| InputState::new(window, cx).placeholder("Atlassian account email"));
-        let subscriptions = [&host, &email]
+        let mut subscriptions: Vec<Subscription> = [&host, &email]
             .into_iter()
             .map(|input| {
                 cx.subscribe(input, |_, _, event: &InputEvent, cx| {
@@ -85,6 +101,11 @@ impl AccountsSheet {
                 })
             })
             .collect();
+        subscriptions.push(cx.subscribe(&host, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.phase == Phase::Add {
+                this.look_up(cx);
+            }
+        }));
         let mut this = Self {
             accounts,
             client,
@@ -95,11 +116,25 @@ impl AccountsSheet {
             email,
             token: None,
             error: None,
+            finder: default_finder(),
+            found: None,
+            lookup: None,
             tasks: Vec::new(),
             _subscriptions: subscriptions,
         };
         this.check_all(cx);
         this
+    }
+
+    /// Replaces how the sheet looks for an existing sign-in.
+    pub fn set_finder(&mut self, finder: Finder) {
+        self.finder = finder;
+    }
+
+    /// The sign-in found on this Mac for the provider and host being added.
+    #[must_use]
+    pub fn found(&self) -> Option<&Found> {
+        self.found.as_ref()
     }
 
     #[must_use]
@@ -164,7 +199,33 @@ impl AccountsSheet {
         self.host.update(cx, |input, cx| {
             input.set_value(default_host(kind), window, cx);
         });
+        self.look_up(cx);
         cx.notify();
+    }
+
+    /// Looks for a sign-in this Mac already has for the provider and host.
+    fn look_up(&mut self, cx: &mut Context<Self>) {
+        self.found = None;
+        let kind = self.kind;
+        let host = self.host_value(cx);
+        let finder = self.finder.clone();
+        let task = cx.background_spawn(async move { finder(kind, &host) });
+        self.lookup = Some(cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.found = found;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Signs in with the sign-in found on this Mac.
+    pub fn use_found(&mut self, cx: &mut Context<Self>) {
+        let Some(found) = self.found.clone() else {
+            return;
+        };
+        let host = self.host_value(cx);
+        self.finish_sign_in(self.kind, host, SignInMethod::Token, found.token, cx);
     }
 
     pub fn set_token(&mut self, token: Secret, cx: &mut Context<Self>) {
@@ -241,6 +302,11 @@ impl AccountsSheet {
         self.phase = Phase::Working(format!("Checking the token with {}…", kind.name()).into());
         self.error = None;
         let provider = provider(kind, &host, self.client.clone());
+        let from = self
+            .found
+            .as_ref()
+            .filter(|found| found.token == token)
+            .map(|found| found.source);
         // The placeholder account only shapes the API credential.
         let api = match &method {
             SignInMethod::ApiToken { email } => format!("{email}:{}", token.expose()),
@@ -266,6 +332,12 @@ impl AccountsSheet {
                     }
                     Err(error) => {
                         this.error = Some(match error {
+                            Error::Unauthorized(_) if from.is_some() => format!(
+                                "{} refused the sign-in from {}. Create a token below instead.",
+                                kind.name(),
+                                from.map_or("", |source| source.label()),
+                            )
+                            .into(),
                             Error::Unauthorized(_) => {
                                 "That token was refused. Check it hasn't expired and has the scopes listed above.".into()
                             }
@@ -786,6 +858,56 @@ impl AccountsSheet {
                 )),
             )
             .child(where_field)
+            .when_some(self.found.as_ref().map(|found| found.source), |this, source| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c.border)
+                        .bg(c.muted)
+                        .child(
+                            lucide(LucideIcon::KeyRound)
+                                .size(px(16.))
+                                .text_color(c.foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child(format!(
+                                            "This Mac is already signed in to {}",
+                                            kind.name()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.muted_foreground)
+                                        .child(format!(
+                                            "Found in {}. Bonsai checks it, then keeps a copy in your Keychain.",
+                                            source.label()
+                                        )),
+                                ),
+                        )
+                        .child(
+                            Button::new("accounts.use-found")
+                                .size(ButtonSize::Sm)
+                                .label("Use It")
+                                .on_click(cx.listener(|this, _, _, cx| this.use_found(cx))),
+                        ),
+                )
+            })
             .child(step(
                 1,
                 false,
@@ -1002,6 +1124,60 @@ mod tests {
         sheet.update(cx, |sheet, cx| sheet.sign_out(&key, cx));
         assert_eq!(store.get(&key).unwrap(), None);
         sheet.read_with(cx, |sheet, _| assert_eq!(sheet.accounts(), []));
+    }
+
+    #[gpui_kit::test]
+    fn signs_in_with_a_sign_in_found_on_this_mac(cx: &mut TestAppContext) {
+        use crate::existing_sign_in::Source;
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let client: Arc<dyn HttpClient> = Arc::new(FakeGitHub(Mutex::new(Vec::new())));
+        let accounts = Accounts::load(accounts_path(dir.path()), store.clone());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let finder: Finder = {
+            let asked = asked.clone();
+            Arc::new(move |kind, host: &str| {
+                asked.lock().unwrap().push((kind, host.to_owned()));
+                (kind == ProviderKind::GitHub && host == "github.com").then(|| Found {
+                    source: Source::GitHubCli,
+                    token: Secret::new("good"),
+                })
+            })
+        };
+        let (sheet, cx) = cx
+            .add_window_view(|window, cx| AccountsSheet::new(accounts, client.clone(), window, cx));
+
+        sheet.update_in(cx, |sheet, window, cx| {
+            sheet.set_finder(finder);
+            sheet.show_add(ProviderKind::GitLab, window, cx);
+        });
+        cx.run_until_parked();
+        sheet.read_with(cx, |sheet, _| assert!(sheet.found().is_none()));
+
+        sheet.update_in(cx, |sheet, window, cx| {
+            sheet.show_add(ProviderKind::GitHub, window, cx);
+        });
+        cx.run_until_parked();
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(sheet.found().unwrap().source, Source::GitHubCli);
+        });
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .contains(&(ProviderKind::GitHub, "github.com".to_owned()))
+        );
+
+        sheet.update(cx, AccountsSheet::use_found);
+        cx.run_until_parked();
+        let key = TokenKey::new("github.com", "ada");
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(sheet.phase(), &Phase::List);
+            assert_eq!(sheet.status(&key), Some(&Status::Connected));
+        });
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "good");
     }
 
     #[gpui_kit::test]

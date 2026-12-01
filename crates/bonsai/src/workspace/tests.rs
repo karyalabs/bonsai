@@ -407,6 +407,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "view.files",
         "view.compare",
         "view.reflog",
+        "view.insights",
         "view.activity",
         "view.pull-requests",
         "view.issues",
