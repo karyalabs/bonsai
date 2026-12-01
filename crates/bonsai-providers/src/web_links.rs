@@ -33,6 +33,8 @@ impl WebRepository {
                 Some(ProviderKind::GitLab)
             } else if host.contains("bitbucket") {
                 Some(ProviderKind::Bitbucket)
+            } else if host.contains("gitea") || host.contains("forgejo") || host == "codeberg.org" {
+                Some(ProviderKind::Gitea)
             } else {
                 None
             }
@@ -53,7 +55,9 @@ impl WebRepository {
     fn pages(&self) -> String {
         match self.kind {
             ProviderKind::GitLab => format!("{}/-", self.home),
-            ProviderKind::GitHub | ProviderKind::Bitbucket => self.home.clone(),
+            ProviderKind::GitHub | ProviderKind::Bitbucket | ProviderKind::Gitea => {
+                self.home.clone()
+            }
         }
     }
 
@@ -61,6 +65,7 @@ impl WebRepository {
     pub fn commit(&self, oid: &str) -> String {
         match self.kind {
             ProviderKind::Bitbucket => format!("{}/commits/{oid}", self.home),
+            ProviderKind::Gitea => format!("{}/commit/{oid}", self.home),
             ProviderKind::GitHub | ProviderKind::GitLab => format!("{}/commit/{oid}", self.pages()),
         }
     }
@@ -71,6 +76,7 @@ impl WebRepository {
         let name = encode_path(name);
         match self.kind {
             ProviderKind::Bitbucket => format!("{}/src/{name}", self.home),
+            ProviderKind::Gitea => format!("{}/src/branch/{name}", self.home),
             ProviderKind::GitHub | ProviderKind::GitLab => format!("{}/tree/{name}", self.pages()),
         }
     }
@@ -84,6 +90,18 @@ impl WebRepository {
             ProviderKind::Bitbucket => {
                 let anchor = line.map(|n| format!("#lines-{n}")).unwrap_or_default();
                 format!("{}/src/{revision}/{path}{anchor}", self.home)
+            }
+            ProviderKind::Gitea => {
+                // Gitea's file pages name the kind of revision: a full
+                // commit hash, or else a branch.
+                let anchor = line.map(|n| format!("#L{n}")).unwrap_or_default();
+                let kind =
+                    if revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit()) {
+                        "commit"
+                    } else {
+                        "branch"
+                    };
+                format!("{}/src/{kind}/{revision}/{path}{anchor}", self.home)
             }
             ProviderKind::GitHub | ProviderKind::GitLab => {
                 let anchor = line.map(|n| format!("#L{n}")).unwrap_or_default();
@@ -112,6 +130,29 @@ mod tests {
         assert_eq!(
             web.file("abc", "src/main.rs", Some(12)),
             "https://github.com/ada/engine/blob/abc/src/main.rs#L12"
+        );
+    }
+
+    #[test]
+    fn links_to_gitea_pages() {
+        let web = WebRepository::from_remote("https://codeberg.org/ada/engine.git", None).unwrap();
+        assert_eq!(web.open_label(), "Open on Gitea");
+        assert_eq!(
+            web.commit("abc"),
+            "https://codeberg.org/ada/engine/commit/abc"
+        );
+        assert_eq!(
+            web.branch("main"),
+            "https://codeberg.org/ada/engine/src/branch/main"
+        );
+        let full = "a".repeat(40);
+        assert_eq!(
+            web.file(&full, "a.rs", Some(3)),
+            format!("https://codeberg.org/ada/engine/src/commit/{full}/a.rs#L3")
+        );
+        assert_eq!(
+            web.file("main", "a.rs", None),
+            "https://codeberg.org/ada/engine/src/branch/main/a.rs"
         );
     }
 

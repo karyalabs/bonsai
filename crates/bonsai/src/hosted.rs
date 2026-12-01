@@ -162,9 +162,10 @@ pub fn release_target(
             "Connect your {host} account in Accounts to publish releases there."
         )
         .into()),
-        Availability::NoRemote => {
-            Err("This repository has no remote on GitHub or GitLab to publish a release on.".into())
-        }
+        Availability::NoRemote => Err(
+            "This repository has no remote on GitHub, GitLab or Gitea to publish a release on."
+                .into(),
+        ),
     }
 }
 
@@ -1663,7 +1664,7 @@ impl HostedView {
                 Availability::NoRemote => (
                     LucideIcon::Cloud,
                     format!("No {noun} here").into(),
-                    "This repository has no remote on GitHub, GitLab or Bitbucket.".into(),
+                    "This repository has no remote on GitHub, GitLab, Bitbucket or Gitea.".into(),
                     false,
                 ),
                 Availability::NoAccount(host) => (

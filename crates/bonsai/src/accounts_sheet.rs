@@ -451,6 +451,10 @@ impl AccountsSheet {
                 ),
                 "The page opens with the scopes Bonsai needs, api, read_user and write_repository, already ticked.",
             ),
+            ProviderKind::Gitea => (
+                format!("https://{host}/user/settings/applications"),
+                "Under Generate New Token, give it read and write access to repository, issue and user, and read access to organization.",
+            ),
             ProviderKind::Bitbucket => (
                 "https://id.atlassian.com/manage-profile/security/api-tokens".to_owned(),
                 "Choose Create API token with scopes, then allow reading and writing repositories.",
@@ -465,6 +469,7 @@ impl AccountsSheet {
             ProviderKind::GitHub,
             ProviderKind::GitLab,
             ProviderKind::Bitbucket,
+            ProviderKind::Gitea,
         ] {
             cards = cards.child(self.render_provider(kind, &theme, cx));
         }
@@ -522,6 +527,11 @@ impl AccountsSheet {
                 "gitlab.com or a self-managed GitLab",
             ),
             ProviderKind::Bitbucket => ("BB", gpui_kit::rgb(0x0000_52cc), "bitbucket.org"),
+            ProviderKind::Gitea => (
+                "GT",
+                gpui_kit::rgb(0x0060_9926),
+                "Codeberg, or your own Gitea or Forgejo",
+            ),
         };
         // GitHub's near-black mark would vanish on a dark card.
         let github_inverted =

@@ -1,8 +1,9 @@
 //! Git hosting provider APIs for Bonsai (ADR 3): one [`Provider`] trait,
-//! implemented for GitHub, GitLab and Bitbucket, over an [`HttpClient`]
+//! implemented for GitHub, GitLab, Bitbucket and Gitea, over an [`HttpClient`]
 //! the app supplies.
 
 mod bitbucket;
+mod gitea;
 mod github;
 mod gitlab;
 mod http;
@@ -12,6 +13,7 @@ mod types;
 mod web_links;
 
 pub use bitbucket::{Bitbucket, BitbucketCredential};
+pub use gitea::Gitea;
 pub use github::{DeviceCode, DevicePoll, GitHub};
 pub use gitlab::GitLab;
 pub use http::{BoxFuture, HttpClient, Method, Request, Response, form_encode, percent_encode};

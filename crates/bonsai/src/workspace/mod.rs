@@ -1281,7 +1281,7 @@ impl Workspace {
             cx.open_url(&web.home);
         } else {
             self.message =
-                Some("This repository has no remote on GitHub, GitLab or Bitbucket.".into());
+                Some("This repository has no remote on GitHub, GitLab, Bitbucket or Gitea.".into());
             cx.notify();
         }
     }

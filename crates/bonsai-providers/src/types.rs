@@ -10,6 +10,8 @@ pub enum ProviderKind {
     GitHub,
     GitLab,
     Bitbucket,
+    /// Gitea or Forgejo, such as Codeberg.
+    Gitea,
 }
 
 impl ProviderKind {
@@ -19,6 +21,7 @@ impl ProviderKind {
             Self::GitHub => "GitHub",
             Self::GitLab => "GitLab",
             Self::Bitbucket => "Bitbucket",
+            Self::Gitea => "Gitea",
         }
     }
 }

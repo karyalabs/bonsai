@@ -293,7 +293,7 @@ impl Render for NewRepoDialog {
             .gap(px(16.))
             .child(dialog_title("new-repo.title", cx).child("New Repository"))
             .child(dialog_description("new-repo.description", cx).child(
-                "Starts a repository on this Mac. Publish it to GitHub, GitLab or Bitbucket whenever you're ready.",
+                "Starts a repository on this Mac. Publish it to GitHub, GitLab, Bitbucket or Gitea whenever you're ready.",
             ))
             .child(field("Name").child(Input::new(&self.name).aria_label("Name")))
             .child(
