@@ -184,6 +184,8 @@ pub struct PullInfo {
     pub head_fork: Option<String>,
     pub head_sha: Option<String>,
     pub base: String,
+    /// Usernames asked to review it who haven't yet.
+    pub reviewers: Vec<String>,
 }
 
 /// A pull request or an issue, as the list and detail show it.
@@ -220,6 +222,7 @@ impl From<PullRequest> for Item {
                 head_fork: p.head_fork,
                 head_sha: p.head_sha,
                 base: p.base,
+                reviewers: p.reviewers,
             }),
         }
     }
@@ -316,6 +319,17 @@ fn label_color(label: &Label) -> Option<gpui_kit::Rgba> {
         .map(rgb)
 }
 
+/// Whose pull requests or issues the list shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Involves {
+    #[default]
+    Everyone,
+    /// Opened by the signed-in account.
+    Mine,
+    /// Pull requests the signed-in account is asked to review.
+    ReviewRequested,
+}
+
 const FILTERS: [(StateFilter, &str); 3] = [
     (StateFilter::Open, "Open"),
     (StateFilter::Closed, "Closed"),
@@ -328,6 +342,7 @@ pub struct HostedView {
     model: Entity<RepositoryModel>,
     availability: Availability,
     filter: StateFilter,
+    involves: Involves,
     items: Vec<Item>,
     next: Option<String>,
     loading: bool,
@@ -547,6 +562,7 @@ impl HostedView {
             model,
             availability: Availability::NoRemote,
             filter: StateFilter::Open,
+            involves: Involves::Everyone,
             items: Vec::new(),
             next: None,
             loading: false,
@@ -632,6 +648,45 @@ impl HostedView {
             self.selected = None;
             self.reload(cx);
         }
+    }
+
+    /// The signed-in account's username on the host.
+    fn me(&self) -> Option<&str> {
+        match &self.availability {
+            Availability::Ready(target) => Some(target.connected.account.username.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether `item` belongs in the list under `involves`.
+    fn involves_me(&self, item: &Item, involves: Involves) -> bool {
+        let Some(me) = self.me() else {
+            return involves == Involves::Everyone;
+        };
+        match involves {
+            Involves::Everyone => true,
+            Involves::Mine => item.author.username.eq_ignore_ascii_case(me),
+            Involves::ReviewRequested => item
+                .pull
+                .as_ref()
+                .is_some_and(|pull| pull.reviewers.iter().any(|r| r.eq_ignore_ascii_case(me))),
+        }
+    }
+
+    /// The loaded items the list shows under the current filter.
+    #[must_use]
+    pub fn shown(&self) -> Vec<&Item> {
+        self.items
+            .iter()
+            .filter(|item| self.involves_me(item, self.involves))
+            .collect()
+    }
+
+    /// Shows everyone's items, only the account's own, or the pull requests
+    /// it is asked to review.
+    pub fn set_involves(&mut self, involves: Involves, cx: &mut Context<Self>) {
+        self.involves = involves;
+        cx.notify();
     }
 
     pub fn set_filter(&mut self, filter: StateFilter, cx: &mut Context<Self>) {
@@ -3112,6 +3167,58 @@ impl Render for HostedView {
                 view.update(cx, |this, cx| this.set_filter(*state, cx));
             }
         });
+        let mut involves_options = vec![(Involves::Everyone, "Everyone".to_owned())];
+        involves_options.push((
+            Involves::Mine,
+            match self.kind {
+                HostedKind::PullRequests => "Mine".to_owned(),
+                HostedKind::Issues => "Opened by Me".to_owned(),
+            },
+        ));
+        if self.kind == HostedKind::PullRequests {
+            let waiting = self
+                .items
+                .iter()
+                .filter(|item| self.involves_me(item, Involves::ReviewRequested))
+                .count();
+            involves_options.push((
+                Involves::ReviewRequested,
+                if waiting > 0 {
+                    format!("To Review · {waiting}")
+                } else {
+                    "To Review".to_owned()
+                },
+            ));
+        }
+        let selected = involves_options
+            .iter()
+            .position(|(i, _)| *i == self.involves)
+            .map(|i| SharedString::from(i.to_string()));
+        let mut involves = ToggleGroup::new("hosted.involves")
+            .aria_label("Whose to show")
+            .segmented(true)
+            .value(selected);
+        for (i, (_, label)) in involves_options.iter().enumerate() {
+            involves = involves.item(
+                ToggleGroupItem::new(
+                    SharedString::from(format!("hosted.involves.{i}")),
+                    i.to_string(),
+                )
+                .aria_label(label.clone())
+                .child(div().text_xs().child(label.clone())),
+            );
+        }
+        let values: Vec<Involves> = involves_options.iter().map(|(i, _)| *i).collect();
+        let view = cx.entity();
+        let involves = involves.on_change(move |next, _, cx| {
+            if let Some(involves) = next
+                .first()
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| values.get(i).copied())
+            {
+                view.update(cx, |this, cx| this.set_involves(involves, cx));
+            }
+        });
         let ready = matches!(self.availability, Availability::Ready(_));
         let title = match &self.availability {
             Availability::Ready(target) => target.full_name.clone(),
@@ -3185,7 +3292,8 @@ impl Render for HostedView {
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     ),
             )
-            .child(filter);
+            .child(filter)
+            .child(involves);
         let status = self.render_status(cx);
         let mut list = div()
             .id("hosted.list")
@@ -3194,9 +3302,22 @@ impl Render for HostedView {
             .overflow_y_scroll()
             .flex()
             .flex_col();
-        let items = self.items.clone();
+        let items: Vec<Item> = self.shown().into_iter().cloned().collect();
         for item in &items {
             list = list.child(self.render_row(item, cx));
+        }
+        if items.is_empty() && !self.items.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(16.))
+                    .text_sm()
+                    .text_color(c.muted_foreground)
+                    .child(match (self.involves, self.kind) {
+                        (Involves::ReviewRequested, _) => "No one is waiting on your review here.",
+                        (_, HostedKind::PullRequests) => "None of these are yours.",
+                        (_, HostedKind::Issues) => "You didn't open any of these.",
+                    }),
+            );
         }
         if self.next.is_some() && !self.loading {
             list = list.child(
@@ -3215,7 +3336,7 @@ impl Render for HostedView {
             .flex_col()
             .when(ready, |this| this.child(header))
             .child(match status {
-                Some(status) if items.is_empty() || self.error.is_some() => status,
+                Some(status) if self.items.is_empty() || self.error.is_some() => status,
                 _ => list.into_any_element(),
             })
     }

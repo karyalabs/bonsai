@@ -219,6 +219,7 @@ mod tests {
             head_sha: None,
             base: "main".into(),
             labels: Vec::new(),
+            reviewers: Vec::new(),
             comments: None,
             created_at: String::new(),
             updated_at: String::new(),

@@ -733,7 +733,7 @@ mod hosted {
         accounts::{Accounts, Connected, SignInMethod, accounts_path},
         commands,
         create_pull_sheet::Phase as CreatePhase,
-        hosted::{HostedEnv, HostedView},
+        hosted::{HostedEnv, HostedView, Involves},
         session::Session,
     };
 
@@ -1068,6 +1068,65 @@ mod hosted {
         composer.read_with(cx, |composer, cx| {
             assert_eq!(composer.message(cx), "\n\nFixes #9");
         });
+    }
+
+    #[gpui_kit::test]
+    fn filters_pull_requests_to_mine_and_to_review(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let mine =
+            pull(3, "mine", "ada/engine", false).replace(r#""login":"grace""#, r#""login":"Ada""#);
+        let review = pull(2, "review", "ada/engine", false).replace(
+            r#""labels":"#,
+            r#""requested_reviewers":[{"login":"ada"}],"labels":"#,
+        );
+        let other = pull(1, "other", "ada/engine", false);
+        let client = Canned(vec![(
+            "/repos/ada/engine/pulls",
+            format!("[{mine},{review},{other}]"),
+        )]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.shown().iter().map(|i| i.number).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(shown(cx), [3, 2, 1]);
+        view.update(cx, |view, cx| view.set_involves(Involves::Mine, cx));
+        assert_eq!(shown(cx), [3]);
+        view.update(cx, |view, cx| {
+            view.set_involves(Involves::ReviewRequested, cx);
+        });
+        assert_eq!(shown(cx), [2]);
     }
 
     /// GitHub that lists no pull requests and records the one created.

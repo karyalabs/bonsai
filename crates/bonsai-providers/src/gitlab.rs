@@ -1114,6 +1114,8 @@ struct MergeRequest {
     target_project_id: Option<u64>,
     #[serde(default)]
     labels: Vec<String>,
+    #[serde(default)]
+    reviewers: Vec<User>,
     user_notes_count: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1144,6 +1146,7 @@ impl MergeRequest {
             },
             base: self.target_branch,
             labels: labels(self.labels),
+            reviewers: self.reviewers.into_iter().map(|r| r.username).collect(),
             comments: self.user_notes_count,
             created_at: self.created_at,
             updated_at: self.updated_at,

@@ -997,6 +997,8 @@ struct Pull {
     base: PullRef,
     #[serde(default)]
     labels: Vec<LabelBody>,
+    #[serde(default)]
+    requested_reviewers: Option<Vec<User>>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1029,6 +1031,12 @@ impl Pull {
             head_sha: self.head.sha,
             base: self.base.name,
             labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
+            reviewers: self
+                .requested_reviewers
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.login)
+                .collect(),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,

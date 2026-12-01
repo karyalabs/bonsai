@@ -172,6 +172,9 @@ pub struct PullRequest {
     /// The branch it merges into.
     pub base: String,
     pub labels: Vec<Label>,
+    /// Usernames asked to review it who haven't yet, when the list reports
+    /// them.
+    pub reviewers: Vec<String>,
     /// Comments, when the list reports them.
     pub comments: Option<u32>,
     /// RFC 3339.
