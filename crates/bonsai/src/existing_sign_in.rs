@@ -70,8 +70,10 @@ fn find(kind: ProviderKind, host: &str) -> Option<Found> {
             .and_then(|out| token_line(&out))
             .map(|token| (Source::GitLabCli, token)),
         // Bitbucket signs in with an Atlassian email and API token, which
-        // Git's saved app passwords don't match.
-        ProviderKind::Bitbucket => return None,
+        // Git's saved app passwords don't match. Git's saved credentials
+        // for Gitea are often the account password, which its API doesn't
+        // take as a token.
+        ProviderKind::Bitbucket | ProviderKind::Gitea => return None,
     };
     let (source, token) = cli.or_else(|| {
         let input = format!("protocol=https\nhost={host}\n\n");

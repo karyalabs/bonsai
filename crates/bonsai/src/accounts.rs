@@ -10,7 +10,8 @@ use std::{
 
 use bonsai_keychain::{AccountRef, Secret, TokenKey, TokenStore};
 use bonsai_providers::{
-    Account, Bitbucket, BitbucketCredential, GitHub, GitLab, HttpClient, Provider, ProviderKind,
+    Account, Bitbucket, BitbucketCredential, GitHub, GitLab, Gitea, HttpClient, Provider,
+    ProviderKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +42,7 @@ impl Connected {
             (ProviderKind::GitHub, _) => "x-access-token".to_owned(),
             (ProviderKind::GitLab, _) => "oauth2".to_owned(),
             (ProviderKind::Bitbucket, SignInMethod::OAuth) => "x-token-auth".to_owned(),
-            (ProviderKind::Bitbucket, _) => self.account.username.clone(),
+            (ProviderKind::Bitbucket | ProviderKind::Gitea, _) => self.account.username.clone(),
         }
     }
 
@@ -75,6 +76,7 @@ pub fn provider<C: HttpClient + 'static>(
         ProviderKind::GitHub => Box::new(GitHub::enterprise(client, host)),
         ProviderKind::GitLab => Box::new(GitLab::self_managed(client, host)),
         ProviderKind::Bitbucket => Box::new(Bitbucket::new(client)),
+        ProviderKind::Gitea => Box::new(Gitea::new(client, host)),
     }
 }
 
@@ -85,6 +87,7 @@ pub fn default_host(kind: ProviderKind) -> &'static str {
         ProviderKind::GitHub => "github.com",
         ProviderKind::GitLab => "gitlab.com",
         ProviderKind::Bitbucket => "bitbucket.org",
+        ProviderKind::Gitea => "codeberg.org",
     }
 }
 

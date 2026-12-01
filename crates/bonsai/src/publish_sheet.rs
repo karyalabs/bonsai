@@ -245,7 +245,7 @@ impl PublishSheet {
                 .gap(px(10.))
                 .child(dialog_title("publish.title", cx).child("Publish Repository"))
                 .child(dialog_description("publish.description", cx).child(
-                    "Connect a GitHub, GitLab or Bitbucket account to create the remote repository.",
+                    "Connect a GitHub, GitLab, Bitbucket or Gitea account to create the remote repository.",
                 ))
                 .child(
                     dialog_footer(cx)
