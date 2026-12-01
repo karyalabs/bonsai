@@ -70,6 +70,15 @@ pub enum HostedEvent {
     CreateIssue,
 }
 
+/// A merged pull request's branch still on the remote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftoverBranch {
+    pub remote: String,
+    pub branch: String,
+    /// Whether the local branch of the same name is deleted too.
+    pub local: bool,
+}
+
 /// The remote whose pull requests and issues are shown, and the account
 /// that reads them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1610,6 +1619,64 @@ impl HostedView {
     /// Fetches the selected pull request's branch and switches to it. One
     /// from the same repository becomes its own tracking branch; one from a
     /// fork becomes `pr-<number>`.
+    /// The branch a merged pull request came from, while it is still on
+    /// the remote: the remote, the branch, and whether a local branch of the
+    /// same name goes too. The local one goes only when it isn't checked out
+    /// and points where the remote one does, so nothing unpushed is lost.
+    #[must_use]
+    pub fn leftover_branch(&self, item: &Item, cx: &App) -> Option<LeftoverBranch> {
+        let pull = item.pull.as_ref()?;
+        if item.state != ItemState::Merged || pull.head_fork.is_some() {
+            return None;
+        }
+        let Availability::Ready(target) = &self.availability else {
+            return None;
+        };
+        let snapshot = self.model.read(cx).snapshot()?;
+        let remote = snapshot
+            .remote_branches
+            .iter()
+            .find(|b| b.remote == target.remote && b.name == pull.head)?;
+        let local = snapshot
+            .branches
+            .iter()
+            .any(|b| b.name == pull.head && !b.is_head && b.oid == remote.oid);
+        Some(LeftoverBranch {
+            remote: target.remote.clone(),
+            branch: pull.head.clone(),
+            local,
+        })
+    }
+
+    /// Deletes the selected merged pull request's branch on the remote, and
+    /// here when that loses nothing.
+    pub fn delete_merged_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected().cloned() else {
+            return;
+        };
+        let Some(leftover) = self.leftover_branch(&item, cx) else {
+            return;
+        };
+        let LeftoverBranch {
+            remote,
+            branch,
+            local,
+        } = leftover;
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("Delete {branch} on {remote}"),
+                move |repository, _, _| {
+                    repository.delete_remote_branch(&remote, &branch)?;
+                    if local {
+                        repository.delete_branch(&branch, true)?;
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+        });
+    }
+
     pub fn check_out(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.selected().cloned() else {
             return;
@@ -1839,6 +1906,8 @@ impl HostedView {
         };
         let kind = this.kind;
         let can_check_out = this.can_check_out(&item);
+        let leftover = this.leftover_branch(&item, cx);
+        let delete_branch = view.clone();
         let color = state_color(item.state, cx);
         let web = item.web_url.clone();
         let mut meta = format!(
@@ -2342,6 +2411,35 @@ impl HostedView {
                             .label("Open in Browser")
                             .on_click(move |_, _, cx| cx.open_url(&web)),
                     )
+                    .when_some(leftover, |this, leftover| {
+                        let tooltip: SharedString = if leftover.local {
+                            format!("Delete {} on {} and here", leftover.branch, leftover.remote)
+                        } else {
+                            format!("Delete {} on {}", leftover.branch, leftover.remote)
+                        }
+                        .into();
+                        this.child(
+                            div()
+                                .id("hosted.delete-branch.tip")
+                                .tooltip(move |_, cx| {
+                                    crate::ui::tooltip::text_tooltip(tooltip.clone(), cx)
+                                })
+                                .child(
+                                    Button::new("hosted.delete-branch")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm)
+                                        .child(
+                                            lucide(LucideIcon::Trash2)
+                                                .size(px(14.))
+                                                .text_color(c.foreground),
+                                        )
+                                        .label("Delete Branch")
+                                        .on_click(move |_, _, cx| {
+                                            delete_branch.update(cx, Self::delete_merged_branch);
+                                        }),
+                                ),
+                        )
+                    })
                     .when(!editing, |this| {
                         this.child(
                             Button::new("hosted.edit")
