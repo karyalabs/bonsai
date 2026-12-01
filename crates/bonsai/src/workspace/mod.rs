@@ -372,7 +372,12 @@ impl Workspace {
                 cx.notify();
             });
             let changes = cx.new(|cx| ChangesView::new(model.clone(), cx));
-            let diff = cx.new(|cx| DiffPane::new(model.clone(), cx));
+            let hosted_env = self.hosted_env();
+            let diff = cx.new(|cx| {
+                let mut diff = DiffPane::new(model.clone(), cx);
+                diff.set_hosted_env(hosted_env);
+                diff
+            });
             let refs = cx.new(|cx| RefsPanel::new(model.clone(), cx));
             let sync = cx.new(|cx| SyncBar::new(model.clone(), cx));
             let bisect = cx.new(|cx| BisectBar::new(model.clone(), cx));
@@ -1855,7 +1860,11 @@ impl Workspace {
     }
 
     /// Accounts and HTTP for pull requests and issues, from now on.
-    pub fn set_hosted_env(&mut self, env: HostedEnv) {
+    pub fn set_hosted_env(&mut self, env: HostedEnv, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            tab.diff
+                .update(cx, |diff, _| diff.set_hosted_env(env.clone()));
+        }
         self.hosted_env = Some(env);
     }
 

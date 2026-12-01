@@ -850,11 +850,14 @@ mod hosted {
 
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
-            workspace.set_hosted_env(HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client: Arc::new(client),
-            });
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
@@ -979,11 +982,14 @@ mod hosted {
         let client = Arc::new(Creates(std::sync::Mutex::new(Vec::new())));
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
-            workspace.set_hosted_env(HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client: client.clone(),
-            });
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
@@ -1106,11 +1112,14 @@ mod hosted {
         });
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
-            workspace.set_hosted_env(HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client: client.clone(),
-            });
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
@@ -1221,11 +1230,14 @@ mod hosted {
         });
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
-            workspace.set_hosted_env(HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client: client.clone(),
-            });
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
@@ -1383,11 +1395,14 @@ mod hosted {
         });
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
-            workspace.set_hosted_env(HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client: client.clone(),
-            });
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
@@ -1429,6 +1444,68 @@ mod hosted {
             .unwrap();
         assert_eq!(edit.1["title"], "Add the sync bar to the toolbar");
         assert_eq!(edit.1["labels"], serde_json::json!(["bug"]));
+    }
+
+    #[gpui_kit::test]
+    fn shows_a_commits_ci_checks(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        let head = git(&local, &["rev-parse", "HEAD"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let route = Box::leak(format!("/commits/{head}/check-runs").into_boxed_str());
+        let client = Arc::new(Routes {
+            routes: vec![(
+                Method::Get,
+                route,
+                r#"{"check_runs":[{"name":"core","status":"completed","conclusion":"success","html_url":"https://github.com/ada/engine/runs/1"},{"name":"macos","status":"completed","conclusion":"failure","html_url":null}]}"#.into(),
+            )],
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_path(&local, true, cx).unwrap();
+            // Set after the tab opens: the open diff pane picks it up.
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let diff = workspace.read_with(cx, |w, _| w.tabs[w.active].diff.clone());
+        let oid = bonsai_git::Oid::new(head);
+        diff.update(cx, |diff, cx| {
+            diff.show(
+                Some(bonsai_git::DiffTarget::Commit(oid.clone())),
+                "Start".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        diff.read_with(cx, |diff, _| {
+            let Some(crate::hosted::Checks::Loaded(checks)) = diff.commit_checks(&oid) else {
+                panic!("checks load: {:?}", diff.commit_checks(&oid));
+            };
+            assert_eq!(checks.len(), 2);
+            assert_eq!(checks[1].state, bonsai_providers::CheckState::Failure);
+        });
     }
 }
 
