@@ -528,6 +528,70 @@ fn clones_from_a_url_and_opens_the_result(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn writes_a_note_on_a_commit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    for args in [
+        vec!["config", "user.name", "Ada Lovelace"],
+        vec!["config", "user.email", "ada@example.com"],
+        vec!["commit", "-q", "--allow-empty", "-m", "Start"],
+    ] {
+        git.run(&git.command(args).cwd(&root)).unwrap();
+    }
+    let head = git
+        .run(&git.command(["rev-parse", "HEAD"]).cwd(&root))
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_owned();
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+    let diff = workspace.read_with(cx, |w, _| w.tabs[w.active].diff.clone());
+    let oid = bonsai_git::Oid::new(head);
+    diff.update(cx, |diff, cx| {
+        diff.show(
+            Some(bonsai_git::DiffTarget::Commit(oid)),
+            "Start".into(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let notes = |cx: &mut gpui_kit::VisualTestContext| {
+        diff.read_with(cx, |diff, _| diff.details().and_then(|d| d.notes.clone()))
+    };
+    assert_eq!(notes(cx), None);
+
+    diff.update_in(cx, crate::diff_pane::DiffPane::start_note);
+    assert_eq!(
+        diff.read_with(cx, crate::diff_pane::DiffPane::note_draft),
+        Some(String::new())
+    );
+    diff.update_in(cx, |diff, window, cx| {
+        let (_, editor) = diff.note_editor.clone().unwrap();
+        editor.update(cx, |editor, cx| {
+            editor.set_value("Deployed to staging", window, cx);
+        });
+        diff.save_note(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(notes(cx).as_deref(), Some("Deployed to staging"));
+
+    // Emptying it removes it.
+    diff.update_in(cx, |diff, window, cx| {
+        diff.start_note(window, cx);
+        let (_, editor) = diff.note_editor.clone().unwrap();
+        editor.update(cx, |editor, cx| editor.set_value("", window, cx));
+        diff.save_note(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(notes(cx), None);
+}
+
+#[gpui_kit::test]
 fn optimizes_the_repository_and_says_what_it_saved(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let root = repository(dir.path(), "mill");

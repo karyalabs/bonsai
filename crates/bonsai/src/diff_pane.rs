@@ -35,11 +35,16 @@ use crate::{
         dialog::{DialogHandle, dialog},
         diff::{DiffAction, DiffIntent, DiffView},
         menu::{Menu, MenuItem, MenuState},
+        textarea::{Textarea, TextareaState},
         theme::UiTheme,
         tooltip::text_tooltip,
     },
     workspace::title_bar::ghost_trigger,
 };
+
+/// The start of the operation that sets a commit's note, so the pane reads
+/// the commit again when it finishes.
+pub const NOTE_OPERATION: &str = "Note on ";
 
 /// A Git LFS file's pointer on each side of a diff.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,6 +265,8 @@ pub struct DiffPane {
     rerun_error: Option<(String, SharedString)>,
     /// Commits whose checks are read again however fresh they are.
     checks_stale: std::collections::HashSet<String>,
+    /// The note being written, and the commit it is for.
+    pub(crate) note_editor: Option<(Oid, Entity<TextareaState>)>,
     _events: Subscription,
 }
 
@@ -290,7 +297,11 @@ impl DiffPane {
                 ),
                 RepositoryEvent::OperationFinished {
                     name, error: None, ..
-                } => name.as_ref() == crate::history::FETCH_FULL_HISTORY && this.target.is_some(),
+                } => {
+                    (name.as_ref() == crate::history::FETCH_FULL_HISTORY
+                        || name.starts_with(NOTE_OPERATION))
+                        && this.target.is_some()
+                }
                 RepositoryEvent::OperationFinished { .. } => false,
             };
             if reload {
@@ -332,6 +343,7 @@ impl DiffPane {
             rerunning: None,
             rerun_error: None,
             checks_stale: std::collections::HashSet::new(),
+            note_editor: None,
             _events: events,
         }
     }
@@ -1004,6 +1016,31 @@ impl DiffPane {
                 .child(text)
         };
         let checks = self.render_checks(&details.oid, theme, cx);
+        let can_add_note = details.notes.is_none()
+            && self
+                .note_editor
+                .as_ref()
+                .is_none_or(|(oid, _)| *oid != details.oid);
+        let add_note = can_add_note.then(|| {
+            div()
+                .id("diff.note.add")
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|this| this.bg(c.muted).text_color(c.foreground))
+                .on_click(cx.listener(|this, _, window, cx| this.start_note(window, cx)))
+                .child(
+                    lucide(LucideIcon::StickyNote)
+                        .size(px(12.))
+                        .text_color(c.muted_foreground),
+                )
+                .child("Add Note")
+        });
+        let note = self.render_note(details, theme, cx);
         let files = self.state.read(cx).files().to_vec();
         let file_rows = files.iter().enumerate().map(|(ix, file)| {
             let path = file.path().clone();
@@ -1148,6 +1185,7 @@ impl DiffPane {
                         .child(body.to_owned()),
                 )
             })
+            .children(note)
             .child(
                 div()
                     .flex()
@@ -1244,6 +1282,9 @@ impl DiffPane {
                                 )
                                 .child(signature),
                         )
+                    })
+                    .when_some(add_note, |this, add_note| {
+                        this.child(div().flex_1()).child(add_note)
                     }),
             )
             .children(checks)
@@ -1276,6 +1317,140 @@ impl DiffPane {
                         ),
                 )
             })
+    }
+
+    /// The commit's note, the editor for it, or nothing.
+    fn render_note(
+        &self,
+        details: &CommitDetails,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let c = &theme.colors;
+        let editor = self
+            .note_editor
+            .as_ref()
+            .filter(|(oid, _)| *oid == details.oid)
+            .map(|(_, editor)| editor.clone());
+        if let Some(editor) = editor {
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(Textarea::new(&editor).aria_label("Note"))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("diff.note.cancel")
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm)
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| this.cancel_note(cx))),
+                            )
+                            .child(
+                                Button::new("diff.note.save")
+                                    .size(ButtonSize::Sm)
+                                    .label("Save Note")
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_note(cx))),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let notes = details.notes.clone()?;
+        Some(
+            div()
+                .id("diff.note")
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(c.warning.opacity(0.08))
+                .border_1()
+                .border_color(c.warning.opacity(0.3))
+                .child(
+                    lucide(LucideIcon::StickyNote)
+                        .size(px(14.))
+                        .mt(px(2.))
+                        .text_color(c.warning),
+                )
+                .child(div().flex_1().min_w_0().text_sm().child(notes))
+                .child(
+                    div()
+                        .id("diff.note.edit")
+                        .flex_shrink_0()
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(c.muted))
+                        .tooltip(|_, cx| text_tooltip("Edit Note".into(), cx))
+                        .on_click(cx.listener(|this, _, window, cx| this.start_note(window, cx)))
+                        .child(
+                            lucide(LucideIcon::Pencil)
+                                .size(px(12.))
+                                .text_color(c.muted_foreground),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Opens the note editor for the shown commit, with its note in it.
+    pub fn start_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(details) = &self.details else {
+            return;
+        };
+        let oid = details.oid.clone();
+        let existing = details.notes.clone().unwrap_or_default();
+        let editor = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx)
+                .rows(3)
+                .placeholder("A note on this commit, kept apart from its message");
+            state.set_value(existing, window, cx);
+            state
+        });
+        editor.update(cx, |editor, cx| editor.focus(window, cx));
+        self.note_editor = Some((oid, editor));
+        cx.notify();
+    }
+
+    pub fn cancel_note(&mut self, cx: &mut Context<Self>) {
+        self.note_editor = None;
+        cx.notify();
+    }
+
+    /// The note being written, if the editor is open.
+    #[must_use]
+    pub fn note_draft(&self, cx: &gpui_kit::App) -> Option<String> {
+        self.note_editor
+            .as_ref()
+            .map(|(_, editor)| editor.read(cx).value().to_string())
+    }
+
+    /// Saves the note, or removes it when it is empty.
+    pub fn save_note(&mut self, cx: &mut Context<Self>) {
+        let Some((oid, editor)) = self.note_editor.take() else {
+            return;
+        };
+        let text = editor.read(cx).value().to_string();
+        let short: String = oid.as_str().chars().take(7).collect();
+        self.model.update(cx, |model, cx| {
+            model.run(
+                format!("{NOTE_OPERATION}{short}"),
+                move |repository| repository.set_note(&oid, &text),
+                cx,
+            );
+        });
+        cx.notify();
     }
 
     /// The commit's CI checks: one line that says how they went, and each
