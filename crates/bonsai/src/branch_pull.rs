@@ -3,10 +3,13 @@
 //! branch changes, after a push, pull or fetch, and at most once a minute
 //! otherwise.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use bonsai_git::Head;
-use bonsai_providers::{CheckState, ItemQuery, PullRequest, StateFilter};
+use bonsai_providers::{CheckState, ItemQuery, ItemState, PullRequest, StateFilter};
 use gpui_kit::{Context, Entity, Subscription, Task};
 
 use crate::{
@@ -27,8 +30,19 @@ pub struct BranchPullRequest {
     pub checks: Option<(CheckState, String)>,
 }
 
+/// An open pull request from one of this repository's branches, for the
+/// sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullBadge {
+    pub number: u64,
+    pub title: String,
+    pub draft: bool,
+}
+
 pub struct BranchPull {
     model: Entity<RepositoryModel>,
+    /// Open pull requests by their head branch in this repository.
+    badges: HashMap<String, PullBadge>,
     env: Option<HostedEnv>,
     /// The branch the result is for.
     branch: Option<String>,
@@ -69,6 +83,7 @@ impl BranchPull {
         });
         Self {
             model,
+            badges: HashMap::new(),
             env: None,
             branch: None,
             found: None,
@@ -82,6 +97,12 @@ impl BranchPull {
         self.env = Some(env);
         self.read_at = None;
         self.refresh(true, cx);
+    }
+
+    /// The open pull request from `branch`, once read.
+    #[must_use]
+    pub fn badge(&self, branch: &str) -> Option<&PullBadge> {
+        self.badges.get(branch)
     }
 
     /// The current branch's open pull request, once read.
@@ -128,6 +149,21 @@ impl BranchPull {
                 let _ = this.update(cx, |this, _| this.task = None);
                 return;
             };
+            let badges: HashMap<String, PullBadge> = page
+                .items
+                .iter()
+                .filter(|pull| pull.head_fork.is_none())
+                .map(|pull| {
+                    (
+                        pull.head.clone(),
+                        PullBadge {
+                            number: pull.number,
+                            title: pull.title.clone(),
+                            draft: pull.state == ItemState::Draft,
+                        },
+                    )
+                })
+                .collect();
             let found = match pull_for_branch(&page.items, &branch, &full_name) {
                 Some(pull) => {
                     let checks = match &pull.head_sha {
@@ -150,6 +186,8 @@ impl BranchPull {
             };
             let _ = this.update(cx, |this, cx| {
                 this.task = None;
+                this.badges = badges;
+                cx.notify();
                 if this.branch.as_deref() == Some(branch.as_str()) {
                     this.found = found;
                     cx.notify();

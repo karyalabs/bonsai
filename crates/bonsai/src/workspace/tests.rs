@@ -1503,6 +1503,14 @@ mod hosted {
         });
         let pull = pull.expect("the branch's pull request is found");
         assert_eq!(pull.number, 7, "not the fork's");
+        let badge = workspace.read_with(cx, |w, cx| {
+            w.tabs[w.active]
+                .branch_pull
+                .read(cx)
+                .badge("feature/sync")
+                .map(|badge| badge.number)
+        });
+        assert_eq!(badge, Some(7), "the sidebar badge skips the fork's too");
         assert_eq!(
             pull.checks.map(|(state, _)| state),
             Some(bonsai_providers::CheckState::Pending)
