@@ -1014,6 +1014,8 @@ struct Pull {
     draft: bool,
     source: Endpoint,
     destination: Endpoint,
+    #[serde(default)]
+    reviewers: Vec<Participant>,
     comment_count: Option<u32>,
     created_on: String,
     updated_on: String,
@@ -1046,6 +1048,11 @@ impl Pull {
                 .filter(|r| !r.eq_ignore_ascii_case(full_name)),
             base: self.destination.branch.name,
             labels: Vec::new(),
+            reviewers: self
+                .reviewers
+                .into_iter()
+                .map(|r| r.into_person().username)
+                .collect(),
             comments: self.comment_count,
             created_at: self.created_on,
             updated_at: self.updated_on,
