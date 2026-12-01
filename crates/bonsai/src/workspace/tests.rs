@@ -908,6 +908,118 @@ mod hosted {
         });
     }
 
+    #[gpui_kit::test]
+    fn deletes_a_merged_pull_requests_branch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let upstream = root.join("upstream");
+        Repository::init(&Git::locate(None).unwrap(), &upstream, Some("main")).unwrap();
+        git(&upstream, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        for branch in ["feature/done", "feature/wip"] {
+            git(&upstream, &["branch", branch]);
+        }
+        let local = root.join("engine");
+        git(
+            &root,
+            &["clone", "-q", upstream.to_str().unwrap(), "engine"],
+        );
+        let hosted = "https://github.com/ada/engine.git";
+        git(&local, &["remote", "set-url", "origin", hosted]);
+        git(
+            &local,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", upstream.display()),
+                hosted,
+            ],
+        );
+        // One local branch matches the remote's; the other has a commit
+        // that was never pushed.
+        git(
+            &local,
+            &["branch", "--track", "feature/done", "origin/feature/done"],
+        );
+        git(&local, &["switch", "-q", "--track", "origin/feature/wip"]);
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Unpushed"]);
+        git(&local, &["switch", "-q", "main"]);
+
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let mut accounts = Accounts::load(accounts_path(&root), store.clone());
+        accounts
+            .add(
+                Connected {
+                    account: Account {
+                        kind: ProviderKind::GitHub,
+                        host: "github.com".into(),
+                        api_url: "https://api.github.com".into(),
+                        username: "ada".into(),
+                        display_name: None,
+                        avatar_url: None,
+                    },
+                    method: SignInMethod::Token,
+                },
+                &Secret::new("t"),
+            )
+            .unwrap();
+        let merged = |number: u64, head: &str| {
+            pull(number, head, "ada/engine", false)
+                .replace(r#""state":"open""#, r#""state":"closed""#)
+                .replace(
+                    r#""merged_at":null"#,
+                    r#""merged_at":"2026-11-12T09:00:00Z""#,
+                )
+        };
+        let client = Canned(vec![(
+            "/repos/ada/engine/pulls",
+            format!(
+                "[{},{},{}]",
+                merged(7, "feature/done"),
+                merged(5, "feature/wip"),
+                pull(4, "main", "ada/engine", false)
+            ),
+        )]);
+
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        let leftover = |number: u64, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.select(number, cx);
+                let item = view.selected().cloned().unwrap();
+                view.leftover_branch(&item, cx)
+            })
+        };
+        // An open pull request has nothing to clean up.
+        assert_eq!(leftover(4, cx), None);
+        let wip = leftover(5, cx).unwrap();
+        assert_eq!(wip.branch, "feature/wip");
+        assert!(!wip.local, "keeps a local branch with unpushed commits");
+        let done = leftover(7, cx).unwrap();
+        assert_eq!(done.remote, "origin");
+        assert!(done.local);
+
+        view.update(cx, HostedView::delete_merged_branch);
+        cx.run_until_parked();
+        let branches = |dir: &std::path::Path| git(dir, &["branch", "--format=%(refname:short)"]);
+        assert!(!branches(&upstream).contains("feature/done"));
+        assert!(!branches(&local).contains("feature/done"));
+        assert!(branches(&local).contains("feature/wip"));
+        assert_eq!(leftover(7, cx), None);
+    }
+
     /// GitHub that lists no pull requests and records the one created.
     struct Creates(std::sync::Mutex<Vec<serde_json::Value>>);
 
