@@ -388,6 +388,7 @@ impl Workspace {
             });
             cx.observe(&branch_pull, |_, _, cx| cx.notify()).detach();
             let refs = cx.new(|cx| RefsPanel::new(model.clone(), cx));
+            refs.update(cx, |refs, cx| refs.set_pulls(branch_pull.clone(), cx));
             let sync = cx.new(|cx| SyncBar::new(model.clone(), cx));
             let bisect = cx.new(|cx| BisectBar::new(model.clone(), cx));
             let diff_target = diff.downgrade();
@@ -508,6 +509,9 @@ impl Workspace {
                         }
                         RefsEvent::CreateRelease(tag) => {
                             this.release_requested = Some(tag.clone());
+                        }
+                        RefsEvent::ShowPullRequest(number) => {
+                            this.show_branch_pull(*number, cx);
                         }
                     }
                     cx.notify();

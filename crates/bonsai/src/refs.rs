@@ -126,6 +126,8 @@ pub enum RefsEvent {
     Compare { base: String, head: String },
     /// Publish a release for this tag on the hosted remote.
     CreateRelease(String),
+    /// Show this pull request in Pull Requests.
+    ShowPullRequest(u64),
 }
 
 /// Something to switch to.
@@ -193,6 +195,8 @@ pub struct RefsPanel {
     collapsed_remotes: BTreeSet<String>,
     /// Sidebar sections folded down to their heading.
     collapsed_sections: BTreeSet<&'static str>,
+    /// Open pull requests by branch, for badges.
+    pulls: Option<(Entity<crate::branch_pull::BranchPull>, Subscription)>,
     _events: Subscription,
 }
 
@@ -230,8 +234,19 @@ impl RefsPanel {
             stash_paths: Vec::new(),
             collapsed_remotes: BTreeSet::new(),
             collapsed_sections: BTreeSet::new(),
+            pulls: None,
             _events: events,
         }
+    }
+
+    /// Shows each branch's open pull request from `pulls`.
+    pub fn set_pulls(
+        &mut self,
+        pulls: Entity<crate::branch_pull::BranchPull>,
+        cx: &mut Context<Self>,
+    ) {
+        let observe = cx.observe(&pulls, |_, _, cx| cx.notify());
+        self.pulls = Some((pulls, observe));
     }
 
     #[must_use]
@@ -2435,8 +2450,8 @@ impl Render for RefsPanel {
                 )
                 .icon(icon(LucideIcon::GitBranch))
                 .selected(branch.is_head);
-                if let Some(upstream) = &branch.upstream {
-                    let badge = if upstream.gone {
+                let counts = branch.upstream.as_ref().and_then(|upstream| {
+                    if upstream.gone {
                         Some("gone".to_owned())
                     } else if upstream.ahead > 0 || upstream.behind > 0 {
                         Some(
@@ -2451,15 +2466,69 @@ impl Render for RefsPanel {
                         )
                     } else {
                         None
-                    };
-                    if let Some(badge) = badge {
-                        item = item.trailing(
-                            div()
-                                .text_xs()
-                                .text_color(c.sidebar_foreground)
-                                .child(badge),
-                        );
                     }
+                });
+                let pull = self
+                    .pulls
+                    .as_ref()
+                    .and_then(|(pulls, _)| pulls.read(cx).badge(&branch.name).cloned());
+                if counts.is_some() || pull.is_some() {
+                    let pull = pull.map(|pull| {
+                        let number = pull.number;
+                        let color = if pull.draft {
+                            c.muted_foreground
+                        } else {
+                            c.sidebar_foreground
+                        };
+                        let tip = format!(
+                            "{}Pull request #{}: {}",
+                            if pull.draft { "Draft " } else { "" },
+                            pull.number,
+                            pull.title
+                        );
+                        div()
+                            .id(SharedString::from(format!("branch-pull:{}", branch.name)))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .px(px(4.))
+                            .rounded(px(4.))
+                            .text_xs()
+                            .text_color(color)
+                            .hover(|this| this.bg(c.sidebar_accent))
+                            .tooltip(move |_, cx| {
+                                crate::ui::tooltip::text_tooltip(tip.clone().into(), cx)
+                            })
+                            .on_click(with(&this, move |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(RefsEvent::ShowPullRequest(number));
+                            }))
+                            .child(
+                                lucide(if pull.draft {
+                                    LucideIcon::GitPullRequestDraft
+                                } else {
+                                    LucideIcon::GitPullRequest
+                                })
+                                .size(px(11.))
+                                .text_color(color),
+                            )
+                            .child(format!("#{number}"))
+                    });
+                    item = item.trailing(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(pull)
+                            .when_some(counts, |this, counts| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.sidebar_foreground)
+                                        .child(counts),
+                                )
+                            }),
+                    );
                 }
                 if let Some(worktree) = self.worktree_of(&branch.name, snapshot, cx) {
                     let path = worktree.path.clone();
