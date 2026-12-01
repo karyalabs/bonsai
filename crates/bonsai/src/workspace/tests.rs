@@ -1020,6 +1020,56 @@ mod hosted {
         assert_eq!(leftover(7, cx), None);
     }
 
+    #[gpui_kit::test]
+    fn the_commit_box_offers_open_issues_to_close(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Canned(vec![(
+            "/repos/ada/engine/issues",
+            r#"[{"number":9,"title":"Crash on empty repo","body":"","user":{"login":"margaret"},"state":"open","labels":[],"comments":0,"created_at":"2026-11-01T09:00:00Z","updated_at":"2026-11-02T09:00:00Z","html_url":"https://github.com/ada/engine/issues/9"}]"#.to_owned(),
+        )]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        let changes = workspace.read_with(cx, |w, _| w.tabs[w.active].changes.clone());
+        let composer = changes
+            .read_with(cx, |changes, _| changes.composer().cloned())
+            .expect("the commit box is shown");
+        composer.read_with(cx, |composer, _| {
+            assert_eq!(composer.issues(), [(9, "Crash on empty repo".to_owned())]);
+        });
+        composer.update_in(cx, |composer, window, cx| {
+            composer.close_issue("Fixes #9", window, cx);
+        });
+        composer.read_with(cx, |composer, cx| {
+            assert_eq!(composer.message(cx), "\n\nFixes #9");
+        });
+    }
+
     /// GitHub that lists no pull requests and records the one created.
     struct Creates(std::sync::Mutex<Vec<serde_json::Value>>);
 

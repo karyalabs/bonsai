@@ -5,11 +5,14 @@ use bonsai_git::{Head, Signing};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
+use bonsai_providers::{ItemQuery, StateFilter};
+
 use crate::{
+    hosted::{HostedEnv, read_session},
     repository::{RepositoryEvent, RepositoryModel},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
@@ -61,6 +64,46 @@ pub fn add_trailer(body: &str, trailer: &str) -> String {
     format!("{body}{gap}{trailer}")
 }
 
+/// Whether a line reads as a Git trailer, such as `Co-authored-by: …`.
+fn is_trailer(line: &str) -> bool {
+    line.split_once(": ").is_some_and(|(key, _)| {
+        !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+/// Adds a line that closes an issue, such as `Fixes #12`, as its own
+/// paragraph before any trailers at the end, so `Co-authored-by` lines
+/// stay last where GitHub reads them.
+#[must_use]
+pub fn add_issue_reference(body: &str, line: &str) -> String {
+    let body = body.trim_end();
+    if body.lines().any(|l| l.trim() == line) {
+        return body.to_owned();
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    let trailers = lines.iter().rev().take_while(|l| is_trailer(l)).count();
+    let starts_paragraph = lines.len() == trailers
+        || lines
+            .get(lines.len() - trailers - 1)
+            .is_some_and(|l| l.trim().is_empty());
+    if trailers == 0 || !starts_paragraph {
+        return if body.is_empty() {
+            line.to_owned()
+        } else {
+            format!("{body}\n\n{line}")
+        };
+    }
+    let split = lines.len() - trailers;
+    let text = lines[..split].join("\n");
+    let text = text.trim_end();
+    let tail = lines[split..].join("\n");
+    if text.is_empty() {
+        format!("{line}\n\n{tail}")
+    } else {
+        format!("{text}\n\n{line}\n\n{tail}")
+    }
+}
+
 /// Joins the summary and body the way `git commit` expects.
 #[must_use]
 pub fn compose_message(summary: &str, body: &str) -> String {
@@ -100,6 +143,12 @@ pub struct CommitComposer {
     /// People who recently committed here, offered as co-authors.
     authors: Vec<(String, String)>,
     authors_menu: Entity<MenuState>,
+    /// Where open issues are read from, for Close an Issue.
+    hosted: Option<HostedEnv>,
+    /// Open issues on the hosted repository, newest activity first.
+    issues: Vec<(u64, String)>,
+    issues_menu: Entity<MenuState>,
+    issues_task: Option<Task<()>>,
     /// Commit and Push, and other commit options.
     commit_menu: Entity<MenuState>,
     /// Push once the commit in flight lands.
@@ -124,6 +173,7 @@ impl CommitComposer {
         });
         let recent_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(360.)));
         let authors_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(320.)));
+        let issues_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(360.)));
         let this = cx.entity().downgrade();
         let commit_menu = cx.new(|cx| {
             MenuState::new(
@@ -179,6 +229,7 @@ impl CommitComposer {
                             this.amend = false;
                             this.reset_message(window, cx);
                             this.load_details(window, cx);
+                            this.load_issues(cx);
                             if push {
                                 window.dispatch_action(Box::new(crate::commands::Push), cx);
                             }
@@ -219,6 +270,10 @@ impl CommitComposer {
             prepared: None,
             authors: Vec::new(),
             authors_menu,
+            hosted: None,
+            issues: Vec::new(),
+            issues_menu,
+            issues_task: None,
             commit_menu,
             push_after: false,
             pending: None,
@@ -407,6 +462,80 @@ impl CommitComposer {
             .collect();
         self.authors_menu
             .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    pub fn set_hosted_env(&mut self, env: HostedEnv, cx: &mut Context<Self>) {
+        self.hosted = Some(env);
+        self.load_issues(cx);
+    }
+
+    /// The open issues a commit can close, for Close an Issue.
+    #[must_use]
+    pub fn issues(&self) -> &[(u64, String)] {
+        &self.issues
+    }
+
+    /// Reads the hosted repository's open issues.
+    fn load_issues(&mut self, cx: &mut Context<Self>) {
+        let Some(env) = self.hosted.clone() else {
+            return;
+        };
+        let Some((full_name, api, provider)) = read_session(self.model.read(cx).snapshot(), &env)
+        else {
+            return;
+        };
+        self.issues_task = Some(cx.spawn(async move |this, cx| {
+            let query = ItemQuery {
+                state: StateFilter::Open,
+                cursor: None,
+            };
+            let Ok(page) = provider.issues(&api, &full_name, &query).await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.issues = page
+                    .items
+                    .into_iter()
+                    .map(|issue| (issue.number, issue.title))
+                    .collect();
+                this.rebuild_issues_menu(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn rebuild_issues_menu(&mut self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let heading = MenuItem::label("composer.issues", "Close an Issue");
+        let items: Vec<MenuItem> = std::iter::once(heading)
+            .chain(
+                self.issues
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (number, title))| {
+                        let line = format!("Fixes #{number}");
+                        let this = this.clone();
+                        MenuItem::new(("composer.issue", index), title.clone())
+                            .description(format!("#{number}"))
+                            .on_click(move |_, window, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.close_issue(&line, window, cx);
+                                });
+                            })
+                    }),
+            )
+            .collect();
+        self.issues_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Adds `Fixes #N` to the description, so the host closes the issue
+    /// when the commit reaches its default branch.
+    pub fn close_issue(&mut self, line: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let body = add_issue_reference(&self.body.read(cx).value(), line);
+        self.body
+            .update(cx, |input, cx| input.set_value(body, window, cx));
+        cx.notify();
     }
 
     /// Credits someone else on this commit with a `Co-authored-by` trailer,
@@ -694,6 +823,26 @@ impl Render for CommitComposer {
                                 ),
                         )
                     })
+                    .when(!self.issues.is_empty(), |this| {
+                        let theme = theme.clone();
+                        this.child(
+                            Menu::new(&self.issues_menu, "Close an issue")
+                                .trigger_style_with(move |button| {
+                                    style_button(
+                                        button,
+                                        false,
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::IconSm,
+                                        &theme,
+                                    )
+                                })
+                                .trigger(
+                                    lucide(LucideIcon::CircleDot)
+                                        .size(px(15.))
+                                        .text_color(c.muted_foreground),
+                                ),
+                        )
+                    })
                     .when(!self.recent.is_empty(), |this| {
                         let theme = theme.clone();
                         this.child(
@@ -799,6 +948,29 @@ mod tests {
         assert_eq!(
             add_trailer("Note: it works", ada),
             format!("Note: it works\n{ada}")
+        );
+    }
+
+    #[test]
+    fn issue_references_go_before_the_trailers() {
+        let ada = "Co-authored-by: Ada Lovelace <ada@example.com>";
+        assert_eq!(add_issue_reference("", "Fixes #12"), "Fixes #12");
+        assert_eq!(
+            add_issue_reference("Because.\n", "Fixes #12"),
+            "Because.\n\nFixes #12"
+        );
+        let with_ada = format!("Because.\n\n{ada}");
+        let once = add_issue_reference(&with_ada, "Fixes #12");
+        assert_eq!(once, format!("Because.\n\nFixes #12\n\n{ada}"));
+        assert_eq!(add_issue_reference(&once, "Fixes #12"), once);
+        assert_eq!(
+            add_issue_reference(ada, "Fixes #12"),
+            format!("Fixes #12\n\n{ada}")
+        );
+        // "Note: it works" ends a paragraph of prose, not a trailer block.
+        assert_eq!(
+            add_issue_reference("Why.\nNote: it works", "Fixes #3"),
+            "Why.\nNote: it works\n\nFixes #3"
         );
     }
 
