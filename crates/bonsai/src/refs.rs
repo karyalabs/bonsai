@@ -1127,6 +1127,20 @@ impl RefsPanel {
         });
     }
 
+    /// "Export Files…" for a branch or tag: `rev` is its full ref name.
+    fn export_item(id: &'static str, rev: String, name: &str, cx: &mut Context<Self>) -> MenuItem {
+        let this = cx.entity().downgrade();
+        let name = name.to_owned();
+        MenuItem::new(id, "Export Files…")
+            .icon(LucideIcon::FileArchive)
+            .on_click(move |_, _, cx| {
+                let Some(model) = this.upgrade().map(|this| this.read(cx).model.clone()) else {
+                    return;
+                };
+                crate::history::export_files(&model, rev.clone(), &name, cx);
+            })
+    }
+
     /// "Show in History" for a ref pointing at `oid`.
     fn history_item(oid: Oid, cx: &mut Context<Self>) -> MenuItem {
         let this = cx.entity().downgrade();
@@ -1278,6 +1292,12 @@ impl RefsPanel {
                     },
                 )),
         );
+        items.push(Self::export_item(
+            "refs.export",
+            format!("refs/heads/{name}"),
+            &name,
+            cx,
+        ));
         items.extend(self.integrate_items(&name, cx));
         items.push(MenuItem::separator());
         items.push(copy_item(name));
@@ -1482,6 +1502,12 @@ impl RefsPanel {
                     })),
             );
         }
+        items.push(Self::export_item(
+            "refs.tag.export",
+            format!("refs/tags/{name}"),
+            &name,
+            cx,
+        ));
         items.push(MenuItem::separator());
         items.push(
             MenuItem::new("refs.tag.delete", "Delete…")
