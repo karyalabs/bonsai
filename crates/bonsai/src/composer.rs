@@ -1,7 +1,7 @@
 //! The commit composer under the Changes list: summary, body, amend, signing
 //! and recent messages (CONTEXT.md: Commit).
 
-use bonsai_git::{Head, Signing};
+use bonsai_git::{CommitOptions, Head, Signing};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -125,6 +125,8 @@ pub fn split_message(message: &str) -> (String, String) {
     (summary, body)
 }
 
+// Amend, sign-off and skipping hooks are independent switches.
+#[allow(clippy::struct_excessive_bools)]
 pub struct CommitComposer {
     model: Entity<RepositoryModel>,
     summary: Entity<InputState>,
@@ -151,6 +153,10 @@ pub struct CommitComposer {
     issues_task: Option<Task<()>>,
     /// Commit and Push, and other commit options.
     commit_menu: Entity<MenuState>,
+    /// Adds a `Signed-off-by` line; kept per repository.
+    sign_off: bool,
+    /// Skips the commit hooks for the next commit only.
+    skip_hooks: bool,
     /// Push once the commit in flight lands.
     push_after: bool,
     /// The commit operation in flight, matched against finished operations.
@@ -174,18 +180,7 @@ impl CommitComposer {
         let recent_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(360.)));
         let authors_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(320.)));
         let issues_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(360.)));
-        let this = cx.entity().downgrade();
-        let commit_menu = cx.new(|cx| {
-            MenuState::new(
-                [MenuItem::new("composer.commit-push", "Commit and Push")
-                    .icon(LucideIcon::Upload)
-                    .shortcut("secondary-shift-enter")
-                    .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, CommitComposer::commit_and_push);
-                    })],
-                cx,
-            )
-        });
+        let commit_menu = cx.new(|cx| MenuState::new(Vec::new(), cx));
         let subscriptions = vec![
             cx.subscribe_in(&summary, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter {
@@ -227,6 +222,9 @@ impl CommitComposer {
                     match error {
                         None => {
                             this.amend = false;
+                            if this.skip_hooks {
+                                this.set_skip_hooks(false, cx);
+                            }
                             this.reset_message(window, cx);
                             this.load_details(window, cx);
                             this.load_issues(cx);
@@ -275,13 +273,74 @@ impl CommitComposer {
             issues_menu,
             issues_task: None,
             commit_menu,
+            sign_off: false,
+            skip_hooks: false,
             push_after: false,
             pending: None,
             error: None,
             _subscriptions: subscriptions,
         };
+        this.rebuild_commit_menu(cx);
         this.load_details(window, cx);
         this
+    }
+
+    fn rebuild_commit_menu(&mut self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let items = vec![
+            MenuItem::new("composer.commit-push", "Commit and Push")
+                .icon(LucideIcon::Upload)
+                .shortcut("secondary-shift-enter")
+                .on_click({
+                    let this = this.clone();
+                    move |_, _, cx| {
+                        let _ = this.update(cx, CommitComposer::commit_and_push);
+                    }
+                }),
+            MenuItem::separator(),
+            MenuItem::new("composer.sign-off", "Sign Off")
+                .description("Adds Signed-off-by to every commit here")
+                .checked(self.sign_off)
+                .on_click({
+                    let this = this.clone();
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            let on = !this.sign_off;
+                            this.set_sign_off(on, cx);
+                        });
+                    }
+                }),
+            MenuItem::new("composer.skip-hooks", "Skip Git Hooks")
+                .description("For the next commit only")
+                .checked(self.skip_hooks)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        let on = !this.skip_hooks;
+                        this.set_skip_hooks(on, cx);
+                    });
+                }),
+        ];
+        self.commit_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Turns `Signed-off-by` lines on or off for this repository.
+    pub fn set_sign_off(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.sign_off = on;
+        let repository = self.model.read(cx).repository().clone();
+        cx.background_spawn(async move {
+            let _ = repository.set_sign_off(on);
+        })
+        .detach();
+        self.rebuild_commit_menu(cx);
+        cx.notify();
+    }
+
+    /// Skips the pre-commit and commit-msg hooks for the next commit.
+    pub fn set_skip_hooks(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.skip_hooks = on;
+        self.rebuild_commit_menu(cx);
+        cx.notify();
     }
 
     #[must_use]
@@ -389,6 +448,7 @@ impl CommitComposer {
         let task = cx.background_spawn(async move {
             (
                 repository.commit_signing().ok().flatten(),
+                repository.sign_off(),
                 repository
                     .recent_messages(RECENT_MESSAGES)
                     .unwrap_or_default(),
@@ -400,9 +460,13 @@ impl CommitComposer {
             )
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (signing, recent, authors, template, prepared) = task.await;
+            let (signing, sign_off, recent, authors, template, prepared) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.signing = signing;
+                if this.sign_off != sign_off {
+                    this.sign_off = sign_off;
+                    this.rebuild_commit_menu(cx);
+                }
                 this.recent = recent;
                 this.authors = authors;
                 // A new template fills an untouched message box.
@@ -591,6 +655,11 @@ impl CommitComposer {
             return;
         }
         let message = self.message(cx);
+        let options = CommitOptions {
+            amend: self.amend,
+            sign_off: self.sign_off,
+            skip_hooks: self.skip_hooks,
+        };
         let amend = self.amend;
         let stage = self.commits_all(cx);
         let name: SharedString = if amend { "Amend commit" } else { "Commit" }.into();
@@ -603,7 +672,9 @@ impl CommitComposer {
                     if stage {
                         repository.stage_tracked()?;
                     }
-                    repository.commit(&message, amend).map(|_| ())
+                    repository
+                        .commit_with_options(&message, options)
+                        .map(|_| ())
                 },
                 cx,
             );
@@ -786,6 +857,46 @@ impl Render for CommitComposer {
                                 )
                             }),
                     )
+                    .when(self.sign_off || self.skip_hooks, |this| {
+                        let text = match (self.sign_off, self.skip_hooks) {
+                            (true, true) => "Signed off · hooks skipped",
+                            (true, false) => "Signed off",
+                            _ => "Hooks skipped",
+                        };
+                        this.child(
+                            div()
+                                .id("composer.options")
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_xs()
+                                .text_color(if self.skip_hooks {
+                                    c.warning
+                                } else {
+                                    c.muted_foreground
+                                })
+                                .child(
+                                    lucide(if self.skip_hooks {
+                                        LucideIcon::ShieldOff
+                                    } else {
+                                        LucideIcon::Signature
+                                    })
+                                    .size(px(12.))
+                                    .text_color(if self.skip_hooks {
+                                        c.warning
+                                    } else {
+                                        c.muted_foreground
+                                    }),
+                                )
+                                .child(text)
+                                .tooltip(|_, cx| {
+                                    text_tooltip(
+                                        "Change in the menu next to Commit".into(),
+                                        cx,
+                                    )
+                                }),
+                        )
+                    })
                     .when_some(self.signing, |this, signing| {
                         this.child(
                             div()
@@ -991,6 +1102,72 @@ mod tests {
     fn git(dir: &std::path::Path, args: &[&str]) {
         let g = Git::locate(None).unwrap();
         g.run(&g.command(args.iter().copied()).cwd(dir)).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn signs_off_every_commit_and_skips_hooks_once(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let repository =
+            Repository::init(&Git::locate(None).unwrap(), dir.path(), Some("main")).unwrap();
+        git(dir.path(), &["config", "user.name", "Ada Lovelace"]);
+        git(dir.path(), &["config", "user.email", "ada@example.com"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        let hook = dir.path().join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        git(dir.path(), &["add", "."]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (composer, cx) =
+            cx.add_window_view(|window, cx| CommitComposer::new(model.clone(), window, cx));
+        cx.run_until_parked();
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_sign_off(true, cx);
+            composer.set_skip_hooks(true, cx);
+            composer.set_message("Add a", window, cx);
+            composer.commit(cx);
+        });
+        cx.run_until_parked();
+        let last = |path: &std::path::Path| {
+            let g = Git::locate(None).unwrap();
+            g.run(&g.command(["log", "-1", "--format=%B"]).cwd(path))
+                .unwrap()
+                .stdout_lossy()
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(
+            last(dir.path()),
+            "Add a\n\nSigned-off-by: Ada Lovelace <ada@example.com>"
+        );
+        composer.read_with(cx, |composer, _| {
+            assert!(composer.sign_off, "sign-off stays on");
+            assert!(!composer.skip_hooks, "skipping hooks was for one commit");
+        });
+
+        // A new commit box in the same repository remembers the sign-off.
+        let (again, cx) =
+            cx.add_window_view(|window, cx| CommitComposer::new(model.clone(), window, cx));
+        cx.run_until_parked();
+        again.read_with(cx, |composer, _| assert!(composer.sign_off));
+
+        // The hook runs again and refuses.
+        std::fs::write(dir.path().join("a.txt"), "b").unwrap();
+        git(dir.path(), &["add", "."]);
+        model.update(cx, RepositoryModel::refresh);
+        cx.run_until_parked();
+        again.update_in(cx, |composer, window, cx| {
+            composer.set_message("Change a", window, cx);
+            composer.commit(cx);
+        });
+        cx.run_until_parked();
+        again.read_with(cx, |composer, _| assert!(composer.error.is_some()));
+        assert!(last(dir.path()).starts_with("Add a"));
     }
 
     #[gpui_kit::test]
