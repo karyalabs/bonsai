@@ -1240,3 +1240,91 @@ fn assigns_pull_requests_and_issues() {
     );
     assert!(gitlab_client.finished());
 }
+
+#[test]
+fn marks_titles_as_drafts_and_back() {
+    use bonsai_providers::draft_title;
+    assert_eq!(draft_title("Add sync", true, "Draft: "), "Draft: Add sync");
+    assert_eq!(
+        draft_title("WIP: Add sync", true, "Draft: "),
+        "Draft: Add sync"
+    );
+    assert_eq!(
+        draft_title("[Draft] wip: Add sync", false, "Draft: "),
+        "Add sync"
+    );
+    assert_eq!(
+        draft_title("Drafting docs", false, "WIP: "),
+        "Drafting docs"
+    );
+}
+
+#[test]
+fn makes_pull_requests_drafts_and_ready() {
+    let github_client = Recorded::new(vec![
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(
+                200,
+                r#"{"data":{"repository":{"pullRequest":{"id":"PR_7"}}}}"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(
+                200,
+                r#"{"data":{"markPullRequestReadyForReview":{"clientMutationId":null}}}"#,
+            ),
+        ),
+    ]);
+    let github = GitHub::new(&github_client);
+    assert!(github.can_set_draft());
+    let title = block_on(github.set_draft("t", "ada/engine", 7, false)).unwrap();
+    assert_eq!(title, None);
+    let sent = String::from_utf8_lossy(&github_client.requests()[1].body).into_owned();
+    assert!(sent.contains("markPullRequestReadyForReview"), "{sent}");
+    assert!(sent.contains(r#""id":"PR_7""#), "{sent}");
+    assert!(github_client.finished());
+
+    let gitlab_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/7",
+            json(200, r#"{"iid":7,"title":"Add sync"}"#),
+        ),
+        (
+            Method::Put,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/7",
+            json(200, "{}"),
+        ),
+    ]);
+    let title =
+        block_on(GitLab::new(&gitlab_client).set_draft("t", "team/engine", 7, true)).unwrap();
+    assert_eq!(title.as_deref(), Some("Draft: Add sync"));
+    assert_eq!(
+        String::from_utf8_lossy(&gitlab_client.requests()[1].body),
+        r#"{"title":"Draft: Add sync"}"#
+    );
+
+    let gitea_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/ada/engine/pulls/7",
+            json(200, r#"{"title":"WIP: Add sync"}"#),
+        ),
+        (
+            Method::Patch,
+            "https://codeberg.org/api/v1/repos/ada/engine/pulls/7",
+            json(201, "{}"),
+        ),
+    ]);
+    let title =
+        block_on(Gitea::new(&gitea_client, "codeberg.org").set_draft("t", "ada/engine", 7, false))
+            .unwrap();
+    assert_eq!(title.as_deref(), Some("Add sync"));
+
+    let bitbucket_client = Recorded::new(Vec::new());
+    assert!(!Bitbucket::new(&bitbucket_client).can_set_draft());
+}

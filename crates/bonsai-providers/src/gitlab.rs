@@ -9,7 +9,8 @@ use crate::{
     HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
     MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
     ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, StateFilter, Verdict, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    Result, StateFilter, Verdict, draft_title, form_encode, github::next_link, oauth::Tokens,
+    percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -975,6 +976,33 @@ impl<C: HttpClient> Provider for GitLab<C> {
         true
     }
 
+    fn can_set_draft(&self) -> bool {
+        true
+    }
+
+    fn set_draft<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            // GitLab marks drafts with a `Draft:` title.
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let response = self.send(Request::get(url.clone()), Some(token)).await?;
+            let current: Titled = self.parse(&response.body)?;
+            let title = draft_title(&current.title, draft, "Draft: ");
+            self.send(
+                Request::put(url, json!({ "title": title }).to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(Some(title))
+        })
+    }
+
     fn set_assignees<'a>(
         &'a self,
         token: &'a str,
@@ -1303,6 +1331,11 @@ impl IssueBody {
             web_url: self.web_url,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct Titled {
+    title: String,
 }
 
 #[derive(Deserialize)]

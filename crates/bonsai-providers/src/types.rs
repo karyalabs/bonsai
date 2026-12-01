@@ -285,6 +285,28 @@ pub struct ChangedFile {
     pub patch: Option<String>,
 }
 
+/// `title` with a draft marker such as `Draft: ` or `WIP: ` taken off, or
+/// with `prefix` put on, for hosts that mark drafts in the title.
+#[must_use]
+pub fn draft_title(title: &str, draft: bool, prefix: &str) -> String {
+    let mut bare = title.trim_start();
+    loop {
+        let lower = bare.to_ascii_lowercase();
+        let Some(marker) = ["draft:", "wip:", "[draft]", "[wip]", "(draft)", "(wip)"]
+            .iter()
+            .find(|m| lower.starts_with(*m))
+        else {
+            break;
+        };
+        bare = bare[marker.len()..].trim_start();
+    }
+    if draft {
+        format!("{prefix}{bare}")
+    } else {
+        bare.to_owned()
+    }
+}
+
 /// Counts a unified diff's added and removed lines.
 #[must_use]
 pub fn count_lines(patch: &str) -> (u32, u32) {
@@ -664,6 +686,29 @@ pub trait Provider: Send + Sync {
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} items can't be assigned from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether a pull request can be made a draft, or ready for review,
+    /// from Bonsai.
+    fn can_set_draft(&self) -> bool {
+        false
+    }
+
+    /// Makes a pull request a draft, or marks it ready for review. Returns
+    /// its new title when the host marks drafts in the title.
+    fn set_draft<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} pull requests can't be made drafts from Bonsai."
             )))
         })
     }
