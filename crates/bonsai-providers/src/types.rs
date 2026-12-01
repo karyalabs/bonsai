@@ -609,6 +609,38 @@ pub trait Provider: Send + Sync {
         })
     }
 
+    /// Whether reviewers can be asked for on a pull request from Bonsai.
+    fn can_request_reviewers(&self) -> bool {
+        false
+    }
+
+    /// The people who can be asked to review a repository's pull requests,
+    /// the first 100.
+    fn reviewer_candidates<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Asks `usernames` to review a pull request, keeping the reviewers
+    /// already asked.
+    fn request_reviewers<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} reviewers can't be asked for from Bonsai."
+            )))
+        })
+    }
+
     /// Adds a comment to a pull request's or issue's conversation.
     fn add_comment<'a>(
         &'a self,

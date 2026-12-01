@@ -1129,6 +1129,78 @@ mod hosted {
         assert_eq!(shown(cx), [2]);
     }
 
+    #[gpui_kit::test]
+    fn asks_someone_to_review_a_pull_request(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let pull = pull(1, "feature", "ada/engine", false);
+        let client = Canned(vec![
+            (
+                "/assignees",
+                r#"[{"login":"grace"},{"login":"ada"},{"login":"linus"}]"#.to_owned(),
+            ),
+            ("/requested_reviewers", "{}".to_owned()),
+            ("/repos/ada/engine/pulls?", format!("[{pull}]")),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(1, cx));
+        cx.run_until_parked();
+        let choices = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let item = view.selected().unwrap();
+                view.reviewer_choices(item)
+                    .into_iter()
+                    .map(|p| p.username)
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Grace opened it, so she can't review it.
+        assert!(view.read_with(cx, |view, _| view.can_request_reviewers()));
+        assert_eq!(choices(cx), ["ada", "linus"]);
+        view.update(cx, |view, cx| view.request_review("linus", cx));
+        cx.run_until_parked();
+        let asked = view.read_with(cx, |view, _| {
+            view.selected()
+                .unwrap()
+                .pull
+                .as_ref()
+                .unwrap()
+                .reviewers
+                .clone()
+        });
+        assert_eq!(asked, ["linus"]);
+        assert_eq!(choices(cx), ["ada"]);
+    }
+
     /// GitHub that lists no pull requests and records the one created.
     struct Creates(std::sync::Mutex<Vec<serde_json::Value>>);
 

@@ -916,6 +916,74 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_request_reviewers(&self) -> bool {
+        true
+    }
+
+    fn reviewer_candidates<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(async move {
+            // Members of the project and of the groups above it.
+            let response = self
+                .send(
+                    Request::get(format!(
+                        "{}/members/all?per_page=100",
+                        self.project_url(full_name)
+                    )),
+                    Some(token),
+                )
+                .await?;
+            let people: Vec<User> = self.parse(&response.body)?;
+            Ok(people.into_iter().map(User::into_person).collect())
+        })
+    }
+
+    fn request_reviewers<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Reviewers are set by id, all at once, so keep the ones
+            // already asked.
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let response = self.send(Request::get(url.clone()), Some(token)).await?;
+            let current: ReviewerIds = self.parse(&response.body)?;
+            let mut ids: Vec<u64> = current.reviewers.iter().map(|user| user.id).collect();
+            for username in usernames {
+                let response = self
+                    .send(
+                        Request::get(format!(
+                            "{}/users?username={}",
+                            self.api,
+                            percent_encode(username)
+                        )),
+                        Some(token),
+                    )
+                    .await?;
+                let found: Vec<UserId> = self.parse(&response.body)?;
+                let user = found.first().ok_or_else(|| {
+                    Error::Rejected(format!("There's no GitLab user named {username}."))
+                })?;
+                if !ids.contains(&user.id) {
+                    ids.push(user.id);
+                }
+            }
+            self.send(
+                Request::put(url, json!({ "reviewer_ids": ids }).to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn repo_labels<'a>(
         &'a self,
         token: &'a str,
@@ -1189,6 +1257,17 @@ impl IssueBody {
             web_url: self.web_url,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct UserId {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct ReviewerIds {
+    #[serde(default)]
+    reviewers: Vec<UserId>,
 }
 
 #[derive(Deserialize)]

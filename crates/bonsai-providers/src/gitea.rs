@@ -807,6 +807,45 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn can_request_reviewers(&self) -> bool {
+        true
+    }
+
+    fn reviewer_candidates<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(async move {
+            let people: Vec<User> = self
+                .get(token, format!("{}/assignees", self.repo_url(full_name)?))
+                .await?;
+            Ok(people.into_iter().map(User::into_person).collect())
+        })
+    }
+
+    fn request_reviewers<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send_json(
+                Request::post,
+                token,
+                format!(
+                    "{}/pulls/{number}/requested_reviewers",
+                    self.repo_url(full_name)?
+                ),
+                &json!({ "reviewers": usernames }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn repo_labels<'a>(
         &'a self,
         token: &'a str,
