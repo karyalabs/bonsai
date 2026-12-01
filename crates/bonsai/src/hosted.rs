@@ -119,6 +119,29 @@ fn availability(snapshot: Option<&Snapshot>, accounts: &[Connected]) -> Availabi
     first_host.map_or(Availability::NoRemote, Availability::NoAccount)
 }
 
+/// Where a release of this repository goes: the hosted remote with an
+/// account, or why there is none.
+pub fn release_target(
+    snapshot: Option<&Snapshot>,
+    accounts: &[Connected],
+) -> Result<Target, SharedString> {
+    match availability(snapshot, accounts) {
+        Availability::Ready(target)
+            if target.connected.account.kind == bonsai_providers::ProviderKind::Bitbucket =>
+        {
+            Err("Bitbucket has no releases. Tags you push show on its Tags page.".into())
+        }
+        Availability::Ready(target) => Ok(target),
+        Availability::NoAccount(host) => Err(format!(
+            "Connect your {host} account in Accounts to publish releases there."
+        )
+        .into()),
+        Availability::NoRemote => {
+            Err("This repository has no remote on GitHub or GitLab to publish a release on.".into())
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullInfo {
     pub head: String,

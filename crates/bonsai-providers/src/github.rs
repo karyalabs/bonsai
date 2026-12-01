@@ -8,9 +8,9 @@ use serde_json::json;
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
     HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
-    MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind,
-    PullRequest, RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter,
-    Verdict, form_encode, percent_encode,
+    MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
+    ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request, Response,
+    Result, StateFilter, Verdict, form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -474,6 +474,13 @@ impl<C: HttpClient> GitHub<C> {
 }
 
 #[derive(Deserialize)]
+struct ReleaseBody {
+    tag_name: String,
+    name: Option<String>,
+    html_url: String,
+}
+
+#[derive(Deserialize)]
 struct CommentUser {
     login: String,
     avatar_url: Option<String>,
@@ -658,6 +665,47 @@ impl<C: HttpClient> Provider for GitHub<C> {
         new: &'a NewIssue,
     ) -> BoxFuture<'a, Result<Issue>> {
         Box::pin(self.open_issue(token, full_name, new))
+    }
+
+    fn supports_releases(&self) -> bool {
+        true
+    }
+
+    fn release_flags(&self) -> bool {
+        true
+    }
+
+    fn create_release<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        new: &'a NewRelease,
+    ) -> BoxFuture<'a, Result<Release>> {
+        Box::pin(async move {
+            let body = json!({
+                "tag_name": new.tag,
+                "name": new.name,
+                "body": new.body,
+                "draft": new.draft,
+                "prerelease": new.prerelease,
+            });
+            let response = self
+                .send(
+                    Request::post(
+                        format!("{}/releases", self.repo_url(full_name)?),
+                        body.to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let release: ReleaseBody = self.parse(&response.body)?;
+            Ok(Release {
+                name: release.name.unwrap_or_else(|| release.tag_name.clone()),
+                tag: release.tag_name,
+                web_url: release.html_url,
+            })
+        })
     }
 
     fn review<'a>(

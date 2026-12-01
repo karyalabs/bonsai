@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
     HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
-    MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind,
-    PullRequest, RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter,
-    Verdict, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
+    ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request, Response,
+    Result, StateFilter, Verdict, form_encode, github::next_link, oauth::Tokens, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -480,6 +480,51 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn supports_releases(&self) -> bool {
+        true
+    }
+
+    fn create_release<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        new: &'a NewRelease,
+    ) -> BoxFuture<'a, Result<Release>> {
+        Box::pin(async move {
+            let body = json!({
+                "tag_name": new.tag,
+                "name": new.name,
+                "description": new.body,
+            });
+            let response = self
+                .send(
+                    Request::post(
+                        format!("{}/releases", self.project_url(full_name)),
+                        body.to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let release: ReleaseBody = self.parse(&response.body)?;
+            let web_url = release
+                .links
+                .and_then(|links| links.this)
+                .unwrap_or_else(|| {
+                    format!(
+                        "https://{}/{full_name}/-/releases/{}",
+                        self.host,
+                        percent_encode(&release.tag_name)
+                    )
+                });
+            Ok(Release {
+                name: release.name.unwrap_or_else(|| release.tag_name.clone()),
+                tag: release.tag_name,
+                web_url,
+            })
+        })
+    }
+
     fn review<'a>(
         &'a self,
         token: &'a str,
@@ -897,6 +942,20 @@ fn labels(names: Vec<String>) -> Vec<Label> {
         .into_iter()
         .map(|name| Label { name, color: None })
         .collect()
+}
+
+#[derive(Deserialize)]
+struct ReleaseLinks {
+    #[serde(rename = "self")]
+    this: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseBody {
+    tag_name: String,
+    name: Option<String>,
+    #[serde(rename = "_links")]
+    links: Option<ReleaseLinks>,
 }
 
 #[derive(Deserialize)]

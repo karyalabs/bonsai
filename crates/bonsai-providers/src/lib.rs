@@ -20,7 +20,8 @@ pub use remote_url::hosted_repository;
 pub use types::{
     Account, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange, Issue,
     ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod,
-    NewIssue, NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind, PullRequest,
-    RemoteRepository, RepositoryQuery, Result, StateFilter, Verdict, count_lines,
+    NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider, ProviderKind,
+    PullRequest, Release, RemoteRepository, RepositoryQuery, Result, StateFilter, Verdict,
+    count_lines,
 };
 pub use web_links::WebRepository;
