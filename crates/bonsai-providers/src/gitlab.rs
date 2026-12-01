@@ -956,27 +956,48 @@ impl<C: HttpClient> Provider for GitLab<C> {
             let current: ReviewerIds = self.parse(&response.body)?;
             let mut ids: Vec<u64> = current.reviewers.iter().map(|user| user.id).collect();
             for username in usernames {
-                let response = self
-                    .send(
-                        Request::get(format!(
-                            "{}/users?username={}",
-                            self.api,
-                            percent_encode(username)
-                        )),
-                        Some(token),
-                    )
-                    .await?;
-                let found: Vec<UserId> = self.parse(&response.body)?;
-                let user = found.first().ok_or_else(|| {
-                    Error::Rejected(format!("There's no GitLab user named {username}."))
-                })?;
-                if !ids.contains(&user.id) {
-                    ids.push(user.id);
+                let id = self.user_id(token, username).await?;
+                if !ids.contains(&id) {
+                    ids.push(id);
                 }
             }
             self.send(
                 Request::put(url, json!({ "reviewer_ids": ids }).to_string())
                     .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_assign(&self) -> bool {
+        true
+    }
+
+    fn set_assignees<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut ids = Vec::new();
+            for username in usernames {
+                ids.push(self.user_id(token, username).await?);
+            }
+            let path = match kind {
+                ItemKind::PullRequest => "merge_requests",
+                ItemKind::Issue => "issues",
+            };
+            self.send(
+                Request::put(
+                    format!("{}/{path}/{number}", self.project_url(full_name)),
+                    json!({ "assignee_ids": ids }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
                 Some(token),
             )
             .await?;
@@ -1019,6 +1040,25 @@ impl<C: HttpClient> Provider for GitLab<C> {
 }
 
 impl<C: HttpClient> GitLab<C> {
+    /// The id of the user named `username`.
+    async fn user_id(&self, token: &str, username: &str) -> Result<u64> {
+        let response = self
+            .send(
+                Request::get(format!(
+                    "{}/users?username={}",
+                    self.api,
+                    percent_encode(username)
+                )),
+                Some(token),
+            )
+            .await?;
+        let found: Vec<UserId> = self.parse(&response.body)?;
+        found
+            .first()
+            .map(|user| user.id)
+            .ok_or_else(|| Error::Rejected(format!("There's no GitLab user named {username}.")))
+    }
+
     fn project_url(&self, full_name: &str) -> String {
         format!("{}/projects/{}", self.api, percent_encode(full_name))
     }
@@ -1184,6 +1224,8 @@ struct MergeRequest {
     labels: Vec<String>,
     #[serde(default)]
     reviewers: Vec<User>,
+    #[serde(default)]
+    assignees: Vec<User>,
     user_notes_count: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1215,6 +1257,7 @@ impl MergeRequest {
             base: self.target_branch,
             labels: labels(self.labels),
             reviewers: self.reviewers.into_iter().map(|r| r.username).collect(),
+            assignees: self.assignees.into_iter().map(|a| a.username).collect(),
             comments: self.user_notes_count,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1232,6 +1275,8 @@ struct IssueBody {
     state: String,
     #[serde(default)]
     labels: Vec<String>,
+    #[serde(default)]
+    assignees: Vec<User>,
     user_notes_count: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1251,6 +1296,7 @@ impl IssueBody {
                 ItemState::Open
             },
             labels: labels(self.labels),
+            assignees: self.assignees.into_iter().map(|a| a.username).collect(),
             comments: self.user_notes_count,
             created_at: self.created_at,
             updated_at: self.updated_at,

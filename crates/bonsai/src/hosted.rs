@@ -198,6 +198,8 @@ pub struct Item {
     pub author: Person,
     pub state: ItemState,
     pub labels: Vec<Label>,
+    /// Usernames it is assigned to.
+    pub assignees: Vec<String>,
     pub comments: Option<u32>,
     pub created_at: String,
     pub updated_at: String,
@@ -214,6 +216,7 @@ impl From<PullRequest> for Item {
             author: p.author,
             state: p.state,
             labels: p.labels,
+            assignees: p.assignees,
             comments: p.comments,
             created_at: p.created_at,
             updated_at: p.updated_at,
@@ -238,6 +241,7 @@ impl From<Issue> for Item {
             author: i.author,
             state: i.state,
             labels: i.labels,
+            assignees: i.assignees,
             comments: i.comments,
             created_at: i.created_at,
             updated_at: i.updated_at,
@@ -329,6 +333,8 @@ pub enum Involves {
     Mine,
     /// Pull requests the signed-in account is asked to review.
     ReviewRequested,
+    /// Issues assigned to the signed-in account.
+    Assigned,
 }
 
 const FILTERS: [(StateFilter, &str); 3] = [
@@ -407,6 +413,12 @@ pub struct HostedView {
     reviewers_menu_for: Option<(u64, Vec<String>)>,
     /// The pull request a reviewer is being asked on.
     requesting_review: Option<u64>,
+    /// Assigns the selected item to someone, or takes it off them.
+    assignees_menu: Entity<MenuState>,
+    /// The item, and its assignees, the menu was built for.
+    assignees_menu_for: Option<(u64, Vec<String>)>,
+    /// The item whose assignees are being changed.
+    assigning: Option<u64>,
     tasks: Vec<Task<()>>,
 }
 
@@ -574,6 +586,7 @@ impl HostedView {
         cx: &mut Context<Self>,
     ) -> Self {
         let reviewers_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
+        let assignees_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         Self {
             kind,
             env,
@@ -616,6 +629,9 @@ impl HostedView {
             reviewers_menu,
             reviewers_menu_for: None,
             requesting_review: None,
+            assignees_menu,
+            assignees_menu_for: None,
+            assigning: None,
             tasks: Vec::new(),
         }
     }
@@ -692,6 +708,7 @@ impl HostedView {
                 .pull
                 .as_ref()
                 .is_some_and(|pull| pull.reviewers.iter().any(|r| r.eq_ignore_ascii_case(me))),
+            Involves::Assigned => item.assignees.iter().any(|a| a.eq_ignore_ascii_case(me)),
         }
     }
 
@@ -989,13 +1006,17 @@ impl HostedView {
     }
 
     fn load_candidates(&mut self, cx: &mut Context<Self>) {
-        if self.candidates.is_some() || self.selected().is_none_or(|item| item.pull.is_none()) {
+        if self.candidates.is_some() || self.selected().is_none() {
             return;
         }
         let Ok((target, api, provider)) = self.session() else {
             return;
         };
-        if !provider.can_request_reviewers() {
+        let wanted = match self.kind {
+            HostedKind::PullRequests => provider.can_request_reviewers() || provider.can_assign(),
+            HostedKind::Issues => provider.can_assign(),
+        };
+        if !wanted {
             return;
         }
         self.candidates = Some(Candidates::Loading);
@@ -1007,6 +1028,7 @@ impl HostedView {
                     Err(error) => Candidates::Failed(error.to_string().into()),
                 });
                 this.reviewers_menu_for = None;
+                this.assignees_menu_for = None;
                 cx.notify();
             });
         }));
@@ -1081,6 +1103,128 @@ impl HostedView {
         };
         self.reviewers_menu
             .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Whether this account can assign pull requests and issues from here.
+    #[must_use]
+    pub fn can_assign(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_assign())
+    }
+
+    /// The people `item` can be assigned to, with the ones it is assigned
+    /// to first, including any the candidate list leaves out.
+    #[must_use]
+    pub fn assignee_choices(&self, item: &Item) -> Vec<(String, Option<String>, bool)> {
+        let mut choices: Vec<(String, Option<String>, bool)> = item
+            .assignees
+            .iter()
+            .map(|name| (name.clone(), None, true))
+            .collect();
+        if let Some(Candidates::Loaded(people)) = &self.candidates {
+            for person in people {
+                if let Some(choice) = choices
+                    .iter_mut()
+                    .find(|(name, ..)| name.eq_ignore_ascii_case(&person.username))
+                {
+                    choice.1.clone_from(&person.display_name);
+                } else {
+                    choices.push((person.username.clone(), person.display_name.clone(), false));
+                }
+            }
+        }
+        choices
+    }
+
+    fn update_assignees_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected().cloned() else {
+            return;
+        };
+        let key = (item.number, item.assignees.clone());
+        if self.assignees_menu_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.assignees_menu_for = Some(key);
+        let this = cx.entity().downgrade();
+        let heading = MenuItem::label("hosted.assignees.heading", "Assignees");
+        let choices = self.assignee_choices(&item);
+        let mut items = vec![heading];
+        if choices.is_empty() {
+            let note = match &self.candidates {
+                Some(Candidates::Loading) => "Loading…",
+                Some(Candidates::Failed(_)) => "Couldn't load who can be assigned.",
+                _ => "No one can be assigned.",
+            };
+            items.push(MenuItem::label("hosted.assignees.none", note));
+        }
+        for (index, (username, display, assigned)) in choices.into_iter().enumerate() {
+            let this = this.clone();
+            let mut entry = MenuItem::new(
+                ("hosted.assignee.choice", index),
+                display.clone().unwrap_or_else(|| username.clone()),
+            )
+            .checked(assigned);
+            if display.is_some() {
+                entry = entry.description(username.clone());
+            }
+            items.push(entry.on_click(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.toggle_assignee(&username, cx));
+            }));
+        }
+        self.assignees_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Assigns the selected item to `username`, or takes it off them.
+    pub fn toggle_assignee(&mut self, username: &str, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let number = item.number;
+        if self.assigning.is_some() {
+            return;
+        }
+        let mut assignees = item.assignees.clone();
+        if let Some(i) = assignees
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(username))
+        {
+            assignees.remove(i);
+        } else {
+            assignees.push(username.to_owned());
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        let kind = self.item_kind();
+        self.assigning = Some(number);
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .set_assignees(&api, &target.full_name, kind, number, &assignees)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.assigning = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                            item.assignees = assignees;
+                        }
+                    }
+                    Err(error) => {
+                        this.action_error =
+                            Some((number, format!("Couldn't change assignees: {error}").into()));
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Asks `username` to review the selected pull request.
@@ -2150,6 +2294,7 @@ impl HostedView {
         let leftover = this.leftover_branch(&item, cx);
         let delete_branch = view.clone();
         let reviewers_row = Self::render_reviewers(this, &item, cx);
+        let assignees_row = Self::render_assignees(this, &item, cx);
         let color = state_color(item.state, cx);
         let web = item.web_url.clone();
         let mut meta = format!(
@@ -2620,6 +2765,7 @@ impl HostedView {
             .when(!item.labels.is_empty() && !editing, |this| {
                 this.child(labels)
             })
+            .children(assignees_row)
             .children(reviewers_row)
             .child(
                 div()
@@ -2723,6 +2869,57 @@ impl HostedView {
                 this.child(conversation).children(reply)
             })
             .into_any_element()
+    }
+
+    /// Who an item is assigned to, and a menu to change it.
+    fn render_assignees(this: &Self, item: &Item, cx: &App) -> Option<AnyElement> {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let can_assign = this.can_assign();
+        if item.assignees.is_empty() && !can_assign {
+            return None;
+        }
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .text_xs()
+            .child(div().text_color(c.muted_foreground).child("Assignees"));
+        if item.assignees.is_empty() {
+            row = row.child(
+                div()
+                    .italic()
+                    .text_color(c.muted_foreground)
+                    .child("No one"),
+            );
+        }
+        for (i, name) in item.assignees.iter().enumerate() {
+            row = row.child(Tag::new(("hosted.assignee", i), name.clone()));
+        }
+        if this.assigning == Some(item.number) {
+            row = row.child(div().text_color(c.muted_foreground).child("Saving…"));
+        } else if can_assign {
+            let style = theme.clone();
+            row = row.child(
+                Menu::new(&this.assignees_menu, "Change assignees")
+                    .trigger_style_with(move |button| {
+                        style_button(
+                            button,
+                            false,
+                            ButtonVariant::Ghost,
+                            ButtonSize::IconSm,
+                            &style,
+                        )
+                    })
+                    .trigger(
+                        lucide(LucideIcon::UserCog)
+                            .size(px(14.))
+                            .text_color(c.muted_foreground),
+                    ),
+            );
+        }
+        Some(row.into_any_element())
     }
 
     /// Who has been asked to review a pull request, and a menu to ask
@@ -3379,6 +3576,7 @@ impl Render for HostedView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.load_conversation(cx);
         self.update_reviewers_menu(cx);
+        self.update_assignees_menu(cx);
         self.ensure_composer(window, cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
@@ -3430,6 +3628,20 @@ impl Render for HostedView {
                     format!("To Review · {waiting}")
                 } else {
                     "To Review".to_owned()
+                },
+            ));
+        } else {
+            let assigned = self
+                .items
+                .iter()
+                .filter(|item| self.involves_me(item, Involves::Assigned))
+                .count();
+            involves_options.push((
+                Involves::Assigned,
+                if assigned > 0 {
+                    format!("Assigned to Me · {assigned}")
+                } else {
+                    "Assigned to Me".to_owned()
                 },
             ));
         }
@@ -3557,6 +3769,7 @@ impl Render for HostedView {
                     .text_color(c.muted_foreground)
                     .child(match (self.involves, self.kind) {
                         (Involves::ReviewRequested, _) => "No one is waiting on your review here.",
+                        (Involves::Assigned, _) => "None of these are assigned to you.",
                         (_, HostedKind::PullRequests) => "None of these are yours.",
                         (_, HostedKind::Issues) => "You didn't open any of these.",
                     }),

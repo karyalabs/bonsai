@@ -175,6 +175,8 @@ pub struct PullRequest {
     /// Usernames asked to review it who haven't yet, when the list reports
     /// them.
     pub reviewers: Vec<String>,
+    /// Usernames it is assigned to.
+    pub assignees: Vec<String>,
     /// Comments, when the list reports them.
     pub comments: Option<u32>,
     /// RFC 3339.
@@ -192,6 +194,8 @@ pub struct Issue {
     /// `Open` or `Closed`.
     pub state: ItemState,
     pub labels: Vec<Label>,
+    /// Usernames it is assigned to.
+    pub assignees: Vec<String>,
     pub comments: Option<u32>,
     pub created_at: String,
     pub updated_at: String,
@@ -637,6 +641,29 @@ pub trait Provider: Send + Sync {
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} reviewers can't be asked for from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether pull requests and issues can be assigned from Bonsai.
+    fn can_assign(&self) -> bool {
+        false
+    }
+
+    /// Assigns a pull request or issue to exactly `usernames`, taking it
+    /// off anyone left out.
+    fn set_assignees<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _kind: ItemKind,
+        _number: u64,
+        _usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} items can't be assigned from Bonsai."
             )))
         })
     }

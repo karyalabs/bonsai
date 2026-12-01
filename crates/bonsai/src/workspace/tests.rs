@@ -1201,6 +1201,91 @@ mod hosted {
         assert_eq!(choices(cx), ["ada"]);
     }
 
+    #[gpui_kit::test]
+    fn assigns_issues_and_filters_to_mine(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let issue = |number: u64, assignees: &str| {
+            format!(
+                r#"{{"number":{number},"title":"Issue {number}","body":null,"user":{{"login":"linus"}},"state":"open","labels":[],"assignees":[{assignees}],"comments":0,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/issues/{number}"}}"#
+            )
+        };
+        let client = Canned(vec![
+            (
+                "/assignees",
+                r#"[{"login":"ada"},{"login":"grace"}]"#.to_owned(),
+            ),
+            (
+                "/repos/ada/engine/issues?",
+                format!("[{},{}]", issue(5, r#"{"login":"Ada"}"#), issue(4, "")),
+            ),
+            ("/issues/4", "{}".to_owned()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowIssues);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.set_involves(Involves::Assigned, cx));
+        let shown = view.read_with(cx, |view, _| {
+            view.shown().iter().map(|i| i.number).collect::<Vec<_>>()
+        });
+        assert_eq!(shown, [5]);
+        view.update(cx, |view, cx| {
+            view.set_involves(Involves::Everyone, cx);
+            view.select(4, cx);
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.can_assign()));
+        let choices = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.assignee_choices(view.selected().unwrap())
+                    .into_iter()
+                    .map(|(name, _, on)| (name, on))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            choices(cx),
+            [("ada".to_owned(), false), ("grace".to_owned(), false)]
+        );
+        view.update(cx, |view, cx| view.toggle_assignee("grace", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            choices(cx),
+            [("grace".to_owned(), true), ("ada".to_owned(), false)]
+        );
+        view.update(cx, |view, cx| view.toggle_assignee("grace", cx));
+        cx.run_until_parked();
+        let assigned = view.read_with(cx, |view, _| view.selected().unwrap().assignees.clone());
+        assert_eq!(assigned, Vec::<String>::new());
+    }
+
     /// GitHub that lists no pull requests and records the one created.
     struct Creates(std::sync::Mutex<Vec<serde_json::Value>>);
 

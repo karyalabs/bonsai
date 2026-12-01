@@ -846,6 +846,31 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn can_assign(&self) -> bool {
+        true
+    }
+
+    fn set_assignees<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // The issues endpoint assigns pull requests too.
+            self.send_json(
+                Request::patch,
+                token,
+                format!("{}/issues/{number}", self.repo_url(full_name)?),
+                &json!({ "assignees": usernames }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn repo_labels<'a>(
         &'a self,
         token: &'a str,
@@ -878,6 +903,15 @@ struct User {
     login: String,
     full_name: Option<String>,
     avatar_url: Option<String>,
+}
+
+/// The usernames in a list Gitea may send as `null`.
+fn logins(users: Option<Vec<User>>) -> Vec<String> {
+    users
+        .unwrap_or_default()
+        .into_iter()
+        .map(|user| user.login)
+        .collect()
 }
 
 impl User {
@@ -1038,6 +1072,8 @@ struct Pull {
     labels: Vec<LabelBody>,
     #[serde(default)]
     requested_reviewers: Option<Vec<User>>,
+    #[serde(default)]
+    assignees: Option<Vec<User>>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1076,6 +1112,7 @@ impl Pull {
                 .into_iter()
                 .map(|r| r.login)
                 .collect(),
+            assignees: logins(self.assignees),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1093,6 +1130,8 @@ struct IssueBody {
     state: String,
     #[serde(default)]
     labels: Vec<LabelBody>,
+    #[serde(default)]
+    assignees: Option<Vec<User>>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1113,6 +1152,7 @@ impl IssueBody {
                 ItemState::Open
             },
             labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
+            assignees: logins(self.assignees),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,
