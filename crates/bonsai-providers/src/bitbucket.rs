@@ -1048,6 +1048,7 @@ impl Pull {
                 .filter(|r| !r.eq_ignore_ascii_case(full_name)),
             base: self.destination.branch.name,
             labels: Vec::new(),
+            assignees: Vec::new(),
             reviewers: self
                 .reviewers
                 .into_iter()
@@ -1117,6 +1118,7 @@ struct IssueBody {
     title: String,
     content: Option<Content>,
     reporter: Option<Participant>,
+    assignee: Option<Participant>,
     state: String,
     created_on: String,
     updated_on: String,
@@ -1139,6 +1141,11 @@ impl IssueBody {
                 ItemState::Closed
             },
             labels: Vec::new(),
+            assignees: self
+                .assignee
+                .map(|a| a.into_person().username)
+                .into_iter()
+                .collect(),
             comments: None,
             created_at: self.created_on,
             updated_at: self.updated_on,

@@ -1052,6 +1052,33 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    fn can_assign(&self) -> bool {
+        true
+    }
+
+    fn set_assignees<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // The issues endpoint assigns pull requests too.
+            self.send(
+                Request::patch(
+                    format!("{}/issues/{number}", self.repo_url(full_name)?),
+                    json!({ "assignees": usernames }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn add_comment<'a>(
         &'a self,
         token: &'a str,
@@ -1395,6 +1422,8 @@ struct Pull {
     labels: Vec<LabelBody>,
     #[serde(default)]
     requested_reviewers: Vec<Author>,
+    #[serde(default)]
+    assignees: Vec<Author>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1429,6 +1458,7 @@ impl Pull {
                 .into_iter()
                 .map(|r| r.login)
                 .collect(),
+            assignees: self.assignees.into_iter().map(|a| a.login).collect(),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1446,6 +1476,8 @@ struct IssueBody {
     state: String,
     #[serde(default)]
     labels: Vec<LabelBody>,
+    #[serde(default)]
+    assignees: Vec<Author>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1466,6 +1498,7 @@ impl IssueBody {
                 ItemState::Open
             },
             labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
+            assignees: self.assignees.into_iter().map(|a| a.login).collect(),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,
