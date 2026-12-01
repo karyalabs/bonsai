@@ -5,6 +5,7 @@
 //! they do in the user's terminal (ADR 2). Views never spawn processes; they go
 //! through [`Repository`].
 
+mod archive;
 mod bisect;
 mod blame;
 mod branch;
@@ -40,6 +41,7 @@ mod version;
 mod worktree;
 mod worktrees;
 
+pub use archive::{archive_format, archive_name};
 pub use bisect::{BisectCommit, BisectState, BisectVerdict};
 pub use blame::{Blame, BlameCommit, BlameLine, parse_porcelain};
 pub use branch::{CheckoutBlocker, StaleBranch, StaleReason, is_valid_ref_name};

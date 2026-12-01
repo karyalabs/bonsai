@@ -3021,7 +3021,8 @@ fn commit_notice(
 /// small, frequent ones (staging) show nothing.
 #[must_use]
 pub fn success_title(operation: &str) -> Option<String> {
-    const CONFIRMED: [&str; 12] = [
+    const CONFIRMED: [&str; 13] = [
+        "Export",
         "Fetch",
         "Pull",
         "Push",
@@ -3045,7 +3046,8 @@ pub fn success_title(operation: &str) -> Option<String> {
 /// says what happened, so it needs no "Done." under it.
 #[must_use]
 pub fn past_tense(operation: &str) -> String {
-    const VERBS: [(&str, &str); 6] = [
+    const VERBS: [(&str, &str); 7] = [
+        ("Export", "Exported"),
         ("Fetch all remotes", "Fetched all remotes"),
         ("Fetch", "Fetched"),
         ("Pull", "Pulled"),
