@@ -21,6 +21,7 @@ mod insights;
 mod integrate;
 mod lfs;
 mod log;
+mod maintenance;
 mod patch;
 mod path;
 mod purge;
@@ -66,6 +67,7 @@ pub use lfs::{LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_patch, parse_
 pub use log::{
     CommitDetails, CommitInfo, LineRange, LogFilter, LogReader, LogScope, SignatureStatus,
 };
+pub use maintenance::{StorageStats, parse_count_objects};
 pub use patch::{ApplyMode, LinePosition, LineSide, hunk_changes, partial_patch};
 pub use purge::{
     HistoryScan, PurgeBlocker, PurgeReport, PurgeScan, PurgeStep, PurgeTarget, RefChange,
