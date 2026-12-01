@@ -7,6 +7,7 @@ pub mod askpass;
 pub mod avatar;
 pub mod bisect_bar;
 pub mod blame_view;
+pub mod branch_pull;
 pub mod changes;
 pub mod commands;
 pub mod compare_view;
