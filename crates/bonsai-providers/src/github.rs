@@ -1002,6 +1002,56 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    fn can_request_reviewers(&self) -> bool {
+        true
+    }
+
+    fn reviewer_candidates<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(async move {
+            // Anyone who can be assigned has read access, which is what a
+            // review request needs.
+            let response = self
+                .send(
+                    Request::get(format!(
+                        "{}/assignees?per_page=100",
+                        self.repo_url(full_name)?
+                    )),
+                    Some(token),
+                )
+                .await?;
+            let people: Vec<Author> = self.parse(&response.body)?;
+            Ok(people.into_iter().map(Author::into_person).collect())
+        })
+    }
+
+    fn request_reviewers<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::post(
+                    format!(
+                        "{}/pulls/{number}/requested_reviewers",
+                        self.repo_url(full_name)?
+                    ),
+                    json!({ "reviewers": usernames }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn add_comment<'a>(
         &'a self,
         token: &'a str,
