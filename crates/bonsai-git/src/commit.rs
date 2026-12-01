@@ -21,14 +21,45 @@ impl Signing {
     }
 }
 
+/// Where the sign-off choice is kept in a repository's config.
+const SIGN_OFF_KEY: &str = "bonsai.signoff";
+
+/// How a commit is made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitOptions {
+    /// Replaces the last commit.
+    pub amend: bool,
+    /// Adds a `Signed-off-by` line for the committer (`--signoff`).
+    pub sign_off: bool,
+    /// Skips the pre-commit and commit-msg hooks (`--no-verify`).
+    pub skip_hooks: bool,
+}
+
 impl Repository {
     /// Commits the index with `message`. Hooks and signing run as Git is
     /// configured; a failing hook's output is in the error. With `amend`, the
     /// last commit is replaced instead.
     pub fn commit(&self, message: &str, amend: bool) -> Result<Oid> {
+        self.commit_with_options(
+            message,
+            CommitOptions {
+                amend,
+                ..CommitOptions::default()
+            },
+        )
+    }
+
+    /// Commits the index with `message` and the given options.
+    pub fn commit_with_options(&self, message: &str, options: CommitOptions) -> Result<Oid> {
         let mut args = vec!["commit", "--file=-", "--cleanup=strip"];
-        if amend {
+        if options.amend {
             args.push("--amend");
+        }
+        if options.sign_off {
+            args.push("--signoff");
+        }
+        if options.skip_hooks {
+            args.push("--no-verify");
         }
         self.git().run(
             &self
@@ -41,6 +72,32 @@ impl Repository {
             .git()
             .run(&self.git().command(["rev-parse", "HEAD"]).cwd(self.root()))?;
         Ok(Oid::new(head.stdout_lossy().trim()))
+    }
+
+    /// Whether commits here get a `Signed-off-by` line, as projects that
+    /// use the Developer Certificate of Origin ask. Bonsai keeps the choice
+    /// in this repository's config as `bonsai.signoff`.
+    #[must_use]
+    pub fn sign_off(&self) -> bool {
+        self.git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["config", "--bool", "--get", SIGN_OFF_KEY])
+                    .cwd(self.root()),
+            )
+            .is_ok_and(|output| output.status.success() && output.stdout_lossy().trim() == "true")
+    }
+
+    pub fn set_sign_off(&self, on: bool) -> Result<()> {
+        let value = if on { "true" } else { "false" };
+        self.git().run(
+            &self
+                .git()
+                .command(["config", "--local", SIGN_OFF_KEY, value])
+                .cwd(self.root()),
+        )?;
+        Ok(())
     }
 
     /// The last commit's full message, or `None` before the first commit.
