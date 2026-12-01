@@ -432,10 +432,28 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.stash",
         "repository.switch-branch",
         "repository.new-branch",
+        "app.about",
+        "app.check-updates",
+        "help.shortcuts",
+        "help.release-notes",
+        "window.minimize",
+        "window.zoom",
+        "window.full-screen",
+        "repository.reveal",
+        "repository.editor",
+        "repository.copy-path",
+    ];
+    // The app handles these itself (lib.rs), with or without a window.
+    let app = [
+        "app.quit",
+        "app.hide",
+        "app.hide-others",
+        "app.show-all",
+        "help.report-issue",
     ];
     for command in commands::COMMANDS {
         assert!(
-            command.id == "app.quit" || handled.contains(&command.id),
+            app.contains(&command.id) || handled.contains(&command.id),
             "{} has no handler",
             command.id
         );
@@ -1743,5 +1761,61 @@ fn resolves_a_conflicted_file_one_conflict_at_a_time(cx: &mut TestAppContext) {
             !w.tabs[w.active].conflict.read(cx).is_shown(),
             "back to the diff once resolved"
         );
+    });
+}
+
+#[gpui_kit::test]
+fn app_sheets_open_from_their_commands(cx: &mut TestAppContext) {
+    use crate::app_sheets::AppSheet;
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    cx.dispatch_action(commands::ShowAbout);
+    workspace.read_with(cx, |w, _| assert_eq!(w.app_sheet(), Some(&AppSheet::About)));
+    cx.dispatch_action(commands::ShowKeyboardShortcuts);
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.app_sheet(), Some(&AppSheet::Shortcuts));
+    });
+    cx.dispatch_action(commands::ShowReleaseNotes);
+    workspace.read_with(cx, |w, _| {
+        let Some(AppSheet::WhatsNew { version, notes }) = w.app_sheet() else {
+            panic!("What's New should show");
+        };
+        assert_eq!(version.as_ref(), env!("CARGO_PKG_VERSION"));
+        assert!(notes.contains(env!("CARGO_PKG_VERSION")));
+    });
+}
+
+#[gpui_kit::test]
+fn says_whats_new_once_after_an_update(cx: &mut TestAppContext) {
+    let session = Session {
+        last_version: Some("0.1.0".into()),
+        ..Session::default()
+    };
+    let (workspace, cx) = setup(cx, session, None);
+    workspace.update(cx, |w, cx| {
+        w.greet_update(cx);
+        assert_eq!(
+            w.session().last_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert!(w.toasts.read(cx).contains("workspace.updated"));
+        w.toasts.update(cx, |toasts, cx| {
+            toasts.dismiss(&"workspace.updated".into(), cx);
+        });
+    });
+    cx.run_until_parked();
+    // The same version again says nothing.
+    workspace.update(cx, |w, cx| {
+        w.greet_update(cx);
+        assert!(!w.toasts.read(cx).contains("workspace.updated"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_first_launch_says_nothing_about_updates(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |w, cx| {
+        w.greet_update(cx);
+        assert!(w.session().last_version.is_some());
+        assert!(!w.toasts.read(cx).contains("workspace.updated"));
     });
 }

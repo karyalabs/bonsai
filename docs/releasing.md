@@ -64,6 +64,23 @@ To check packaging without releasing, run **Release** by hand with
 `dry_run` checked (`make release-dry-run`). It builds an ad-hoc signed DMG
 and uploads it as a workflow artifact, without any secrets.
 
+## In-app updates
+
+Bonsai updates itself from these releases (`crates/bonsai/src/updater`), so
+keep what it reads stable:
+
+- the release tag is `v<version>` and the release isn't a draft;
+- the assets are named `Bonsai.dmg` and `Bonsai.release.plist`, and the DMG
+  holds `Bonsai.app` at its root;
+- the manifest has `version`, `archiveName`, `archiveByteSize`,
+  `archiveSHA256`, `bundleIdentifier` and `teamIdentifier`;
+- every release is signed by the same Developer ID team. The updater refuses
+  an app signed by any other team than the one already installed.
+
+The app shows the release's notes before installing, without the download
+note after the `---` rule, and shows its own CHANGELOG.md section as What's
+New after it updates.
+
 ## Settings this needs (Arya, once)
 
 - The `release` environment has no required reviewers, so a release needs

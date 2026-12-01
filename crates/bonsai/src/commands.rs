@@ -50,6 +50,20 @@ actions!(
         SwitchBranch,
         CommitAndPush,
         NewBranch,
+        ShowAbout,
+        CheckForUpdates,
+        HideApp,
+        HideOtherApps,
+        ShowAllApps,
+        Minimize,
+        Zoom,
+        ToggleFullScreen,
+        ShowKeyboardShortcuts,
+        ShowReleaseNotes,
+        ReportIssue,
+        RevealInFinder,
+        OpenInEditor,
+        CopyRepositoryPath,
     ]
 );
 
@@ -62,16 +76,18 @@ pub enum MenuPlacement {
     View,
     Repository,
     Window,
+    Help,
 }
 
 impl MenuPlacement {
-    const ORDER: [Self; 6] = [
+    const ORDER: [Self; 7] = [
         Self::App,
         Self::File,
         Self::Edit,
         Self::View,
         Self::Repository,
         Self::Window,
+        Self::Help,
     ];
 
     fn title(self) -> &'static str {
@@ -82,6 +98,7 @@ impl MenuPlacement {
             Self::View => "View",
             Self::Repository => "Repository",
             Self::Window => "Window",
+            Self::Help => "Help",
         }
     }
 }
@@ -122,12 +139,17 @@ macro_rules! command {
 
 /// All commands, in menu order.
 pub const COMMANDS: &[CommandSpec] = &[
-    command!(Quit, "app.quit", "Quit Bonsai", "Bonsai", keys: ["secondary-q"], menu: Some(MenuPlacement::App), palette: false),
+    command!(ShowAbout, "app.about", "About Bonsai", "Bonsai", keys: [], menu: Some(MenuPlacement::App), palette: true, keywords: ["version", "info", "credits"]),
+    command!(CheckForUpdates, "app.check-updates", "Check for Updates…", "Bonsai", keys: [], menu: Some(MenuPlacement::App), palette: true, keywords: ["update", "upgrade", "new version", "release", "install"]),
+    command!(ShowSettings, "app.settings", "Settings…", "Bonsai", keys: ["secondary-,"], menu: Some(MenuPlacement::App), palette: true, separator: true, keywords: ["preferences", "options", "appearance", "theme", "editor", "git path"]),
+    command!(ManageAccounts, "app.accounts", "Accounts…", "Bonsai", keys: [], menu: Some(MenuPlacement::App), palette: true, keywords: ["sign in", "github", "gitlab", "bitbucket", "token", "login"]),
+    command!(HideApp, "app.hide", "Hide Bonsai", "Bonsai", keys: ["secondary-h"], menu: Some(MenuPlacement::App), palette: false, separator: true),
+    command!(HideOtherApps, "app.hide-others", "Hide Others", "Bonsai", keys: ["secondary-alt-h"], menu: Some(MenuPlacement::App), palette: false),
+    command!(ShowAllApps, "app.show-all", "Show All", "Bonsai", keys: [], menu: Some(MenuPlacement::App), palette: false),
+    command!(Quit, "app.quit", "Quit Bonsai", "Bonsai", keys: ["secondary-q"], menu: Some(MenuPlacement::App), palette: false, separator: true),
     command!(OpenRepository, "file.open", "Open Repository…", "Repository", keys: ["secondary-o"], menu: Some(MenuPlacement::File), palette: true, keywords: ["add", "folder"]),
     command!(NewRepository, "file.new", "New Repository…", "Repository", keys: ["secondary-n"], menu: Some(MenuPlacement::File), palette: true, keywords: ["init", "create"]),
     command!(CloneRepository, "file.clone", "Clone Repository…", "Repository", keys: ["secondary-shift-o"], menu: Some(MenuPlacement::File), palette: true, keywords: ["download", "url", "remote"]),
-    command!(ShowSettings, "app.settings", "Settings…", "Bonsai", keys: ["secondary-,"], menu: Some(MenuPlacement::App), palette: true, keywords: ["preferences", "options", "appearance", "theme", "editor", "git path"]),
-    command!(ManageAccounts, "app.accounts", "Accounts…", "Bonsai", keys: [], menu: Some(MenuPlacement::App), palette: true, keywords: ["sign in", "github", "gitlab", "bitbucket", "token", "login"]),
     command!(ShowWelcome, "file.new-tab", "New Tab", "Window", keys: ["secondary-t"], menu: Some(MenuPlacement::File), palette: true, keywords: ["welcome", "recent"]),
     command!(CloseTab, "file.close-tab", "Close Tab", "Window", keys: ["secondary-w"], menu: Some(MenuPlacement::File), palette: true, separator: true),
     command!(Undo, "edit.undo", "Undo", "Edit", keys: ["secondary-z"], menu: Some(MenuPlacement::Edit), palette: true, keywords: ["revert", "back", "uncommit", "restore", "take back"]),
@@ -161,11 +183,20 @@ pub const COMMANDS: &[CommandSpec] = &[
     command!(AddSubmodule, "repository.add-submodule", "Add Submodule…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, separator: false, keywords: ["submodule", "vendor", "dependency", "nested"]),
     command!(CleanUpBranches, "repository.clean-up-branches", "Clean Up Branches…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, separator: false, keywords: ["delete", "merged", "stale", "gone", "prune", "old", "tidy"]),
     command!(RepositorySettings, "repository.settings", "Repository Settings…", "Repository", keys: ["secondary-alt-,"], menu: Some(MenuPlacement::Repository), palette: true, separator: true, keywords: ["config", "identity", "name", "email", "signing", "gpg", "ssh", "hooks", "prune"]),
-    command!(OpenInTerminal, "repository.terminal", "Open in Terminal", "Repository", keys: ["secondary-alt-t"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["shell", "console", "command line"]),
+    command!(OpenInTerminal, "repository.terminal", "Open in Terminal", "Repository", keys: ["secondary-alt-t"], menu: Some(MenuPlacement::Repository), palette: true, separator: true, keywords: ["shell", "console", "command line"]),
+    command!(RevealInFinder, "repository.reveal", "Show in Finder", "Repository", keys: ["secondary-shift-r"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["reveal", "folder", "finder", "files", "directory"]),
+    command!(OpenInEditor, "repository.editor", "Open in Editor", "Repository", keys: ["secondary-shift-e"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["code", "zed", "vs code", "vscode", "cursor", "project", "edit"]),
+    command!(CopyRepositoryPath, "repository.copy-path", "Copy Repository Path", "Repository", keys: [], menu: None, palette: true, keywords: ["path", "folder", "clipboard", "location"]),
     command!(OpenOnWeb, "repository.open-web", "Open in Browser", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["github", "gitlab", "bitbucket", "website", "web", "online", "remote"]),
     command!(Refresh, "repository.refresh", "Refresh", "Repository", keys: ["secondary-r"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["reload", "status"]),
-    command!(NextTab, "window.next-tab", "Show Next Tab", "Window", keys: ["ctrl-tab", "secondary-shift-]"], menu: Some(MenuPlacement::Window), palette: true),
+    command!(Minimize, "window.minimize", "Minimize", "Window", keys: ["secondary-m"], menu: Some(MenuPlacement::Window), palette: false),
+    command!(Zoom, "window.zoom", "Zoom", "Window", keys: [], menu: Some(MenuPlacement::Window), palette: true, keywords: ["maximize", "fill", "window size"]),
+    command!(ToggleFullScreen, "window.full-screen", "Toggle Full Screen", "Window", keys: ["secondary-ctrl-f"], menu: Some(MenuPlacement::Window), palette: true, keywords: ["fullscreen", "maximize"]),
+    command!(NextTab, "window.next-tab", "Show Next Tab", "Window", keys: ["ctrl-tab", "secondary-shift-]"], menu: Some(MenuPlacement::Window), palette: true, separator: true),
     command!(PreviousTab, "window.previous-tab", "Show Previous Tab", "Window", keys: ["ctrl-shift-tab", "secondary-shift-["], menu: Some(MenuPlacement::Window), palette: true),
+    command!(ShowKeyboardShortcuts, "help.shortcuts", "Keyboard Shortcuts", "Help", keys: ["secondary-/"], menu: Some(MenuPlacement::Help), palette: true, keywords: ["keys", "hotkeys", "bindings", "cheat sheet"]),
+    command!(ShowReleaseNotes, "help.release-notes", "What's New in Bonsai", "Help", keys: [], menu: Some(MenuPlacement::Help), palette: true, keywords: ["release notes", "changelog", "changes", "new"]),
+    command!(ReportIssue, "help.report-issue", "Report an Issue…", "Help", keys: [], menu: Some(MenuPlacement::Help), palette: true, separator: true, keywords: ["bug", "feedback", "problem", "github"]),
 ];
 
 /// Looks up a command by its palette value.

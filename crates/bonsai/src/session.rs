@@ -23,6 +23,37 @@ pub struct Session {
     pub recents: Vec<PathBuf>,
     /// The folder the last clone went into.
     pub clone_parent: Option<PathBuf>,
+    /// Where the window was, restored on the next launch.
+    pub window: Option<WindowState>,
+    /// The Bonsai version that last ran, so an update can say what's new.
+    pub last_version: Option<String>,
+}
+
+/// The window's frame and state, in screen points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+}
+
+impl WindowState {
+    /// Whether enough of the window would show on a display with
+    /// `display` bounds (`x`, `y`, `width`, `height`) to grab it: at least
+    /// 120 by 40 points, so a window left on a disconnected display isn't
+    /// restored off screen.
+    #[must_use]
+    pub fn visible_on(&self, display: (f32, f32, f32, f32)) -> bool {
+        let (dx, dy, dw, dh) = display;
+        let overlap_w = (self.x + self.width).min(dx + dw) - self.x.max(dx);
+        let overlap_h = (self.y + self.height).min(dy + dh) - self.y.max(dy);
+        self.width >= 100. && self.height >= 100. && overlap_w >= 120. && overlap_h >= 40.
+    }
 }
 
 impl Default for Session {
@@ -35,6 +66,8 @@ impl Default for Session {
             list_width: DEFAULT_DETAIL_WIDTH,
             recents: Vec::new(),
             clone_parent: None,
+            window: None,
+            last_version: None,
         }
     }
 }
@@ -98,6 +131,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_window_restores_only_onto_a_display_it_fits() {
+        let window = WindowState {
+            x: 100.,
+            y: 80.,
+            width: 1280.,
+            height: 820.,
+            maximized: false,
+            fullscreen: false,
+        };
+        let laptop = (0., 0., 1512., 982.);
+        assert!(window.visible_on(laptop));
+        // Left on an external display to the right that's gone now.
+        let gone = WindowState { x: 1800., ..window };
+        assert!(!gone.visible_on(laptop));
+        assert!(gone.visible_on((1512., 0., 2560., 1440.)));
+        // Just a sliver showing isn't enough.
+        let sliver = WindowState { x: 1450., ..window };
+        assert!(!sliver.visible_on(laptop));
+    }
+
+    #[test]
     fn recents_are_most_recent_first_unique_and_capped() {
         let mut session = Session::default();
         for i in 0..25 {
@@ -138,6 +192,15 @@ mod tests {
             list_width: 400.,
             recents: vec!["/b".into()],
             clone_parent: Some("/src".into()),
+            window: Some(WindowState {
+                x: 10.,
+                y: 20.,
+                width: 1200.,
+                height: 800.,
+                maximized: true,
+                fullscreen: false,
+            }),
+            last_version: Some("0.26.0".into()),
         };
         session.save(&path).unwrap();
         assert_eq!(Session::load(&path), session);

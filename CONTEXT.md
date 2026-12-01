@@ -138,3 +138,14 @@ _Avoid_: PR (in UI text), merge request (except on GitLab)
 **Publish**:
 Creating a remote repository on a provider for a local repository that has no
 remote, adding it as `origin` and pushing the current branch.
+
+**Update**:
+A newer Bonsai release, offered in the app with its notes. Bonsai checks
+GitHub's releases for karyalabs/bonsai a few seconds after launch and every
+six hours (Settings can turn that off). Installing downloads `Bonsai.dmg`,
+checks it against `Bonsai.release.plist` (size and SHA-256), copies the app
+out and checks its Developer ID signature, Gatekeeper and Team ID against
+the running app, then swaps it in when Bonsai relaunches or quits. A copy
+that can't replace itself, such as one in a read-only folder, offers the
+download page instead.
+_Avoid_: Upgrade, patch

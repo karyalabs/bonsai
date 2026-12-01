@@ -371,6 +371,51 @@ impl Workspace {
                     ),
             );
 
+        let update = crate::updater::get(cx).and_then(|updater| {
+            let updater = updater.read(cx);
+            if !updater.has_update() {
+                return None;
+            }
+            let version = updater.offer().map(|o| o.version().to_string())?;
+            let (label, tip) = match updater.status() {
+                crate::updater::Status::Downloading { .. } => (
+                    format!("{:.0}%", updater.progress().unwrap_or(0.) * 100.),
+                    format!("Downloading Bonsai {version}"),
+                ),
+                crate::updater::Status::Verifying => {
+                    ("Checking…".to_owned(), format!("Checking Bonsai {version}"))
+                }
+                crate::updater::Status::Ready => (
+                    "Relaunch to Update".to_owned(),
+                    format!("Bonsai {version} is ready to install"),
+                ),
+                _ => (
+                    "Update".to_owned(),
+                    format!("Bonsai {version} is available"),
+                ),
+            };
+            Some(
+                bar_button("titlebar.update", tip, false, &theme)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(commands::CheckForUpdates), cx);
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(2.))
+                            .text_color(c.primary)
+                            .child(
+                                lucide(LucideIcon::CircleArrowDown)
+                                    .size(px(15.))
+                                    .text_color(c.primary),
+                            )
+                            .child(div().text_sm().child(label)),
+                    ),
+            )
+        });
+
         TitleBar::new()
             .h(px(HEIGHT))
             .pl(left_inset)
@@ -395,6 +440,7 @@ impl Workspace {
                             .when(tab.is_some(), |this| {
                                 this.child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(c.border))
                             })
+                            .children(update)
                             .child(palette),
                     ),
             )
