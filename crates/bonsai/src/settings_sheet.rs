@@ -1,6 +1,6 @@
 //! The Settings sheet. Every change applies and saves at once.
 
-use bonsai_git::Git;
+use bonsai_git::{EXTERNAL_TOOLS, ExternalTool, Git};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
@@ -10,13 +10,17 @@ use gpui_kit::{
 use crate::{
     settings::{self, AppearanceSetting, PullSetting, Settings},
     ui::{
-        button::Button,
+        button::{Button, ButtonSize, ButtonVariant, style_button},
         dialog::{dialog_footer, dialog_title},
         input::{Input, InputEvent, InputState},
+        menu::{Menu, MenuItem, MenuState},
         theme::UiTheme,
         toggle_group::{ToggleGroup, ToggleGroupItem},
     },
 };
+
+/// The merge tool choice that leaves it to Git's own settings.
+const GIT_MERGE_TOOL: &str = "Git's setting";
 
 pub enum SettingsEvent {
     Dismissed,
@@ -26,6 +30,7 @@ pub struct SettingsSheet {
     git_path: Entity<InputState>,
     editor: Entity<InputState>,
     terminal: Entity<InputState>,
+    merge_tool: Entity<MenuState>,
     /// The Git the path field finds, or why it finds none.
     detected: Result<SharedString, SharedString>,
     error: Option<SharedString>,
@@ -97,14 +102,49 @@ impl SettingsSheet {
             }),
         ];
         let detected = detect(git_path.read(cx).value().trim());
-        Self {
+        let merge_tool = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(220.)));
+        let mut sheet = Self {
             git_path,
             editor,
             terminal,
+            merge_tool,
             detected,
             error: None,
             _subscriptions: subscriptions,
-        }
+        };
+        sheet.rebuild_merge_tools(cx);
+        sheet
+    }
+
+    /// The merge tool menu: Git's own setting, then each tool Bonsai knows.
+    fn rebuild_merge_tools(&mut self, cx: &mut Context<Self>) {
+        let current = settings::get(cx).merge_tool;
+        let this = cx.entity().downgrade();
+        let pick = move |id: Option<&'static str>| {
+            let this = this.clone();
+            move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
+                let _ = this.update(cx, |sheet, cx| {
+                    sheet.save(cx, |s| s.merge_tool = id.map(str::to_owned));
+                    sheet.rebuild_merge_tools(cx);
+                });
+            }
+        };
+        let mut items = vec![
+            MenuItem::new("settings.merge-tool.git", GIT_MERGE_TOOL)
+                .checked(current.is_none())
+                .on_click(pick(None)),
+            MenuItem::separator(),
+        ];
+        items.extend(EXTERNAL_TOOLS.iter().map(|tool| {
+            MenuItem::new(
+                SharedString::from(format!("settings.merge-tool.{}", tool.id)),
+                tool.name,
+            )
+            .checked(current.as_deref() == Some(tool.id))
+            .on_click(pick(Some(tool.id)))
+        }));
+        self.merge_tool
+            .update(cx, |menu, cx| menu.set_items(items, cx));
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
@@ -284,6 +324,36 @@ impl Render for SettingsSheet {
             |s, value| s.auto_fetch_minutes = value,
             cx,
         );
+        let tool_name = current
+            .merge_tool
+            .as_deref()
+            .and_then(ExternalTool::find)
+            .map_or(GIT_MERGE_TOOL, |tool| tool.name);
+        let merge_tool = {
+            let theme = theme.clone();
+            Menu::new(&self.merge_tool, "Merge tool")
+                .trigger_style_with(move |button| {
+                    style_button(
+                        button,
+                        false,
+                        ButtonVariant::Outline,
+                        ButtonSize::Sm,
+                        &theme,
+                    )
+                })
+                .trigger(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(tool_name)
+                        .child(
+                            lucide(LucideIcon::ChevronDown)
+                                .size(px(12.))
+                                .text_color(c.muted_foreground),
+                        ),
+                )
+        };
         let (detected, detected_color) = match &self.detected {
             Ok(found) => (format!("{found}. New tabs use it."), None),
             Err(error) => (error.to_string(), Some(c.destructive)),
@@ -350,6 +420,13 @@ impl Render for SettingsSheet {
                         "Open in Terminal uses it.",
                         None,
                         Input::new(&self.terminal).aria_label("Terminal"),
+                        &theme,
+                    ),
+                    Self::row(
+                        "Merge tool",
+                        "Open in Merge Tool and Open in Diff Tool use it.",
+                        None,
+                        merge_tool,
                         &theme,
                     ),
                 ],
