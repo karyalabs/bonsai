@@ -6,6 +6,9 @@ fn git(dir: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
         .args(args)
+        // The machine's own settings, such as merge.ff=only, stay out.
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .current_dir(dir)
         .status()
         .unwrap();
@@ -16,7 +19,11 @@ fn git(dir: &Path, args: &[&str]) {
 fn resolves_a_conflict_in_the_configured_merge_tool() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");
-    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    let isolated = Git::locate(None)
+        .unwrap()
+        .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .with_env("GIT_CONFIG_NOSYSTEM", "1");
+    let repository = Repository::init(&isolated, &root, Some("main")).unwrap();
     std::fs::write(root.join("a.txt"), "base\n").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-qm", "Base"]);
@@ -27,11 +34,20 @@ fn resolves_a_conflict_in_the_configured_merge_tool() {
     std::fs::write(root.join("a.txt"), "ours\n").unwrap();
     git(&root, &["commit", "-qam", "Ours"]);
     let merge = std::process::Command::new("git")
+        .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
         .args(["merge", "-q", "other"])
         .current_dir(&root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();
     assert!(!merge.status.success());
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "UU a.txt\n");
 
     // Nothing set up: Bonsai asks for a tool instead of letting Git guess
     // one that needs a terminal.
