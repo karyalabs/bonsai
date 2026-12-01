@@ -793,6 +793,45 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_rerun_checks(&self) -> bool {
+        true
+    }
+
+    fn rerun_failed_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let project = self.project_url(full_name);
+            let url = format!(
+                "{project}/pipelines?sha={}&per_page=20",
+                percent_encode(sha)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let pipelines: Vec<Pipeline> = self.parse(&response.body)?;
+            let failed: Vec<u64> = pipelines
+                .iter()
+                .filter(|pipeline| matches!(pipeline.status.as_str(), "failed" | "canceled"))
+                .map(|pipeline| pipeline.id)
+                .collect();
+            if failed.is_empty() {
+                return Err(Error::Rejected(
+                    "No failed pipeline on this commit to run again.".into(),
+                ));
+            }
+            for id in &failed {
+                self.send(
+                    Request::post(format!("{project}/pipelines/{id}/retry"), ""),
+                    Some(token),
+                )
+                .await?;
+            }
+            Ok(failed.len())
+        })
+    }
+
     fn add_comment<'a>(
         &'a self,
         token: &'a str,
@@ -1029,6 +1068,12 @@ struct MergeRequestDiff {
     deleted_file: bool,
     #[serde(default)]
     diff: String,
+}
+
+#[derive(Deserialize)]
+struct Pipeline {
+    id: u64,
+    status: String,
 }
 
 #[derive(Deserialize)]

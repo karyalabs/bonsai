@@ -1545,11 +1545,18 @@ mod hosted {
         ada(&root, &store);
         let route = Box::leak(format!("/commits/{head}/check-runs").into_boxed_str());
         let client = Arc::new(Routes {
-            routes: vec![(
-                Method::Get,
-                route,
-                r#"{"check_runs":[{"name":"core","status":"completed","conclusion":"success","html_url":"https://github.com/ada/engine/runs/1"},{"name":"macos","status":"completed","conclusion":"failure","html_url":null}]}"#.into(),
-            )],
+            routes: vec![
+                (
+                    Method::Get,
+                    route,
+                    r#"{"check_runs":[{"name":"core","status":"completed","conclusion":"success","html_url":"https://github.com/ada/engine/runs/1"},{"name":"macos","status":"completed","conclusion":"failure","html_url":"https://github.com/ada/engine/actions/runs/77/job/5"}]}"#.into(),
+                ),
+                (
+                    Method::Post,
+                    "/repos/ada/engine/actions/runs/77/rerun-failed-jobs",
+                    "{}".into(),
+                ),
+            ],
             sent: std::sync::Mutex::new(Vec::new()),
         });
         let (workspace, cx) = setup(cx, Session::default(), None);
@@ -1582,6 +1589,21 @@ mod hosted {
             };
             assert_eq!(checks.len(), 2);
             assert_eq!(checks[1].state, bonsai_providers::CheckState::Failure);
+        });
+
+        // Re-run Failed starts the failed workflow run again, then reads the
+        // checks once more.
+        diff.update(cx, |diff, cx| diff.rerun_failed_checks(&oid, cx));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(4));
+        cx.run_until_parked();
+        diff.read_with(cx, |diff, _| {
+            assert_eq!(diff.rerun_error(&oid), None);
+            assert!(matches!(
+                diff.commit_checks(&oid),
+                Some(crate::hosted::Checks::Loaded(_))
+            ));
         });
     }
 }

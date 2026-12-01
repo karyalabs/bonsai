@@ -960,6 +960,48 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    fn can_rerun_checks(&self) -> bool {
+        true
+    }
+
+    fn rerun_failed_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let repo = self.repo_url(full_name)?;
+            let url = format!(
+                "{repo}/commits/{}/check-runs?per_page=100",
+                percent_encode(sha)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let runs: CheckRuns = self.parse(&response.body)?;
+            let mut ids: Vec<u64> = runs
+                .check_runs
+                .iter()
+                .filter(|run| failed(run))
+                .filter_map(actions_run_id)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.is_empty() {
+                return Err(Error::Rejected(
+                    "None of the failed checks are GitHub Actions runs.".into(),
+                ));
+            }
+            for id in &ids {
+                self.send(
+                    Request::post(format!("{repo}/actions/runs/{id}/rerun-failed-jobs"), ""),
+                    Some(token),
+                )
+                .await?;
+            }
+            Ok(ids.len())
+        })
+    }
+
     fn add_comment<'a>(
         &'a self,
         token: &'a str,
@@ -1249,6 +1291,29 @@ struct CheckRun {
     status: String,
     conclusion: Option<String>,
     html_url: Option<String>,
+    #[serde(default)]
+    details_url: Option<String>,
+}
+
+/// The GitHub Actions workflow run a check run belongs to, from its link:
+/// `…/actions/runs/{id}/job/{job}`. Checks from other apps have none.
+fn actions_run_id(run: &CheckRun) -> Option<u64> {
+    [run.details_url.as_deref(), run.html_url.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(|url| {
+            let (_, rest) = url.split_once("/actions/runs/")?;
+            rest.split(['/', '?', '#']).next()?.parse().ok()
+        })
+}
+
+/// Whether a finished check run counts as failed.
+fn failed(run: &CheckRun) -> bool {
+    run.status == "completed"
+        && matches!(
+            run.conclusion.as_deref(),
+            Some("failure" | "timed_out" | "action_required" | "startup_failure" | "cancelled")
+        )
 }
 
 #[derive(Deserialize)]

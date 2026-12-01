@@ -584,6 +584,28 @@ pub trait Provider: Send + Sync {
         sha: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Check>>>;
 
+    /// Whether failed checks can be started again from Bonsai: GitHub
+    /// Actions and GitLab pipelines can.
+    fn can_rerun_checks(&self) -> bool {
+        false
+    }
+
+    /// Starts the failed CI runs on a commit again. Returns how many runs
+    /// were started.
+    fn rerun_failed_checks<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} checks can't be run again from Bonsai."
+            )))
+        })
+    }
+
     /// Adds a comment to a pull request's or issue's conversation.
     fn add_comment<'a>(
         &'a self,
