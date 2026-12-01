@@ -422,6 +422,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "edit.undo",
         "repository.settings",
         "repository.clean-up-branches",
+        "repository.optimize",
         "repository.apply-patch",
         "edit.redo",
         "repository.bisect",
@@ -524,6 +525,60 @@ fn clones_from_a_url_and_opens_the_result(cx: &mut TestAppContext) {
         assert!(workspace.clone_dialog().is_none());
     });
     assert!(parent.join("source/README.md").exists());
+}
+
+#[gpui_kit::test]
+fn optimizes_the_repository_and_says_what_it_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    for i in 0..3 {
+        std::fs::write(root.join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
+        git.run(&git.command(["add", "."]).cwd(&root)).unwrap();
+        git.run(
+            &git.command([
+                "-c",
+                "user.name=Ada Lovelace",
+                "-c",
+                "user.email=ada@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "More",
+            ])
+            .cwd(&root),
+        )
+        .unwrap();
+    }
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::OptimizeRepository);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.optimize_dialog().cloned().unwrap()
+    });
+    let before = match dialog.read_with(cx, |dialog, _| dialog.status().clone()) {
+        super::OptimizeStatus::Ready(stats) => stats,
+        other => panic!("not measured: {other:?}"),
+    };
+    assert!(before.loose_objects > 0);
+    assert!(before.worth_optimizing());
+    dialog.update(cx, super::OptimizeDialog::optimize);
+    cx.run_until_parked();
+    match dialog.read_with(cx, |dialog, _| dialog.status().clone()) {
+        super::OptimizeStatus::Finished(was, now) => {
+            assert_eq!(was, before);
+            assert_eq!(now.loose_objects, 0);
+            assert_eq!(now.packs, 1);
+        }
+        other => panic!("not finished: {other:?}"),
+    }
 }
 
 #[gpui_kit::test]

@@ -8,6 +8,7 @@ mod branch_picker;
 mod clean_up;
 mod clone;
 mod new_repo;
+mod optimize;
 pub(crate) mod title_bar;
 
 use bonsai_git::{DiffTarget, Git, Oid, Repository, Snapshot};
@@ -22,6 +23,7 @@ use gpui_kit::{
     Window, div, img, prelude::FluentBuilder as _, px,
 };
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
+pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
 pub use title_bar::BranchSummary;
 
 use crate::{
@@ -163,6 +165,8 @@ pub struct Workspace {
     repo_settings_handle: DialogHandle,
     clean_up_handle: DialogHandle,
     clean_up: Option<(Entity<CleanUpDialog>, Subscription)>,
+    optimize_handle: DialogHandle,
+    optimize: Option<(Entity<OptimizeDialog>, Subscription)>,
     repo_settings: Option<(Entity<RepoSettingsSheet>, Subscription)>,
     /// Fetches open repositories every few minutes, as Settings says.
     auto_fetch: Option<Task<()>>,
@@ -247,6 +251,8 @@ impl Workspace {
             repo_settings_handle: DialogHandle::new(false),
             clean_up_handle: DialogHandle::new(false),
             clean_up: None,
+            optimize_handle: DialogHandle::new(false),
+            optimize: None,
             repo_settings: None,
             settings: None,
             auto_fetch: None,
@@ -1101,6 +1107,70 @@ impl Workspace {
         self.clean_up = Some((dialog, events));
         self.clean_up_handle.open(window, cx);
         cx.notify();
+    }
+
+    /// Opens Optimize Repository for the active repository.
+    pub fn show_optimize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| OptimizeDialog::new(model, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &OptimizeEvent, window, cx| match event {
+                OptimizeEvent::Done => {
+                    this.optimize_handle.close(window, cx);
+                    this.optimize = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.optimize = Some((dialog, events));
+        self.optimize_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn optimize_dialog(&self) -> Option<&Entity<OptimizeDialog>> {
+        self.optimize.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_optimize(
+        &mut self,
+        _: &commands::OptimizeRepository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_optimize(window, cx);
+    }
+
+    fn render_optimize(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.optimize.popup", "Optimize Repository", cx)
+            .max_w(px(460.))
+            .when_some(
+                self.optimize.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.optimize",
+            &self.optimize_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.optimize = None;
+                cx.notify();
+            });
+            true
+        })
     }
 
     #[must_use]
@@ -3250,6 +3320,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_repo_settings))
             .on_action(cx.listener(Self::on_clean_up))
+            .on_action(cx.listener(Self::on_optimize))
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
@@ -3293,6 +3364,7 @@ impl Render for Workspace {
             .child(self.render_settings(window, cx))
             .child(self.render_repo_settings(window, cx))
             .child(self.render_clean_up(window, cx))
+            .child(self.render_optimize(window, cx))
             .child(self.render_publish(window, cx))
             .child(self.render_create_pull(window, cx))
             .child(self.render_new_issue(window, cx))
