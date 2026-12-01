@@ -15,6 +15,7 @@ mod compare;
 mod conflict;
 mod diff;
 mod error;
+mod external_tool;
 mod files;
 mod insights;
 mod integrate;
@@ -54,6 +55,7 @@ pub use diff::{
     parse_numstat,
 };
 pub use error::{Error, Result};
+pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
 pub use files::{GrepHit, GrepResults};
 pub use insights::{
     CHURN_LIMIT, ChurnCommit, Insights, InsightsAuthor, InsightsCommit, civil_from_days,

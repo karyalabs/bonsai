@@ -211,6 +211,26 @@ impl ConflictView {
 
     /// Resolves the whole file with one side's version, for conflicts that
     /// aren't about the text, such as one side deleting the file.
+    /// Opens the file in the merge tool from Settings. Git stages the
+    /// result when the tool says the merge is done.
+    pub fn open_merge_tool(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let tool = crate::settings::get(cx).merge_tool;
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        self.model.update(cx, |model, cx| {
+            model.run(
+                format!("Resolve {name} in merge tool"),
+                move |repository| repository.merge_tool(&path, tool.as_deref()),
+                cx,
+            );
+        });
+    }
+
     pub fn take_side(&mut self, side: Side, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else {
             return;
@@ -649,6 +669,18 @@ impl Render for ConflictView {
                                 .child(format!("{resolved} of {conflicts} resolved")),
                         )
                     }),
+            )
+            .child(
+                Button::new("conflict.merge-tool")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .child(
+                        lucide(LucideIcon::SquareArrowOutUpRight)
+                            .size(px(13.))
+                            .text_color(c.foreground),
+                    )
+                    .label("Open in Merge Tool")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_merge_tool(cx))),
             );
         let body = match &self.status {
             Status::Idle | Status::Loading => div()

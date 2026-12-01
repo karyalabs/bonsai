@@ -100,6 +100,28 @@ fn single_path(target: &DiffTarget) -> Option<PathBuf> {
     }
 }
 
+/// Opens a changed file in the diff tool from Settings: the work tree
+/// against the index, or with `staged` the index against HEAD.
+pub fn open_diff_tool(
+    model: &Entity<RepositoryModel>,
+    path: PathBuf,
+    staged: bool,
+    cx: &mut gpui_kit::App,
+) {
+    let tool = crate::settings::get(cx).merge_tool;
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    model.update(cx, |model, cx| {
+        model.run(
+            format!("Compare {name} in diff tool"),
+            move |repository| repository.diff_tool(&path, staged, tool.as_deref()),
+            cx,
+        );
+    });
+}
+
 /// Where the old and new sides of `target`'s files come from.
 fn versions(target: &DiffTarget) -> (Option<FileVersion>, FileVersion) {
     match target {
@@ -703,6 +725,21 @@ impl DiffPane {
                     .icon(LucideIcon::ExternalLink)
                     .on_click(move |_, _, cx| cx.open_with_system(&absolute)),
             );
+            let staged = match self.target {
+                Some(DiffTarget::Unstaged(_)) => Some(false),
+                Some(DiffTarget::Staged(_)) => Some(true),
+                _ => None,
+            };
+            if let Some(staged) = staged {
+                let model = self.model.clone();
+                items.push(
+                    MenuItem::new("diff.more.diff-tool", "Open in Diff Tool")
+                        .icon(LucideIcon::SquareArrowOutUpRight)
+                        .on_click(move |_, _, cx| {
+                            open_diff_tool(&model, path.clone(), staged, cx);
+                        }),
+                );
+            }
         }
         self.more.update(cx, |menu, cx| menu.set_items(items, cx));
     }

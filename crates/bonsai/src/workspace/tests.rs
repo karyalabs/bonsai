@@ -1951,6 +1951,60 @@ fn compare_lists_both_sides_and_shows_all_changes_or_one_commit(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn resolves_a_conflict_in_the_merge_tool(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path(), "engine");
+    let git = |args: &[&str]| {
+        let git = Git::locate(None).unwrap();
+        git.run_unchecked(&git.command(args.iter().copied()).cwd(&path))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    for (key, value) in [
+        ("user.name", "Ada Lovelace"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+        // A merge tool that takes their side and says it's done.
+        ("merge.tool", "theirs"),
+        ("mergetool.theirs.cmd", r#"cp "$REMOTE" "$MERGED""#),
+        ("mergetool.theirs.trustExitCode", "true"),
+        ("mergetool.keepBackup", "false"),
+    ] {
+        git(&["config", key, value]);
+    }
+    let commit = |text: &str, message: &str| {
+        std::fs::write(path.join("app.rs"), text).unwrap();
+        git(&["add", "app.rs"]);
+        git(&["commit", "-q", "-m", message]);
+    };
+    commit("start\n", "Start");
+    git(&["checkout", "-q", "-b", "feature"]);
+    commit("feature\n", "Feature");
+    git(&["checkout", "-q", "main"]);
+    commit("main\n", "Main");
+    git(&["merge", "-q", "feature"]);
+    let session = Session {
+        tabs: vec![path.clone()],
+        ..Session::default()
+    };
+    let (workspace, cx) = setup(cx, session, None);
+    cx.run_until_parked();
+    let conflict = workspace.read_with(cx, |w, _| w.tabs[w.active].conflict.clone());
+    conflict.update(cx, crate::conflict_view::ConflictView::open_merge_tool);
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(path.join("app.rs")).unwrap(),
+        "feature\n"
+    );
+    assert_eq!(git(&["status", "--porcelain"]), "M  app.rs");
+    workspace.read_with(cx, |w, cx| {
+        assert!(!w.tabs[w.active].conflict.read(cx).is_shown());
+    });
+}
+
+#[gpui_kit::test]
 fn resolves_a_conflicted_file_one_conflict_at_a_time(cx: &mut TestAppContext) {
     use bonsai_git::Resolution;
     let dir = tempfile::tempdir().unwrap();
