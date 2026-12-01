@@ -951,7 +951,7 @@ impl Workspace {
             self.accounts_path(),
             std::sync::Arc::from(bonsai_keychain::default_store()),
         );
-        let client = std::sync::Arc::new(crate::http::CurlClient::default());
+        let client = crate::http::default_client();
         self.show_accounts_with(accounts, client, window, cx);
     }
 

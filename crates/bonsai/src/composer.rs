@@ -95,6 +95,8 @@ pub struct CommitComposer {
     /// The message Git prepared after a merge or squash merge, which a new
     /// message starts from instead.
     prepared: Option<String>,
+    /// Git prepared a message while the box held a draft: offer it.
+    offer_prepared: bool,
     /// People who recently committed here, offered as co-authors.
     authors: Vec<(String, String)>,
     authors_menu: Entity<MenuState>,
@@ -195,13 +197,13 @@ impl CommitComposer {
                         this.set_message(&message, window, cx);
                     }
                 }
-                RepositoryEvent::SnapshotChanged => cx.notify(),
-                // A merge, squash merge or stopped cherry-pick leaves a
-                // message ready for the commit that finishes it.
-                RepositoryEvent::OperationFinished { error: None, .. } => {
+                // A merge, squash merge or cherry-pick (stopped on conflicts
+                // or not, started here or in a terminal) leaves a message
+                // ready for the commit that finishes it.
+                RepositoryEvent::SnapshotChanged | RepositoryEvent::OperationFinished { .. } => {
                     this.load_prepared(window, cx);
+                    cx.notify();
                 }
-                RepositoryEvent::OperationFinished { .. } => {}
             }),
         ];
         let mut this = Self {
@@ -213,6 +215,7 @@ impl CommitComposer {
             recent: Vec::new(),
             recent_menu,
             template: None,
+            offer_prepared: false,
             prepared: None,
             authors: Vec::new(),
             authors_menu,
@@ -294,10 +297,35 @@ impl CommitComposer {
                 this.prepared = prepared;
                 if untouched && !this.amend {
                     this.reset_message(window, cx);
+                    this.offer_prepared = false;
+                } else {
+                    // Keep the draft, and offer Git's message beside it.
+                    this.offer_prepared = this.prepared.is_some();
                 }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Whether the box offers Git's prepared message over a draft.
+    #[must_use]
+    pub fn offers_prepared(&self) -> bool {
+        self.offer_prepared && self.prepared.is_some()
+    }
+
+    /// Replaces the draft with Git's prepared message.
+    pub fn use_prepared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prepared) = self.prepared.clone() {
+            self.set_message(&strip_comments(&prepared), window, cx);
+        }
+        self.offer_prepared = false;
+        cx.notify();
+    }
+
+    pub fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        self.offer_prepared = false;
+        cx.notify();
     }
 
     /// Reads signing settings and recent messages in the background.
@@ -525,6 +553,55 @@ impl Render for CommitComposer {
             .p(px(12.))
             .border_t_1()
             .border_color(c.border)
+            .when(self.offers_prepared(), |this| {
+                let summary = self
+                    .prepared
+                    .as_deref()
+                    .map(|prepared| split_message(&strip_comments(prepared)).0)
+                    .unwrap_or_default();
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(c.muted)
+                        .child(
+                            lucide(LucideIcon::MessageSquareText)
+                                .size(px(14.))
+                                .flex_none()
+                                .text_color(c.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .child(format!("Git prepared “{summary}”")),
+                        )
+                        .child(
+                            Button::new("composer.keep-draft")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Keep Mine")
+                                .on_click(cx.listener(|this, _, _, cx| this.keep_draft(cx))),
+                        )
+                        .child(
+                            Button::new("composer.use-prepared")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .label("Use It")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.use_prepared(window, cx)),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .relative()
@@ -864,6 +941,54 @@ mod tests {
         composer.update(cx, super::CommitComposer::commit);
         cx.run_until_parked();
         composer.read_with(cx, |composer, cx| assert_eq!(composer.message(cx), ""));
+    }
+
+    #[gpui_kit::test]
+    fn a_conflicted_merge_offers_its_message_beside_a_draft(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let repository =
+            Repository::init(&Git::locate(None).unwrap(), dir.path(), Some("main")).unwrap();
+        git(dir.path(), &["config", "user.name", "Ada Lovelace"]);
+        git(dir.path(), &["config", "user.email", "ada@example.com"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-qm", "Start"]);
+        git(dir.path(), &["switch", "-qc", "topic"]);
+        std::fs::write(dir.path().join("a.txt"), "topic\n").unwrap();
+        git(dir.path(), &["commit", "-qam", "Topic"]);
+        git(dir.path(), &["switch", "-q", "main"]);
+        std::fs::write(dir.path().join("a.txt"), "main\n").unwrap();
+        git(dir.path(), &["commit", "-qam", "Main"]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (composer, cx) =
+            cx.add_window_view(|window, cx| CommitComposer::new(model.clone(), window, cx));
+        cx.run_until_parked();
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_message("Half-written note", window, cx);
+        });
+        model.update(cx, |model, cx| {
+            model.run(
+                "Merge topic",
+                |repository| {
+                    repository
+                        .merge("topic", bonsai_git::MergeMode::Default)
+                        .map(drop)
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        composer.read_with(cx, |composer, cx| {
+            assert_eq!(composer.message(cx), "Half-written note");
+            assert!(composer.offers_prepared());
+        });
+        composer.update_in(cx, CommitComposer::use_prepared);
+        composer.read_with(cx, |composer, cx| {
+            assert!(composer.message(cx).starts_with("Merge branch 'topic'"));
+            assert!(!composer.offers_prepared());
+        });
     }
 
     #[gpui_kit::test]
