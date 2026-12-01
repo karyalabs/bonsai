@@ -8,6 +8,7 @@ mod branch_picker;
 mod clean_up;
 mod clone;
 mod new_repo;
+mod optimize;
 pub(crate) mod title_bar;
 
 use bonsai_git::{DiffTarget, Git, Oid, Repository, Snapshot};
@@ -22,6 +23,7 @@ use gpui_kit::{
     Window, div, img, prelude::FluentBuilder as _, px,
 };
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
+pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
 pub use title_bar::BranchSummary;
 
 use crate::{
@@ -30,6 +32,7 @@ use crate::{
     activity_panel::ActivityPanel,
     app_sheets::AppSheet,
     bisect_bar::{BisectBar, BisectEvent},
+    branch_pull::BranchPull,
     changes::{ChangesEvent, ChangesView},
     commands::{self, COMMANDS},
     compare_view::{CompareEvent, CompareView},
@@ -46,6 +49,7 @@ use crate::{
     rebase_sheet::{RebaseEvent, RebaseSheet},
     reflog_view::{ReflogEvent, ReflogView},
     refs::{RefDialog, RefsEvent, RefsPanel},
+    release_sheet::{ReleaseEvent, ReleaseSheet},
     remote_browser::{RemoteBrowser, RemoteBrowserEvent},
     repo_settings_sheet::{RepoSettingsEvent, RepoSettingsSheet},
     repository::{RepositoryEvent, RepositoryModel, UndoNote},
@@ -105,6 +109,8 @@ struct RepositoryTab {
     model: Entity<RepositoryModel>,
     changes: Entity<ChangesView>,
     diff: Entity<DiffPane>,
+    /// The current branch's open pull request, for the title bar.
+    branch_pull: Entity<BranchPull>,
     refs: Entity<RefsPanel>,
     sync: Entity<SyncBar>,
     bisect: Entity<BisectBar>,
@@ -161,6 +167,8 @@ pub struct Workspace {
     repo_settings_handle: DialogHandle,
     clean_up_handle: DialogHandle,
     clean_up: Option<(Entity<CleanUpDialog>, Subscription)>,
+    optimize_handle: DialogHandle,
+    optimize: Option<(Entity<OptimizeDialog>, Subscription)>,
     repo_settings: Option<(Entity<RepoSettingsSheet>, Subscription)>,
     /// Fetches open repositories every few minutes, as Settings says.
     auto_fetch: Option<Task<()>>,
@@ -175,6 +183,10 @@ pub struct Workspace {
     remote_browser: Option<(Entity<RemoteBrowser>, Subscription)>,
     /// A path to open Purge from History for on the next render.
     purge_requested: Option<PathBuf>,
+    /// A tag a release was asked for, opened on the next render.
+    release_requested: Option<String>,
+    release_handle: DialogHandle,
+    release: Option<(Entity<ReleaseSheet>, Subscription)>,
     /// Accounts and HTTP for pull requests and issues; built when first
     /// needed unless a test set them.
     hosted_env: Option<HostedEnv>,
@@ -248,6 +260,8 @@ impl Workspace {
             repo_settings_handle: DialogHandle::new(false),
             clean_up_handle: DialogHandle::new(false),
             clean_up: None,
+            optimize_handle: DialogHandle::new(false),
+            optimize: None,
             repo_settings: None,
             settings: None,
             auto_fetch: None,
@@ -259,6 +273,9 @@ impl Workspace {
             new_issue: None,
             remote_browser: None,
             purge_requested: None,
+            release_requested: None,
+            release_handle: DialogHandle::new(false),
+            release: None,
             hosted_env: None,
             sheet_request: None,
             welcome: false,
@@ -389,9 +406,25 @@ impl Workspace {
                 }
                 cx.notify();
             });
-            let changes = cx.new(|cx| ChangesView::new(model.clone(), cx));
-            let diff = cx.new(|cx| DiffPane::new(model.clone(), cx));
+            let hosted_env = self.hosted_env();
+            let changes = cx.new(|cx| {
+                let mut changes = ChangesView::new(model.clone(), cx);
+                changes.set_hosted_env(hosted_env.clone(), cx);
+                changes
+            });
+            let diff = cx.new(|cx| {
+                let mut diff = DiffPane::new(model.clone(), cx);
+                diff.set_hosted_env(hosted_env.clone());
+                diff
+            });
+            let branch_pull = cx.new(|cx| {
+                let mut pull = BranchPull::new(model.clone(), cx);
+                pull.set_hosted_env(hosted_env, cx);
+                pull
+            });
+            cx.observe(&branch_pull, |_, _, cx| cx.notify()).detach();
             let refs = cx.new(|cx| RefsPanel::new(model.clone(), cx));
+            refs.update(cx, |refs, cx| refs.set_pulls(branch_pull.clone(), cx));
             let sync = cx.new(|cx| SyncBar::new(model.clone(), cx));
             let bisect = cx.new(|cx| BisectBar::new(model.clone(), cx));
             let diff_target = diff.downgrade();
@@ -509,6 +542,12 @@ impl Workspace {
                             if let Err(error) = this.open_path(path, true, cx) {
                                 this.message = Some(error);
                             }
+                        }
+                        RefsEvent::CreateRelease(tag) => {
+                            this.release_requested = Some(tag.clone());
+                        }
+                        RefsEvent::ShowPullRequest(number) => {
+                            this.show_branch_pull(*number, cx);
                         }
                     }
                     cx.notify();
@@ -628,6 +667,7 @@ impl Workspace {
                 model,
                 changes,
                 diff,
+                branch_pull,
                 refs,
                 sync,
                 bisect,
@@ -1116,6 +1156,70 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens Optimize Repository for the active repository.
+    pub fn show_optimize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| OptimizeDialog::new(model, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &OptimizeEvent, window, cx| match event {
+                OptimizeEvent::Done => {
+                    this.optimize_handle.close(window, cx);
+                    this.optimize = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.optimize = Some((dialog, events));
+        self.optimize_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn optimize_dialog(&self) -> Option<&Entity<OptimizeDialog>> {
+        self.optimize.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_optimize(
+        &mut self,
+        _: &commands::OptimizeRepository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_optimize(window, cx);
+    }
+
+    fn render_optimize(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.optimize.popup", "Optimize Repository", cx)
+            .max_w(px(460.))
+            .when_some(
+                self.optimize.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.optimize",
+            &self.optimize_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.optimize = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
     #[must_use]
     pub fn clean_up_dialog(&self) -> Option<&Entity<CleanUpDialog>> {
         self.clean_up.as_ref().map(|(dialog, _)| dialog)
@@ -1564,7 +1668,7 @@ impl Workspace {
             cx.open_url(&web.home);
         } else {
             self.message =
-                Some("This repository has no remote on GitHub, GitLab or Bitbucket.".into());
+                Some("This repository has no remote on GitHub, GitLab, Bitbucket or Gitea.".into());
             cx.notify();
         }
     }
@@ -1799,6 +1903,76 @@ impl Workspace {
         self.new_issue = Some((sheet, events));
         self.new_issue_handle.open(window, cx);
         cx.notify();
+    }
+
+    /// Opens Create Release for `tag` in the active repository.
+    pub fn show_release(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().cloned() else {
+            return;
+        };
+        let env = self.hosted_env();
+        let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+        let (repository, target) = {
+            let model = model.read(cx);
+            (
+                model.repository().clone(),
+                crate::hosted::release_target(model.snapshot(), accounts.list()),
+            )
+        };
+        let sheet = cx.new(|cx| {
+            ReleaseSheet::new(
+                tag,
+                target,
+                repository,
+                &accounts,
+                env.client.clone(),
+                window,
+                cx,
+            )
+        });
+        let events = cx.subscribe_in(
+            &sheet,
+            window,
+            move |this, _, event: &ReleaseEvent, window, cx| {
+                this.release_handle.close(window, cx);
+                this.release = None;
+                if matches!(event, ReleaseEvent::ManageAccounts) {
+                    this.sheet_request = Some(SheetRequest::Accounts);
+                }
+                cx.notify();
+            },
+        );
+        self.release = Some((sheet, events));
+        self.release_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn release_sheet(&self) -> Option<&Entity<ReleaseSheet>> {
+        self.release.as_ref().map(|(sheet, _)| sheet)
+    }
+
+    fn render_release(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.release.popup", "Create Release", cx)
+            .max_w(px(600.))
+            .when_some(
+                self.release_sheet().cloned(),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog("workspace.release", &self.release_handle, popup, window, cx).on_cancel(
+            move |_, _, cx| {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.release = None;
+                    cx.notify();
+                });
+                true
+            },
+        )
     }
 
     #[must_use]
@@ -2083,7 +2257,15 @@ impl Workspace {
     }
 
     /// Accounts and HTTP for pull requests and issues, from now on.
-    pub fn set_hosted_env(&mut self, env: HostedEnv) {
+    pub fn set_hosted_env(&mut self, env: HostedEnv, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            tab.diff
+                .update(cx, |diff, _| diff.set_hosted_env(env.clone()));
+            tab.branch_pull
+                .update(cx, |pull, cx| pull.set_hosted_env(env.clone(), cx));
+            tab.changes
+                .update(cx, |changes, cx| changes.set_hosted_env(env.clone(), cx));
+        }
         self.hosted_env = Some(env);
     }
 
@@ -2140,6 +2322,18 @@ impl Workspace {
         };
         *slot = Some((view.clone(), events));
         Some(view)
+    }
+
+    /// Opens Pull Requests at the current branch's pull request.
+    pub fn show_branch_pull(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.set_section(Section::PullRequests, cx);
+        if let Some(view) = self.ensure_hosted(cx) {
+            view.update(cx, |view, cx| {
+                view.select(number, cx);
+                view.load_conversation(cx);
+            });
+        }
+        cx.notify();
     }
 
     /// Shows `oid`'s files in Files.
@@ -3240,7 +3434,8 @@ fn commit_notice(
 /// small, frequent ones (staging) show nothing.
 #[must_use]
 pub fn success_title(operation: &str) -> Option<String> {
-    const CONFIRMED: [&str; 12] = [
+    const CONFIRMED: [&str; 13] = [
+        "Export",
         "Fetch",
         "Pull",
         "Push",
@@ -3264,7 +3459,8 @@ pub fn success_title(operation: &str) -> Option<String> {
 /// says what happened, so it needs no "Done." under it.
 #[must_use]
 pub fn past_tense(operation: &str) -> String {
-    const VERBS: [(&str, &str); 6] = [
+    const VERBS: [(&str, &str); 7] = [
+        ("Export", "Exported"),
         ("Fetch all remotes", "Fetched all remotes"),
         ("Fetch", "Fetched"),
         ("Pull", "Pulled"),
@@ -3341,6 +3537,9 @@ impl Render for Workspace {
         }
         if let Some(path) = self.purge_requested.take() {
             self.show_purge(Some(path), window, cx);
+        }
+        if let Some(tag) = self.release_requested.take() {
+            self.show_release(tag, window, cx);
         }
         self.show_message_toast(cx);
         let title_bar = self.render_title_bar(window, cx);
@@ -3430,6 +3629,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_repo_settings))
             .on_action(cx.listener(Self::on_clean_up))
+            .on_action(cx.listener(Self::on_optimize))
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
@@ -3485,9 +3685,11 @@ impl Render for Workspace {
             .child(self.render_settings(window, cx))
             .child(self.render_repo_settings(window, cx))
             .child(self.render_clean_up(window, cx))
+            .child(self.render_optimize(window, cx))
             .child(self.render_publish(window, cx))
             .child(self.render_create_pull(window, cx))
             .child(self.render_new_issue(window, cx))
+            .child(self.render_release(window, cx))
             .child(self.render_branch_picker(window, cx))
             .child(self.render_app_sheet(window, cx))
             .child(self.toasts.clone())

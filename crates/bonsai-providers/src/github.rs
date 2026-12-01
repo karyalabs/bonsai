@@ -8,9 +8,9 @@ use serde_json::json;
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
     HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
-    MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind,
-    PullRequest, RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter,
-    Verdict, form_encode, percent_encode,
+    MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
+    ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request, Response,
+    Result, StateFilter, Verdict, form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -474,6 +474,13 @@ impl<C: HttpClient> GitHub<C> {
 }
 
 #[derive(Deserialize)]
+struct ReleaseBody {
+    tag_name: String,
+    name: Option<String>,
+    html_url: String,
+}
+
+#[derive(Deserialize)]
 struct CommentUser {
     login: String,
     avatar_url: Option<String>,
@@ -658,6 +665,47 @@ impl<C: HttpClient> Provider for GitHub<C> {
         new: &'a NewIssue,
     ) -> BoxFuture<'a, Result<Issue>> {
         Box::pin(self.open_issue(token, full_name, new))
+    }
+
+    fn supports_releases(&self) -> bool {
+        true
+    }
+
+    fn release_flags(&self) -> bool {
+        true
+    }
+
+    fn create_release<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        new: &'a NewRelease,
+    ) -> BoxFuture<'a, Result<Release>> {
+        Box::pin(async move {
+            let body = json!({
+                "tag_name": new.tag,
+                "name": new.name,
+                "body": new.body,
+                "draft": new.draft,
+                "prerelease": new.prerelease,
+            });
+            let response = self
+                .send(
+                    Request::post(
+                        format!("{}/releases", self.repo_url(full_name)?),
+                        body.to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let release: ReleaseBody = self.parse(&response.body)?;
+            Ok(Release {
+                name: release.name.unwrap_or_else(|| release.tag_name.clone()),
+                tag: release.tag_name,
+                web_url: release.html_url,
+            })
+        })
     }
 
     fn review<'a>(
@@ -909,6 +957,168 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     url: run.html_url,
                 })
                 .collect())
+        })
+    }
+
+    fn can_rerun_checks(&self) -> bool {
+        true
+    }
+
+    fn rerun_failed_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let repo = self.repo_url(full_name)?;
+            let url = format!(
+                "{repo}/commits/{}/check-runs?per_page=100",
+                percent_encode(sha)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let runs: CheckRuns = self.parse(&response.body)?;
+            let mut ids: Vec<u64> = runs
+                .check_runs
+                .iter()
+                .filter(|run| failed(run))
+                .filter_map(actions_run_id)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.is_empty() {
+                return Err(Error::Rejected(
+                    "None of the failed checks are GitHub Actions runs.".into(),
+                ));
+            }
+            for id in &ids {
+                self.send(
+                    Request::post(format!("{repo}/actions/runs/{id}/rerun-failed-jobs"), ""),
+                    Some(token),
+                )
+                .await?;
+            }
+            Ok(ids.len())
+        })
+    }
+
+    fn can_request_reviewers(&self) -> bool {
+        true
+    }
+
+    fn reviewer_candidates<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(async move {
+            // Anyone who can be assigned has read access, which is what a
+            // review request needs.
+            let response = self
+                .send(
+                    Request::get(format!(
+                        "{}/assignees?per_page=100",
+                        self.repo_url(full_name)?
+                    )),
+                    Some(token),
+                )
+                .await?;
+            let people: Vec<Author> = self.parse(&response.body)?;
+            Ok(people.into_iter().map(Author::into_person).collect())
+        })
+    }
+
+    fn request_reviewers<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::post(
+                    format!(
+                        "{}/pulls/{number}/requested_reviewers",
+                        self.repo_url(full_name)?
+                    ),
+                    json!({ "reviewers": usernames }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_assign(&self) -> bool {
+        true
+    }
+
+    fn can_set_draft(&self) -> bool {
+        true
+    }
+
+    fn set_draft<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            // Only GraphQL changes a pull request's draft state.
+            let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
+            let found: serde_json::Value = self
+                .graphql(
+                    token,
+                    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }",
+                    json!({ "owner": owner, "name": name, "number": number }),
+                )
+                .await?;
+            let id = found["repository"]["pullRequest"]["id"]
+                .as_str()
+                .ok_or(Error::NotFound)?
+                .to_owned();
+            let mutation = if draft {
+                "convertPullRequestToDraft"
+            } else {
+                "markPullRequestReadyForReview"
+            };
+            let _: serde_json::Value = self
+                .graphql(
+                    token,
+                    &format!(
+                        "mutation($id: ID!) {{ {mutation}(input: {{pullRequestId: $id}}) {{ clientMutationId }} }}"
+                    ),
+                    json!({ "id": id }),
+                )
+                .await?;
+            Ok(None)
+        })
+    }
+
+    fn set_assignees<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // The issues endpoint assigns pull requests too.
+            self.send(
+                Request::patch(
+                    format!("{}/issues/{number}", self.repo_url(full_name)?),
+                    json!({ "assignees": usernames }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
         })
     }
 
@@ -1201,6 +1411,29 @@ struct CheckRun {
     status: String,
     conclusion: Option<String>,
     html_url: Option<String>,
+    #[serde(default)]
+    details_url: Option<String>,
+}
+
+/// The GitHub Actions workflow run a check run belongs to, from its link:
+/// `…/actions/runs/{id}/job/{job}`. Checks from other apps have none.
+fn actions_run_id(run: &CheckRun) -> Option<u64> {
+    [run.details_url.as_deref(), run.html_url.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(|url| {
+            let (_, rest) = url.split_once("/actions/runs/")?;
+            rest.split(['/', '?', '#']).next()?.parse().ok()
+        })
+}
+
+/// Whether a finished check run counts as failed.
+fn failed(run: &CheckRun) -> bool {
+    run.status == "completed"
+        && matches!(
+            run.conclusion.as_deref(),
+            Some("failure" | "timed_out" | "action_required" | "startup_failure" | "cancelled")
+        )
 }
 
 #[derive(Deserialize)]
@@ -1230,6 +1463,10 @@ struct Pull {
     base: PullRef,
     #[serde(default)]
     labels: Vec<LabelBody>,
+    #[serde(default)]
+    requested_reviewers: Vec<Author>,
+    #[serde(default)]
+    assignees: Vec<Author>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1259,6 +1496,12 @@ impl Pull {
             head_sha: self.head.sha,
             base: self.base.name,
             labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
+            reviewers: self
+                .requested_reviewers
+                .into_iter()
+                .map(|r| r.login)
+                .collect(),
+            assignees: self.assignees.into_iter().map(|a| a.login).collect(),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1276,6 +1519,8 @@ struct IssueBody {
     state: String,
     #[serde(default)]
     labels: Vec<LabelBody>,
+    #[serde(default)]
+    assignees: Vec<Author>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1296,6 +1541,7 @@ impl IssueBody {
                 ItemState::Open
             },
             labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
+            assignees: self.assignees.into_iter().map(|a| a.login).collect(),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,

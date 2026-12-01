@@ -383,7 +383,7 @@ impl Render for RemoteBrowser {
                     div()
                         .text_sm()
                         .text_color(c.muted_foreground)
-                        .child("Connect GitHub, GitLab or Bitbucket to see your repositories here and clone them in one click."),
+                        .child("Connect GitHub, GitLab, Bitbucket or Gitea to see your repositories here and clone them in one click."),
                 )
                 .into_any_element();
         }

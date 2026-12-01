@@ -5,6 +5,7 @@
 //! they do in the user's terminal (ADR 2). Views never spawn processes; they go
 //! through [`Repository`].
 
+mod archive;
 mod bisect;
 mod blame;
 mod branch;
@@ -14,17 +15,20 @@ mod compare;
 mod conflict;
 mod diff;
 mod error;
+mod external_tool;
 mod files;
 mod insights;
 mod integrate;
 mod lfs;
 mod log;
+mod maintenance;
 mod patch;
 mod path;
 mod purge;
 mod rebase;
 mod redact;
 mod reflog;
+mod release;
 mod remote;
 mod repo_settings;
 mod repository;
@@ -39,11 +43,12 @@ mod version;
 mod worktree;
 mod worktrees;
 
+pub use archive::{archive_format, archive_name};
 pub use bisect::{BisectCommit, BisectState, BisectVerdict};
 pub use blame::{Blame, BlameCommit, BlameLine, parse_porcelain};
 pub use branch::{CheckoutBlocker, StaleBranch, StaleReason, is_valid_ref_name};
 pub use clone::{CloneOptions, CloneProgress, clone_name};
-pub use commit::Signing;
+pub use commit::{CommitOptions, Signing};
 pub use compare::Comparison;
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};
 pub use diff::{
@@ -51,6 +56,7 @@ pub use diff::{
     parse_numstat,
 };
 pub use error::{Error, Result};
+pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
 pub use files::{GrepHit, GrepResults};
 pub use insights::{
     CHURN_LIMIT, ChurnCommit, Insights, InsightsAuthor, InsightsCommit, civil_from_days,
@@ -61,6 +67,7 @@ pub use lfs::{LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_patch, parse_
 pub use log::{
     CommitDetails, CommitInfo, LineRange, LogFilter, LogReader, LogScope, SignatureStatus,
 };
+pub use maintenance::{StorageStats, parse_count_objects};
 pub use patch::{ApplyMode, LinePosition, LineSide, hunk_changes, partial_patch};
 pub use purge::{
     HistoryScan, PurgeBlocker, PurgeReport, PurgeScan, PurgeStep, PurgeTarget, RefChange,
@@ -68,6 +75,7 @@ pub use purge::{
 };
 pub use rebase::{RebaseAction, RebaseStep, autosquash, rebase_todo};
 pub use reflog::{ReflogAction, ReflogEntry};
+pub use release::ReleaseDraft;
 pub use remote::RemoteFailure;
 pub use repo_settings::{ConfigValue, Hook, RepoSettings, RepoSettingsEdit, SigningChoice};
 pub use repository::Repository;

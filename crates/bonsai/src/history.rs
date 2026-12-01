@@ -2,7 +2,12 @@
 //! paged in as you scroll, with search and commit actions (CONTEXT.md:
 //! History).
 
-use std::{collections::HashMap, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 use bonsai_git::{
     BisectVerdict, CommitInfo, Head, LineRange, LogFilter, LogReader, LogScope, Oid, RebaseAction,
@@ -11,7 +16,7 @@ use bonsai_git::{
 use bonsai_graph::{Commit, Layout, Row};
 use gpui_icons::LucideIcon;
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, ElementId, Entity, EventEmitter, IntoElement,
+    App, AppContext as _, ClipboardItem, Context, ElementId, Entity, EventEmitter, IntoElement,
     ParentElement as _, Render, SharedString, Styled, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
@@ -468,6 +473,37 @@ pub struct HistoryView {
 }
 
 /// `git format-patch`'s file name for a commit, such as
+/// Asks where to save the files of `rev` as a ZIP (or a tarball, by the
+/// name typed), then writes them there. `name` is how `rev` reads in the
+/// file name: a branch, tag or short hash.
+pub fn export_files(model: &Entity<RepositoryModel>, rev: String, name: &str, cx: &mut App) {
+    let root = model.read(cx).repository().root().to_path_buf();
+    let folder = root.file_name().map_or_else(
+        || "repository".to_owned(),
+        |f| f.to_string_lossy().into_owned(),
+    );
+    let prefix = bonsai_git::archive_name(&folder, name);
+    let directory = root
+        .parent()
+        .map_or_else(|| root.clone(), Path::to_path_buf);
+    let path = cx.prompt_for_new_path(&directory, Some(&format!("{prefix}.zip")));
+    let model = model.downgrade();
+    let label = name.to_owned();
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(path))) = path.await else {
+            return;
+        };
+        let _ = model.update(cx, |model, cx| {
+            model.run(
+                format!("Export {label}"),
+                move |repository| repository.archive(&rev, &path, &prefix),
+                cx,
+            );
+        });
+    })
+    .detach();
+}
+
 /// `0001-Fix-the-parser.patch`, with its short hash instead of the number.
 #[must_use]
 pub fn patch_file_name(oid: &Oid, summary: &str) -> String {
@@ -1358,6 +1394,15 @@ impl HistoryView {
                     let oid = oid.clone();
                     let summary = commit.summary.clone();
                     move |view, cx| view.save_patch(oid.clone(), &summary, cx)
+                })),
+            MenuItem::new("history.export", "Export Files…")
+                .icon(LucideIcon::FileArchive)
+                .on_click(with_this(&this, {
+                    let oid = oid.clone();
+                    move |view, cx| {
+                        let model = view.model.clone();
+                        export_files(&model, oid.as_str().to_owned(), &short(&oid), cx);
+                    }
                 })),
             MenuItem::separator(),
             MenuItem::new("history.checkout", "Check Out (Detached)")

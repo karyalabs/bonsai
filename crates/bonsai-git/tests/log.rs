@@ -334,6 +334,32 @@ fn reads_a_commits_details() {
             .starts_with("Summary line\n\nBody with | bars")
     );
     assert_eq!(details.signature, SignatureStatus::Unsigned);
+    assert_eq!(details.notes, None);
+}
+
+#[test]
+fn adds_changes_and_removes_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let repository = Repository::init(&git(), dir.path(), Some("main")).unwrap();
+    run(dir.path(), &["commit", "--allow-empty", "-qm", "base"]);
+    // Notes are commits of their own, so they need an identity.
+    run(dir.path(), &["config", "user.name", "Ada"]);
+    run(dir.path(), &["config", "user.email", "ada@example.com"]);
+    let head = repository.log(&LogScope::Head, 0, 1).unwrap().remove(0);
+    let notes = || repository.commit_details(&head.oid).unwrap().notes;
+    repository
+        .set_note(&head.oid, "Deployed to staging.\nReverted later.")
+        .unwrap();
+    assert_eq!(
+        notes().as_deref(),
+        Some("Deployed to staging.\nReverted later.")
+    );
+    repository.set_note(&head.oid, "Shipped").unwrap();
+    assert_eq!(notes().as_deref(), Some("Shipped"));
+    repository.set_note(&head.oid, "  ").unwrap();
+    assert_eq!(notes(), None);
+    // Removing a note that isn't there is fine.
+    repository.set_note(&head.oid, "").unwrap();
 }
 
 #[test]

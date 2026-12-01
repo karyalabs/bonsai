@@ -1,7 +1,12 @@
 //! The detail pane's diff: loads a patch in the background and shows it with
 //! GPUI Kit's diff, unified or side by side.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bonsai_git::{
     ApplyMode, CommitDetails, DiffOptions, DiffOutput, DiffTarget, FileVersion, LfsPointer,
@@ -12,7 +17,7 @@ use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Window,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task, Window,
     component::diff::{DiffFile, DiffLineRange, DiffMode, DiffSide, DiffState},
     div, img,
     prelude::FluentBuilder as _,
@@ -23,17 +28,23 @@ use crate::{
     blame_view::{BlameEvent, BlameView},
     confirm::{self, Confirm},
     file_icon::file_icon,
+    hosted::{Checks, HostedEnv, check_color, check_icon, checks_summary},
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         dialog::{DialogHandle, dialog},
         diff::{DiffAction, DiffIntent, DiffView},
         menu::{Menu, MenuItem, MenuState},
+        textarea::{Textarea, TextareaState},
         theme::UiTheme,
         tooltip::text_tooltip,
     },
     workspace::title_bar::ghost_trigger,
 };
+
+/// The start of the operation that sets a commit's note, so the pane reads
+/// the commit again when it finishes.
+pub const NOTE_OPERATION: &str = "Note on ";
 
 /// A Git LFS file's pointer on each side of a diff.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +103,28 @@ fn single_path(target: &DiffTarget) -> Option<PathBuf> {
         DiffTarget::Untracked(path) => Some(path.clone()),
         _ => None,
     }
+}
+
+/// Opens a changed file in the diff tool from Settings: the work tree
+/// against the index, or with `staged` the index against HEAD.
+pub fn open_diff_tool(
+    model: &Entity<RepositoryModel>,
+    path: PathBuf,
+    staged: bool,
+    cx: &mut gpui_kit::App,
+) {
+    let tool = crate::settings::get(cx).merge_tool;
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    model.update(cx, |model, cx| {
+        model.run(
+            format!("Compare {name} in diff tool"),
+            move |repository| repository.diff_tool(&path, staged, tool.as_deref()),
+            cx,
+        );
+    });
 }
 
 /// Where the old and new sides of `target`'s files come from.
@@ -216,8 +249,38 @@ pub struct DiffPane {
     blame: Option<(Entity<BlameView>, Subscription)>,
     /// Ignores results for a target that has since changed.
     generation: u64,
+    /// Where accounts are, for reading a commit's CI checks.
+    hosted: Option<HostedEnv>,
+    /// CI checks by commit, and when they were read.
+    checks: HashMap<String, (Checks, Instant)>,
+    /// Lists each check under the summary.
+    checks_open: bool,
+    /// Checks being read, by commit.
+    checks_tasks: HashMap<String, Task<()>>,
+    /// Reads the shown commit's checks again while some are still running.
+    checks_poll: Option<Task<()>>,
+    /// The commit whose failed checks are being started again, and why the
+    /// last attempt failed.
+    rerunning: Option<String>,
+    rerun_error: Option<(String, SharedString)>,
+    /// Commits whose checks are read again however fresh they are.
+    checks_stale: std::collections::HashSet<String>,
+    /// The note being written, and the commit it is for.
+    pub(crate) note_editor: Option<(Oid, Entity<TextareaState>)>,
     _events: Subscription,
 }
+
+fn any_running(checks: &[bonsai_providers::Check]) -> bool {
+    checks
+        .iter()
+        .any(|c| c.state == bonsai_providers::CheckState::Pending)
+}
+
+/// How long to wait before reading running checks again.
+/// How long after starting checks again they are read, so the host has
+/// queued them by then.
+const RERUN_SETTLE: Duration = Duration::from_secs(3);
+const CHECKS_POLL: Duration = Duration::from_secs(20);
 
 impl DiffPane {
     pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
@@ -234,11 +297,21 @@ impl DiffPane {
                 ),
                 RepositoryEvent::OperationFinished {
                     name, error: None, ..
-                } => name.as_ref() == crate::history::FETCH_FULL_HISTORY && this.target.is_some(),
+                } => {
+                    (name.as_ref() == crate::history::FETCH_FULL_HISTORY
+                        || name.starts_with(NOTE_OPERATION))
+                        && this.target.is_some()
+                }
                 RepositoryEvent::OperationFinished { .. } => false,
             };
             if reload {
                 this.load(false, cx);
+            }
+            // Remotes are known once the first snapshot is read.
+            if let (RepositoryEvent::SnapshotChanged, Some(DiffTarget::Commit(oid))) =
+                (event, this.target.clone())
+            {
+                this.load_checks(&oid, cx);
             }
         });
         Self {
@@ -262,8 +335,144 @@ impl DiffPane {
             more: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(240.))),
             blame: None,
             generation: 0,
+            hosted: None,
+            checks: HashMap::new(),
+            checks_open: false,
+            checks_tasks: HashMap::new(),
+            checks_poll: None,
+            rerunning: None,
+            rerun_error: None,
+            checks_stale: std::collections::HashSet::new(),
+            note_editor: None,
             _events: events,
         }
+    }
+
+    /// Lets the pane read commits' CI checks from the repository's host.
+    pub fn set_hosted_env(&mut self, env: HostedEnv) {
+        self.hosted = Some(env);
+    }
+
+    /// A commit's CI checks, once read.
+    #[must_use]
+    pub fn commit_checks(&self, oid: &Oid) -> Option<&Checks> {
+        self.checks.get(oid.as_str()).map(|(checks, _)| checks)
+    }
+
+    /// Reads the shown commit's CI checks the first time it is shown, and
+    /// again while some are still running.
+    fn load_checks(&mut self, oid: &Oid, cx: &mut Context<Self>) {
+        let sha = oid.as_str().to_owned();
+        let fresh = match self.checks.get(&sha) {
+            _ if self.checks_stale.remove(&sha) => false,
+            Some((Checks::Loaded(checks), at)) => {
+                !any_running(checks) || at.elapsed() < CHECKS_POLL
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if fresh || self.checks_tasks.contains_key(&sha) {
+            return;
+        }
+        let Some(env) = self.hosted.clone() else {
+            return;
+        };
+        let Some((full_name, api, provider)) =
+            crate::hosted::read_session(self.model.read(cx).snapshot(), &env)
+        else {
+            return;
+        };
+        self.checks
+            .entry(sha.clone())
+            .or_insert_with(|| (Checks::Loading, Instant::now()));
+        let task = cx.spawn({
+            let sha = sha.clone();
+            let shown = oid.clone();
+            async move |this, cx| {
+                let result = provider.checks(&api, &full_name, &sha).await;
+                let _ = this.update(cx, |this, cx| {
+                    let running = result.as_ref().is_ok_and(|checks| any_running(checks));
+                    let checks = match result {
+                        Ok(checks) => Checks::Loaded(checks),
+                        // A commit the host hasn't seen has no checks to show.
+                        Err(error) => Checks::Failed(error.to_string().into()),
+                    };
+                    this.checks.insert(sha.clone(), (checks, Instant::now()));
+                    this.checks_tasks.remove(&sha);
+                    if running {
+                        this.checks_poll = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(CHECKS_POLL).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.target == Some(DiffTarget::Commit(shown.clone())) {
+                                    this.load_checks(&shown, cx);
+                                }
+                            });
+                        }));
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self.checks_tasks.insert(sha, task);
+    }
+
+    /// Starts a commit's failed checks again, then reads them once the
+    /// host has queued them.
+    pub(crate) fn rerun_failed_checks(&mut self, oid: &Oid, cx: &mut Context<Self>) {
+        let sha = oid.as_str().to_owned();
+        if self.rerunning.is_some() {
+            return;
+        }
+        let Some(env) = self.hosted.clone() else {
+            return;
+        };
+        let Some((full_name, api, provider)) =
+            crate::hosted::read_session(self.model.read(cx).snapshot(), &env)
+        else {
+            return;
+        };
+        self.rerunning = Some(sha.clone());
+        self.rerun_error = None;
+        cx.notify();
+        let shown = oid.clone();
+        self.checks_poll = Some(cx.spawn(async move |this, cx| {
+            let result = provider.rerun_failed_checks(&api, &full_name, &sha).await;
+            let ok = result.is_ok();
+            let _ = this.update(cx, |this, cx| {
+                this.rerunning = None;
+                if let Err(error) = result {
+                    this.rerun_error = Some((sha.clone(), error.to_string().into()));
+                }
+                cx.notify();
+            });
+            if !ok {
+                return;
+            }
+            cx.background_executor().timer(RERUN_SETTLE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.checks_stale.insert(sha);
+                if this.target == Some(DiffTarget::Commit(shown.clone())) {
+                    this.load_checks(&shown, cx);
+                }
+            });
+        }));
+    }
+
+    /// Why starting a commit's failed checks again failed, if it did.
+    #[must_use]
+    pub fn rerun_error(&self, oid: &Oid) -> Option<&SharedString> {
+        self.rerun_error
+            .as_ref()
+            .filter(|(sha, _)| sha == oid.as_str())
+            .map(|(_, error)| error)
+    }
+
+    /// Whether the hosted remote can start failed checks again.
+    fn can_rerun_checks(&self, cx: &gpui_kit::App) -> bool {
+        self.hosted.as_ref().is_some_and(|env| {
+            crate::hosted::read_session(self.model.read(cx).snapshot(), env)
+                .is_some_and(|(_, _, provider)| provider.can_rerun_checks())
+        })
     }
 
     #[must_use]
@@ -301,6 +510,9 @@ impl DiffPane {
     fn load(&mut self, any_size: bool, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
+        if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
+            self.load_checks(&oid, cx);
+        }
         let Some(target) = self.target.clone() else {
             self.status = PaneStatus::Nothing;
             self.state
@@ -525,6 +737,21 @@ impl DiffPane {
                     .icon(LucideIcon::ExternalLink)
                     .on_click(move |_, _, cx| cx.open_with_system(&absolute)),
             );
+            let staged = match self.target {
+                Some(DiffTarget::Unstaged(_)) => Some(false),
+                Some(DiffTarget::Staged(_)) => Some(true),
+                _ => None,
+            };
+            if let Some(staged) = staged {
+                let model = self.model.clone();
+                items.push(
+                    MenuItem::new("diff.more.diff-tool", "Open in Diff Tool")
+                        .icon(LucideIcon::SquareArrowOutUpRight)
+                        .on_click(move |_, _, cx| {
+                            open_diff_tool(&model, path.clone(), staged, cx);
+                        }),
+                );
+            }
         }
         self.more.update(cx, |menu, cx| menu.set_items(items, cx));
     }
@@ -788,6 +1015,32 @@ impl DiffPane {
                 .text_xs()
                 .child(text)
         };
+        let checks = self.render_checks(&details.oid, theme, cx);
+        let can_add_note = details.notes.is_none()
+            && self
+                .note_editor
+                .as_ref()
+                .is_none_or(|(oid, _)| *oid != details.oid);
+        let add_note = can_add_note.then(|| {
+            div()
+                .id("diff.note.add")
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|this| this.bg(c.muted).text_color(c.foreground))
+                .on_click(cx.listener(|this, _, window, cx| this.start_note(window, cx)))
+                .child(
+                    lucide(LucideIcon::StickyNote)
+                        .size(px(12.))
+                        .text_color(c.muted_foreground),
+                )
+                .child("Add Note")
+        });
+        let note = self.render_note(details, theme, cx);
         let files = self.state.read(cx).files().to_vec();
         let file_rows = files.iter().enumerate().map(|(ix, file)| {
             let path = file.path().clone();
@@ -932,6 +1185,7 @@ impl DiffPane {
                         .child(body.to_owned()),
                 )
             })
+            .children(note)
             .child(
                 div()
                     .flex()
@@ -1028,8 +1282,12 @@ impl DiffPane {
                                 )
                                 .child(signature),
                         )
+                    })
+                    .when_some(add_note, |this, add_note| {
+                        this.child(div().flex_1()).child(add_note)
                     }),
             )
+            .children(checks)
             .when(files.len() > 1, |this| {
                 this.child(
                     div()
@@ -1059,6 +1317,293 @@ impl DiffPane {
                         ),
                 )
             })
+    }
+
+    /// The commit's note, the editor for it, or nothing.
+    fn render_note(
+        &self,
+        details: &CommitDetails,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let c = &theme.colors;
+        let editor = self
+            .note_editor
+            .as_ref()
+            .filter(|(oid, _)| *oid == details.oid)
+            .map(|(_, editor)| editor.clone());
+        if let Some(editor) = editor {
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(Textarea::new(&editor).aria_label("Note"))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("diff.note.cancel")
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm)
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| this.cancel_note(cx))),
+                            )
+                            .child(
+                                Button::new("diff.note.save")
+                                    .size(ButtonSize::Sm)
+                                    .label("Save Note")
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_note(cx))),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let notes = details.notes.clone()?;
+        Some(
+            div()
+                .id("diff.note")
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(c.warning.opacity(0.08))
+                .border_1()
+                .border_color(c.warning.opacity(0.3))
+                .child(
+                    lucide(LucideIcon::StickyNote)
+                        .size(px(14.))
+                        .mt(px(2.))
+                        .text_color(c.warning),
+                )
+                .child(div().flex_1().min_w_0().text_sm().child(notes))
+                .child(
+                    div()
+                        .id("diff.note.edit")
+                        .flex_shrink_0()
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(c.muted))
+                        .tooltip(|_, cx| text_tooltip("Edit Note".into(), cx))
+                        .on_click(cx.listener(|this, _, window, cx| this.start_note(window, cx)))
+                        .child(
+                            lucide(LucideIcon::Pencil)
+                                .size(px(12.))
+                                .text_color(c.muted_foreground),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Opens the note editor for the shown commit, with its note in it.
+    pub fn start_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(details) = &self.details else {
+            return;
+        };
+        let oid = details.oid.clone();
+        let existing = details.notes.clone().unwrap_or_default();
+        let editor = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx)
+                .rows(3)
+                .placeholder("A note on this commit, kept apart from its message");
+            state.set_value(existing, window, cx);
+            state
+        });
+        editor.update(cx, |editor, cx| editor.focus(window, cx));
+        self.note_editor = Some((oid, editor));
+        cx.notify();
+    }
+
+    pub fn cancel_note(&mut self, cx: &mut Context<Self>) {
+        self.note_editor = None;
+        cx.notify();
+    }
+
+    /// The note being written, if the editor is open.
+    #[must_use]
+    pub fn note_draft(&self, cx: &gpui_kit::App) -> Option<String> {
+        self.note_editor
+            .as_ref()
+            .map(|(_, editor)| editor.read(cx).value().to_string())
+    }
+
+    /// Saves the note, or removes it when it is empty.
+    pub fn save_note(&mut self, cx: &mut Context<Self>) {
+        let Some((oid, editor)) = self.note_editor.take() else {
+            return;
+        };
+        let text = editor.read(cx).value().to_string();
+        let short: String = oid.as_str().chars().take(7).collect();
+        self.model.update(cx, |model, cx| {
+            model.run(
+                format!("{NOTE_OPERATION}{short}"),
+                move |repository| repository.set_note(&oid, &text),
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    /// The commit's CI checks: one line that says how they went, and each
+    /// check under it when opened. Nothing while there are none to show.
+    fn render_checks(
+        &self,
+        oid: &Oid,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let c = &theme.colors;
+        let Some(Checks::Loaded(checks)) = self.commit_checks(oid) else {
+            return None;
+        };
+        if checks.is_empty() {
+            return None;
+        }
+        let (state, summary) = checks_summary(checks);
+        let open = self.checks_open;
+        let sha = oid.as_str();
+        let rerun = (state == bonsai_providers::CheckState::Failure && self.can_rerun_checks(cx))
+            .then(|| {
+                let rerunning = self.rerunning.as_deref() == Some(sha);
+                let oid = oid.clone();
+                Button::new("diff.commit.checks.rerun")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Xs)
+                    .child(
+                        lucide(LucideIcon::RotateCcw)
+                            .size(px(12.))
+                            .text_color(c.muted_foreground),
+                    )
+                    .label(if rerunning {
+                        "Starting…"
+                    } else {
+                        "Re-run Failed"
+                    })
+                    .disabled(rerunning)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rerun_failed_checks(&oid, cx);
+                    }))
+            });
+        let rerun_error = self
+            .rerun_error
+            .as_ref()
+            .filter(|(failed, _)| failed == sha)
+            .map(|(_, error)| error.clone());
+        let header = div()
+            .id("diff.commit.checks")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_xs()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.checks_open = !this.checks_open;
+                cx.notify();
+            }))
+            .child(
+                lucide(check_icon(state))
+                    .size(px(14.))
+                    .text_color(check_color(state, cx)),
+            )
+            .child(
+                div()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child(summary),
+            )
+            .child(div().text_color(c.muted_foreground).child(format!(
+                "· {} {}",
+                checks.len(),
+                if checks.len() == 1 { "check" } else { "checks" }
+            )))
+            .child(
+                lucide(if open {
+                    LucideIcon::ChevronUp
+                } else {
+                    LucideIcon::ChevronDown
+                })
+                .size(px(12.))
+                .text_color(c.muted_foreground),
+            );
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(header)
+            .children(rerun);
+        let rows = checks.iter().enumerate().map(|(ix, check)| {
+            let url = check.url.clone();
+            div()
+                .id(("diff.commit.check", ix))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(6.))
+                .h(px(24.))
+                .rounded(px(4.))
+                .text_xs()
+                .when(url.is_some(), |this| {
+                    this.cursor_pointer()
+                        .hover(|this| this.bg(c.muted))
+                        .tooltip(|_, cx| text_tooltip("Open in Browser".into(), cx))
+                })
+                .on_click(move |_, _, cx| {
+                    if let Some(url) = &url {
+                        cx.open_url(url);
+                    }
+                })
+                .child(
+                    lucide(check_icon(check.state))
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .text_color(check_color(check.state, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(check.name.clone()),
+                )
+                .when(check.url.is_some(), |this| {
+                    this.child(
+                        lucide(LucideIcon::ExternalLink)
+                            .size(px(11.))
+                            .flex_shrink_0()
+                            .text_color(c.muted_foreground),
+                    )
+                })
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(header)
+                .when_some(rerun_error, |this, error| {
+                    this.child(div().text_xs().text_color(c.destructive).child(error))
+                })
+                .when(open, |this| {
+                    this.child(
+                        div()
+                            .id("diff.commit.checks.list")
+                            .flex()
+                            .flex_col()
+                            .max_h(px(170.))
+                            .overflow_y_scroll()
+                            .children(rows),
+                    )
+                }),
+        )
     }
 
     /// The file (or commit) on the left; navigation, view options and the

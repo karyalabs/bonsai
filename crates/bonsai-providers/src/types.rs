@@ -10,6 +10,8 @@ pub enum ProviderKind {
     GitHub,
     GitLab,
     Bitbucket,
+    /// Gitea or Forgejo, such as Codeberg.
+    Gitea,
 }
 
 impl ProviderKind {
@@ -19,6 +21,7 @@ impl ProviderKind {
             Self::GitHub => "GitHub",
             Self::GitLab => "GitLab",
             Self::Bitbucket => "Bitbucket",
+            Self::Gitea => "Gitea",
         }
     }
 }
@@ -169,6 +172,11 @@ pub struct PullRequest {
     /// The branch it merges into.
     pub base: String,
     pub labels: Vec<Label>,
+    /// Usernames asked to review it who haven't yet, when the list reports
+    /// them.
+    pub reviewers: Vec<String>,
+    /// Usernames it is assigned to.
+    pub assignees: Vec<String>,
     /// Comments, when the list reports them.
     pub comments: Option<u32>,
     /// RFC 3339.
@@ -186,6 +194,8 @@ pub struct Issue {
     /// `Open` or `Closed`.
     pub state: ItemState,
     pub labels: Vec<Label>,
+    /// Usernames it is assigned to.
+    pub assignees: Vec<String>,
     pub comments: Option<u32>,
     pub created_at: String,
     pub updated_at: String,
@@ -275,6 +285,28 @@ pub struct ChangedFile {
     pub patch: Option<String>,
 }
 
+/// `title` with a draft marker such as `Draft: ` or `WIP: ` taken off, or
+/// with `prefix` put on, for hosts that mark drafts in the title.
+#[must_use]
+pub fn draft_title(title: &str, draft: bool, prefix: &str) -> String {
+    let mut bare = title.trim_start();
+    loop {
+        let lower = bare.to_ascii_lowercase();
+        let Some(marker) = ["draft:", "wip:", "[draft]", "[wip]", "(draft)", "(wip)"]
+            .iter()
+            .find(|m| lower.starts_with(*m))
+        else {
+            break;
+        };
+        bare = bare[marker.len()..].trim_start();
+    }
+    if draft {
+        format!("{prefix}{bare}")
+    } else {
+        bare.to_owned()
+    }
+}
+
 /// Counts a unified diff's added and removed lines.
 #[must_use]
 pub fn count_lines(patch: &str) -> (u32, u32) {
@@ -327,6 +359,27 @@ pub struct NewIssue {
     pub title: String,
     /// Markdown, possibly empty.
     pub body: String,
+}
+
+/// A release to publish for a tag that is already on the remote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewRelease {
+    pub tag: String,
+    pub name: String,
+    /// Markdown, possibly empty.
+    pub body: String,
+    /// Saved but not published (GitHub only).
+    pub draft: bool,
+    /// Marked as not ready for production (GitHub only).
+    pub prerelease: bool,
+}
+
+/// A published release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub name: String,
+    pub web_url: String,
 }
 
 /// A pull request to open.
@@ -465,6 +518,28 @@ pub trait Provider: Send + Sync {
         new: &'a NewIssue,
     ) -> BoxFuture<'a, Result<Issue>>;
 
+    /// Whether the host has releases: GitHub and GitLab do, Bitbucket
+    /// doesn't.
+    fn supports_releases(&self) -> bool {
+        false
+    }
+
+    /// Whether a release can be a draft or a pre-release (GitHub).
+    fn release_flags(&self) -> bool {
+        false
+    }
+
+    /// Publishes a release for a tag already pushed to the remote.
+    fn create_release<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _new: &'a NewRelease,
+    ) -> BoxFuture<'a, Result<Release>> {
+        let name = self.kind().name();
+        Box::pin(async move { Err(Error::Rejected(format!("{name} has no releases."))) })
+    }
+
     /// Reviews a pull request: approves it, or asks for changes with `body`
     /// saying what. GitLab has no request for changes.
     fn review<'a>(
@@ -537,6 +612,106 @@ pub trait Provider: Send + Sync {
         full_name: &'a str,
         sha: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Check>>>;
+
+    /// Whether failed checks can be started again from Bonsai: GitHub
+    /// Actions and GitLab pipelines can.
+    fn can_rerun_checks(&self) -> bool {
+        false
+    }
+
+    /// Starts the failed CI runs on a commit again. Returns how many runs
+    /// were started.
+    fn rerun_failed_checks<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} checks can't be run again from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether reviewers can be asked for on a pull request from Bonsai.
+    fn can_request_reviewers(&self) -> bool {
+        false
+    }
+
+    /// The people who can be asked to review a repository's pull requests,
+    /// the first 100.
+    fn reviewer_candidates<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Asks `usernames` to review a pull request, keeping the reviewers
+    /// already asked.
+    fn request_reviewers<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} reviewers can't be asked for from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether pull requests and issues can be assigned from Bonsai.
+    fn can_assign(&self) -> bool {
+        false
+    }
+
+    /// Assigns a pull request or issue to exactly `usernames`, taking it
+    /// off anyone left out.
+    fn set_assignees<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _kind: ItemKind,
+        _number: u64,
+        _usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} items can't be assigned from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether a pull request can be made a draft, or ready for review,
+    /// from Bonsai.
+    fn can_set_draft(&self) -> bool {
+        false
+    }
+
+    /// Makes a pull request a draft, or marks it ready for review. Returns
+    /// its new title when the host marks drafts in the title.
+    fn set_draft<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} pull requests can't be made drafts from Bonsai."
+            )))
+        })
+    }
 
     /// Adds a comment to a pull request's or issue's conversation.
     fn add_comment<'a>(

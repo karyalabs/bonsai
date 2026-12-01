@@ -316,7 +316,7 @@ impl Render for CloneDialog {
             .gap(px(16.))
             .child(dialog_title("clone.title", cx).child("Clone Repository"))
             .child(dialog_description("clone.description", cx).child(
-                "Any HTTPS or SSH URL works, from GitHub, GitLab, Bitbucket or your own server.",
+                "Any HTTPS or SSH URL works, from GitHub, GitLab, Bitbucket, Codeberg or your own server.",
             ))
             .child(
                 div()

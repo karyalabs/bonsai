@@ -422,6 +422,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "edit.undo",
         "repository.settings",
         "repository.clean-up-branches",
+        "repository.optimize",
         "repository.apply-patch",
         "edit.redo",
         "repository.bisect",
@@ -543,6 +544,124 @@ fn clones_from_a_url_and_opens_the_result(cx: &mut TestAppContext) {
         assert!(workspace.clone_dialog().is_none());
     });
     assert!(parent.join("source/README.md").exists());
+}
+
+#[gpui_kit::test]
+fn writes_a_note_on_a_commit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    for args in [
+        vec!["config", "user.name", "Ada Lovelace"],
+        vec!["config", "user.email", "ada@example.com"],
+        vec!["commit", "-q", "--allow-empty", "-m", "Start"],
+    ] {
+        git.run(&git.command(args).cwd(&root)).unwrap();
+    }
+    let head = git
+        .run(&git.command(["rev-parse", "HEAD"]).cwd(&root))
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_owned();
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+    let diff = workspace.read_with(cx, |w, _| w.tabs[w.active].diff.clone());
+    let oid = bonsai_git::Oid::new(head);
+    diff.update(cx, |diff, cx| {
+        diff.show(
+            Some(bonsai_git::DiffTarget::Commit(oid)),
+            "Start".into(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let notes = |cx: &mut gpui_kit::VisualTestContext| {
+        diff.read_with(cx, |diff, _| diff.details().and_then(|d| d.notes.clone()))
+    };
+    assert_eq!(notes(cx), None);
+
+    diff.update_in(cx, crate::diff_pane::DiffPane::start_note);
+    assert_eq!(
+        diff.read_with(cx, crate::diff_pane::DiffPane::note_draft),
+        Some(String::new())
+    );
+    diff.update_in(cx, |diff, window, cx| {
+        let (_, editor) = diff.note_editor.clone().unwrap();
+        editor.update(cx, |editor, cx| {
+            editor.set_value("Deployed to staging", window, cx);
+        });
+        diff.save_note(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(notes(cx).as_deref(), Some("Deployed to staging"));
+
+    // Emptying it removes it.
+    diff.update_in(cx, |diff, window, cx| {
+        diff.start_note(window, cx);
+        let (_, editor) = diff.note_editor.clone().unwrap();
+        editor.update(cx, |editor, cx| editor.set_value("", window, cx));
+        diff.save_note(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(notes(cx), None);
+}
+
+#[gpui_kit::test]
+fn optimizes_the_repository_and_says_what_it_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    for i in 0..3 {
+        std::fs::write(root.join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
+        git.run(&git.command(["add", "."]).cwd(&root)).unwrap();
+        git.run(
+            &git.command([
+                "-c",
+                "user.name=Ada Lovelace",
+                "-c",
+                "user.email=ada@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "More",
+            ])
+            .cwd(&root),
+        )
+        .unwrap();
+    }
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::OptimizeRepository);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.optimize_dialog().cloned().unwrap()
+    });
+    let before = match dialog.read_with(cx, |dialog, _| dialog.status().clone()) {
+        super::OptimizeStatus::Ready(stats) => stats,
+        other => panic!("not measured: {other:?}"),
+    };
+    assert!(before.loose_objects > 0);
+    assert!(before.worth_optimizing());
+    dialog.update(cx, super::OptimizeDialog::optimize);
+    cx.run_until_parked();
+    match dialog.read_with(cx, |dialog, _| dialog.status().clone()) {
+        super::OptimizeStatus::Finished(was, now) => {
+            assert_eq!(was, before);
+            assert_eq!(now.loose_objects, 0);
+            assert_eq!(now.packs, 1);
+        }
+        other => panic!("not finished: {other:?}"),
+    }
 }
 
 #[gpui_kit::test]
@@ -752,7 +871,7 @@ mod hosted {
         accounts::{Accounts, Connected, SignInMethod, accounts_path},
         commands,
         create_pull_sheet::Phase as CreatePhase,
-        hosted::{HostedEnv, HostedView},
+        hosted::{HostedEnv, HostedView, Involves},
         session::Session,
     };
 
@@ -869,11 +988,14 @@ mod hosted {
 
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
-            workspace.set_hosted_env(HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client: Arc::new(client),
-            });
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
@@ -922,6 +1044,442 @@ mod hosted {
             assert_eq!(view.items()[0].comments, Some(3));
             assert!(view.items()[0].pull.is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    fn deletes_a_merged_pull_requests_branch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let upstream = root.join("upstream");
+        Repository::init(&Git::locate(None).unwrap(), &upstream, Some("main")).unwrap();
+        git(&upstream, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        for branch in ["feature/done", "feature/wip"] {
+            git(&upstream, &["branch", branch]);
+        }
+        let local = root.join("engine");
+        git(
+            &root,
+            &["clone", "-q", upstream.to_str().unwrap(), "engine"],
+        );
+        let hosted = "https://github.com/ada/engine.git";
+        git(&local, &["remote", "set-url", "origin", hosted]);
+        git(
+            &local,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", upstream.display()),
+                hosted,
+            ],
+        );
+        // One local branch matches the remote's; the other has a commit
+        // that was never pushed.
+        git(
+            &local,
+            &["branch", "--track", "feature/done", "origin/feature/done"],
+        );
+        git(&local, &["switch", "-q", "--track", "origin/feature/wip"]);
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Unpushed"]);
+        git(&local, &["switch", "-q", "main"]);
+
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let mut accounts = Accounts::load(accounts_path(&root), store.clone());
+        accounts
+            .add(
+                Connected {
+                    account: Account {
+                        kind: ProviderKind::GitHub,
+                        host: "github.com".into(),
+                        api_url: "https://api.github.com".into(),
+                        username: "ada".into(),
+                        display_name: None,
+                        avatar_url: None,
+                    },
+                    method: SignInMethod::Token,
+                },
+                &Secret::new("t"),
+            )
+            .unwrap();
+        let merged = |number: u64, head: &str| {
+            pull(number, head, "ada/engine", false)
+                .replace(r#""state":"open""#, r#""state":"closed""#)
+                .replace(
+                    r#""merged_at":null"#,
+                    r#""merged_at":"2026-11-12T09:00:00Z""#,
+                )
+        };
+        let client = Canned(vec![(
+            "/repos/ada/engine/pulls",
+            format!(
+                "[{},{},{}]",
+                merged(7, "feature/done"),
+                merged(5, "feature/wip"),
+                pull(4, "main", "ada/engine", false)
+            ),
+        )]);
+
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        let leftover = |number: u64, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.select(number, cx);
+                let item = view.selected().cloned().unwrap();
+                view.leftover_branch(&item, cx)
+            })
+        };
+        // An open pull request has nothing to clean up.
+        assert_eq!(leftover(4, cx), None);
+        let wip = leftover(5, cx).unwrap();
+        assert_eq!(wip.branch, "feature/wip");
+        assert!(!wip.local, "keeps a local branch with unpushed commits");
+        let done = leftover(7, cx).unwrap();
+        assert_eq!(done.remote, "origin");
+        assert!(done.local);
+
+        view.update(cx, HostedView::delete_merged_branch);
+        cx.run_until_parked();
+        let branches = |dir: &std::path::Path| git(dir, &["branch", "--format=%(refname:short)"]);
+        assert!(!branches(&upstream).contains("feature/done"));
+        assert!(!branches(&local).contains("feature/done"));
+        assert!(branches(&local).contains("feature/wip"));
+        assert_eq!(leftover(7, cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_commit_box_offers_open_issues_to_close(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Canned(vec![(
+            "/repos/ada/engine/issues",
+            r#"[{"number":9,"title":"Crash on empty repo","body":"","user":{"login":"margaret"},"state":"open","labels":[],"comments":0,"created_at":"2026-11-01T09:00:00Z","updated_at":"2026-11-02T09:00:00Z","html_url":"https://github.com/ada/engine/issues/9"}]"#.to_owned(),
+        )]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        let changes = workspace.read_with(cx, |w, _| w.tabs[w.active].changes.clone());
+        let composer = changes
+            .read_with(cx, |changes, _| changes.composer().cloned())
+            .expect("the commit box is shown");
+        composer.read_with(cx, |composer, _| {
+            assert_eq!(composer.issues(), [(9, "Crash on empty repo".to_owned())]);
+        });
+        composer.update_in(cx, |composer, window, cx| {
+            composer.close_issue("Fixes #9", window, cx);
+        });
+        composer.read_with(cx, |composer, cx| {
+            assert_eq!(composer.message(cx), "\n\nFixes #9");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn filters_pull_requests_to_mine_and_to_review(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let mine =
+            pull(3, "mine", "ada/engine", false).replace(r#""login":"grace""#, r#""login":"Ada""#);
+        let review = pull(2, "review", "ada/engine", false).replace(
+            r#""labels":"#,
+            r#""requested_reviewers":[{"login":"ada"}],"labels":"#,
+        );
+        let other = pull(1, "other", "ada/engine", false);
+        let client = Canned(vec![(
+            "/repos/ada/engine/pulls",
+            format!("[{mine},{review},{other}]"),
+        )]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.shown().iter().map(|i| i.number).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(shown(cx), [3, 2, 1]);
+        view.update(cx, |view, cx| view.set_involves(Involves::Mine, cx));
+        assert_eq!(shown(cx), [3]);
+        view.update(cx, |view, cx| {
+            view.set_involves(Involves::ReviewRequested, cx);
+        });
+        assert_eq!(shown(cx), [2]);
+    }
+
+    #[gpui_kit::test]
+    fn asks_someone_to_review_a_pull_request(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let pull = pull(1, "feature", "ada/engine", false);
+        let client = Canned(vec![
+            (
+                "/assignees",
+                r#"[{"login":"grace"},{"login":"ada"},{"login":"linus"}]"#.to_owned(),
+            ),
+            ("/requested_reviewers", "{}".to_owned()),
+            ("/repos/ada/engine/pulls?", format!("[{pull}]")),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(1, cx));
+        cx.run_until_parked();
+        let choices = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let item = view.selected().unwrap();
+                view.reviewer_choices(item)
+                    .into_iter()
+                    .map(|p| p.username)
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Grace opened it, so she can't review it.
+        assert!(view.read_with(cx, |view, _| view.can_request_reviewers()));
+        assert_eq!(choices(cx), ["ada", "linus"]);
+        view.update(cx, |view, cx| view.request_review("linus", cx));
+        cx.run_until_parked();
+        let asked = view.read_with(cx, |view, _| {
+            view.selected()
+                .unwrap()
+                .pull
+                .as_ref()
+                .unwrap()
+                .reviewers
+                .clone()
+        });
+        assert_eq!(asked, ["linus"]);
+        assert_eq!(choices(cx), ["ada"]);
+    }
+
+    #[gpui_kit::test]
+    fn marks_a_draft_ready_and_back(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let draft = pull(6, "layout", "ada/engine", true);
+        // Both GraphQL calls get this answer: the pull request's id, then
+        // the mutation's result.
+        let client = Canned(vec![
+            (
+                "/graphql",
+                r#"{"data":{"repository":{"pullRequest":{"id":"PR_6"}},"done":{}}}"#.to_owned(),
+            ),
+            ("/repos/ada/engine/pulls?", format!("[{draft}]")),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(6, cx));
+        let state = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| view.selected().unwrap().state)
+        };
+        assert_eq!(state(cx), ItemState::Draft);
+        assert!(view.read_with(cx, |view, _| view.can_set_draft()));
+        view.update(cx, |view, cx| view.set_draft(false, cx));
+        cx.run_until_parked();
+        assert_eq!(state(cx), ItemState::Open);
+        view.update(cx, |view, cx| view.set_draft(true, cx));
+        cx.run_until_parked();
+        assert_eq!(state(cx), ItemState::Draft);
+    }
+
+    #[gpui_kit::test]
+    fn assigns_issues_and_filters_to_mine(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let issue = |number: u64, assignees: &str| {
+            format!(
+                r#"{{"number":{number},"title":"Issue {number}","body":null,"user":{{"login":"linus"}},"state":"open","labels":[],"assignees":[{assignees}],"comments":0,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/issues/{number}"}}"#
+            )
+        };
+        let client = Canned(vec![
+            (
+                "/assignees",
+                r#"[{"login":"ada"},{"login":"grace"}]"#.to_owned(),
+            ),
+            (
+                "/repos/ada/engine/issues?",
+                format!("[{},{}]", issue(5, r#"{"login":"Ada"}"#), issue(4, "")),
+            ),
+            ("/issues/4", "{}".to_owned()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowIssues);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.set_involves(Involves::Assigned, cx));
+        let shown = view.read_with(cx, |view, _| {
+            view.shown().iter().map(|i| i.number).collect::<Vec<_>>()
+        });
+        assert_eq!(shown, [5]);
+        view.update(cx, |view, cx| {
+            view.set_involves(Involves::Everyone, cx);
+            view.select(4, cx);
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.can_assign()));
+        let choices = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.assignee_choices(view.selected().unwrap())
+                    .into_iter()
+                    .map(|(name, _, on)| (name, on))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            choices(cx),
+            [("ada".to_owned(), false), ("grace".to_owned(), false)]
+        );
+        view.update(cx, |view, cx| view.toggle_assignee("grace", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            choices(cx),
+            [("grace".to_owned(), true), ("ada".to_owned(), false)]
+        );
+        view.update(cx, |view, cx| view.toggle_assignee("grace", cx));
+        cx.run_until_parked();
+        let assigned = view.read_with(cx, |view, _| view.selected().unwrap().assignees.clone());
+        assert_eq!(assigned, Vec::<String>::new());
     }
 
     /// GitHub that lists no pull requests and records the one created.
@@ -998,11 +1556,14 @@ mod hosted {
         let client = Arc::new(Creates(std::sync::Mutex::new(Vec::new())));
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
-            workspace.set_hosted_env(HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client: client.clone(),
-            });
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
@@ -1125,11 +1686,14 @@ mod hosted {
         });
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
-            workspace.set_hosted_env(HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client: client.clone(),
-            });
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
@@ -1240,11 +1804,14 @@ mod hosted {
         });
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
-            workspace.set_hosted_env(HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client: client.clone(),
-            });
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
@@ -1402,11 +1969,14 @@ mod hosted {
         });
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
-            workspace.set_hosted_env(HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client: client.clone(),
-            });
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
@@ -1448,6 +2018,167 @@ mod hosted {
             .unwrap();
         assert_eq!(edit.1["title"], "Add the sync bar to the toolbar");
         assert_eq!(edit.1["labels"], serde_json::json!(["bug"]));
+    }
+
+    #[gpui_kit::test]
+    fn shows_the_branchs_pull_request_in_the_title_bar(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(&local, &["switch", "-q", "-c", "feature/sync"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Arc::new(Routes {
+            routes: vec![
+                (
+                    Method::Get,
+                    "/pulls?",
+                    format!(
+                        "[{},{}]",
+                        pull(6, "feature/sync", "grace/engine", false),
+                        pull(7, "feature/sync", "ada/engine", false)
+                    ),
+                ),
+                (
+                    Method::Get,
+                    "/commits/abc7/check-runs",
+                    r#"{"check_runs":[{"name":"core","status":"in_progress","conclusion":null,"html_url":null}]}"#.into(),
+                ),
+            ],
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        let pull = workspace.read_with(cx, |w, cx| {
+            w.tabs[w.active].branch_pull.read(cx).found().cloned()
+        });
+        let pull = pull.expect("the branch's pull request is found");
+        assert_eq!(pull.number, 7, "not the fork's");
+        let badge = workspace.read_with(cx, |w, cx| {
+            w.tabs[w.active]
+                .branch_pull
+                .read(cx)
+                .badge("feature/sync")
+                .map(|badge| badge.number)
+        });
+        assert_eq!(badge, Some(7), "the sidebar badge skips the fork's too");
+        assert_eq!(
+            pull.checks.map(|(state, _)| state),
+            Some(bonsai_providers::CheckState::Pending)
+        );
+        workspace.update(cx, |workspace, cx| workspace.show_branch_pull(7, cx));
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected().map(|item| item.number), Some(7));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn shows_a_commits_ci_checks(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        let head = git(&local, &["rev-parse", "HEAD"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let route = Box::leak(format!("/commits/{head}/check-runs").into_boxed_str());
+        let client = Arc::new(Routes {
+            routes: vec![
+                (
+                    Method::Get,
+                    route,
+                    r#"{"check_runs":[{"name":"core","status":"completed","conclusion":"success","html_url":"https://github.com/ada/engine/runs/1"},{"name":"macos","status":"completed","conclusion":"failure","html_url":"https://github.com/ada/engine/actions/runs/77/job/5"}]}"#.into(),
+                ),
+                (
+                    Method::Post,
+                    "/repos/ada/engine/actions/runs/77/rerun-failed-jobs",
+                    "{}".into(),
+                ),
+            ],
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_path(&local, true, cx).unwrap();
+            // Set after the tab opens: the open diff pane picks it up.
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let diff = workspace.read_with(cx, |w, _| w.tabs[w.active].diff.clone());
+        let oid = bonsai_git::Oid::new(head);
+        diff.update(cx, |diff, cx| {
+            diff.show(
+                Some(bonsai_git::DiffTarget::Commit(oid.clone())),
+                "Start".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        diff.read_with(cx, |diff, _| {
+            let Some(crate::hosted::Checks::Loaded(checks)) = diff.commit_checks(&oid) else {
+                panic!("checks load: {:?}", diff.commit_checks(&oid));
+            };
+            assert_eq!(checks.len(), 2);
+            assert_eq!(checks[1].state, bonsai_providers::CheckState::Failure);
+        });
+
+        // Re-run Failed starts the failed workflow run again, then reads the
+        // checks once more.
+        diff.update(cx, |diff, cx| diff.rerun_failed_checks(&oid, cx));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(4));
+        cx.run_until_parked();
+        diff.read_with(cx, |diff, _| {
+            assert_eq!(diff.rerun_error(&oid), None);
+            assert!(matches!(
+                diff.commit_checks(&oid),
+                Some(crate::hosted::Checks::Loaded(_))
+            ));
+        });
     }
 }
 
@@ -1679,6 +2410,60 @@ fn compare_lists_both_sides_and_shows_all_changes_or_one_commit(cx: &mut TestApp
         "0",
         "merged feature into main"
     );
+}
+
+#[gpui_kit::test]
+fn resolves_a_conflict_in_the_merge_tool(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path(), "engine");
+    let git = |args: &[&str]| {
+        let git = Git::locate(None).unwrap();
+        git.run_unchecked(&git.command(args.iter().copied()).cwd(&path))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    for (key, value) in [
+        ("user.name", "Ada Lovelace"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+        // A merge tool that takes their side and says it's done.
+        ("merge.tool", "theirs"),
+        ("mergetool.theirs.cmd", r#"cp "$REMOTE" "$MERGED""#),
+        ("mergetool.theirs.trustExitCode", "true"),
+        ("mergetool.keepBackup", "false"),
+    ] {
+        git(&["config", key, value]);
+    }
+    let commit = |text: &str, message: &str| {
+        std::fs::write(path.join("app.rs"), text).unwrap();
+        git(&["add", "app.rs"]);
+        git(&["commit", "-q", "-m", message]);
+    };
+    commit("start\n", "Start");
+    git(&["checkout", "-q", "-b", "feature"]);
+    commit("feature\n", "Feature");
+    git(&["checkout", "-q", "main"]);
+    commit("main\n", "Main");
+    git(&["merge", "-q", "feature"]);
+    let session = Session {
+        tabs: vec![path.clone()],
+        ..Session::default()
+    };
+    let (workspace, cx) = setup(cx, session, None);
+    cx.run_until_parked();
+    let conflict = workspace.read_with(cx, |w, _| w.tabs[w.active].conflict.clone());
+    conflict.update(cx, crate::conflict_view::ConflictView::open_merge_tool);
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(path.join("app.rs")).unwrap(),
+        "feature\n"
+    );
+    assert_eq!(git(&["status", "--porcelain"]), "M  app.rs");
+    workspace.read_with(cx, |w, cx| {
+        assert!(!w.tabs[w.active].conflict.read(cx).is_shown());
+    });
 }
 
 #[gpui_kit::test]

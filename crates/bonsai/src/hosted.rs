@@ -29,10 +29,11 @@ use crate::{
     activity_panel::ago,
     repository::RepositoryModel,
     ui::{
-        button::{Button, ButtonSize, ButtonVariant},
+        button::{Button, ButtonSize, ButtonVariant, style_button},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         input::{Input, InputEvent, InputState},
         markdown::markdown,
+        menu::{Menu, MenuItem, MenuState},
         spinner::Spinner,
         tag::Tag,
         textarea::{Textarea, TextareaState},
@@ -68,6 +69,15 @@ pub enum HostedEvent {
     ManageAccounts,
     CreatePullRequest,
     CreateIssue,
+}
+
+/// A merged pull request's branch still on the remote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftoverBranch {
+    pub remote: String,
+    pub branch: String,
+    /// Whether the local branch of the same name is deleted too.
+    pub local: bool,
 }
 
 /// The remote whose pull requests and issues are shown, and the account
@@ -119,12 +129,64 @@ fn availability(snapshot: Option<&Snapshot>, accounts: &[Connected]) -> Availabi
     first_host.map_or(Availability::NoRemote, Availability::NoAccount)
 }
 
+/// The hosted repository, its API credential and its provider, for reading
+/// things like a commit's checks; `None` without a hosted remote and an
+/// account on its host.
+#[must_use]
+pub fn read_session(
+    snapshot: Option<&Snapshot>,
+    env: &HostedEnv,
+) -> Option<(String, String, Box<dyn Provider>)> {
+    let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+    let Availability::Ready(target) = availability(snapshot, accounts.list()) else {
+        return None;
+    };
+    let token = match accounts.token(&target.connected) {
+        Some(token) => token,
+        None if crate::http::replaying() => Secret::new(""),
+        None => return None,
+    };
+    let api = target.connected.api_token(&token);
+    let provider = provider(
+        target.connected.account.kind,
+        &target.connected.account.host,
+        env.client.clone(),
+    );
+    Some((target.full_name, api, provider))
+}
+
+/// Where a release of this repository goes: the hosted remote with an
+/// account, or why there is none.
+pub fn release_target(
+    snapshot: Option<&Snapshot>,
+    accounts: &[Connected],
+) -> Result<Target, SharedString> {
+    match availability(snapshot, accounts) {
+        Availability::Ready(target)
+            if target.connected.account.kind == bonsai_providers::ProviderKind::Bitbucket =>
+        {
+            Err("Bitbucket has no releases. Tags you push show on its Tags page.".into())
+        }
+        Availability::Ready(target) => Ok(target),
+        Availability::NoAccount(host) => Err(format!(
+            "Connect your {host} account in Accounts to publish releases there."
+        )
+        .into()),
+        Availability::NoRemote => Err(
+            "This repository has no remote on GitHub, GitLab or Gitea to publish a release on."
+                .into(),
+        ),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullInfo {
     pub head: String,
     pub head_fork: Option<String>,
     pub head_sha: Option<String>,
     pub base: String,
+    /// Usernames asked to review it who haven't yet.
+    pub reviewers: Vec<String>,
 }
 
 /// A pull request or an issue, as the list and detail show it.
@@ -136,6 +198,8 @@ pub struct Item {
     pub author: Person,
     pub state: ItemState,
     pub labels: Vec<Label>,
+    /// Usernames it is assigned to.
+    pub assignees: Vec<String>,
     pub comments: Option<u32>,
     pub created_at: String,
     pub updated_at: String,
@@ -152,6 +216,7 @@ impl From<PullRequest> for Item {
             author: p.author,
             state: p.state,
             labels: p.labels,
+            assignees: p.assignees,
             comments: p.comments,
             created_at: p.created_at,
             updated_at: p.updated_at,
@@ -161,6 +226,7 @@ impl From<PullRequest> for Item {
                 head_fork: p.head_fork,
                 head_sha: p.head_sha,
                 base: p.base,
+                reviewers: p.reviewers,
             }),
         }
     }
@@ -175,6 +241,7 @@ impl From<Issue> for Item {
             author: i.author,
             state: i.state,
             labels: i.labels,
+            assignees: i.assignees,
             comments: i.comments,
             created_at: i.created_at,
             updated_at: i.updated_at,
@@ -257,6 +324,19 @@ fn label_color(label: &Label) -> Option<gpui_kit::Rgba> {
         .map(rgb)
 }
 
+/// Whose pull requests or issues the list shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Involves {
+    #[default]
+    Everyone,
+    /// Opened by the signed-in account.
+    Mine,
+    /// Pull requests the signed-in account is asked to review.
+    ReviewRequested,
+    /// Issues assigned to the signed-in account.
+    Assigned,
+}
+
 const FILTERS: [(StateFilter, &str); 3] = [
     (StateFilter::Open, "Open"),
     (StateFilter::Closed, "Closed"),
@@ -269,6 +349,7 @@ pub struct HostedView {
     model: Entity<RepositoryModel>,
     availability: Availability,
     filter: StateFilter,
+    involves: Involves,
     items: Vec<Item>,
     next: Option<String>,
     loading: bool,
@@ -281,6 +362,10 @@ pub struct HostedView {
     conversations: std::collections::HashMap<u64, Conversation>,
     /// Each pull request's CI checks, by number, loaded with its comments.
     checks: std::collections::HashMap<u64, Checks>,
+    /// Reads the selected pull request's checks again while some run.
+    checks_poll: Option<Task<()>>,
+    /// The pull request whose failed checks are being started again.
+    rerunning: Option<u64>,
     /// Each pull request's changed files, loaded when Files is first shown.
     files: std::collections::HashMap<u64, Files>,
     /// Each pull request's line comments, loaded with its files.
@@ -319,7 +404,31 @@ pub struct HostedView {
     repo_labels: Option<RepoLabels>,
     /// The item whose edit is being saved.
     saving_edit: Option<u64>,
+    /// Who can be asked to review, loaded when a pull request is first
+    /// shown.
+    candidates: Option<Candidates>,
+    /// Asks someone to review the selected pull request.
+    reviewers_menu: Entity<MenuState>,
+    /// The pull request, and the reviewers, the menu was built for.
+    reviewers_menu_for: Option<(u64, Vec<String>)>,
+    /// The pull request a reviewer is being asked on.
+    requesting_review: Option<u64>,
+    /// Assigns the selected item to someone, or takes it off them.
+    assignees_menu: Entity<MenuState>,
+    /// The item, and its assignees, the menu was built for.
+    assignees_menu_for: Option<(u64, Vec<String>)>,
+    /// The item whose assignees are being changed.
+    assigning: Option<u64>,
+    /// The pull request being made a draft, or ready for review.
+    drafting: Option<u64>,
     tasks: Vec<Task<()>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Candidates {
+    Loading,
+    Loaded(Vec<Person>),
+    Failed(SharedString),
 }
 
 /// An item's title and labels while they are edited.
@@ -393,6 +502,12 @@ pub fn line_numbers(patch: &str) -> Vec<(Option<u32>, Option<u32>)> {
 /// Lines of one file's diff shown before pointing to the browser.
 const PATCH_LINES: usize = 400;
 
+/// How often running checks are read again.
+const CHECKS_POLL: Duration = Duration::from_secs(20);
+/// How long after starting checks again they are read, so the host has
+/// queued them by then.
+const RERUN_SETTLE: Duration = Duration::from_secs(3);
+
 fn file_icon(change: FileChange) -> LucideIcon {
     match change {
         FileChange::Added => LucideIcon::FilePlus,
@@ -411,7 +526,7 @@ pub enum Checks {
 
 /// One line for a set of checks, and the state it stands for: any failure,
 /// else anything pending, else success.
-fn checks_summary(checks: &[Check]) -> (CheckState, String) {
+pub(crate) fn checks_summary(checks: &[Check]) -> (CheckState, String) {
     let count = |state| checks.iter().filter(|c| c.state == state).count();
     let (failed, pending, passed) = (
         count(CheckState::Failure),
@@ -436,7 +551,7 @@ fn checks_summary(checks: &[Check]) -> (CheckState, String) {
     }
 }
 
-fn check_icon(state: CheckState) -> LucideIcon {
+pub(crate) fn check_icon(state: CheckState) -> LucideIcon {
     match state {
         CheckState::Success => LucideIcon::CircleCheck,
         CheckState::Failure => LucideIcon::CircleX,
@@ -445,7 +560,7 @@ fn check_icon(state: CheckState) -> LucideIcon {
     }
 }
 
-fn check_color(state: CheckState, cx: &App) -> gpui_kit::Hsla {
+pub(crate) fn check_color(state: CheckState, cx: &App) -> gpui_kit::Hsla {
     let c = &UiTheme::read(cx).colors;
     match state {
         CheckState::Success => c.success,
@@ -470,14 +585,17 @@ impl HostedView {
         kind: HostedKind,
         model: Entity<RepositoryModel>,
         env: HostedEnv,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let reviewers_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
+        let assignees_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         Self {
             kind,
             env,
             model,
             availability: Availability::NoRemote,
             filter: StateFilter::Open,
+            involves: Involves::Everyone,
             items: Vec::new(),
             next: None,
             loading: false,
@@ -487,6 +605,8 @@ impl HostedView {
             started: false,
             conversations: std::collections::HashMap::new(),
             checks: std::collections::HashMap::new(),
+            checks_poll: None,
+            rerunning: None,
             files: std::collections::HashMap::new(),
             line_comments: std::collections::HashMap::new(),
             line_composer: None,
@@ -507,6 +627,14 @@ impl HostedView {
             editing: None,
             repo_labels: None,
             saving_edit: None,
+            candidates: None,
+            reviewers_menu,
+            reviewers_menu_for: None,
+            requesting_review: None,
+            assignees_menu,
+            assignees_menu_for: None,
+            assigning: None,
+            drafting: None,
             tasks: Vec::new(),
         }
     }
@@ -561,6 +689,46 @@ impl HostedView {
             self.selected = None;
             self.reload(cx);
         }
+    }
+
+    /// The signed-in account's username on the host.
+    fn me(&self) -> Option<&str> {
+        match &self.availability {
+            Availability::Ready(target) => Some(target.connected.account.username.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether `item` belongs in the list under `involves`.
+    fn involves_me(&self, item: &Item, involves: Involves) -> bool {
+        let Some(me) = self.me() else {
+            return involves == Involves::Everyone;
+        };
+        match involves {
+            Involves::Everyone => true,
+            Involves::Mine => item.author.username.eq_ignore_ascii_case(me),
+            Involves::ReviewRequested => item
+                .pull
+                .as_ref()
+                .is_some_and(|pull| pull.reviewers.iter().any(|r| r.eq_ignore_ascii_case(me))),
+            Involves::Assigned => item.assignees.iter().any(|a| a.eq_ignore_ascii_case(me)),
+        }
+    }
+
+    /// The loaded items the list shows under the current filter.
+    #[must_use]
+    pub fn shown(&self) -> Vec<&Item> {
+        self.items
+            .iter()
+            .filter(|item| self.involves_me(item, self.involves))
+            .collect()
+    }
+
+    /// Shows everyone's items, only the account's own, or the pull requests
+    /// it is asked to review.
+    pub fn set_involves(&mut self, involves: Involves, cx: &mut Context<Self>) {
+        self.involves = involves;
+        cx.notify();
     }
 
     pub fn set_filter(&mut self, filter: StateFilter, cx: &mut Context<Self>) {
@@ -677,13 +845,22 @@ impl HostedView {
         if self.checks.contains_key(&number) {
             return;
         }
+        self.checks.insert(number, Checks::Loading);
+        self.fetch_checks(number, sha, cx);
+    }
+
+    /// Reads a pull request's checks, and again every little while as long
+    /// as some are running and it is still selected.
+    fn fetch_checks(&mut self, number: u64, sha: String, cx: &mut Context<Self>) {
         let Ok((target, api, provider)) = self.session() else {
             return;
         };
-        self.checks.insert(number, Checks::Loading);
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.checks(&api, &target.full_name, &sha).await;
             let _ = this.update(cx, |this, cx| {
+                let running = result
+                    .as_ref()
+                    .is_ok_and(|checks| checks.iter().any(|c| c.state == CheckState::Pending));
                 this.checks.insert(
                     number,
                     match result {
@@ -691,6 +868,66 @@ impl HostedView {
                         Err(error) => Checks::Failed(error.to_string().into()),
                     },
                 );
+                if running && this.selected == Some(number) {
+                    this.poll_checks(number, sha, CHECKS_POLL, cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn poll_checks(&mut self, number: u64, sha: String, after: Duration, cx: &mut Context<Self>) {
+        self.checks_poll = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected == Some(number) {
+                    this.fetch_checks(number, sha, cx);
+                }
+            });
+        }));
+    }
+
+    /// Whether the selected pull request's host can start failed checks
+    /// again.
+    fn can_rerun_checks(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_rerun_checks())
+    }
+
+    /// Starts the selected pull request's failed checks again, then reads
+    /// them once the host has queued them.
+    pub fn rerun_failed_checks(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let number = item.number;
+        let Some(sha) = item.pull.as_ref().and_then(|p| p.head_sha.clone()) else {
+            return;
+        };
+        if self.rerunning.is_some() {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        self.rerunning = Some(number);
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .rerun_failed_checks(&api, &target.full_name, &sha)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.rerunning = None;
+                match result {
+                    Ok(_) => this.poll_checks(number, sha, RERUN_SETTLE, cx),
+                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                }
                 cx.notify();
             });
         }));
@@ -724,6 +961,7 @@ impl HostedView {
     pub fn load_conversation(&mut self, cx: &mut Context<Self>) {
         self.load_checks(cx);
         self.load_files(cx);
+        self.load_candidates(cx);
         let Some(number) = self.selected else {
             return;
         };
@@ -752,6 +990,358 @@ impl HostedView {
                         Err(error) => Conversation::Failed(error.to_string().into()),
                     },
                 );
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Whether this account can ask for reviewers from here.
+    #[must_use]
+    pub fn can_request_reviewers(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_request_reviewers())
+    }
+
+    /// Who can be asked to review, once read.
+    #[must_use]
+    pub fn candidates(&self) -> Option<&Candidates> {
+        self.candidates.as_ref()
+    }
+
+    fn load_candidates(&mut self, cx: &mut Context<Self>) {
+        if self.candidates.is_some() || self.selected().is_none() {
+            return;
+        }
+        let Ok((target, api, provider)) = self.session() else {
+            return;
+        };
+        let wanted = match self.kind {
+            HostedKind::PullRequests => provider.can_request_reviewers() || provider.can_assign(),
+            HostedKind::Issues => provider.can_assign(),
+        };
+        if !wanted {
+            return;
+        }
+        self.candidates = Some(Candidates::Loading);
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider.reviewer_candidates(&api, &target.full_name).await;
+            let _ = this.update(cx, |this, cx| {
+                this.candidates = Some(match result {
+                    Ok(people) => Candidates::Loaded(people),
+                    Err(error) => Candidates::Failed(error.to_string().into()),
+                });
+                this.reviewers_menu_for = None;
+                this.assignees_menu_for = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The people who can still be asked to review `item`: not its author
+    /// and not anyone already asked.
+    #[must_use]
+    pub fn reviewer_choices(&self, item: &Item) -> Vec<Person> {
+        let Some(Candidates::Loaded(people)) = &self.candidates else {
+            return Vec::new();
+        };
+        let asked = item
+            .pull
+            .as_ref()
+            .map_or(&[][..], |p| p.reviewers.as_slice());
+        people
+            .iter()
+            .filter(|person| !person.username.eq_ignore_ascii_case(&item.author.username))
+            .filter(|person| {
+                !asked
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&person.username))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Builds the reviewer menu for the selected pull request when it, or
+    /// who it can offer, has changed.
+    fn update_reviewers_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected().filter(|item| item.pull.is_some()).cloned() else {
+            return;
+        };
+        let asked = item
+            .pull
+            .as_ref()
+            .map(|p| p.reviewers.clone())
+            .unwrap_or_default();
+        let key = (item.number, asked);
+        if self.reviewers_menu_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.reviewers_menu_for = Some(key);
+        let this = cx.entity().downgrade();
+        let choices = self.reviewer_choices(&item);
+        let heading = MenuItem::label("hosted.reviewers.heading", "Request Review");
+        let items: Vec<MenuItem> = if choices.is_empty() {
+            let note = match &self.candidates {
+                Some(Candidates::Loading) => "Loading…",
+                Some(Candidates::Failed(_)) => "Couldn't load who can review.",
+                _ => "No one else can review this.",
+            };
+            vec![heading, MenuItem::label("hosted.reviewers.none", note)]
+        } else {
+            std::iter::once(heading)
+                .chain(choices.into_iter().enumerate().map(|(index, person)| {
+                    let this = this.clone();
+                    let username = person.username.clone();
+                    let mut entry =
+                        MenuItem::new(("hosted.reviewer.choice", index), person.name().to_owned());
+                    if person.display_name.is_some() {
+                        entry = entry.description(person.username.clone());
+                    }
+                    entry.on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.request_review(&username, cx);
+                        });
+                    })
+                }))
+                .collect()
+        };
+        self.reviewers_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Whether this account can assign pull requests and issues from here.
+    #[must_use]
+    pub fn can_assign(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_assign())
+    }
+
+    /// The people `item` can be assigned to, with the ones it is assigned
+    /// to first, including any the candidate list leaves out.
+    #[must_use]
+    pub fn assignee_choices(&self, item: &Item) -> Vec<(String, Option<String>, bool)> {
+        let mut choices: Vec<(String, Option<String>, bool)> = item
+            .assignees
+            .iter()
+            .map(|name| (name.clone(), None, true))
+            .collect();
+        if let Some(Candidates::Loaded(people)) = &self.candidates {
+            for person in people {
+                if let Some(choice) = choices
+                    .iter_mut()
+                    .find(|(name, ..)| name.eq_ignore_ascii_case(&person.username))
+                {
+                    choice.1.clone_from(&person.display_name);
+                } else {
+                    choices.push((person.username.clone(), person.display_name.clone(), false));
+                }
+            }
+        }
+        choices
+    }
+
+    fn update_assignees_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected().cloned() else {
+            return;
+        };
+        let key = (item.number, item.assignees.clone());
+        if self.assignees_menu_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.assignees_menu_for = Some(key);
+        let this = cx.entity().downgrade();
+        let heading = MenuItem::label("hosted.assignees.heading", "Assignees");
+        let choices = self.assignee_choices(&item);
+        let mut items = vec![heading];
+        if choices.is_empty() {
+            let note = match &self.candidates {
+                Some(Candidates::Loading) => "Loading…",
+                Some(Candidates::Failed(_)) => "Couldn't load who can be assigned.",
+                _ => "No one can be assigned.",
+            };
+            items.push(MenuItem::label("hosted.assignees.none", note));
+        }
+        for (index, (username, display, assigned)) in choices.into_iter().enumerate() {
+            let this = this.clone();
+            let mut entry = MenuItem::new(
+                ("hosted.assignee.choice", index),
+                display.clone().unwrap_or_else(|| username.clone()),
+            )
+            .checked(assigned);
+            if display.is_some() {
+                entry = entry.description(username.clone());
+            }
+            items.push(entry.on_click(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.toggle_assignee(&username, cx));
+            }));
+        }
+        self.assignees_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Assigns the selected item to `username`, or takes it off them.
+    pub fn toggle_assignee(&mut self, username: &str, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let number = item.number;
+        if self.assigning.is_some() {
+            return;
+        }
+        let mut assignees = item.assignees.clone();
+        if let Some(i) = assignees
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(username))
+        {
+            assignees.remove(i);
+        } else {
+            assignees.push(username.to_owned());
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        let kind = self.item_kind();
+        self.assigning = Some(number);
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .set_assignees(&api, &target.full_name, kind, number, &assignees)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.assigning = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                            item.assignees = assignees;
+                        }
+                    }
+                    Err(error) => {
+                        this.action_error =
+                            Some((number, format!("Couldn't change assignees: {error}").into()));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Whether this account can make pull requests drafts, or ready.
+    #[must_use]
+    pub fn can_set_draft(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_set_draft())
+    }
+
+    /// Makes the selected pull request a draft, or marks it ready for
+    /// review.
+    pub fn set_draft(&mut self, draft: bool, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let number = item.number;
+        if item.pull.is_none() || self.drafting.is_some() {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        self.drafting = Some(number);
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .set_draft(&api, &target.full_name, number, draft)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.drafting = None;
+                match result {
+                    Ok(title) => {
+                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                            item.state = if draft {
+                                ItemState::Draft
+                            } else {
+                                ItemState::Open
+                            };
+                            if let Some(title) = title {
+                                item.title = title;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let what = if draft {
+                            "make this a draft"
+                        } else {
+                            "mark this ready for review"
+                        };
+                        this.action_error =
+                            Some((number, format!("Couldn't {what}: {error}").into()));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Asks `username` to review the selected pull request.
+    pub fn request_review(&mut self, username: &str, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let number = item.number;
+        if item.pull.is_none() || self.requesting_review.is_some() {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        self.requesting_review = Some(number);
+        self.action_error = None;
+        cx.notify();
+        let username = username.to_owned();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .request_reviewers(
+                    &api,
+                    &target.full_name,
+                    number,
+                    std::slice::from_ref(&username),
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.requesting_review = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(pull) = this
+                            .items
+                            .iter_mut()
+                            .find(|item| item.number == number)
+                            .and_then(|item| item.pull.as_mut())
+                        {
+                            pull.reviewers.push(username);
+                        }
+                    }
+                    Err(error) => {
+                        this.action_error = Some((
+                            number,
+                            format!("Couldn't ask {username} to review: {error}").into(),
+                        ));
+                    }
+                }
                 cx.notify();
             });
         }));
@@ -1479,6 +2069,64 @@ impl HostedView {
     /// Fetches the selected pull request's branch and switches to it. One
     /// from the same repository becomes its own tracking branch; one from a
     /// fork becomes `pr-<number>`.
+    /// The branch a merged pull request came from, while it is still on
+    /// the remote: the remote, the branch, and whether a local branch of the
+    /// same name goes too. The local one goes only when it isn't checked out
+    /// and points where the remote one does, so nothing unpushed is lost.
+    #[must_use]
+    pub fn leftover_branch(&self, item: &Item, cx: &App) -> Option<LeftoverBranch> {
+        let pull = item.pull.as_ref()?;
+        if item.state != ItemState::Merged || pull.head_fork.is_some() {
+            return None;
+        }
+        let Availability::Ready(target) = &self.availability else {
+            return None;
+        };
+        let snapshot = self.model.read(cx).snapshot()?;
+        let remote = snapshot
+            .remote_branches
+            .iter()
+            .find(|b| b.remote == target.remote && b.name == pull.head)?;
+        let local = snapshot
+            .branches
+            .iter()
+            .any(|b| b.name == pull.head && !b.is_head && b.oid == remote.oid);
+        Some(LeftoverBranch {
+            remote: target.remote.clone(),
+            branch: pull.head.clone(),
+            local,
+        })
+    }
+
+    /// Deletes the selected merged pull request's branch on the remote, and
+    /// here when that loses nothing.
+    pub fn delete_merged_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected().cloned() else {
+            return;
+        };
+        let Some(leftover) = self.leftover_branch(&item, cx) else {
+            return;
+        };
+        let LeftoverBranch {
+            remote,
+            branch,
+            local,
+        } = leftover;
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("Delete {branch} on {remote}"),
+                move |repository, _, _| {
+                    repository.delete_remote_branch(&remote, &branch)?;
+                    if local {
+                        repository.delete_branch(&branch, true)?;
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+        });
+    }
+
     pub fn check_out(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.selected().cloned() else {
             return;
@@ -1614,7 +2262,7 @@ impl HostedView {
                 Availability::NoRemote => (
                     LucideIcon::Cloud,
                     format!("No {noun} here").into(),
-                    "This repository has no remote on GitHub, GitLab or Bitbucket.".into(),
+                    "This repository has no remote on GitHub, GitLab, Bitbucket or Gitea.".into(),
                     false,
                 ),
                 Availability::NoAccount(host) => (
@@ -1708,6 +2356,10 @@ impl HostedView {
         };
         let kind = this.kind;
         let can_check_out = this.can_check_out(&item);
+        let leftover = this.leftover_branch(&item, cx);
+        let delete_branch = view.clone();
+        let reviewers_row = Self::render_reviewers(this, &item, cx);
+        let assignees_row = Self::render_assignees(this, &item, cx);
         let color = state_color(item.state, cx);
         let web = item.web_url.clone();
         let mut meta = format!(
@@ -1842,6 +2494,9 @@ impl HostedView {
                 .child(Textarea::new(&composer).aria_label("New comment"))
                 .child(buttons)
         });
+        let can_rerun = this.can_rerun_checks();
+        let this_rerunning = this.rerunning == Some(item.number);
+        let rerun_icon = c.foreground;
         let checks_box = match this.checks(item.number) {
             Some(Checks::Loaded(checks)) if !checks.is_empty() => {
                 let (state, summary) = checks_summary(checks);
@@ -1865,7 +2520,32 @@ impl HostedView {
                                     .size(px(16.))
                                     .text_color(check_color(state, cx)),
                             )
-                            .child(summary),
+                            .child(div().flex_1().child(summary))
+                            .when(state == CheckState::Failure && can_rerun, |this| {
+                                let rerunning = this_rerunning;
+                                this.child(
+                                    Button::new("hosted.checks.rerun")
+                                        .child(
+                                            lucide(LucideIcon::RotateCcw)
+                                                .size(px(13.))
+                                                .text_color(rerun_icon),
+                                        )
+                                        .label(if rerunning {
+                                            "Starting…"
+                                        } else {
+                                            "Re-run Failed"
+                                        })
+                                        .size(ButtonSize::Sm)
+                                        .variant(ButtonVariant::Outline)
+                                        .disabled(rerunning)
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, _, cx| {
+                                                view.update(cx, Self::rerun_failed_checks);
+                                            }
+                                        }),
+                                )
+                            }),
                     );
                 for (i, check) in checks.iter().enumerate() {
                     let url = check.url.clone();
@@ -1902,6 +2582,45 @@ impl HostedView {
             ),
             _ => None,
         };
+        let can_set_draft = item.pull.is_some() && this.can_set_draft();
+        let drafting = this.drafting == Some(item.number);
+        let draft_row = (can_set_draft && item.state == ItemState::Draft).then(|| {
+            let ready = view.clone();
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.border)
+                .child(
+                    lucide(LucideIcon::GitPullRequestDraft)
+                        .size(px(16.))
+                        .text_color(c.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .child("This pull request is still a draft."),
+                )
+                .child(
+                    Button::new("hosted.ready")
+                        .size(ButtonSize::Sm)
+                        .label(if drafting {
+                            "Marking…"
+                        } else {
+                            "Ready for Review"
+                        })
+                        .disabled(drafting)
+                        .on_click(move |_, _, cx| {
+                            ready.update(cx, |this, cx| this.set_draft(false, cx));
+                        }),
+                )
+        });
+        let to_draft = view.clone();
         let mergeable = item.pull.is_some() && item.state == ItemState::Open;
         let merging = this.merging == Some(item.number);
         let merge_method = this.merge_method;
@@ -1954,6 +2673,7 @@ impl HostedView {
             let on_merge = view.clone();
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .p(px(10.))
@@ -2150,9 +2870,12 @@ impl HostedView {
             .when(!item.labels.is_empty() && !editing, |this| {
                 this.child(labels)
             })
+            .children(assignees_row)
+            .children(reviewers_row)
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(8.))
                     .when(item.pull.is_some(), |this| {
                         this.child(
@@ -2183,6 +2906,35 @@ impl HostedView {
                             .label("Open in Browser")
                             .on_click(move |_, _, cx| cx.open_url(&web)),
                     )
+                    .when_some(leftover, |this, leftover| {
+                        let tooltip: SharedString = if leftover.local {
+                            format!("Delete {} on {} and here", leftover.branch, leftover.remote)
+                        } else {
+                            format!("Delete {} on {}", leftover.branch, leftover.remote)
+                        }
+                        .into();
+                        this.child(
+                            div()
+                                .id("hosted.delete-branch.tip")
+                                .tooltip(move |_, cx| {
+                                    crate::ui::tooltip::text_tooltip(tooltip.clone(), cx)
+                                })
+                                .child(
+                                    Button::new("hosted.delete-branch")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm)
+                                        .child(
+                                            lucide(LucideIcon::Trash2)
+                                                .size(px(14.))
+                                                .text_color(c.foreground),
+                                        )
+                                        .label("Delete Branch")
+                                        .on_click(move |_, _, cx| {
+                                            delete_branch.update(cx, Self::delete_merged_branch);
+                                        }),
+                                ),
+                        )
+                    })
                     .when(!editing, |this| {
                         this.child(
                             Button::new("hosted.edit")
@@ -2199,6 +2951,27 @@ impl HostedView {
                                 }),
                         )
                     })
+                    .when(can_set_draft && item.state == ItemState::Open, |this| {
+                        this.child(
+                            Button::new("hosted.to-draft")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .child(
+                                    lucide(LucideIcon::GitPullRequestDraft)
+                                        .size(px(14.))
+                                        .text_color(c.foreground),
+                                )
+                                .label(if drafting {
+                                    "Converting…"
+                                } else {
+                                    "Convert to Draft"
+                                })
+                                .disabled(drafting)
+                                .on_click(move |_, _, cx| {
+                                    to_draft.update(cx, |this, cx| this.set_draft(true, cx));
+                                }),
+                        )
+                    })
                     .when(can_change_state, |this| {
                         this.child(
                             Button::new("hosted.toggle-open")
@@ -2211,6 +2984,7 @@ impl HostedView {
                     }),
             )
             .children(checks_box)
+            .children(draft_row)
             .children(merge_row)
             .when_some(action_error, |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
@@ -2223,6 +2997,111 @@ impl HostedView {
                 this.child(conversation).children(reply)
             })
             .into_any_element()
+    }
+
+    /// Who an item is assigned to, and a menu to change it.
+    fn render_assignees(this: &Self, item: &Item, cx: &App) -> Option<AnyElement> {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let can_assign = this.can_assign();
+        if item.assignees.is_empty() && !can_assign {
+            return None;
+        }
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .text_xs()
+            .child(div().text_color(c.muted_foreground).child("Assignees"));
+        if item.assignees.is_empty() {
+            row = row.child(
+                div()
+                    .italic()
+                    .text_color(c.muted_foreground)
+                    .child("No one"),
+            );
+        }
+        for (i, name) in item.assignees.iter().enumerate() {
+            row = row.child(Tag::new(("hosted.assignee", i), name.clone()));
+        }
+        if this.assigning == Some(item.number) {
+            row = row.child(div().text_color(c.muted_foreground).child("Saving…"));
+        } else if can_assign {
+            let style = theme.clone();
+            row = row.child(
+                Menu::new(&this.assignees_menu, "Change assignees")
+                    .trigger_style_with(move |button| {
+                        style_button(
+                            button,
+                            false,
+                            ButtonVariant::Ghost,
+                            ButtonSize::IconSm,
+                            &style,
+                        )
+                    })
+                    .trigger(
+                        lucide(LucideIcon::UserCog)
+                            .size(px(14.))
+                            .text_color(c.muted_foreground),
+                    ),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
+    /// Who has been asked to review a pull request, and a menu to ask
+    /// someone else.
+    fn render_reviewers(this: &Self, item: &Item, cx: &App) -> Option<AnyElement> {
+        let pull = item.pull.as_ref()?;
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let can_ask = item.state.is_open() && this.can_request_reviewers();
+        if pull.reviewers.is_empty() && !can_ask {
+            return None;
+        }
+        let requesting = this.requesting_review == Some(item.number);
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .text_xs()
+            .child(div().text_color(c.muted_foreground).child("Reviewers"));
+        if pull.reviewers.is_empty() {
+            row = row.child(
+                div()
+                    .italic()
+                    .text_color(c.muted_foreground)
+                    .child("No one asked yet"),
+            );
+        }
+        for (i, name) in pull.reviewers.iter().enumerate() {
+            row = row.child(Tag::new(("hosted.reviewer", i), name.clone()));
+        }
+        if requesting {
+            row = row.child(div().text_color(c.muted_foreground).child("Asking…"));
+        } else if can_ask {
+            let style = theme.clone();
+            row = row.child(
+                Menu::new(&this.reviewers_menu, "Request review")
+                    .trigger_style_with(move |button| {
+                        style_button(
+                            button,
+                            false,
+                            ButtonVariant::Ghost,
+                            ButtonSize::IconSm,
+                            &style,
+                        )
+                    })
+                    .trigger(
+                        lucide(LucideIcon::UserPlus)
+                            .size(px(14.))
+                            .text_color(c.muted_foreground),
+                    ),
+            );
+        }
+        Some(row.into_any_element())
     }
 
     /// The title input, label chips and Save and Cancel, in place of the
@@ -2824,6 +3703,8 @@ fn branch_chip(name: String, cx: &App) -> impl IntoElement {
 impl Render for HostedView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.load_conversation(cx);
+        self.update_reviewers_menu(cx);
+        self.update_assignees_menu(cx);
         self.ensure_composer(window, cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
@@ -2853,6 +3734,72 @@ impl Render for HostedView {
                 .and_then(|i| FILTERS.get(i))
             {
                 view.update(cx, |this, cx| this.set_filter(*state, cx));
+            }
+        });
+        let mut involves_options = vec![(Involves::Everyone, "Everyone".to_owned())];
+        involves_options.push((
+            Involves::Mine,
+            match self.kind {
+                HostedKind::PullRequests => "Mine".to_owned(),
+                HostedKind::Issues => "Opened by Me".to_owned(),
+            },
+        ));
+        if self.kind == HostedKind::PullRequests {
+            let waiting = self
+                .items
+                .iter()
+                .filter(|item| self.involves_me(item, Involves::ReviewRequested))
+                .count();
+            involves_options.push((
+                Involves::ReviewRequested,
+                if waiting > 0 {
+                    format!("To Review · {waiting}")
+                } else {
+                    "To Review".to_owned()
+                },
+            ));
+        } else {
+            let assigned = self
+                .items
+                .iter()
+                .filter(|item| self.involves_me(item, Involves::Assigned))
+                .count();
+            involves_options.push((
+                Involves::Assigned,
+                if assigned > 0 {
+                    format!("Assigned to Me · {assigned}")
+                } else {
+                    "Assigned to Me".to_owned()
+                },
+            ));
+        }
+        let selected = involves_options
+            .iter()
+            .position(|(i, _)| *i == self.involves)
+            .map(|i| SharedString::from(i.to_string()));
+        let mut involves = ToggleGroup::new("hosted.involves")
+            .aria_label("Whose to show")
+            .segmented(true)
+            .value(selected);
+        for (i, (_, label)) in involves_options.iter().enumerate() {
+            involves = involves.item(
+                ToggleGroupItem::new(
+                    SharedString::from(format!("hosted.involves.{i}")),
+                    i.to_string(),
+                )
+                .aria_label(label.clone())
+                .child(div().text_xs().child(label.clone())),
+            );
+        }
+        let values: Vec<Involves> = involves_options.iter().map(|(i, _)| *i).collect();
+        let view = cx.entity();
+        let involves = involves.on_change(move |next, _, cx| {
+            if let Some(involves) = next
+                .first()
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| values.get(i).copied())
+            {
+                view.update(cx, |this, cx| this.set_involves(involves, cx));
             }
         });
         let ready = matches!(self.availability, Availability::Ready(_));
@@ -2928,7 +3875,8 @@ impl Render for HostedView {
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     ),
             )
-            .child(filter);
+            .child(filter)
+            .child(involves);
         let status = self.render_status(cx);
         let mut list = div()
             .id("hosted.list")
@@ -2937,9 +3885,23 @@ impl Render for HostedView {
             .overflow_y_scroll()
             .flex()
             .flex_col();
-        let items = self.items.clone();
+        let items: Vec<Item> = self.shown().into_iter().cloned().collect();
         for item in &items {
             list = list.child(self.render_row(item, cx));
+        }
+        if items.is_empty() && !self.items.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(16.))
+                    .text_sm()
+                    .text_color(c.muted_foreground)
+                    .child(match (self.involves, self.kind) {
+                        (Involves::ReviewRequested, _) => "No one is waiting on your review here.",
+                        (Involves::Assigned, _) => "None of these are assigned to you.",
+                        (_, HostedKind::PullRequests) => "None of these are yours.",
+                        (_, HostedKind::Issues) => "You didn't open any of these.",
+                    }),
+            );
         }
         if self.next.is_some() && !self.loading {
             list = list.child(
@@ -2958,7 +3920,7 @@ impl Render for HostedView {
             .flex_col()
             .when(ready, |this| this.child(header))
             .child(match status {
-                Some(status) if items.is_empty() || self.error.is_some() => status,
+                Some(status) if self.items.is_empty() || self.error.is_some() => status,
                 _ => list.into_any_element(),
             })
     }

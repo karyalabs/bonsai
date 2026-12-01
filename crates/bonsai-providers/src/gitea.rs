@@ -1,0 +1,1248 @@
+//! Gitea and Forgejo, such as Codeberg or a self-hosted server: REST
+//! `/api/v1` with a personal access token.
+
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{
+    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
+    HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
+    MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
+    ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request, Response,
+    Result, StateFilter, Verdict, count_lines, draft_title, github::next_link, percent_encode,
+};
+
+const PER_PAGE: u32 = 50;
+
+pub struct Gitea<C> {
+    client: C,
+    /// Such as `codeberg.org` or `git.example.com`.
+    host: String,
+    api: String,
+}
+
+impl<C: HttpClient> Gitea<C> {
+    /// A Gitea or Forgejo server, such as `codeberg.org`.
+    pub fn new(client: C, host: &str) -> Self {
+        let host = host.trim_end_matches('/').to_ascii_lowercase();
+        Self {
+            client,
+            api: format!("https://{host}/api/v1"),
+            host,
+        }
+    }
+
+    async fn send(&self, request: Request, token: Option<&str>) -> Result<Response> {
+        let mut request = request
+            .header("Accept", "application/json")
+            .header("User-Agent", "Bonsai");
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("token {token}"));
+        }
+        let response = self
+            .client
+            .send(request)
+            .await
+            .map_err(|message| Error::Network {
+                host: self.host.clone(),
+                message,
+            })?;
+        if response.is_success() {
+            Ok(response)
+        } else {
+            Err(self.error(&response))
+        }
+    }
+
+    fn error(&self, response: &Response) -> Error {
+        let message = serde_json::from_slice::<ErrorBody>(&response.body)
+            .ok()
+            .and_then(|body| body.message)
+            .filter(|message| !message.is_empty());
+        match response.status {
+            401 => Error::Unauthorized(self.host.clone()),
+            404 => Error::NotFound,
+            429 => Error::RateLimited(self.host.clone(), None),
+            403 | 405 | 409 | 422 => match message {
+                Some(message) => Error::Rejected(message),
+                None => self.status(response.status),
+            },
+            status => self.status(status),
+        }
+    }
+
+    fn status(&self, status: u16) -> Error {
+        Error::Status {
+            host: self.host.clone(),
+            status,
+        }
+    }
+
+    fn parse<'de, T: Deserialize<'de>>(&self, body: &'de [u8]) -> Result<T> {
+        serde_json::from_slice(body).map_err(|error| Error::Parse {
+            host: self.host.clone(),
+            message: error.to_string(),
+        })
+    }
+
+    fn repo_url(&self, full_name: &str) -> Result<String> {
+        let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
+        Ok(format!(
+            "{}/repos/{}/{}",
+            self.api,
+            percent_encode(owner),
+            percent_encode(name)
+        ))
+    }
+
+    /// The first page's URL, or the cursor, checked to be on this host.
+    fn page_url(&self, first: String, cursor: Option<&String>) -> Result<String> {
+        match cursor {
+            Some(cursor) if cursor.starts_with(&format!("{}/", self.api)) => Ok(cursor.clone()),
+            Some(_) => Err(Error::Rejected(format!(
+                "That page link is not from {}.",
+                self.host
+            ))),
+            None => Ok(first),
+        }
+    }
+
+    async fn get<T: serde::de::DeserializeOwned>(&self, token: &str, url: String) -> Result<T> {
+        let response = self.send(Request::get(url), Some(token)).await?;
+        self.parse(&response.body)
+    }
+
+    async fn send_json(
+        &self,
+        request: fn(String, Vec<u8>) -> Request,
+        token: &str,
+        url: String,
+        body: &serde_json::Value,
+    ) -> Result<Response> {
+        self.send(
+            request(url, body.to_string().into_bytes()).header("Content-Type", "application/json"),
+            Some(token),
+        )
+        .await
+    }
+
+    async fn user(&self, token: &str) -> Result<User> {
+        self.get(token, format!("{}/user", self.api)).await
+    }
+
+    async fn list(&self, token: &str, query: &RepositoryQuery) -> Result<Page<RemoteRepository>> {
+        let search = query.search.trim();
+        let first = if search.is_empty() {
+            format!("{}/user/repos?limit={PER_PAGE}", self.api)
+        } else {
+            // Repositories the account owns or can write to, by name.
+            let user = self.user(token).await?;
+            format!(
+                "{}/repos/search?q={}&uid={}&sort=updated&order=desc&limit={PER_PAGE}",
+                self.api,
+                percent_encode(search),
+                user.id
+            )
+        };
+        let url = self.page_url(first, query.cursor.as_ref())?;
+        let is_search = url.starts_with(&format!("{}/repos/search", self.api));
+        let response = self.send(Request::get(url), Some(token)).await?;
+        let items: Vec<Repo> = if is_search {
+            self.parse::<SearchResults>(&response.body)?.data
+        } else {
+            self.parse(&response.body)?
+        };
+        Ok(Page {
+            items: items.into_iter().map(Repo::into_remote).collect(),
+            next: response.header("link").and_then(next_link),
+        })
+    }
+
+    async fn list_pulls(
+        &self,
+        token: &str,
+        full_name: &str,
+        query: &ItemQuery,
+    ) -> Result<Page<PullRequest>> {
+        let first = format!(
+            "{}/pulls?state={}&sort=recentupdate&limit={PER_PAGE}",
+            self.repo_url(full_name)?,
+            state_param(query.state)
+        );
+        let url = self.page_url(first, query.cursor.as_ref())?;
+        let response = self.send(Request::get(url), Some(token)).await?;
+        let pulls: Vec<Pull> = self.parse(&response.body)?;
+        Ok(Page {
+            items: pulls
+                .into_iter()
+                .map(|pull| pull.into_pull_request(full_name))
+                .collect(),
+            next: response.header("link").and_then(next_link),
+        })
+    }
+
+    async fn list_issues(
+        &self,
+        token: &str,
+        full_name: &str,
+        query: &ItemQuery,
+    ) -> Result<Page<Issue>> {
+        let first = format!(
+            "{}/issues?state={}&type=issues&limit={PER_PAGE}",
+            self.repo_url(full_name)?,
+            state_param(query.state)
+        );
+        let url = self.page_url(first, query.cursor.as_ref())?;
+        let response = self.send(Request::get(url), Some(token)).await?;
+        let issues: Vec<IssueBody> = self.parse(&response.body)?;
+        Ok(Page {
+            items: issues
+                .into_iter()
+                .filter(|issue| issue.pull_request.is_none())
+                .map(IssueBody::into_issue)
+                .collect(),
+            next: response.header("link").and_then(next_link),
+        })
+    }
+
+    async fn label_ids(&self, token: &str, full_name: &str, names: &[String]) -> Result<Vec<u64>> {
+        let labels: Vec<LabelBody> = self
+            .get(
+                token,
+                format!("{}/labels?limit=100", self.repo_url(full_name)?),
+            )
+            .await?;
+        Ok(names
+            .iter()
+            .filter_map(|name| labels.iter().find(|l| &l.name == name).map(|l| l.id))
+            .collect())
+    }
+
+    /// The review comments of a pull request's first 50 reviews.
+    async fn review_comments(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<Vec<ReviewComment>> {
+        let reviews: Vec<Review> = self
+            .get(
+                token,
+                format!(
+                    "{}/pulls/{number}/reviews?limit={PER_PAGE}",
+                    self.repo_url(full_name)?
+                ),
+            )
+            .await?;
+        let mut comments = Vec::new();
+        for review in reviews.iter().filter(|r| r.comments_count > 0) {
+            let mut more: Vec<ReviewComment> = self
+                .get(
+                    token,
+                    format!(
+                        "{}/pulls/{number}/reviews/{}/comments",
+                        self.repo_url(full_name)?,
+                        review.id
+                    ),
+                )
+                .await?;
+            comments.append(&mut more);
+            if comments.len() >= 100 {
+                break;
+            }
+        }
+        comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        comments.truncate(100);
+        Ok(comments)
+    }
+}
+
+fn state_param(state: StateFilter) -> &'static str {
+    match state {
+        StateFilter::Open => "open",
+        StateFilter::Closed => "closed",
+        StateFilter::All => "all",
+    }
+}
+
+/// Splits a unified diff of many files into each file's hunks, by the path
+/// after `b/` on its `diff --git` line.
+fn split_diff(diff: &str) -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for chunk in diff.split("diff --git ").skip(1) {
+        let Some((header, rest)) = chunk.split_once('\n') else {
+            continue;
+        };
+        let Some(path) = header.rsplit_once(" b/").map(|(_, path)| path.trim()) else {
+            continue;
+        };
+        let hunks = rest
+            .find("@@")
+            .map(|start| rest[start..].trim_end().to_owned())
+            .unwrap_or_default();
+        files.push((path.to_owned(), hunks));
+    }
+    files
+}
+
+impl<C: HttpClient> Provider for Gitea<C> {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Gitea
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            search: true,
+            create: true,
+            create_in_organization: true,
+            labels: true,
+        }
+    }
+
+    fn current_user<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Account>> {
+        Box::pin(async move {
+            let user = self.user(token).await?;
+            Ok(Account {
+                kind: ProviderKind::Gitea,
+                host: self.host.clone(),
+                api_url: self.api.clone(),
+                username: user.login,
+                display_name: user.full_name.filter(|n| !n.is_empty()),
+                avatar_url: user.avatar_url,
+            })
+        })
+    }
+
+    fn repositories<'a>(
+        &'a self,
+        token: &'a str,
+        query: &'a RepositoryQuery,
+    ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
+        Box::pin(self.list(token, query))
+    }
+
+    fn repository<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteRepository>> {
+        Box::pin(async move {
+            let repo: Repo = self.get(token, self.repo_url(full_name)?).await?;
+            Ok(repo.into_remote())
+        })
+    }
+
+    fn create_repository<'a>(
+        &'a self,
+        token: &'a str,
+        new: &'a NewRepository,
+    ) -> BoxFuture<'a, Result<RemoteRepository>> {
+        Box::pin(async move {
+            let url = match &new.owner {
+                Some(org) => format!("{}/orgs/{}/repos", self.api, percent_encode(org)),
+                None => format!("{}/user/repos", self.api),
+            };
+            let body = json!({
+                "name": new.name,
+                "description": new.description.clone().unwrap_or_default(),
+                "private": new.private,
+                "auto_init": false,
+            });
+            let response = self.send_json(Request::post, token, url, &body).await?;
+            Ok(self.parse::<Repo>(&response.body)?.into_remote())
+        })
+    }
+
+    fn git_username(&self, account: &Account) -> String {
+        account.username.clone()
+    }
+
+    fn pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        query: &'a ItemQuery,
+    ) -> BoxFuture<'a, Result<Page<PullRequest>>> {
+        Box::pin(self.list_pulls(token, full_name, query))
+    }
+
+    fn issues<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        query: &'a ItemQuery,
+    ) -> BoxFuture<'a, Result<Page<Issue>>> {
+        Box::pin(self.list_issues(token, full_name, query))
+    }
+
+    fn create_pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        new: &'a NewPullRequest,
+    ) -> BoxFuture<'a, Result<PullRequest>> {
+        Box::pin(async move {
+            // Gitea marks a pull request as a draft by its title.
+            let title = if new.draft {
+                format!("WIP: {}", new.title)
+            } else {
+                new.title.clone()
+            };
+            let body = json!({
+                "title": title,
+                "body": new.body,
+                "head": new.head,
+                "base": new.base,
+            });
+            let response = self
+                .send_json(
+                    Request::post,
+                    token,
+                    format!("{}/pulls", self.repo_url(full_name)?),
+                    &body,
+                )
+                .await?;
+            Ok(self
+                .parse::<Pull>(&response.body)?
+                .into_pull_request(full_name))
+        })
+    }
+
+    fn comments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<Comment>>> {
+        Box::pin(async move {
+            let comments: Vec<CommentBody> = self
+                .get(
+                    token,
+                    format!(
+                        "{}/issues/{number}/comments?limit=100",
+                        self.repo_url(full_name)?
+                    ),
+                )
+                .await?;
+            Ok(comments
+                .into_iter()
+                .map(CommentBody::into_comment)
+                .collect())
+        })
+    }
+
+    fn merge_pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        method: MergeMethod,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let how = match method {
+                MergeMethod::Merge => "merge",
+                MergeMethod::Squash => "squash",
+                MergeMethod::Rebase => "rebase",
+            };
+            self.send_json(
+                Request::post,
+                token,
+                format!("{}/pulls/{number}/merge", self.repo_url(full_name)?),
+                &json!({ "Do": how }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn create_issue<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        new: &'a NewIssue,
+    ) -> BoxFuture<'a, Result<Issue>> {
+        Box::pin(async move {
+            let response = self
+                .send_json(
+                    Request::post,
+                    token,
+                    format!("{}/issues", self.repo_url(full_name)?),
+                    &json!({ "title": new.title, "body": new.body }),
+                )
+                .await?;
+            Ok(self.parse::<IssueBody>(&response.body)?.into_issue())
+        })
+    }
+
+    fn supports_releases(&self) -> bool {
+        true
+    }
+
+    fn release_flags(&self) -> bool {
+        true
+    }
+
+    fn create_release<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        new: &'a NewRelease,
+    ) -> BoxFuture<'a, Result<Release>> {
+        Box::pin(async move {
+            let body = json!({
+                "tag_name": new.tag,
+                "name": new.name,
+                "body": new.body,
+                "draft": new.draft,
+                "prerelease": new.prerelease,
+            });
+            let response = self
+                .send_json(
+                    Request::post,
+                    token,
+                    format!("{}/releases", self.repo_url(full_name)?),
+                    &body,
+                )
+                .await?;
+            let release: ReleaseBody = self.parse(&response.body)?;
+            Ok(Release {
+                name: release
+                    .name
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| release.tag_name.clone()),
+                tag: release.tag_name,
+                web_url: release.html_url,
+            })
+        })
+    }
+
+    fn review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        verdict: Verdict,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let event = match verdict {
+                Verdict::Approve => "APPROVED",
+                Verdict::RequestChanges => "REQUEST_CHANGES",
+            };
+            self.send_json(
+                Request::post,
+                token,
+                format!("{}/pulls/{number}/reviews", self.repo_url(full_name)?),
+                &json!({ "event": event, "body": body }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn line_comments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<LineComment>>> {
+        Box::pin(async move {
+            let comments = self.review_comments(token, full_name, number).await?;
+            Ok(comments
+                .into_iter()
+                .map(ReviewComment::into_line_comment)
+                .collect())
+        })
+    }
+
+    fn add_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        head_sha: &'a str,
+        target: &'a LineTarget,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<LineComment>> {
+        Box::pin(async move {
+            if target.new_line.is_none() && target.old_line.is_none() {
+                return Err(Error::Rejected("Pick a line to comment on.".into()));
+            }
+            // A line comment is a review with one comment in it.
+            let review = json!({
+                "event": "COMMENT",
+                "body": "",
+                "commit_id": head_sha,
+                "comments": [{
+                    "path": target.path,
+                    "body": body,
+                    "new_position": target.new_line.unwrap_or(0),
+                    "old_position": if target.new_line.is_some() { 0 } else { target.old_line.unwrap_or(0) },
+                }],
+            });
+            let response = self
+                .send_json(
+                    Request::post,
+                    token,
+                    format!("{}/pulls/{number}/reviews", self.repo_url(full_name)?),
+                    &review,
+                )
+                .await?;
+            let review: Review = self.parse(&response.body)?;
+            let comments: Vec<ReviewComment> = self
+                .get(
+                    token,
+                    format!(
+                        "{}/pulls/{number}/reviews/{}/comments",
+                        self.repo_url(full_name)?,
+                        review.id
+                    ),
+                )
+                .await?;
+            comments
+                .into_iter()
+                .last()
+                .map(ReviewComment::into_line_comment)
+                .ok_or(Error::NotFound)
+        })
+    }
+
+    fn reply_to_thread<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _thread: &'a str,
+        _body: &'a str,
+    ) -> BoxFuture<'a, Result<Comment>> {
+        Box::pin(async move {
+            Err(Error::Rejected(
+                "Gitea doesn't take replies to line comments from apps. Reply on the website."
+                    .into(),
+            ))
+        })
+    }
+
+    fn set_thread_resolved<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _thread: &'a str,
+        _resolved: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            Err(Error::Rejected(
+                "Gitea doesn't let apps resolve conversations. Resolve it on the website.".into(),
+            ))
+        })
+    }
+
+    fn changed_files<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
+        Box::pin(async move {
+            let files: Vec<PullFile> = self
+                .get(
+                    token,
+                    format!(
+                        "{}/pulls/{number}/files?limit=100",
+                        self.repo_url(full_name)?
+                    ),
+                )
+                .await?;
+            // The files list has no hunks; the pull request's diff does.
+            let diff = self
+                .send(
+                    Request::get(format!("{}/pulls/{number}.diff", self.repo_url(full_name)?)),
+                    Some(token),
+                )
+                .await
+                .map(|response| String::from_utf8_lossy(&response.body).into_owned())
+                .unwrap_or_default();
+            let hunks = split_diff(&diff);
+            Ok(files
+                .into_iter()
+                .map(|file| {
+                    let patch = hunks
+                        .iter()
+                        .find(|(path, _)| *path == file.filename)
+                        .map(|(_, hunks)| hunks.clone())
+                        .filter(|hunks| !hunks.is_empty());
+                    let (additions, deletions) = match (&patch, file.additions, file.deletions) {
+                        (Some(patch), 0, 0) => count_lines(patch),
+                        (_, a, d) => (a, d),
+                    };
+                    ChangedFile {
+                        change: match file.status.as_str() {
+                            "added" => FileChange::Added,
+                            "deleted" | "removed" => FileChange::Removed,
+                            "renamed" => FileChange::Renamed,
+                            _ => FileChange::Modified,
+                        },
+                        path: file.filename,
+                        old_path: file.previous_filename.filter(|p| !p.is_empty()),
+                        additions,
+                        deletions,
+                        patch,
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Check>>> {
+        Box::pin(async move {
+            let status: CombinedStatus = self
+                .get(
+                    token,
+                    format!(
+                        "{}/commits/{}/status",
+                        self.repo_url(full_name)?,
+                        percent_encode(sha)
+                    ),
+                )
+                .await?;
+            Ok(status
+                .statuses
+                .into_iter()
+                .map(|s| Check {
+                    state: match s.status.as_str() {
+                        "success" => CheckState::Success,
+                        "failure" | "error" => CheckState::Failure,
+                        "pending" => CheckState::Pending,
+                        _ => CheckState::Skipped,
+                    },
+                    name: s.context,
+                    url: s.target_url.filter(|u| !u.is_empty()),
+                })
+                .collect())
+        })
+    }
+
+    fn add_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<Comment>> {
+        Box::pin(async move {
+            let response = self
+                .send_json(
+                    Request::post,
+                    token,
+                    format!("{}/issues/{number}/comments", self.repo_url(full_name)?),
+                    &json!({ "body": body }),
+                )
+                .await?;
+            Ok(self.parse::<CommentBody>(&response.body)?.into_comment())
+        })
+    }
+
+    fn set_open<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        open: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let path = match kind {
+                ItemKind::PullRequest => "pulls",
+                ItemKind::Issue => "issues",
+            };
+            self.send_json(
+                Request::patch,
+                token,
+                format!("{}/{path}/{number}", self.repo_url(full_name)?),
+                &json!({ "state": if open { "open" } else { "closed" } }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn edit_item<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+        edit: &'a ItemEdit,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if let Some(title) = &edit.title {
+                self.send_json(
+                    Request::patch,
+                    token,
+                    format!("{}/issues/{number}", self.repo_url(full_name)?),
+                    &json!({ "title": title }),
+                )
+                .await?;
+            }
+            if let Some(labels) = &edit.labels {
+                // Labels are set by id.
+                let ids = self.label_ids(token, full_name, labels).await?;
+                self.send_json(
+                    Request::put,
+                    token,
+                    format!("{}/issues/{number}/labels", self.repo_url(full_name)?),
+                    &json!({ "labels": ids }),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn can_request_reviewers(&self) -> bool {
+        true
+    }
+
+    fn reviewer_candidates<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(async move {
+            let people: Vec<User> = self
+                .get(token, format!("{}/assignees", self.repo_url(full_name)?))
+                .await?;
+            Ok(people.into_iter().map(User::into_person).collect())
+        })
+    }
+
+    fn request_reviewers<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send_json(
+                Request::post,
+                token,
+                format!(
+                    "{}/pulls/{number}/requested_reviewers",
+                    self.repo_url(full_name)?
+                ),
+                &json!({ "reviewers": usernames }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_assign(&self) -> bool {
+        true
+    }
+
+    fn can_set_draft(&self) -> bool {
+        true
+    }
+
+    fn set_draft<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            // Gitea and Forgejo mark drafts with a `WIP:` title.
+            let url = format!("{}/pulls/{number}", self.repo_url(full_name)?);
+            let current: Titled = self.get(token, url.clone()).await?;
+            let title = draft_title(&current.title, draft, "WIP: ");
+            self.send_json(Request::patch, token, url, &json!({ "title": title }))
+                .await?;
+            Ok(Some(title))
+        })
+    }
+
+    fn set_assignees<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // The issues endpoint assigns pull requests too.
+            self.send_json(
+                Request::patch,
+                token,
+                format!("{}/issues/{number}", self.repo_url(full_name)?),
+                &json!({ "assignees": usernames }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn repo_labels<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Label>>> {
+        Box::pin(async move {
+            let labels: Vec<LabelBody> = self
+                .get(
+                    token,
+                    format!("{}/labels?limit=100", self.repo_url(full_name)?),
+                )
+                .await?;
+            Ok(labels.into_iter().map(LabelBody::into_label).collect())
+        })
+    }
+
+    fn pull_request_ref(&self, number: u64) -> Option<String> {
+        Some(format!("pull/{number}/head"))
+    }
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct User {
+    id: u64,
+    login: String,
+    full_name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Titled {
+    title: String,
+}
+
+/// The usernames in a list Gitea may send as `null`.
+fn logins(users: Option<Vec<User>>) -> Vec<String> {
+    users
+        .unwrap_or_default()
+        .into_iter()
+        .map(|user| user.login)
+        .collect()
+}
+
+impl User {
+    fn into_person(self) -> Person {
+        Person {
+            username: self.login,
+            display_name: self.full_name.filter(|n| !n.is_empty()),
+            avatar_url: self.avatar_url,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Owner {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct LabelBody {
+    #[serde(default)]
+    id: u64,
+    name: String,
+    color: Option<String>,
+}
+
+impl LabelBody {
+    fn into_label(self) -> Label {
+        Label {
+            name: self.name,
+            color: self
+                .color
+                .map(|c| c.trim_start_matches('#').to_ascii_lowercase())
+                .filter(|c| c.len() == 6),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CommentBody {
+    user: Option<User>,
+    body: Option<String>,
+    created_at: String,
+}
+
+impl CommentBody {
+    fn into_comment(self) -> Comment {
+        Comment {
+            author: self.user.map(User::into_person).unwrap_or_default(),
+            body: self.body.unwrap_or_default(),
+            created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Review {
+    id: u64,
+    #[serde(default)]
+    comments_count: u32,
+}
+
+#[derive(Deserialize)]
+struct ReviewComment {
+    id: u64,
+    path: String,
+    /// The new file's line, or 0.
+    #[serde(default)]
+    position: u32,
+    /// The old file's line, or 0.
+    #[serde(default)]
+    original_position: u32,
+    user: Option<User>,
+    body: Option<String>,
+    created_at: String,
+}
+
+impl ReviewComment {
+    fn into_line_comment(self) -> LineComment {
+        let line = (self.position > 0).then_some(self.position);
+        LineComment {
+            path: self.path,
+            old_line: line
+                .is_none()
+                .then_some(self.original_position)
+                .filter(|&n| n > 0),
+            line,
+            // Gitea's API has no threads: each comment stands alone.
+            thread: self.id.to_string(),
+            resolved: false,
+            comment: CommentBody {
+                user: self.user,
+                body: self.body,
+                created_at: self.created_at,
+            }
+            .into_comment(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PullFile {
+    filename: String,
+    previous_filename: Option<String>,
+    status: String,
+    #[serde(default)]
+    additions: u32,
+    #[serde(default)]
+    deletions: u32,
+}
+
+#[derive(Deserialize)]
+struct CombinedStatus {
+    #[serde(default)]
+    statuses: Vec<CommitStatus>,
+}
+
+#[derive(Deserialize)]
+struct CommitStatus {
+    context: String,
+    status: String,
+    target_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseBody {
+    tag_name: String,
+    name: Option<String>,
+    html_url: String,
+}
+
+#[derive(Deserialize)]
+struct FullName {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
+struct PullRef {
+    #[serde(rename = "ref")]
+    name: String,
+    sha: Option<String>,
+    repo: Option<FullName>,
+}
+
+#[derive(Deserialize)]
+struct Pull {
+    number: u64,
+    title: String,
+    body: Option<String>,
+    user: Option<User>,
+    state: String,
+    #[serde(default)]
+    merged: bool,
+    #[serde(default)]
+    draft: bool,
+    head: PullRef,
+    base: PullRef,
+    #[serde(default)]
+    labels: Vec<LabelBody>,
+    #[serde(default)]
+    requested_reviewers: Option<Vec<User>>,
+    #[serde(default)]
+    assignees: Option<Vec<User>>,
+    comments: Option<u32>,
+    created_at: String,
+    updated_at: String,
+    html_url: String,
+}
+
+impl Pull {
+    fn into_pull_request(self, full_name: &str) -> PullRequest {
+        let wip = ["WIP:", "[WIP]"]
+            .iter()
+            .any(|prefix| self.title.to_ascii_uppercase().starts_with(prefix));
+        let state = match (self.state.as_str(), self.merged, self.draft || wip) {
+            (_, true, _) => ItemState::Merged,
+            ("closed", ..) => ItemState::Closed,
+            (_, _, true) => ItemState::Draft,
+            _ => ItemState::Open,
+        };
+        PullRequest {
+            number: self.number,
+            title: self.title,
+            body: self.body.unwrap_or_default(),
+            author: self.user.map(User::into_person).unwrap_or_default(),
+            state,
+            head_fork: self
+                .head
+                .repo
+                .map(|r| r.full_name)
+                .filter(|r| !r.eq_ignore_ascii_case(full_name)),
+            head: self.head.name,
+            head_sha: self.head.sha,
+            base: self.base.name,
+            labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
+            reviewers: self
+                .requested_reviewers
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.login)
+                .collect(),
+            assignees: logins(self.assignees),
+            comments: self.comments,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            web_url: self.html_url,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct IssueBody {
+    number: u64,
+    title: String,
+    body: Option<String>,
+    user: Option<User>,
+    state: String,
+    #[serde(default)]
+    labels: Vec<LabelBody>,
+    #[serde(default)]
+    assignees: Option<Vec<User>>,
+    comments: Option<u32>,
+    created_at: String,
+    updated_at: String,
+    html_url: String,
+    pull_request: Option<serde_json::Value>,
+}
+
+impl IssueBody {
+    fn into_issue(self) -> Issue {
+        Issue {
+            number: self.number,
+            title: self.title,
+            body: self.body.unwrap_or_default(),
+            author: self.user.map(User::into_person).unwrap_or_default(),
+            state: if self.state == "closed" {
+                ItemState::Closed
+            } else {
+                ItemState::Open
+            },
+            labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
+            assignees: logins(self.assignees),
+            comments: self.comments,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            web_url: self.html_url,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchResults {
+    #[serde(default)]
+    data: Vec<Repo>,
+}
+
+#[derive(Deserialize)]
+struct Repo {
+    full_name: String,
+    name: String,
+    owner: Owner,
+    description: Option<String>,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    fork: bool,
+    #[serde(default)]
+    archived: bool,
+    default_branch: Option<String>,
+    clone_url: String,
+    ssh_url: Option<String>,
+    html_url: String,
+    updated_at: Option<String>,
+}
+
+impl Repo {
+    fn into_remote(self) -> RemoteRepository {
+        RemoteRepository {
+            full_name: self.full_name,
+            owner: self.owner.login,
+            name: self.name,
+            description: self.description.filter(|d| !d.is_empty()),
+            private: self.private,
+            fork: self.fork,
+            archived: self.archived,
+            default_branch: self.default_branch.filter(|b| !b.is_empty()),
+            clone_https: self.clone_url,
+            clone_ssh: self.ssh_url.filter(|s| !s.is_empty()),
+            web_url: self.html_url,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_diff;
+
+    #[test]
+    fn splits_a_diff_by_file() {
+        let diff = "diff --git a/a.rs b/a.rs\nindex 1..2 100644\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/b c.rs b/b c.rs\nnew file mode 100644\n--- /dev/null\n+++ b/b c.rs\n@@ -0,0 +1 @@\n+hi\n";
+        let files = split_diff(diff);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0], ("a.rs".into(), "@@ -1 +1 @@\n-old\n+new".into()));
+        assert_eq!(files[1].0, "b c.rs");
+        assert_eq!(files[1].1, "@@ -0,0 +1 @@\n+hi");
+    }
+}

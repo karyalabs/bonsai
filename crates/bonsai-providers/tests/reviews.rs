@@ -4,7 +4,8 @@
 mod recorded;
 
 use bonsai_providers::{
-    Bitbucket, GitHub, GitLab, ItemQuery, ItemState, Method, NewPullRequest, Provider, StateFilter,
+    Bitbucket, GitHub, GitLab, Gitea, ItemKind, ItemQuery, ItemState, Method, NewPullRequest,
+    Provider, StateFilter,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json, with_header};
@@ -1012,4 +1013,318 @@ fn edits_titles_and_labels_on_each_provider() {
         block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::Issue, 2, &labelled));
     assert!(matches!(refused, Err(Error::Rejected(_))));
     assert!(bitbucket_client.finished());
+}
+
+#[test]
+fn runs_failed_checks_again_on_github_and_gitlab() {
+    let github_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/commits/abc123/check-runs?per_page=100",
+            json(
+                200,
+                r#"{"total_count":4,"check_runs":[
+                  {"name":"core","status":"completed","conclusion":"success","html_url":"https://github.com/ada/engine/actions/runs/40/job/1"},
+                  {"name":"lint","status":"completed","conclusion":"failure","html_url":"https://github.com/ada/engine/actions/runs/41/job/2","details_url":"https://github.com/ada/engine/actions/runs/41/job/2"},
+                  {"name":"test","status":"completed","conclusion":"timed_out","html_url":"https://github.com/ada/engine/actions/runs/41/job/3"},
+                  {"name":"external","status":"completed","conclusion":"failure","html_url":"https://ci.example/build/9"}]}"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://api.github.com/repos/ada/engine/actions/runs/41/rerun-failed-jobs",
+            json(201, "{}"),
+        ),
+    ]);
+    let github = GitHub::new(&github_client);
+    assert!(github.can_rerun_checks());
+    let started = block_on(github.rerun_failed_checks("t", "ada/engine", "abc123")).unwrap();
+    assert_eq!(started, 1);
+    assert!(github_client.finished());
+
+    let gitlab_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/pipelines?sha=abc123&per_page=20",
+            json(
+                200,
+                r#"[{"id":90,"status":"failed"},{"id":89,"status":"success"}]"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/pipelines/90/retry",
+            json(201, r#"{"id":90,"status":"pending"}"#),
+        ),
+    ]);
+    let started =
+        block_on(GitLab::new(&gitlab_client).rerun_failed_checks("t", "team/engine", "abc123"))
+            .unwrap();
+    assert_eq!(started, 1);
+    assert!(gitlab_client.finished());
+
+    let bitbucket_client = Recorded::new(Vec::new());
+    let bitbucket = Bitbucket::new(&bitbucket_client);
+    assert!(!bitbucket.can_rerun_checks());
+    assert!(block_on(bitbucket.rerun_failed_checks("t", "analytical/engine", "abc123")).is_err());
+}
+
+#[test]
+fn asks_for_reviewers_on_github_gitea_and_gitlab() {
+    let github_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/assignees?per_page=100",
+            json(
+                200,
+                r#"[{"login":"grace","avatar_url":null},{"login":"linus","avatar_url":null}]"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://api.github.com/repos/ada/engine/pulls/7/requested_reviewers",
+            json(201, "{}"),
+        ),
+    ]);
+    let github = GitHub::new(&github_client);
+    assert!(github.can_request_reviewers());
+    let people = block_on(github.reviewer_candidates("t", "ada/engine")).unwrap();
+    assert_eq!(
+        people
+            .iter()
+            .map(|p| p.username.as_str())
+            .collect::<Vec<_>>(),
+        ["grace", "linus"]
+    );
+    block_on(github.request_reviewers("t", "ada/engine", 7, &["grace".to_owned()])).unwrap();
+    let requests = github_client.requests();
+    assert_eq!(
+        String::from_utf8_lossy(&requests[1].body),
+        r#"{"reviewers":["grace"]}"#
+    );
+    assert!(github_client.finished());
+
+    let gitea_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/ada/engine/assignees",
+            json(
+                200,
+                r#"[{"id":3,"login":"grace","full_name":"Grace Hopper","avatar_url":null}]"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://codeberg.org/api/v1/repos/ada/engine/pulls/7/requested_reviewers",
+            json(201, "[]"),
+        ),
+    ]);
+    let gitea = Gitea::new(&gitea_client, "codeberg.org");
+    let people = block_on(gitea.reviewer_candidates("t", "ada/engine")).unwrap();
+    assert_eq!(people[0].display_name.as_deref(), Some("Grace Hopper"));
+    block_on(gitea.request_reviewers("t", "ada/engine", 7, &["grace".to_owned()])).unwrap();
+    assert!(gitea_client.finished());
+
+    let gitlab_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/7",
+            json(
+                200,
+                r#"{"iid":7,"reviewers":[{"id":11,"username":"linus"}]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/users?username=grace",
+            json(200, r#"[{"id":12,"username":"grace"}]"#),
+        ),
+        (
+            Method::Put,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/7",
+            json(200, "{}"),
+        ),
+    ]);
+    block_on(GitLab::new(&gitlab_client).request_reviewers(
+        "t",
+        "team/engine",
+        7,
+        &["grace".to_owned()],
+    ))
+    .unwrap();
+    let requests = gitlab_client.requests();
+    assert_eq!(
+        String::from_utf8_lossy(&requests[2].body),
+        r#"{"reviewer_ids":[11,12]}"#
+    );
+    assert!(gitlab_client.finished());
+
+    let bitbucket_client = Recorded::new(Vec::new());
+    assert!(!Bitbucket::new(&bitbucket_client).can_request_reviewers());
+}
+
+#[test]
+fn assigns_pull_requests_and_issues() {
+    let github_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/issues?state=open&sort=updated&direction=desc&per_page=50",
+            json(
+                200,
+                r#"[{"number":4,"title":"Crash","body":null,"user":{"login":"grace"},"state":"open","labels":[],"assignees":[{"login":"linus"}],"comments":0,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/issues/4"}]"#,
+            ),
+        ),
+        (
+            Method::Patch,
+            "https://api.github.com/repos/ada/engine/issues/4",
+            json(200, "{}"),
+        ),
+    ]);
+    let github = GitHub::new(&github_client);
+    assert!(github.can_assign());
+    let query = ItemQuery {
+        state: StateFilter::Open,
+        cursor: None,
+    };
+    let page = block_on(github.issues("t", "ada/engine", &query)).unwrap();
+    assert_eq!(page.items[0].assignees, ["linus"]);
+    let both = ["linus".to_owned(), "grace".to_owned()];
+    block_on(github.set_assignees("t", "ada/engine", ItemKind::Issue, 4, &both)).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&github_client.requests()[1].body),
+        r#"{"assignees":["linus","grace"]}"#
+    );
+    assert!(github_client.finished());
+
+    let gitea_client = Recorded::new(vec![(
+        Method::Patch,
+        "https://codeberg.org/api/v1/repos/ada/engine/issues/7",
+        json(201, "{}"),
+    )]);
+    block_on(Gitea::new(&gitea_client, "codeberg.org").set_assignees(
+        "t",
+        "ada/engine",
+        ItemKind::PullRequest,
+        7,
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&gitea_client.requests()[0].body),
+        r#"{"assignees":[]}"#
+    );
+
+    let gitlab_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/users?username=grace",
+            json(200, r#"[{"id":12,"username":"grace"}]"#),
+        ),
+        (
+            Method::Put,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/7",
+            json(200, "{}"),
+        ),
+    ]);
+    block_on(GitLab::new(&gitlab_client).set_assignees(
+        "t",
+        "team/engine",
+        ItemKind::PullRequest,
+        7,
+        &["grace".to_owned()],
+    ))
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&gitlab_client.requests()[1].body),
+        r#"{"assignee_ids":[12]}"#
+    );
+    assert!(gitlab_client.finished());
+}
+
+#[test]
+fn marks_titles_as_drafts_and_back() {
+    use bonsai_providers::draft_title;
+    assert_eq!(draft_title("Add sync", true, "Draft: "), "Draft: Add sync");
+    assert_eq!(
+        draft_title("WIP: Add sync", true, "Draft: "),
+        "Draft: Add sync"
+    );
+    assert_eq!(
+        draft_title("[Draft] wip: Add sync", false, "Draft: "),
+        "Add sync"
+    );
+    assert_eq!(
+        draft_title("Drafting docs", false, "WIP: "),
+        "Drafting docs"
+    );
+}
+
+#[test]
+fn makes_pull_requests_drafts_and_ready() {
+    let github_client = Recorded::new(vec![
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(
+                200,
+                r#"{"data":{"repository":{"pullRequest":{"id":"PR_7"}}}}"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(
+                200,
+                r#"{"data":{"markPullRequestReadyForReview":{"clientMutationId":null}}}"#,
+            ),
+        ),
+    ]);
+    let github = GitHub::new(&github_client);
+    assert!(github.can_set_draft());
+    let title = block_on(github.set_draft("t", "ada/engine", 7, false)).unwrap();
+    assert_eq!(title, None);
+    let sent = String::from_utf8_lossy(&github_client.requests()[1].body).into_owned();
+    assert!(sent.contains("markPullRequestReadyForReview"), "{sent}");
+    assert!(sent.contains(r#""id":"PR_7""#), "{sent}");
+    assert!(github_client.finished());
+
+    let gitlab_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/7",
+            json(200, r#"{"iid":7,"title":"Add sync"}"#),
+        ),
+        (
+            Method::Put,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/7",
+            json(200, "{}"),
+        ),
+    ]);
+    let title =
+        block_on(GitLab::new(&gitlab_client).set_draft("t", "team/engine", 7, true)).unwrap();
+    assert_eq!(title.as_deref(), Some("Draft: Add sync"));
+    assert_eq!(
+        String::from_utf8_lossy(&gitlab_client.requests()[1].body),
+        r#"{"title":"Draft: Add sync"}"#
+    );
+
+    let gitea_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/ada/engine/pulls/7",
+            json(200, r#"{"title":"WIP: Add sync"}"#),
+        ),
+        (
+            Method::Patch,
+            "https://codeberg.org/api/v1/repos/ada/engine/pulls/7",
+            json(201, "{}"),
+        ),
+    ]);
+    let title =
+        block_on(Gitea::new(&gitea_client, "codeberg.org").set_draft("t", "ada/engine", 7, false))
+            .unwrap();
+    assert_eq!(title.as_deref(), Some("Add sync"));
+
+    let bitbucket_client = Recorded::new(Vec::new());
+    assert!(!Bitbucket::new(&bitbucket_client).can_set_draft());
 }

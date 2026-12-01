@@ -129,3 +129,41 @@ fn reads_the_commit_template() {
     config(dir.path(), "commit.template", "missing.txt");
     assert_eq!(repository.commit_template().unwrap(), None);
 }
+
+#[test]
+fn signs_off_and_skips_hooks_when_asked() {
+    use bonsai_git::CommitOptions;
+    let (dir, repository) = repository();
+    std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+    repository.stage_all().unwrap();
+
+    // A pre-commit hook that always refuses.
+    let hooks = dir.path().join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(repository.commit("Add a", false).is_err());
+
+    assert!(!repository.sign_off());
+    repository.set_sign_off(true).unwrap();
+    assert!(repository.sign_off());
+    repository
+        .commit_with_options(
+            "Add a",
+            CommitOptions {
+                sign_off: true,
+                skip_hooks: true,
+                ..CommitOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        repository.commit_message("HEAD").unwrap(),
+        "Add a\n\nSigned-off-by: Bonsai <bonsai@example.com>"
+    );
+}

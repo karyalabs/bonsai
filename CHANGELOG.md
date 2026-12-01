@@ -5,6 +5,64 @@ notes come from its section here, so a version bump must add one (see
 docs/releasing.md). Write for people using Bonsai: what they can do now and
 what got fixed, grouped by feature, with the pull requests in brackets.
 
+## 0.28.0 (2026-12-01)
+
+More of your pull request work without a trip to the browser, and a fourth
+kind of account: Gitea and Forgejo.
+
+### Accounts
+
+- **Gitea and Forgejo.** Connect an account on Codeberg or on your own
+  Gitea or Forgejo server with a token. Pull requests, issues, reviews,
+  line comments, labels, CI statuses and Open in Browser work there too.
+  Replying to and resolving line comment threads isn't available, because
+  Gitea has no API for it. (#137)
+
+### Pull requests and CI
+
+- **Pull requests on sidebar branches.** A branch with an open pull
+  request shows its number next to it in the sidebar, with a draft icon
+  for drafts. Hover for the title, click to open it in Pull Requests.
+  (#138)
+- **Re-run Failed.** When a commit's or a pull request's checks failed,
+  Re-run Failed starts them again: the failed jobs of each GitHub Actions
+  run, or the failed pipelines on GitLab. The checks update a few seconds
+  later, and a pull request's checks now keep updating while they run.
+  (#139)
+- **Delete Branch after a merge.** A merged pull request whose branch is
+  still on the remote has a Delete Branch button. It deletes the branch
+  there, and your local branch of the same name too when it isn't checked
+  out and has nothing unpushed. (#140)
+
+## 0.27.0 (2026-12-01)
+
+A release about your hosted repository: see how CI is going and what's
+open for your branch without leaving Bonsai.
+
+### Pull requests and CI
+
+- **Your branch's pull request in the title bar.** When the current branch
+  has an open pull request, its number shows next to the branch with an
+  icon for how its checks are going. Hover for the title and a summary,
+  click to open it in Pull Requests. It's read again when you switch
+  branches and after a push, pull or fetch. (#135)
+- **CI checks on any commit.** Select a commit in History, Compare or
+  Reflog to see how its checks went, such as "1 failing check · 5 checks".
+  Click the line to list every check, and click a check to open it in the
+  browser. Running checks update every 20 seconds. Works with GitHub,
+  GitLab and Bitbucket. (#133)
+
+### Releases and exports
+
+- **Create Release.** Right-click a tag and choose Create Release… to
+  publish it on GitHub or GitLab. Bonsai pushes the tag if needed and
+  drafts the notes from the commits since the previous tag, which you can
+  edit. On GitHub you can also mark it as a draft or a pre-release. (#132)
+- **Export Files.** Right-click a commit, branch or tag and choose Export
+  Files… to save its files as a ZIP, inside a folder named after the
+  repository and the revision. Name the file `.tar.gz` or `.tar` for a
+  tarball instead. (#134)
+
 ## 0.26.0 (2026-12-01)
 
 A release about seeing your project at a glance and getting set up faster.

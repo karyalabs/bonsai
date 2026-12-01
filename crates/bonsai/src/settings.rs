@@ -55,6 +55,9 @@ pub struct Settings {
     pub editor: Option<String>,
     /// The terminal app for Open in Terminal; `None` is Terminal.
     pub terminal: Option<String>,
+    /// The merge and diff tool, by [`bonsai_git::ExternalTool`] id; `None`
+    /// uses Git's `merge.tool` and `diff.tool`.
+    pub merge_tool: Option<String>,
     pub appearance: AppearanceSetting,
     /// Minutes between background fetches of open repositories; 0 is off.
     pub auto_fetch_minutes: u32,
@@ -73,6 +76,7 @@ impl Default for Settings {
             git_path: None,
             editor: None,
             terminal: None,
+            merge_tool: None,
             appearance: AppearanceSetting::System,
             auto_fetch_minutes: 10,
             changes_tree: false,

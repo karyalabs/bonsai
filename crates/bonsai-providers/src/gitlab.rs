@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
     HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
-    MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind,
-    PullRequest, RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter,
-    Verdict, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
+    ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request, Response,
+    Result, StateFilter, Verdict, draft_title, form_encode, github::next_link, oauth::Tokens,
+    percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -480,6 +481,51 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn supports_releases(&self) -> bool {
+        true
+    }
+
+    fn create_release<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        new: &'a NewRelease,
+    ) -> BoxFuture<'a, Result<Release>> {
+        Box::pin(async move {
+            let body = json!({
+                "tag_name": new.tag,
+                "name": new.name,
+                "description": new.body,
+            });
+            let response = self
+                .send(
+                    Request::post(
+                        format!("{}/releases", self.project_url(full_name)),
+                        body.to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let release: ReleaseBody = self.parse(&response.body)?;
+            let web_url = release
+                .links
+                .and_then(|links| links.this)
+                .unwrap_or_else(|| {
+                    format!(
+                        "https://{}/{full_name}/-/releases/{}",
+                        self.host,
+                        percent_encode(&release.tag_name)
+                    )
+                });
+            Ok(Release {
+                name: release.name.unwrap_or_else(|| release.tag_name.clone()),
+                tag: release.tag_name,
+                web_url,
+            })
+        })
+    }
+
     fn review<'a>(
         &'a self,
         token: &'a str,
@@ -748,6 +794,45 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_rerun_checks(&self) -> bool {
+        true
+    }
+
+    fn rerun_failed_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let project = self.project_url(full_name);
+            let url = format!(
+                "{project}/pipelines?sha={}&per_page=20",
+                percent_encode(sha)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let pipelines: Vec<Pipeline> = self.parse(&response.body)?;
+            let failed: Vec<u64> = pipelines
+                .iter()
+                .filter(|pipeline| matches!(pipeline.status.as_str(), "failed" | "canceled"))
+                .map(|pipeline| pipeline.id)
+                .collect();
+            if failed.is_empty() {
+                return Err(Error::Rejected(
+                    "No failed pipeline on this commit to run again.".into(),
+                ));
+            }
+            for id in &failed {
+                self.send(
+                    Request::post(format!("{project}/pipelines/{id}/retry"), ""),
+                    Some(token),
+                )
+                .await?;
+            }
+            Ok(failed.len())
+        })
+    }
+
     fn add_comment<'a>(
         &'a self,
         token: &'a str,
@@ -832,6 +917,122 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_request_reviewers(&self) -> bool {
+        true
+    }
+
+    fn reviewer_candidates<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(async move {
+            // Members of the project and of the groups above it.
+            let response = self
+                .send(
+                    Request::get(format!(
+                        "{}/members/all?per_page=100",
+                        self.project_url(full_name)
+                    )),
+                    Some(token),
+                )
+                .await?;
+            let people: Vec<User> = self.parse(&response.body)?;
+            Ok(people.into_iter().map(User::into_person).collect())
+        })
+    }
+
+    fn request_reviewers<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Reviewers are set by id, all at once, so keep the ones
+            // already asked.
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let response = self.send(Request::get(url.clone()), Some(token)).await?;
+            let current: ReviewerIds = self.parse(&response.body)?;
+            let mut ids: Vec<u64> = current.reviewers.iter().map(|user| user.id).collect();
+            for username in usernames {
+                let id = self.user_id(token, username).await?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            self.send(
+                Request::put(url, json!({ "reviewer_ids": ids }).to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_assign(&self) -> bool {
+        true
+    }
+
+    fn can_set_draft(&self) -> bool {
+        true
+    }
+
+    fn set_draft<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            // GitLab marks drafts with a `Draft:` title.
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let response = self.send(Request::get(url.clone()), Some(token)).await?;
+            let current: Titled = self.parse(&response.body)?;
+            let title = draft_title(&current.title, draft, "Draft: ");
+            self.send(
+                Request::put(url, json!({ "title": title }).to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(Some(title))
+        })
+    }
+
+    fn set_assignees<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut ids = Vec::new();
+            for username in usernames {
+                ids.push(self.user_id(token, username).await?);
+            }
+            let path = match kind {
+                ItemKind::PullRequest => "merge_requests",
+                ItemKind::Issue => "issues",
+            };
+            self.send(
+                Request::put(
+                    format!("{}/{path}/{number}", self.project_url(full_name)),
+                    json!({ "assignee_ids": ids }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn repo_labels<'a>(
         &'a self,
         token: &'a str,
@@ -867,6 +1068,25 @@ impl<C: HttpClient> Provider for GitLab<C> {
 }
 
 impl<C: HttpClient> GitLab<C> {
+    /// The id of the user named `username`.
+    async fn user_id(&self, token: &str, username: &str) -> Result<u64> {
+        let response = self
+            .send(
+                Request::get(format!(
+                    "{}/users?username={}",
+                    self.api,
+                    percent_encode(username)
+                )),
+                Some(token),
+            )
+            .await?;
+        let found: Vec<UserId> = self.parse(&response.body)?;
+        found
+            .first()
+            .map(|user| user.id)
+            .ok_or_else(|| Error::Rejected(format!("There's no GitLab user named {username}.")))
+    }
+
     fn project_url(&self, full_name: &str) -> String {
         format!("{}/projects/{}", self.api, percent_encode(full_name))
     }
@@ -897,6 +1117,20 @@ fn labels(names: Vec<String>) -> Vec<Label> {
         .into_iter()
         .map(|name| Label { name, color: None })
         .collect()
+}
+
+#[derive(Deserialize)]
+struct ReleaseLinks {
+    #[serde(rename = "self")]
+    this: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseBody {
+    tag_name: String,
+    name: Option<String>,
+    #[serde(rename = "_links")]
+    links: Option<ReleaseLinks>,
 }
 
 #[derive(Deserialize)]
@@ -973,6 +1207,12 @@ struct MergeRequestDiff {
 }
 
 #[derive(Deserialize)]
+struct Pipeline {
+    id: u64,
+    status: String,
+}
+
+#[derive(Deserialize)]
 struct CommitStatus {
     name: String,
     status: String,
@@ -1010,6 +1250,10 @@ struct MergeRequest {
     target_project_id: Option<u64>,
     #[serde(default)]
     labels: Vec<String>,
+    #[serde(default)]
+    reviewers: Vec<User>,
+    #[serde(default)]
+    assignees: Vec<User>,
     user_notes_count: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1040,6 +1284,8 @@ impl MergeRequest {
             },
             base: self.target_branch,
             labels: labels(self.labels),
+            reviewers: self.reviewers.into_iter().map(|r| r.username).collect(),
+            assignees: self.assignees.into_iter().map(|a| a.username).collect(),
             comments: self.user_notes_count,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1057,6 +1303,8 @@ struct IssueBody {
     state: String,
     #[serde(default)]
     labels: Vec<String>,
+    #[serde(default)]
+    assignees: Vec<User>,
     user_notes_count: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1076,12 +1324,29 @@ impl IssueBody {
                 ItemState::Open
             },
             labels: labels(self.labels),
+            assignees: self.assignees.into_iter().map(|a| a.username).collect(),
             comments: self.user_notes_count,
             created_at: self.created_at,
             updated_at: self.updated_at,
             web_url: self.web_url,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct Titled {
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct UserId {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct ReviewerIds {
+    #[serde(default)]
+    reviewers: Vec<UserId>,
 }
 
 #[derive(Deserialize)]
