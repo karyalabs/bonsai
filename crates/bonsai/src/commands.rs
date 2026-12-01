@@ -1,7 +1,14 @@
 //! Every user command in one table: its action, key binding, menu bar
 //! placement and command palette entry come from here (ADR 5).
 
+use std::path::{Path, PathBuf};
+
 use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem, SharedString, actions};
+
+/// Opens a recently opened repository, from File > Open Recent or the Dock.
+#[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
+#[action(namespace = bonsai, no_json)]
+pub struct OpenRecent(pub PathBuf);
 
 actions!(
     bonsai,
@@ -51,8 +58,28 @@ actions!(
         SwitchBranch,
         CommitAndPush,
         NewBranch,
+        ShowAbout,
+        CheckForUpdates,
+        HideApp,
+        HideOtherApps,
+        ShowAllApps,
+        Minimize,
+        Zoom,
+        ToggleFullScreen,
+        ShowKeyboardShortcuts,
+        ShowReleaseNotes,
+        ReportIssue,
+        RevealInFinder,
+        OpenInEditor,
+        CopyRepositoryPath,
+        ClearRecents,
     ]
 );
+
+/// How many recent repositories File > Open Recent lists.
+pub const MENU_RECENTS: usize = 10;
+/// How many the Dock menu lists.
+pub const DOCK_RECENTS: usize = 6;
 
 /// Where a command sits in the menu bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,16 +90,18 @@ pub enum MenuPlacement {
     View,
     Repository,
     Window,
+    Help,
 }
 
 impl MenuPlacement {
-    const ORDER: [Self; 6] = [
+    const ORDER: [Self; 7] = [
         Self::App,
         Self::File,
         Self::Edit,
         Self::View,
         Self::Repository,
         Self::Window,
+        Self::Help,
     ];
 
     fn title(self) -> &'static str {
@@ -83,6 +112,7 @@ impl MenuPlacement {
             Self::View => "View",
             Self::Repository => "Repository",
             Self::Window => "Window",
+            Self::Help => "Help",
         }
     }
 }
@@ -123,12 +153,17 @@ macro_rules! command {
 
 /// All commands, in menu order.
 pub const COMMANDS: &[CommandSpec] = &[
-    command!(Quit, "app.quit", "Quit Bonsai", "Bonsai", keys: ["secondary-q"], menu: Some(MenuPlacement::App), palette: false),
+    command!(ShowAbout, "app.about", "About Bonsai", "Bonsai", keys: [], menu: Some(MenuPlacement::App), palette: true, keywords: ["version", "info", "credits"]),
+    command!(CheckForUpdates, "app.check-updates", "Check for Updates…", "Bonsai", keys: [], menu: Some(MenuPlacement::App), palette: true, keywords: ["update", "upgrade", "new version", "release", "install"]),
+    command!(ShowSettings, "app.settings", "Settings…", "Bonsai", keys: ["secondary-,"], menu: Some(MenuPlacement::App), palette: true, separator: true, keywords: ["preferences", "options", "appearance", "theme", "editor", "git path"]),
+    command!(ManageAccounts, "app.accounts", "Accounts…", "Bonsai", keys: [], menu: Some(MenuPlacement::App), palette: true, keywords: ["sign in", "github", "gitlab", "bitbucket", "token", "login"]),
+    command!(HideApp, "app.hide", "Hide Bonsai", "Bonsai", keys: ["secondary-h"], menu: Some(MenuPlacement::App), palette: false, separator: true),
+    command!(HideOtherApps, "app.hide-others", "Hide Others", "Bonsai", keys: ["secondary-alt-h"], menu: Some(MenuPlacement::App), palette: false),
+    command!(ShowAllApps, "app.show-all", "Show All", "Bonsai", keys: [], menu: Some(MenuPlacement::App), palette: false),
+    command!(Quit, "app.quit", "Quit Bonsai", "Bonsai", keys: ["secondary-q"], menu: Some(MenuPlacement::App), palette: false, separator: true),
     command!(OpenRepository, "file.open", "Open Repository…", "Repository", keys: ["secondary-o"], menu: Some(MenuPlacement::File), palette: true, keywords: ["add", "folder"]),
     command!(NewRepository, "file.new", "New Repository…", "Repository", keys: ["secondary-n"], menu: Some(MenuPlacement::File), palette: true, keywords: ["init", "create"]),
     command!(CloneRepository, "file.clone", "Clone Repository…", "Repository", keys: ["secondary-shift-o"], menu: Some(MenuPlacement::File), palette: true, keywords: ["download", "url", "remote"]),
-    command!(ShowSettings, "app.settings", "Settings…", "Bonsai", keys: ["secondary-,"], menu: Some(MenuPlacement::App), palette: true, keywords: ["preferences", "options", "appearance", "theme", "editor", "git path"]),
-    command!(ManageAccounts, "app.accounts", "Accounts…", "Bonsai", keys: [], menu: Some(MenuPlacement::App), palette: true, keywords: ["sign in", "github", "gitlab", "bitbucket", "token", "login"]),
     command!(ShowWelcome, "file.new-tab", "New Tab", "Window", keys: ["secondary-t"], menu: Some(MenuPlacement::File), palette: true, keywords: ["welcome", "recent"]),
     command!(CloseTab, "file.close-tab", "Close Tab", "Window", keys: ["secondary-w"], menu: Some(MenuPlacement::File), palette: true, separator: true),
     command!(Undo, "edit.undo", "Undo", "Edit", keys: ["secondary-z"], menu: Some(MenuPlacement::Edit), palette: true, keywords: ["revert", "back", "uncommit", "restore", "take back"]),
@@ -163,11 +198,21 @@ pub const COMMANDS: &[CommandSpec] = &[
     command!(CleanUpBranches, "repository.clean-up-branches", "Clean Up Branches…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, separator: false, keywords: ["delete", "merged", "stale", "gone", "prune", "old", "tidy"]),
     command!(OptimizeRepository, "repository.optimize", "Optimize Repository…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, separator: false, keywords: ["gc", "garbage", "pack", "compress", "size", "smaller", "maintenance", "clean", "disk"]),
     command!(RepositorySettings, "repository.settings", "Repository Settings…", "Repository", keys: ["secondary-alt-,"], menu: Some(MenuPlacement::Repository), palette: true, separator: true, keywords: ["config", "identity", "name", "email", "signing", "gpg", "ssh", "hooks", "prune"]),
-    command!(OpenInTerminal, "repository.terminal", "Open in Terminal", "Repository", keys: ["secondary-alt-t"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["shell", "console", "command line"]),
+    command!(OpenInTerminal, "repository.terminal", "Open in Terminal", "Repository", keys: ["secondary-alt-t"], menu: Some(MenuPlacement::Repository), palette: true, separator: true, keywords: ["shell", "console", "command line"]),
+    command!(RevealInFinder, "repository.reveal", "Show in Finder", "Repository", keys: ["secondary-shift-r"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["reveal", "folder", "finder", "files", "directory"]),
+    command!(OpenInEditor, "repository.editor", "Open in Editor", "Repository", keys: ["secondary-shift-e"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["code", "zed", "vs code", "vscode", "cursor", "project", "edit"]),
+    command!(ClearRecents, "file.clear-recents", "Clear Recent Repositories", "Repository", keys: [], menu: None, palette: true, keywords: ["recent", "history", "forget"]),
+    command!(CopyRepositoryPath, "repository.copy-path", "Copy Repository Path", "Repository", keys: [], menu: None, palette: true, keywords: ["path", "folder", "clipboard", "location"]),
     command!(OpenOnWeb, "repository.open-web", "Open in Browser", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["github", "gitlab", "bitbucket", "website", "web", "online", "remote"]),
     command!(Refresh, "repository.refresh", "Refresh", "Repository", keys: ["secondary-r"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["reload", "status"]),
-    command!(NextTab, "window.next-tab", "Show Next Tab", "Window", keys: ["ctrl-tab", "secondary-shift-]"], menu: Some(MenuPlacement::Window), palette: true),
+    command!(Minimize, "window.minimize", "Minimize", "Window", keys: ["secondary-m"], menu: Some(MenuPlacement::Window), palette: false),
+    command!(Zoom, "window.zoom", "Zoom", "Window", keys: [], menu: Some(MenuPlacement::Window), palette: true, keywords: ["maximize", "fill", "window size"]),
+    command!(ToggleFullScreen, "window.full-screen", "Toggle Full Screen", "Window", keys: ["secondary-ctrl-f"], menu: Some(MenuPlacement::Window), palette: true, keywords: ["fullscreen", "maximize"]),
+    command!(NextTab, "window.next-tab", "Show Next Tab", "Window", keys: ["ctrl-tab", "secondary-shift-]"], menu: Some(MenuPlacement::Window), palette: true, separator: true),
     command!(PreviousTab, "window.previous-tab", "Show Previous Tab", "Window", keys: ["ctrl-shift-tab", "secondary-shift-["], menu: Some(MenuPlacement::Window), palette: true),
+    command!(ShowKeyboardShortcuts, "help.shortcuts", "Keyboard Shortcuts", "Help", keys: ["secondary-/"], menu: Some(MenuPlacement::Help), palette: true, keywords: ["keys", "hotkeys", "bindings", "cheat sheet"]),
+    command!(ShowReleaseNotes, "help.release-notes", "What's New in Bonsai", "Help", keys: [], menu: Some(MenuPlacement::Help), palette: true, keywords: ["release notes", "changelog", "changes", "new"]),
+    command!(ReportIssue, "help.report-issue", "Report an Issue…", "Help", keys: [], menu: Some(MenuPlacement::Help), palette: true, separator: true, keywords: ["bug", "feedback", "problem", "github"]),
 ];
 
 /// Looks up a command by its palette value.
@@ -189,10 +234,57 @@ pub fn install(cx: &mut App) {
         })
         .collect();
     cx.bind_keys(bindings);
-    cx.set_menus(menus());
+    cx.set_menus(menus(&[]));
 }
 
-fn menus() -> Vec<Menu> {
+/// Rebuilds the menu bar's File > Open Recent and the Dock menu from
+/// `recents`, most recent first.
+pub fn set_recents(recents: &[PathBuf], cx: &mut App) {
+    cx.set_menus(menus(recents));
+    cx.set_dock_menu(
+        recents
+            .iter()
+            .take(DOCK_RECENTS)
+            .map(|path| recent_item(path))
+            .collect(),
+    );
+}
+
+fn recent_item(path: &Path) -> MenuItem {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    MenuItem::Action {
+        name: name.into(),
+        action: Box::new(OpenRecent(path.to_path_buf())),
+        os_action: None,
+        checked: false,
+        disabled: false,
+    }
+}
+
+/// File > Open Recent: the repositories, then Clear Menu.
+fn open_recent_menu(recents: &[PathBuf]) -> MenuItem {
+    let mut items: Vec<MenuItem> = recents
+        .iter()
+        .take(MENU_RECENTS)
+        .map(|path| recent_item(path))
+        .collect();
+    if !items.is_empty() {
+        items.push(MenuItem::separator());
+    }
+    items.push(MenuItem::Action {
+        name: "Clear Menu".into(),
+        action: Box::new(ClearRecents),
+        os_action: None,
+        checked: false,
+        disabled: recents.is_empty(),
+    });
+    MenuItem::Submenu(Menu::new("Open Recent").items(items))
+}
+
+fn menus(recents: &[PathBuf]) -> Vec<Menu> {
     MenuPlacement::ORDER
         .into_iter()
         .map(|placement| {
@@ -208,6 +300,9 @@ fn menus() -> Vec<Menu> {
                     checked: false,
                     disabled: false,
                 });
+                if command.id == "file.open" {
+                    items.push(open_recent_menu(recents));
+                }
             }
             Menu::new(placement.title()).items(items)
         })
@@ -245,7 +340,7 @@ mod tests {
 
     #[test]
     fn every_menu_command_appears_in_the_menu_bar() {
-        let menus = menus();
+        let menus = menus(&[]);
         let names: Vec<String> = menus
             .iter()
             .flat_map(|menu| &menu.items)
@@ -261,6 +356,42 @@ mod tests {
                 command.id
             );
         }
+    }
+
+    #[test]
+    fn open_recent_lists_recents_under_open_with_clear_menu() {
+        let recents: Vec<PathBuf> = (0..12)
+            .map(|i| PathBuf::from(format!("/src/r{i}")))
+            .collect();
+        let menus = menus(&recents);
+        let file = menus.iter().find(|m| m.name.as_ref() == "File").unwrap();
+        let position = |label: &str| {
+            file.items.iter().position(|item| match item {
+                MenuItem::Action { name, .. } => name.as_ref() == label,
+                MenuItem::Submenu(menu) => menu.name.as_ref() == label,
+                _ => false,
+            })
+        };
+        assert_eq!(
+            position("Open Recent"),
+            position("Open Repository…").map(|i| i + 1)
+        );
+        let Some(MenuItem::Submenu(recent)) = file.items.iter().find(
+            |item| matches!(item, MenuItem::Submenu(menu) if menu.name.as_ref() == "Open Recent"),
+        ) else {
+            panic!("no Open Recent");
+        };
+        let names: Vec<String> = recent
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names.len(), MENU_RECENTS + 1);
+        assert_eq!(names[0], "r0");
+        assert_eq!(names.last().unwrap(), "Clear Menu");
     }
 
     #[gpui_kit::test]

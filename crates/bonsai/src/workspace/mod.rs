@@ -30,6 +30,7 @@ use crate::{
     accounts::Accounts,
     accounts_sheet::{AccountsEvent, AccountsSheet},
     activity_panel::ActivityPanel,
+    app_sheets::AppSheet,
     bisect_bar::{BisectBar, BisectEvent},
     branch_pull::BranchPull,
     changes::{ChangesEvent, ChangesView},
@@ -67,6 +68,7 @@ use crate::{
         theme::{ThemeMode, UiTheme},
         toast::{Notice, ToastPlacement, ToastState},
     },
+    updater::{Status as UpdateStatus, Updater, UpdaterEvent},
 };
 
 /// Which view fills the list pane.
@@ -205,6 +207,13 @@ pub struct Workspace {
     branch_picker: Option<(Entity<CommandState>, Subscription)>,
     watch: bool,
     focus: FocusHandle,
+    /// About, Software Update, What's New or Keyboard Shortcuts.
+    app_sheet_handle: DialogHandle,
+    app_sheet: Option<AppSheet>,
+    updater_events: Vec<Subscription>,
+    /// Saves the window's frame a moment after it stops moving.
+    window_save: Option<Task<()>>,
+    window_bounds: Option<Subscription>,
 }
 
 impl Workspace {
@@ -287,14 +296,31 @@ impl Workspace {
             branch_picker: None,
             watch,
             focus,
+            app_sheet_handle: DialogHandle::new(false),
+            app_sheet: None,
+            updater_events: Vec::new(),
+            window_save: None,
+            window_bounds: None,
         };
         for path in &session.tabs {
             // A repository that moved or was deleted is dropped quietly.
             let _ = this.open_path(path, false, cx);
         }
         this.active = session.active_tab.min(this.tabs.len().saturating_sub(1));
+        if watch {
+            this.greet_update(cx);
+            this.window_bounds = Some(cx.observe_window_bounds(window, |this, window, cx| {
+                this.remember_window(window, cx);
+            }));
+        }
         this.save_session();
         this.load_account_hosts(cx);
+        if let Some(updater) = crate::updater::get(cx) {
+            this.updater_events = vec![
+                cx.observe(&updater, |_, _, cx| cx.notify()),
+                cx.subscribe_in(&updater, window, Self::on_updater_event),
+            ];
+        }
         // Only a watched window (the app, not tests) fetches on its own.
         if watch {
             this.auto_fetch = Some(cx.spawn(async move |this, cx| {
@@ -790,6 +816,27 @@ impl Workspace {
                 .into(),
             );
         }
+        cx.notify();
+    }
+
+    fn on_open_recent(
+        &mut self,
+        action: &commands::OpenRecent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.welcome = false;
+        self.open_recent(&action.0, cx);
+    }
+
+    fn on_clear_recents(
+        &mut self,
+        _: &commands::ClearRecents,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.recents.clear();
+        self.save_session();
         cx.notify();
     }
 
@@ -1329,6 +1376,268 @@ impl Workspace {
             });
             true
         })
+    }
+
+    // App sheets: About, Software Update, What's New, Keyboard Shortcuts.
+
+    pub fn show_app_sheet(&mut self, sheet: AppSheet, window: &mut Window, cx: &mut Context<Self>) {
+        self.app_sheet = Some(sheet);
+        if !self.app_sheet_handle.is_open() {
+            self.app_sheet_handle.open(window, cx);
+        }
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn app_sheet(&self) -> Option<&AppSheet> {
+        self.app_sheet.as_ref()
+    }
+
+    fn close_app_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.app_sheet_handle.close(window, cx);
+        self.app_sheet = None;
+        cx.notify();
+    }
+
+    fn render_app_sheet(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let sheet = self.app_sheet.clone();
+        let this = cx.entity().downgrade();
+        let close_target = this.clone();
+        let close: crate::app_sheets::Close = std::rc::Rc::new(move |window, cx| {
+            let _ = close_target.update(cx, |this, cx| this.close_app_sheet(window, cx));
+        });
+        let updater = crate::updater::get(cx);
+        dialog_with(
+            "workspace.app-sheet",
+            &self.app_sheet_handle,
+            move |window, cx| match &sheet {
+                Some(sheet) => {
+                    crate::app_sheets::render(sheet, updater.as_ref(), close, window, cx)
+                }
+                None => div().into_any_element(),
+            },
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.app_sheet = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    fn on_updater_event(
+        &mut self,
+        updater: &Entity<Updater>,
+        event: &UpdaterEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let showing = self.app_sheet == Some(AppSheet::Update);
+        match event {
+            UpdaterEvent::Checked { manual: true } => {
+                self.show_app_sheet(AppSheet::Update, window, cx);
+            }
+            UpdaterEvent::Checked { manual: false } if !showing => {
+                let Some(version) = updater.read(cx).offer().map(|o| o.version().to_string())
+                else {
+                    return;
+                };
+                let this = cx.entity().downgrade();
+                let notice = Notice::new(format!("Bonsai {version} is available"))
+                    .description("See what's new and install it in a click.")
+                    .persistent()
+                    .cancel("Later")
+                    .action("What's New", move |window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.show_app_sheet(AppSheet::Update, window, cx);
+                        });
+                    });
+                self.toasts.update(cx, |toasts, cx| {
+                    toasts.dismiss(&SharedString::from("workspace.update"), cx);
+                    toasts.push("workspace.update", notice, cx);
+                });
+            }
+            UpdaterEvent::Ready if !showing => {
+                let updater = updater.downgrade();
+                let notice = Notice::new("Bonsai is ready to update")
+                    .description("It installs the next time Bonsai quits.")
+                    .persistent()
+                    .cancel("Later")
+                    .action("Relaunch Now", move |_, cx| {
+                        let _ = updater.update(cx, |u, cx| u.install(true, cx));
+                    });
+                self.toasts.update(cx, |toasts, cx| {
+                    toasts.dismiss(&SharedString::from("workspace.update"), cx);
+                    toasts.push("workspace.update", notice, cx);
+                });
+            }
+            UpdaterEvent::Failed { .. } if !showing => {
+                if let UpdateStatus::Failed(error) = updater.read(cx).status() {
+                    self.message = Some(format!("Bonsai couldn't update\n{error}").into());
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// After Bonsai updated itself, offers what's new once.
+    fn greet_update(&mut self, cx: &mut Context<Self>) {
+        let current = crate::updater::Version::current();
+        let last = self
+            .session
+            .last_version
+            .as_deref()
+            .and_then(crate::updater::Version::parse);
+        self.session.last_version = Some(current.to_string());
+        let Some(last) = last.filter(|last| *last < current) else {
+            return;
+        };
+        let this = cx.entity().downgrade();
+        let notice = Notice::new(format!("Bonsai updated to {current}"))
+            .description(format!("From {last}. Here's what changed."))
+            .timeout(std::time::Duration::from_secs(12))
+            .cancel("Dismiss")
+            .action("What's New", move |window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.show_app_sheet(AppSheet::whats_new(Some(&last)), window, cx);
+                });
+            });
+        self.toasts.update(cx, |toasts, cx| {
+            toasts.push("workspace.updated", notice, cx);
+        });
+    }
+
+    /// Saves the window's frame half a second after it last changed.
+    fn remember_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (bounds, maximized, fullscreen) = match window.window_bounds() {
+            gpui_kit::WindowBounds::Windowed(b) => (b, false, false),
+            gpui_kit::WindowBounds::Maximized(b) => (b, true, false),
+            gpui_kit::WindowBounds::Fullscreen(b) => (b, false, true),
+        };
+        self.session.window = Some(crate::session::WindowState {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+            maximized,
+            fullscreen,
+        });
+        self.window_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |this, _| this.save_session());
+        }));
+    }
+
+    fn on_about(&mut self, _: &commands::ShowAbout, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_app_sheet(AppSheet::About, window, cx);
+    }
+
+    fn on_check_updates(
+        &mut self,
+        _: &commands::CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match crate::updater::get(cx) {
+            Some(updater) => {
+                // Show the sheet at once; it fills in as the check finishes.
+                // An update already on offer needs no new check.
+                self.show_app_sheet(AppSheet::Update, window, cx);
+                if !updater.read(cx).has_update() {
+                    updater.update(cx, |u, cx| u.check(true, cx));
+                }
+            }
+            None => cx.open_url(crate::updater::RELEASES_PAGE),
+        }
+    }
+
+    fn on_shortcuts(
+        &mut self,
+        _: &commands::ShowKeyboardShortcuts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_app_sheet(AppSheet::Shortcuts, window, cx);
+    }
+
+    fn on_release_notes(
+        &mut self,
+        _: &commands::ShowReleaseNotes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_app_sheet(AppSheet::whats_new(None), window, cx);
+    }
+
+    fn on_minimize(&mut self, _: &commands::Minimize, window: &mut Window, _: &mut Context<Self>) {
+        window.minimize_window();
+    }
+
+    fn on_zoom(&mut self, _: &commands::Zoom, window: &mut Window, _: &mut Context<Self>) {
+        window.zoom_window();
+    }
+
+    fn on_full_screen(
+        &mut self,
+        _: &commands::ToggleFullScreen,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        window.toggle_fullscreen();
+    }
+
+    /// The open repository's folder, unless the Welcome screen shows.
+    fn active_root(&self, cx: &Context<Self>) -> Option<PathBuf> {
+        self.active_model()
+            .filter(|_| !self.welcome)
+            .map(|model| model.read(cx).repository().root().to_path_buf())
+    }
+
+    fn on_reveal(&mut self, _: &commands::RevealInFinder, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(root) = self.active_root(cx) {
+            cx.reveal_path(&root);
+        }
+    }
+
+    fn on_open_editor(
+        &mut self,
+        _: &commands::OpenInEditor,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(root) = self.active_root(cx) {
+            crate::settings::open_in_editor(&root, cx);
+        }
+    }
+
+    fn on_copy_path(
+        &mut self,
+        _: &commands::CopyRepositoryPath,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(root) = self.active_root(cx) {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                root.display().to_string(),
+            ));
+            self.toasts.update(cx, |toasts, cx| {
+                toasts.push(
+                    "workspace.copied-path",
+                    Notice::new("Copied the repository's path"),
+                    cx,
+                );
+            });
+        }
     }
 
     fn on_terminal(
@@ -3345,6 +3654,18 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_switch_branch))
             .on_action(cx.listener(Self::on_new_branch))
+            .on_action(cx.listener(Self::on_about))
+            .on_action(cx.listener(Self::on_check_updates))
+            .on_action(cx.listener(Self::on_shortcuts))
+            .on_action(cx.listener(Self::on_release_notes))
+            .on_action(cx.listener(Self::on_minimize))
+            .on_action(cx.listener(Self::on_zoom))
+            .on_action(cx.listener(Self::on_full_screen))
+            .on_action(cx.listener(Self::on_reveal))
+            .on_action(cx.listener(Self::on_open_editor))
+            .on_action(cx.listener(Self::on_copy_path))
+            .on_action(cx.listener(Self::on_open_recent))
+            .on_action(cx.listener(Self::on_clear_recents))
             .size_full()
             .flex()
             .flex_col()
@@ -3370,6 +3691,7 @@ impl Render for Workspace {
             .child(self.render_new_issue(window, cx))
             .child(self.render_release(window, cx))
             .child(self.render_branch_picker(window, cx))
+            .child(self.render_app_sheet(window, cx))
             .child(self.toasts.clone())
     }
 }
@@ -3378,7 +3700,7 @@ impl Render for Workspace {
 mod tests;
 
 /// The Bonsai logo for the Welcome screen, drawn for the theme's mode.
-fn bonsai_mark(mode: ThemeMode) -> Arc<Image> {
+pub(crate) fn bonsai_mark(mode: ThemeMode) -> Arc<Image> {
     static LIGHT: LazyLock<Arc<Image>> = LazyLock::new(|| {
         let svg = include_bytes!("../../../../Assets/Brand/bonsai-mark.svg");
         Arc::new(Image::from_bytes(ImageFormat::Svg, svg.to_vec()))

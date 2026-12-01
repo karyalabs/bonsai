@@ -64,6 +64,10 @@ pub struct Settings {
     pub pull: PullSetting,
     /// Shows the Changes view as a folder tree.
     pub changes_tree: bool,
+    /// Looks for new versions of Bonsai on its own.
+    pub check_for_updates: bool,
+    /// A version the person chose to skip; automatic checks don't offer it.
+    pub skipped_update: Option<String>,
 }
 
 impl Default for Settings {
@@ -77,6 +81,8 @@ impl Default for Settings {
             auto_fetch_minutes: 10,
             changes_tree: false,
             pull: PullSetting::Merge,
+            check_for_updates: true,
+            skipped_update: None,
         }
     }
 }

@@ -14,6 +14,7 @@ use crate::{
         dialog::{dialog_footer, dialog_title},
         input::{Input, InputEvent, InputState},
         menu::{Menu, MenuItem, MenuState},
+        switch::Switch,
         theme::UiTheme,
         toggle_group::{ToggleGroup, ToggleGroupItem},
     },
@@ -430,6 +431,42 @@ impl Render for SettingsSheet {
                         &theme,
                     ),
                 ],
+                &theme,
+            ))
+            .child(Self::section(
+                "Updates",
+                LucideIcon::CircleArrowDown,
+                vec![Self::row(
+                    "Check for updates automatically",
+                    format!("You have Bonsai {}.", env!("CARGO_PKG_VERSION")),
+                    None,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            Button::new("settings.check-now")
+                                .label("Check Now")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::commands::CheckForUpdates),
+                                        cx,
+                                    );
+                                }),
+                        )
+                        .child(
+                            Switch::new("settings.check-updates")
+                                .aria_label("Check for updates automatically")
+                                .checked(current.check_for_updates)
+                                .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                    let on = *on;
+                                    this.save(cx, |s| s.check_for_updates = on);
+                                })),
+                        ),
+                    &theme,
+                )],
                 &theme,
             ))
             .when_some(self.error.clone(), |this, error| {
