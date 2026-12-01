@@ -374,8 +374,12 @@ impl Workspace {
                 }
                 cx.notify();
             });
-            let changes = cx.new(|cx| ChangesView::new(model.clone(), cx));
             let hosted_env = self.hosted_env();
+            let changes = cx.new(|cx| {
+                let mut changes = ChangesView::new(model.clone(), cx);
+                changes.set_hosted_env(hosted_env.clone(), cx);
+                changes
+            });
             let diff = cx.new(|cx| {
                 let mut diff = DiffPane::new(model.clone(), cx);
                 diff.set_hosted_env(hosted_env.clone());
@@ -1880,6 +1884,8 @@ impl Workspace {
                 .update(cx, |diff, _| diff.set_hosted_env(env.clone()));
             tab.branch_pull
                 .update(cx, |pull, cx| pull.set_hosted_env(env.clone(), cx));
+            tab.changes
+                .update(cx, |changes, cx| changes.set_hosted_env(env.clone(), cx));
         }
         self.hosted_env = Some(env);
     }

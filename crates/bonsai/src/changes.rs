@@ -336,6 +336,8 @@ pub struct ChangesView {
     pending_discard: Targets,
     /// Built on first render, which has the window its inputs need.
     composer: Option<Entity<CommitComposer>>,
+    /// Handed to the commit box, which offers open issues to close.
+    hosted: Option<crate::hosted::HostedEnv>,
     /// Lines added and removed per file, read after each snapshot.
     counts: Rc<LineCounts>,
     counts_task: Option<Task<()>>,
@@ -482,6 +484,7 @@ impl ChangesView {
             discard: DialogHandle::new(false),
             pending_discard: Targets::default(),
             composer: None,
+            hosted: None,
             counts: Rc::default(),
             counts_task: None,
             filter: None,
@@ -1515,12 +1518,36 @@ fn describe(verb: &str, paths: &[PathBuf]) -> String {
     }
 }
 
+impl ChangesView {
+    pub fn set_hosted_env(&mut self, env: crate::hosted::HostedEnv, cx: &mut Context<Self>) {
+        if let Some(composer) = &self.composer {
+            composer.update(cx, |composer, cx| composer.set_hosted_env(env.clone(), cx));
+        }
+        self.hosted = Some(env);
+    }
+
+    /// The commit box, once shown.
+    #[must_use]
+    pub fn composer(&self) -> Option<&Entity<CommitComposer>> {
+        self.composer.as_ref()
+    }
+}
+
 impl Render for ChangesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.clone();
         let composer = self
             .composer
-            .get_or_insert_with(|| cx.new(|cx| CommitComposer::new(model, window, cx)))
+            .get_or_insert_with(|| {
+                let hosted = self.hosted.clone();
+                cx.new(|cx| {
+                    let mut composer = CommitComposer::new(model, window, cx);
+                    if let Some(env) = hosted {
+                        composer.set_hosted_env(env, cx);
+                    }
+                    composer
+                })
+            })
             .clone();
         let filter = self.ensure_filter(window, cx);
         let theme = UiTheme::read(cx).clone();
