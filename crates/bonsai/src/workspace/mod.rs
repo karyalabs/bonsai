@@ -45,6 +45,7 @@ use crate::{
     rebase_sheet::{RebaseEvent, RebaseSheet},
     reflog_view::{ReflogEvent, ReflogView},
     refs::{RefDialog, RefsEvent, RefsPanel},
+    release_sheet::{ReleaseEvent, ReleaseSheet},
     remote_browser::{RemoteBrowser, RemoteBrowserEvent},
     repo_settings_sheet::{RepoSettingsEvent, RepoSettingsSheet},
     repository::{RepositoryEvent, RepositoryModel, UndoNote},
@@ -173,6 +174,10 @@ pub struct Workspace {
     remote_browser: Option<(Entity<RemoteBrowser>, Subscription)>,
     /// A path to open Purge from History for on the next render.
     purge_requested: Option<PathBuf>,
+    /// A tag a release was asked for, opened on the next render.
+    release_requested: Option<String>,
+    release_handle: DialogHandle,
+    release: Option<(Entity<ReleaseSheet>, Subscription)>,
     /// Accounts and HTTP for pull requests and issues; built when first
     /// needed unless a test set them.
     hosted_env: Option<HostedEnv>,
@@ -250,6 +255,9 @@ impl Workspace {
             new_issue: None,
             remote_browser: None,
             purge_requested: None,
+            release_requested: None,
+            release_handle: DialogHandle::new(false),
+            release: None,
             hosted_env: None,
             sheet_request: None,
             welcome: false,
@@ -483,6 +491,9 @@ impl Workspace {
                             if let Err(error) = this.open_path(path, true, cx) {
                                 this.message = Some(error);
                             }
+                        }
+                        RefsEvent::CreateRelease(tag) => {
+                            this.release_requested = Some(tag.clone());
                         }
                     }
                     cx.notify();
@@ -1490,6 +1501,76 @@ impl Workspace {
         self.new_issue = Some((sheet, events));
         self.new_issue_handle.open(window, cx);
         cx.notify();
+    }
+
+    /// Opens Create Release for `tag` in the active repository.
+    pub fn show_release(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().cloned() else {
+            return;
+        };
+        let env = self.hosted_env();
+        let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+        let (repository, target) = {
+            let model = model.read(cx);
+            (
+                model.repository().clone(),
+                crate::hosted::release_target(model.snapshot(), accounts.list()),
+            )
+        };
+        let sheet = cx.new(|cx| {
+            ReleaseSheet::new(
+                tag,
+                target,
+                repository,
+                &accounts,
+                env.client.clone(),
+                window,
+                cx,
+            )
+        });
+        let events = cx.subscribe_in(
+            &sheet,
+            window,
+            move |this, _, event: &ReleaseEvent, window, cx| {
+                this.release_handle.close(window, cx);
+                this.release = None;
+                if matches!(event, ReleaseEvent::ManageAccounts) {
+                    this.sheet_request = Some(SheetRequest::Accounts);
+                }
+                cx.notify();
+            },
+        );
+        self.release = Some((sheet, events));
+        self.release_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn release_sheet(&self) -> Option<&Entity<ReleaseSheet>> {
+        self.release.as_ref().map(|(sheet, _)| sheet)
+    }
+
+    fn render_release(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.release.popup", "Create Release", cx)
+            .max_w(px(600.))
+            .when_some(
+                self.release_sheet().cloned(),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog("workspace.release", &self.release_handle, popup, window, cx).on_cancel(
+            move |_, _, cx| {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.release = None;
+                    cx.notify();
+                });
+                true
+            },
+        )
     }
 
     #[must_use]
@@ -3033,6 +3114,9 @@ impl Render for Workspace {
         if let Some(path) = self.purge_requested.take() {
             self.show_purge(Some(path), window, cx);
         }
+        if let Some(tag) = self.release_requested.take() {
+            self.show_release(tag, window, cx);
+        }
         self.show_message_toast(cx);
         let title_bar = self.render_title_bar(window, cx);
         let theme = UiTheme::read(cx).clone();
@@ -3167,6 +3251,7 @@ impl Render for Workspace {
             .child(self.render_publish(window, cx))
             .child(self.render_create_pull(window, cx))
             .child(self.render_new_issue(window, cx))
+            .child(self.render_release(window, cx))
             .child(self.render_branch_picker(window, cx))
             .child(self.toasts.clone())
     }

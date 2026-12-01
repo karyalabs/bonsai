@@ -124,6 +124,8 @@ pub enum RefsEvent {
     OpenRepository(PathBuf),
     /// Compare `head` against `base`.
     Compare { base: String, head: String },
+    /// Publish a release for this tag on the hosted remote.
+    CreateRelease(String),
 }
 
 /// Something to switch to.
@@ -1468,6 +1470,16 @@ impl RefsPanel {
                         });
                     }
                 })),
+            );
+        }
+        if !snapshot.remotes.is_empty() {
+            items.push(
+                MenuItem::new("refs.tag.release", "Create Release…")
+                    .icon(LucideIcon::Rocket)
+                    .on_click(with(&this, {
+                        let name = name.clone();
+                        move |_, _, cx| cx.emit(RefsEvent::CreateRelease(name.clone()))
+                    })),
             );
         }
         items.push(MenuItem::separator());

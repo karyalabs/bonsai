@@ -25,6 +25,7 @@ mod purge;
 mod rebase;
 mod redact;
 mod reflog;
+mod release;
 mod remote;
 mod repo_settings;
 mod repository;
@@ -68,6 +69,7 @@ pub use purge::{
 };
 pub use rebase::{RebaseAction, RebaseStep, autosquash, rebase_todo};
 pub use reflog::{ReflogAction, ReflogEntry};
+pub use release::ReleaseDraft;
 pub use remote::RemoteFailure;
 pub use repo_settings::{ConfigValue, Hook, RepoSettings, RepoSettingsEdit, SigningChoice};
 pub use repository::Repository;

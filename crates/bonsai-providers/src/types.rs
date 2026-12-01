@@ -329,6 +329,27 @@ pub struct NewIssue {
     pub body: String,
 }
 
+/// A release to publish for a tag that is already on the remote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewRelease {
+    pub tag: String,
+    pub name: String,
+    /// Markdown, possibly empty.
+    pub body: String,
+    /// Saved but not published (GitHub only).
+    pub draft: bool,
+    /// Marked as not ready for production (GitHub only).
+    pub prerelease: bool,
+}
+
+/// A published release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub name: String,
+    pub web_url: String,
+}
+
 /// A pull request to open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewPullRequest {
@@ -464,6 +485,28 @@ pub trait Provider: Send + Sync {
         full_name: &'a str,
         new: &'a NewIssue,
     ) -> BoxFuture<'a, Result<Issue>>;
+
+    /// Whether the host has releases: GitHub and GitLab do, Bitbucket
+    /// doesn't.
+    fn supports_releases(&self) -> bool {
+        false
+    }
+
+    /// Whether a release can be a draft or a pre-release (GitHub).
+    fn release_flags(&self) -> bool {
+        false
+    }
+
+    /// Publishes a release for a tag already pushed to the remote.
+    fn create_release<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _new: &'a NewRelease,
+    ) -> BoxFuture<'a, Result<Release>> {
+        let name = self.kind().name();
+        Box::pin(async move { Err(Error::Rejected(format!("{name} has no releases."))) })
+    }
 
     /// Reviews a pull request: approves it, or asks for changes with `body`
     /// saying what. GitLab has no request for changes.
