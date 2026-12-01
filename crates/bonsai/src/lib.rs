@@ -21,6 +21,7 @@ pub mod files;
 pub mod history;
 pub mod hosted;
 pub mod http;
+pub mod insights_view;
 pub mod new_issue_sheet;
 pub mod publish_sheet;
 pub mod purge_sheet;

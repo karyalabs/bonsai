@@ -38,6 +38,7 @@ use crate::{
     files::{FilesEvent, FilesView, Revision},
     history::{EditCommits, HistoryEvent, HistoryView},
     hosted::{HostedEnv, HostedEvent, HostedKind, HostedView},
+    insights_view::{InsightsEvent, InsightsView},
     new_issue_sheet::{NewIssueEvent, NewIssueSheet},
     publish_sheet::{PublishEvent, PublishSheet},
     purge_sheet::{PurgeEvent, PurgeSheet, backup_dir},
@@ -71,6 +72,7 @@ pub enum Section {
     History,
     Files,
     Compare,
+    Insights,
     Reflog,
     Activity,
     PullRequests,
@@ -108,6 +110,7 @@ struct RepositoryTab {
     history: Entity<HistoryView>,
     files: Entity<FilesView>,
     reflog: Entity<ReflogView>,
+    insights: Entity<InsightsView>,
     compare: Entity<CompareView>,
     conflict: Entity<ConflictView>,
     /// Built the first time their section opens.
@@ -120,6 +123,7 @@ struct RepositoryTab {
     _diff_events: Subscription,
     _files_events: Subscription,
     _reflog_events: Subscription,
+    _insights_events: Subscription,
     _compare_events: Subscription,
     _bisect_events: Subscription,
 }
@@ -551,6 +555,18 @@ impl Workspace {
                         }
                     },
                 );
+            let insights = cx.new(|cx| InsightsView::new(model.clone(), cx));
+            let insights_history = history.downgrade();
+            let insights_events = cx.subscribe(
+                &insights,
+                move |this, _, event: &InsightsEvent, cx| match event {
+                    InsightsEvent::Search(text) => {
+                        let _ =
+                            insights_history.update(cx, |history, cx| history.search_for(text, cx));
+                        this.set_section(Section::History, cx);
+                    }
+                },
+            );
             let compare = cx.new(|cx| CompareView::new(model.clone(), refs.clone(), cx));
             let compare_diff = diff.downgrade();
             let compare_history = history.downgrade();
@@ -593,6 +609,7 @@ impl Workspace {
                 history,
                 files,
                 reflog,
+                insights,
                 compare,
                 conflict,
                 pulls: None,
@@ -603,6 +620,7 @@ impl Workspace {
                 _diff_events: diff_events,
                 _files_events: files_events,
                 _reflog_events: reflog_events,
+                _insights_events: insights_events,
                 _compare_events: compare_events,
                 _bisect_events: bisect_events,
                 _events: events,
@@ -1734,6 +1752,9 @@ impl Workspace {
             if previous == Section::Compare {
                 tab.compare.update(cx, |compare, _| compare.deactivate());
             }
+            if previous == Section::Insights {
+                tab.insights.update(cx, |insights, _| insights.deactivate());
+            }
             match section {
                 Section::History => tab.history.update(cx, HistoryView::emit_selection),
                 Section::Changes | Section::Activity => {
@@ -1741,6 +1762,7 @@ impl Workspace {
                 }
                 Section::Files => tab.files.update(cx, FilesView::activate),
                 Section::Reflog => tab.reflog.update(cx, ReflogView::activate),
+                Section::Insights => tab.insights.update(cx, InsightsView::activate),
                 Section::Compare => tab.compare.update(cx, CompareView::activate),
                 Section::PullRequests | Section::Issues => {}
             }
@@ -1886,6 +1908,17 @@ impl Workspace {
     #[must_use]
     pub fn compare_view(&self) -> Option<Entity<CompareView>> {
         self.tabs.get(self.active).map(|tab| tab.compare.clone())
+    }
+
+    fn on_insights(&mut self, _: &commands::ShowInsights, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_section(Section::Insights, cx);
+        cx.notify();
+    }
+
+    /// The active tab's Insights view.
+    #[must_use]
+    pub fn insights_view(&self) -> Option<Entity<InsightsView>> {
+        self.tabs.get(self.active).map(|tab| tab.insights.clone())
     }
 
     fn on_reflog(&mut self, _: &commands::ShowReflog, _: &mut Window, cx: &mut Context<Self>) {
@@ -2240,6 +2273,19 @@ impl Workspace {
                     })),
             )
             .child(
+                SidebarItem::new("workspace.section.insights", "Insights")
+                    .icon(
+                        lucide(LucideIcon::ChartColumn)
+                            .size(px(16.))
+                            .text_color(c.sidebar_foreground),
+                    )
+                    .selected(self.section == Section::Insights)
+                    .on_activate(cx.listener(|this, _, _, cx| {
+                        this.set_section(Section::Insights, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
                 SidebarItem::new("workspace.section.reflog", "Reflog")
                     .icon(
                         lucide(LucideIcon::ArchiveRestore)
@@ -2349,6 +2395,10 @@ impl Workspace {
                 Some(tab) => tab.compare.clone().into_any_element(),
                 None => div().into_any_element(),
             },
+            (Section::Insights, Some(_), _) => match self.tabs.get(self.active) {
+                Some(tab) => tab.insights.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
             (Section::Reflog, Some(_), _) => match self.tabs.get(self.active) {
                 Some(tab) => tab.reflog.clone().into_any_element(),
                 None => div().into_any_element(),
@@ -2375,6 +2425,10 @@ impl Workspace {
             .bg(theme.colors.background)
             .map(|this| match self.hosted_view() {
                 Some(view) => this.child(HostedView::render_detail(&view, cx)),
+                None if self.section == Section::Insights => match self.tabs.get(self.active) {
+                    Some(tab) => this.child(InsightsView::render_detail(&tab.insights, cx)),
+                    None => this,
+                },
                 None if self.section == Section::Files => match self.tabs.get(self.active) {
                     Some(tab) => this.child(FilesView::render_detail(&tab.files, cx)),
                     None => this,
@@ -3061,6 +3115,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_history))
             .on_action(cx.listener(Self::on_files))
             .on_action(cx.listener(Self::on_reflog))
+            .on_action(cx.listener(Self::on_insights))
             .on_action(cx.listener(Self::on_compare))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_undo))
