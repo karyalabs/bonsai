@@ -1447,6 +1447,75 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn shows_the_branchs_pull_request_in_the_title_bar(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(&local, &["switch", "-q", "-c", "feature/sync"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Arc::new(Routes {
+            routes: vec![
+                (
+                    Method::Get,
+                    "/pulls?",
+                    format!(
+                        "[{},{}]",
+                        pull(6, "feature/sync", "grace/engine", false),
+                        pull(7, "feature/sync", "ada/engine", false)
+                    ),
+                ),
+                (
+                    Method::Get,
+                    "/commits/abc7/check-runs",
+                    r#"{"check_runs":[{"name":"core","status":"in_progress","conclusion":null,"html_url":null}]}"#.into(),
+                ),
+            ],
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        let pull = workspace.read_with(cx, |w, cx| {
+            w.tabs[w.active].branch_pull.read(cx).found().cloned()
+        });
+        let pull = pull.expect("the branch's pull request is found");
+        assert_eq!(pull.number, 7, "not the fork's");
+        assert_eq!(
+            pull.checks.map(|(state, _)| state),
+            Some(bonsai_providers::CheckState::Pending)
+        );
+        workspace.update(cx, |workspace, cx| workspace.show_branch_pull(7, cx));
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected().map(|item| item.number), Some(7));
+        });
+    }
+
+    #[gpui_kit::test]
     fn shows_a_commits_ci_checks(cx: &mut TestAppContext) {
         use bonsai_providers::Method;
         let dir = tempfile::tempdir().unwrap();

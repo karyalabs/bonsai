@@ -29,6 +29,7 @@ use crate::{
     accounts_sheet::{AccountsEvent, AccountsSheet},
     activity_panel::ActivityPanel,
     bisect_bar::{BisectBar, BisectEvent},
+    branch_pull::BranchPull,
     changes::{ChangesEvent, ChangesView},
     commands::{self, COMMANDS},
     compare_view::{CompareEvent, CompareView},
@@ -104,6 +105,8 @@ struct RepositoryTab {
     model: Entity<RepositoryModel>,
     changes: Entity<ChangesView>,
     diff: Entity<DiffPane>,
+    /// The current branch's open pull request, for the title bar.
+    branch_pull: Entity<BranchPull>,
     refs: Entity<RefsPanel>,
     sync: Entity<SyncBar>,
     bisect: Entity<BisectBar>,
@@ -375,9 +378,15 @@ impl Workspace {
             let hosted_env = self.hosted_env();
             let diff = cx.new(|cx| {
                 let mut diff = DiffPane::new(model.clone(), cx);
-                diff.set_hosted_env(hosted_env);
+                diff.set_hosted_env(hosted_env.clone());
                 diff
             });
+            let branch_pull = cx.new(|cx| {
+                let mut pull = BranchPull::new(model.clone(), cx);
+                pull.set_hosted_env(hosted_env, cx);
+                pull
+            });
+            cx.observe(&branch_pull, |_, _, cx| cx.notify()).detach();
             let refs = cx.new(|cx| RefsPanel::new(model.clone(), cx));
             let sync = cx.new(|cx| SyncBar::new(model.clone(), cx));
             let bisect = cx.new(|cx| BisectBar::new(model.clone(), cx));
@@ -618,6 +627,7 @@ impl Workspace {
                 model,
                 changes,
                 diff,
+                branch_pull,
                 refs,
                 sync,
                 bisect,
@@ -1864,6 +1874,8 @@ impl Workspace {
         for tab in &self.tabs {
             tab.diff
                 .update(cx, |diff, _| diff.set_hosted_env(env.clone()));
+            tab.branch_pull
+                .update(cx, |pull, cx| pull.set_hosted_env(env.clone(), cx));
         }
         self.hosted_env = Some(env);
     }
@@ -1921,6 +1933,18 @@ impl Workspace {
         };
         *slot = Some((view.clone(), events));
         Some(view)
+    }
+
+    /// Opens Pull Requests at the current branch's pull request.
+    pub fn show_branch_pull(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.set_section(Section::PullRequests, cx);
+        if let Some(view) = self.ensure_hosted(cx) {
+            view.update(cx, |view, cx| {
+                view.select(number, cx);
+                view.load_conversation(cx);
+            });
+        }
+        cx.notify();
     }
 
     /// Shows `oid`'s files in Files.

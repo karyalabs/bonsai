@@ -311,6 +311,38 @@ impl Workspace {
                 )
         });
 
+        let pull_button = tab
+            .and_then(|t| t.branch_pull.read(cx).found().cloned())
+            .map(|pull| {
+                let mut tip = format!("Pull request #{}: {}", pull.number, pull.title);
+                if let Some((_, summary)) = &pull.checks {
+                    tip.push_str(" · ");
+                    tip.push_str(summary);
+                }
+                let number = pull.number;
+                bar_button("titlebar.pull", tip, false, &theme)
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_branch_pull(number, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(icon(LucideIcon::GitPullRequest))
+                            .child(
+                                div()
+                                    .text_color(c.sidebar_accent_foreground)
+                                    .child(format!("#{}", pull.number)),
+                            )
+                            .when_some(pull.checks, |this, (state, _)| {
+                                this.child(
+                                    lucide(crate::hosted::check_icon(state))
+                                        .size(px(13.))
+                                        .text_color(crate::hosted::check_color(state, cx)),
+                                )
+                            }),
+                    )
+            });
+
         let sidebar_open = self.session.sidebar_open;
         let left = div()
             .flex()
@@ -347,7 +379,8 @@ impl Workspace {
             .when_some(branch_button, |this, button| {
                 this.child(div().text_color(c.border).text_sm().px(px(2.)).child("/"))
                     .child(button)
-            });
+            })
+            .children(pull_button);
 
         let palette = bar_button("titlebar.palette", "Search Commands (⌘K)", false, &theme)
             .on_click(|_, window, cx| {
