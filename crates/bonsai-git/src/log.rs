@@ -76,6 +76,8 @@ pub struct CommitDetails {
     /// The whole message, summary and body.
     pub message: String,
     pub signature: SignatureStatus,
+    /// Its note (`git notes`), if it has one.
+    pub notes: Option<String>,
 }
 
 /// What Git says about a commit's signature (`%G?`).
@@ -327,7 +329,8 @@ impl LogReader {
 impl Repository {
     /// The full details of one commit.
     pub fn commit_details(&self, oid: &Oid) -> Result<CommitDetails> {
-        let format = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%G?%x1f%B";
+        let format =
+            "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%G?%x1f%N%x1f%B";
         let output = self.git().run(
             &self
                 .git()
@@ -335,8 +338,21 @@ impl Repository {
                 .cwd(self.root()),
         )?;
         let text = output.stdout_lossy();
-        let fields: Vec<&str> = text.splitn(10, FIELD).collect();
-        let [hash, parents, an, ae, at, cn, ce, ct, signature, message] = fields[..] else {
+        let fields: Vec<&str> = text.splitn(11, FIELD).collect();
+        let [
+            hash,
+            parents,
+            an,
+            ae,
+            at,
+            cn,
+            ce,
+            ct,
+            signature,
+            notes,
+            message,
+        ] = fields[..]
+        else {
             return Err(Error::Parse(format!(
                 "unexpected commit record for {}",
                 oid.as_str()
@@ -359,7 +375,23 @@ impl Repository {
             committer_time: time(ct)?,
             message: message.trim_end().to_owned(),
             signature: SignatureStatus::parse(signature),
+            notes: Some(notes.trim().to_owned()).filter(|notes| !notes.is_empty()),
         })
+    }
+
+    /// Sets the note on a commit (`git notes`), replacing any it has. An
+    /// empty note removes it.
+    pub fn set_note(&self, oid: &Oid, note: &str) -> Result<()> {
+        let git = self.git();
+        let note = note.trim();
+        let command = if note.is_empty() {
+            git.command(["notes", "remove", "--ignore-missing", oid.as_str()])
+        } else {
+            git.command(["notes", "add", "-f", "-F", "-", oid.as_str()])
+                .stdin(format!("{note}\n"))
+        };
+        git.run(&command.cwd(self.root()))?;
+        Ok(())
     }
 }
 
