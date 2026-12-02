@@ -509,6 +509,13 @@ impl ChangesView {
         }
     }
 
+    /// Shows where Absorb would put the staged changes.
+    pub fn plan_absorb(&mut self, cx: &mut Context<Self>) {
+        if let Some(composer) = &self.composer {
+            composer.update(cx, CommitComposer::plan_absorb);
+        }
+    }
+
     #[must_use]
     pub fn rows(&self) -> &[ChangeRow] {
         &self.rows

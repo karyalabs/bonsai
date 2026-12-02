@@ -2970,6 +2970,21 @@ impl Workspace {
         }
     }
 
+    fn on_absorb_staged(
+        &mut self,
+        _: &commands::AbsorbStaged,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.welcome {
+            return;
+        }
+        if let Some(changes) = self.tabs.get(self.active).map(|tab| tab.changes.clone()) {
+            self.set_section(Section::Changes, cx);
+            changes.update(cx, ChangesView::plan_absorb);
+        }
+    }
+
     fn active_sync(&self) -> Option<Entity<SyncBar>> {
         self.tabs
             .get(self.active)
@@ -4190,6 +4205,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_commit_and_push))
+            .on_action(cx.listener(Self::on_absorb_staged))
             .on_action(cx.listener(Self::on_fetch))
             .on_action(cx.listener(Self::on_pull))
             .on_action(cx.listener(Self::on_push))
