@@ -1440,6 +1440,7 @@ impl CommentBody {
             author: self.user.map(Participant::into_person).unwrap_or_default(),
             body: self.content.and_then(|c| c.raw).unwrap_or_default(),
             created_at: self.created_on,
+            reactions: Vec::new(),
         }
     }
 }
