@@ -1633,8 +1633,10 @@ impl HostedView {
         }
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(match self.kind {
-                HostedKind::PullRequests => "Filter by title, #number, author:, label: or branch",
-                HostedKind::Issues => "Filter by title, #number, author: or label:",
+                HostedKind::PullRequests => {
+                    "Filter by title, #number, author:, label:, milestone: or branch"
+                }
+                HostedKind::Issues => "Filter by title, #number, author:, label: or milestone:",
             })
         });
         cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
@@ -2906,6 +2908,9 @@ impl HostedView {
         );
         if let Some(comments) = item.comments.filter(|n| *n > 0) {
             let _ = write!(meta, " · {}", comment_count(comments));
+        }
+        if let Some(milestone) = &item.milestone {
+            let _ = write!(meta, " · {}", milestone.title);
         }
         div()
             .id(("hosted.row", item.number))
@@ -5047,9 +5052,9 @@ impl Render for HostedView {
 }
 
 /// Whether `item` matches every word of `query`, ignoring case: `#12`
-/// matches a number starting 12, `author:ada` and `label:bug` match those
-/// fields, and any other word matches the title, number, author, labels or
-/// branches.
+/// matches a number starting 12, `author:ada`, `label:bug` and
+/// `milestone:1.0` match those fields, and any other word matches the title,
+/// number, author, labels, milestone or branches.
 #[must_use]
 pub fn matches_query(item: &Item, query: &str) -> bool {
     let has = |text: &str, word: &str| text.to_lowercase().contains(word);
@@ -5064,11 +5069,21 @@ pub fn matches_query(item: &Item, query: &str) -> bool {
         if let Some(label) = word.strip_prefix("label:") {
             return item.labels.iter().any(|l| has(&l.name, label));
         }
+        if let Some(milestone) = word.strip_prefix("milestone:") {
+            return item
+                .milestone
+                .as_ref()
+                .is_some_and(|m| has(&m.title, milestone));
+        }
         has(&item.title, &word)
             || item.number.to_string() == word
             || has(&item.author.username, &word)
             || has(item.author.name(), &word)
             || item.labels.iter().any(|l| has(&l.name, &word))
+            || item
+                .milestone
+                .as_ref()
+                .is_some_and(|m| has(&m.title, &word))
             || item
                 .pull
                 .as_ref()
@@ -5097,7 +5112,11 @@ mod tests {
                 color: None,
             }],
             assignees: Vec::new(),
-            milestone: None,
+            milestone: Some(Milestone {
+                id: 3,
+                title: "Spring 1.4".into(),
+                due_on: None,
+            }),
             comments: None,
             created_at: String::new(),
             updated_at: String::new(),
@@ -5120,12 +5139,21 @@ mod tests {
             "author:grace",
             "author:hopper",
             "label:UI",
+            "milestone:spring",
+            "1.4",
             "feature/",
             "hopper sync",
         ] {
             assert!(matches_query(&item, query), "{query:?} matches");
         }
-        for query in ["#2", "14", "author:ada", "label:bug", "sync crash"] {
+        for query in [
+            "#2",
+            "14",
+            "author:ada",
+            "label:bug",
+            "milestone:summer",
+            "sync crash",
+        ] {
             assert!(!matches_query(&item, query), "{query:?} doesn't match");
         }
     }
