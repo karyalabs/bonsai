@@ -31,6 +31,7 @@ use crate::{
     repository::{RepositoryEvent, RepositoryModel},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
+        checkbox::Checkbox,
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         input::{Input, InputEvent, InputState},
         markdown::markdown,
@@ -395,6 +396,64 @@ const FILTERS: [(StateFilter, &str); 3] = [
     (StateFilter::All, "All"),
 ];
 
+/// Files marked viewed in pull requests, kept beside the accounts file as
+/// `{"owner/name#7": ["path\u0000hash", …]}`. A file whose diff changes
+/// since is unviewed again, as on GitHub.
+#[derive(Debug, Default)]
+struct ViewedFiles {
+    path: PathBuf,
+    marks: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+impl ViewedFiles {
+    fn load(path: PathBuf) -> Self {
+        let marks = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self { path, marks }
+    }
+
+    fn key(full_name: &str, number: u64) -> String {
+        format!("{full_name}#{number}")
+    }
+
+    /// The file and its diff, so a changed diff reads as not viewed.
+    fn mark(file: &ChangedFile) -> String {
+        // FNV-1a: stable across runs and builds, unlike std's hasher.
+        let text = file.patch.as_deref().map_or_else(
+            || format!("{}+{}-{}", file.path, file.additions, file.deletions),
+            str::to_owned,
+        );
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        format!("{}\u{0}{hash:016x}", file.path)
+    }
+
+    fn contains(&self, key: &str, file: &ChangedFile) -> bool {
+        self.marks
+            .get(key)
+            .is_some_and(|marks| marks.contains(&Self::mark(file)))
+    }
+
+    fn set(&mut self, key: &str, file: &ChangedFile, viewed: bool) {
+        let marks = self.marks.entry(key.to_owned()).or_default();
+        // Older marks for the same path are stale either way.
+        let prefix = format!("{}\u{0}", file.path);
+        marks.retain(|mark| !mark.starts_with(&prefix));
+        if viewed {
+            marks.insert(Self::mark(file));
+        }
+        if marks.is_empty() {
+            self.marks.remove(key);
+        }
+        if let Ok(json) = serde_json::to_vec(&self.marks) {
+            let _ = std::fs::write(&self.path, json);
+        }
+    }
+}
+
 /// Forking the repository into the account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ForkState {
@@ -526,6 +585,8 @@ pub struct HostedView {
     /// The pull request being made a draft, or ready for review.
     drafting: Option<u64>,
     tasks: Vec<Task<()>>,
+    /// Files marked viewed in pull requests.
+    viewed: ViewedFiles,
 }
 
 /// The pull request a merge preview is for, and the base and head
@@ -814,6 +875,7 @@ impl HostedView {
                 }
             }
         });
+        let viewed = ViewedFiles::load(env.accounts_path.with_file_name("viewed-files.json"));
         Self {
             open_after,
             _model_events: model_events,
@@ -883,6 +945,7 @@ impl HostedView {
             my_reactions: std::collections::HashSet::new(),
             drafting: None,
             tasks: Vec::new(),
+            viewed,
         }
     }
 
@@ -2417,6 +2480,39 @@ impl HostedView {
                     if t.connected.account.kind == ProviderKind::Bitbucket))
             }
         }
+    }
+
+    fn viewed_key(&self, number: u64) -> Option<String> {
+        match &self.availability {
+            Availability::Ready(target) => Some(ViewedFiles::key(&target.full_name, number)),
+            _ => None,
+        }
+    }
+
+    /// Whether `file` of pull request `number` is marked viewed, at its
+    /// current diff.
+    #[must_use]
+    pub fn is_viewed(&self, number: u64, file: &ChangedFile) -> bool {
+        let Some(key) = self.viewed_key(number) else {
+            return false;
+        };
+        self.viewed.contains(&key, file)
+    }
+
+    /// Marks a file of pull request `number` viewed, which folds its diff,
+    /// or not viewed.
+    pub fn set_viewed(
+        &mut self,
+        number: u64,
+        file: &ChangedFile,
+        viewed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.viewed_key(number) else {
+            return;
+        };
+        self.viewed.set(&key, file, viewed);
+        cx.notify();
     }
 
     /// Whether the repository can be forked into the signed-in account: it
@@ -5207,7 +5303,19 @@ impl HostedView {
             Some(Files::Loaded(files)) => files,
         };
         let mut list = div().flex().flex_col().gap(px(10.));
+        let viewed_count = files.iter().filter(|f| this.is_viewed(number, f)).count();
+        if !files.is_empty() {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .child(format!("{viewed_count} of {} files viewed", files.len())),
+            );
+        }
         for (i, file) in files.iter().enumerate() {
+            let viewed = this.is_viewed(number, file);
+            let mark = view.clone();
+            let marked = file.clone();
             let shown_path = match &file.old_path {
                 Some(old) => format!("{old} → {}", file.path),
                 None => file.path.clone(),
@@ -5240,7 +5348,39 @@ impl HostedView {
                     div()
                         .text_color(c.destructive)
                         .child(format!("−{}", file.deletions)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .pl(px(6.))
+                        .child(
+                            Checkbox::new(("hosted.viewed", i))
+                                .checked(viewed)
+                                .aria_label("Viewed")
+                                .on_change(move |checked: &bool, _, cx| {
+                                    let checked = *checked;
+                                    mark.update(cx, |this, cx| {
+                                        this.set_viewed(number, &marked, checked, cx);
+                                    });
+                                }),
+                        )
+                        .child("Viewed"),
                 );
+            if viewed {
+                list = list.child(
+                    div()
+                        .id(("hosted.file", i))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c.border)
+                        .overflow_hidden()
+                        .opacity(0.7)
+                        .child(header),
+                );
+                continue;
+            }
             let comments: Vec<&LineComment> = this
                 .line_comments(number)
                 .iter()
