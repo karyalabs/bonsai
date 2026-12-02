@@ -9,9 +9,9 @@ use std::{
 };
 
 use bonsai_git::{
-    ApplyMode, CommitDetails, DiffOptions, DiffOutput, DiffTarget, FileVersion, LfsPointer,
-    LinePosition, LineSide, Oid, SignatureStatus, SubmoduleCommit, SubmoduleMove, Whitespace,
-    format_bytes, hunk_changes, parse_lfs_patch, parse_submodule_patch, partial_patch,
+    ApplyMode, CommitDetails, CommitReach, DiffOptions, DiffOutput, DiffTarget, FileVersion,
+    LfsPointer, LinePosition, LineSide, Oid, SignatureStatus, SubmoduleCommit, SubmoduleMove,
+    Whitespace, format_bytes, hunk_changes, parse_lfs_patch, parse_submodule_patch, partial_patch,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -265,6 +265,8 @@ pub struct DiffPane {
     rerun_error: Option<(String, SharedString)>,
     /// Commits whose checks are read again however fresh they are.
     checks_stale: std::collections::HashSet<String>,
+    /// The shown commit's first release and the branches that contain it.
+    reach: Option<(Oid, CommitReach)>,
     /// The note being written, and the commit it is for.
     pub(crate) note_editor: Option<(Oid, Entity<TextareaState>)>,
     _events: Subscription,
@@ -343,6 +345,7 @@ impl DiffPane {
             rerunning: None,
             rerun_error: None,
             checks_stale: std::collections::HashSet::new(),
+            reach: None,
             note_editor: None,
             _events: events,
         }
@@ -512,6 +515,7 @@ impl DiffPane {
         let generation = self.generation;
         if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
             self.load_checks(&oid, cx);
+            self.load_reach(oid, generation, cx);
         }
         let Some(target) = self.target.clone() else {
             self.status = PaneStatus::Nothing;
@@ -600,6 +604,105 @@ impl DiffPane {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Reads which release and branches contain `oid`, apart from the
+    /// diff since `--contains` walks every ref.
+    fn load_reach(&mut self, oid: Oid, generation: u64, cx: &mut Context<Self>) {
+        if self.reach.as_ref().is_some_and(|(shown, _)| *shown == oid) {
+            return;
+        }
+        self.reach = None;
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn({
+            let oid = oid.clone();
+            async move { repository.commit_reach(&oid).ok() }
+        });
+        cx.spawn(async move |this, cx| {
+            let reach = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation == generation
+                    && let Some(reach) = reach
+                {
+                    this.reach = Some((oid, reach));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The shown commit's reach, once read.
+    #[must_use]
+    pub fn reach(&self) -> Option<&CommitReach> {
+        match (&self.reach, &self.target) {
+            (Some((oid, reach)), Some(DiffTarget::Commit(target))) if oid == target => Some(reach),
+            _ => None,
+        }
+    }
+
+    /// The commit's first release and the branches that contain it.
+    fn render_reach(&self, theme: &UiTheme) -> Option<gpui_kit::Div> {
+        let reach = self.reach()?;
+        let c = &theme.colors;
+        let (release, branches) = reach_text(reach);
+        let item = |icon: LucideIcon, text: String, color: gpui_kit::Rgba| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .min_w_0()
+                .text_color(color)
+                .child(lucide(icon).size(px(12.)).flex_none().text_color(color))
+                .child(div().truncate().child(text))
+        };
+        let everything = reach
+            .branches
+            .iter()
+            .chain(&reach.remote_branches)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .when_some(release, |this, (text, released)| {
+                    this.child(
+                        item(
+                            LucideIcon::Tag,
+                            text,
+                            if released {
+                                c.foreground
+                            } else {
+                                c.muted_foreground
+                            },
+                        )
+                        .flex_none(),
+                    )
+                })
+                .child(
+                    div()
+                        .id("diff.commit.reach")
+                        .flex_1()
+                        .min_w_0()
+                        .when(!everything.is_empty(), |this| {
+                            this.tooltip(move |_, cx| text_tooltip(everything.clone().into(), cx))
+                        })
+                        .child(item(
+                            LucideIcon::GitBranch,
+                            branches,
+                            if reach.branches.is_empty() && reach.remote_branches.is_empty() {
+                                c.warning
+                            } else {
+                                c.muted_foreground
+                            },
+                        )),
+                ),
+        )
     }
 
     fn set_whitespace(&mut self, whitespace: Whitespace, cx: &mut Context<Self>) {
@@ -1303,6 +1406,7 @@ impl DiffPane {
                         this.child(div().flex_1()).child(add_note)
                     }),
             )
+            .children(self.render_reach(theme))
             .children(checks)
             .when(files.len() > 1, |this| {
                 this.child(
@@ -2423,6 +2527,44 @@ pub fn with_co_authors(author: &str, co_authors: &[(String, String)]) -> String 
     }
 }
 
+/// Branch names that are usually the main line.
+const MAIN_BRANCHES: [&str; 4] = ["main", "master", "trunk", "develop"];
+
+/// How many branches a commit's reach names before `and N more`.
+const SHOWN_BRANCHES: usize = 3;
+
+/// The words for a commit's reach: its release (and whether it has one),
+/// when the repository has tags, and the branches that contain it.
+#[must_use]
+pub fn reach_text(reach: &CommitReach) -> (Option<(String, bool)>, String) {
+    let release = match &reach.first_tag {
+        Some(tag) => Some((format!("Released in {tag}"), true)),
+        None if reach.has_tags => Some(("Not released yet".to_owned(), false)),
+        None => None,
+    };
+    // Local branches first; a remote one only adds news when no local
+    // branch has the same name.
+    let mut names: Vec<&str> = reach.branches.iter().map(String::as_str).collect();
+    // The main line says the most, so it comes first.
+    names.sort_by_key(|name| !MAIN_BRANCHES.contains(name));
+    for remote in &reach.remote_branches {
+        let short = remote.split_once('/').map_or(remote.as_str(), |(_, b)| b);
+        if !reach.branches.iter().any(|b| b == short) {
+            names.push(remote);
+        }
+    }
+    let branches = match names.len() {
+        0 => "On no branch".to_owned(),
+        n if n <= SHOWN_BRANCHES => format!("On {}", names.join(", ")),
+        n => format!(
+            "On {} and {} more",
+            names[..SHOWN_BRANCHES].join(", "),
+            n - SHOWN_BRANCHES
+        ),
+    };
+    (release, branches)
+}
+
 #[cfg(test)]
 mod tests {
     use bonsai_git::{Git, Repository};
@@ -2804,6 +2946,37 @@ mod tests {
         assert_eq!(
             run(&["show", ":f.txt"]),
             lines.replace("19\n", "nineteen\n")
+        );
+    }
+
+    #[test]
+    fn says_where_a_commit_has_got_to() {
+        use super::reach_text;
+        use bonsai_git::CommitReach;
+        let reach = |tag: Option<&str>, has_tags, local: &[&str], remote: &[&str]| CommitReach {
+            first_tag: tag.map(str::to_owned),
+            has_tags,
+            branches: local.iter().map(|b| (*b).to_owned()).collect(),
+            remote_branches: remote.iter().map(|b| (*b).to_owned()).collect(),
+        };
+        assert_eq!(
+            reach_text(&reach(Some("v1.2.0"), true, &["main"], &["origin/main"])),
+            (Some(("Released in v1.2.0".into(), true)), "On main".into())
+        );
+        assert_eq!(
+            reach_text(&reach(None, true, &["feature"], &["origin/fix"])),
+            (
+                Some(("Not released yet".into(), false)),
+                "On feature, origin/fix".into()
+            )
+        );
+        assert_eq!(
+            reach_text(&reach(None, false, &[], &[])),
+            (None, "On no branch".into())
+        );
+        assert_eq!(
+            reach_text(&reach(None, false, &["a", "b", "c", "main", "e"], &[])).1,
+            "On main, a, b and 2 more"
         );
     }
 }
