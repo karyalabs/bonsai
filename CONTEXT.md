@@ -191,7 +191,10 @@ A key pair in `~/.ssh` that Git uses for remotes like
 `git@github.com:owner/repo`. Accounts > SSH Keys lists the public keys with
 their fingerprints, creates `id_ed25519` when there is none, adds a key to a
 signed-in GitHub, GitLab or Gitea account (Bitbucket's website otherwise),
-and tests whether a host accepts one.
+and tests whether a host accepts one. Sign Commits makes a key the one Git
+signs every commit and tag with (global `gpg.format=ssh`); adding that key
+to an account then adds it for signing too, so the host shows its commits
+as verified.
 _Avoid_: Deploy key (a key for one repository), certificate
 
 **Publish**:

@@ -5,7 +5,7 @@
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use bonsai_keychain::{Secret, TokenKey};
-use bonsai_providers::{DeviceCode, DevicePoll, Error, GitHub, HttpClient, ProviderKind};
+use bonsai_providers::{DeviceCode, DevicePoll, Error, GitHub, HttpClient, KeyUse, ProviderKind};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
@@ -63,7 +63,7 @@ pub enum Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyUpload {
     Adding,
-    Added,
+    Added(KeyUse),
     Failed(SharedString),
 }
 
@@ -90,6 +90,10 @@ pub struct AccountsSheet {
     /// `~/.ssh`, or another folder in tests.
     ssh_dir: Option<PathBuf>,
     keys: Vec<SshKey>,
+    /// The key Git signs commits with, from the global config.
+    signing: Option<PathBuf>,
+    /// Stands in for the global Git config in tests.
+    git_config: Option<PathBuf>,
     generating: bool,
     /// By key fingerprint and account.
     uploads: HashMap<(String, TokenKey), KeyUpload>,
@@ -140,6 +144,8 @@ impl AccountsSheet {
             lookup: None,
             ssh_dir: ssh_keys::ssh_dir(),
             keys: Vec::new(),
+            signing: None,
+            git_config: None,
             generating: false,
             uploads: HashMap::new(),
             connections: HashMap::new(),
@@ -158,12 +164,36 @@ impl AccountsSheet {
         cx.notify();
     }
 
+    /// Reads and writes this file instead of the global Git config.
+    pub fn set_git_config(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        self.git_config = Some(file);
+        self.load_keys();
+        cx.notify();
+    }
+
     fn load_keys(&mut self) {
         self.keys = self
             .ssh_dir
             .as_deref()
             .map(ssh_keys::list_keys)
             .unwrap_or_default();
+        self.signing = ssh_keys::signing_key(self.git_config.as_deref());
+    }
+
+    /// Whether Git signs commits with `key`.
+    #[must_use]
+    pub fn signs_with(&self, key: &SshKey) -> bool {
+        ssh_keys::signs_with(key, self.signing.as_deref())
+    }
+
+    /// Makes Git sign every commit and tag with `key`.
+    pub fn sign_with(&mut self, key: &SshKey, cx: &mut Context<Self>) {
+        match ssh_keys::sign_with(key, self.git_config.as_deref()) {
+            Ok(()) => self.error = None,
+            Err(error) => self.error = Some(error.into()),
+        }
+        self.load_keys();
+        cx.notify();
     }
 
     #[must_use]
@@ -239,13 +269,18 @@ impl AccountsSheet {
         let api = connected.api_token(&token);
         let title = format!("Bonsai on {}", ssh_keys::machine_name());
         let public = key.public.clone();
+        let usage = if self.signs_with(key) {
+            KeyUse::SignInAndSigning
+        } else {
+            KeyUse::SignIn
+        };
         self.uploads.insert(id.clone(), KeyUpload::Adding);
         cx.notify();
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = provider.add_ssh_key(&api, &title, &public).await;
+            let result = provider.add_ssh_key(&api, &title, &public, usage).await;
             let _ = this.update(cx, |this, cx| {
                 let upload = match result {
-                    Ok(()) => KeyUpload::Added,
+                    Ok(()) => KeyUpload::Added(usage),
                     Err(error) => KeyUpload::Failed(error.to_string().into()),
                 };
                 this.uploads.insert(id, upload);
@@ -585,9 +620,9 @@ impl AccountsSheet {
         match self.kind {
             ProviderKind::GitHub => (
                 format!(
-                    "https://{host}/settings/tokens/new?scopes=repo,read:org,write:public_key&description=Bonsai"
+                    "https://{host}/settings/tokens/new?scopes=repo,read:org,write:public_key,write:ssh_signing_key&description=Bonsai"
                 ),
-                "The page opens with the scopes Bonsai needs, repo, read:org and write:public_key, already ticked.",
+                "The page opens with the scopes Bonsai needs, repo, read:org, write:public_key and write:ssh_signing_key, already ticked.",
             ),
             ProviderKind::GitLab => (
                 format!(
@@ -1016,6 +1051,35 @@ impl AccountsSheet {
                                         .child(key.fingerprint.clone()),
                                 ),
                         )
+                        .child(if self.signs_with(key) {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded_full()
+                                .bg(c.muted)
+                                .text_xs()
+                                .text_color(c.success)
+                                .child(
+                                    lucide(LucideIcon::BadgeCheck)
+                                        .size(px(12.))
+                                        .text_color(c.success),
+                                )
+                                .child("Signs commits")
+                                .into_any_element()
+                        } else {
+                            let signer = key.clone();
+                            Button::new(("accounts.key.sign", k))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Sign Commits")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sign_with(&signer, cx);
+                                }))
+                                .into_any_element()
+                        })
                         .child(
                             Button::new(("accounts.key.copy", k))
                                 .variant(ButtonVariant::Ghost)
@@ -1169,13 +1233,23 @@ impl AccountsSheet {
         let page = ssh_keys::keys_page(account.kind, &account.host);
         let (note, color) = match &upload {
             Some(KeyUpload::Adding) => ("Adding…".to_owned(), c.muted_foreground),
-            Some(KeyUpload::Added) => ("Added".to_owned(), c.success),
+            Some(KeyUpload::Added(KeyUse::SignIn)) => ("Added".to_owned(), c.success),
+            Some(KeyUpload::Added(KeyUse::SignInAndSigning)) => {
+                ("Added for sign-in and signing".to_owned(), c.success)
+            }
             Some(KeyUpload::Failed(error)) => (error.to_string(), c.destructive),
             None if can_add => (String::new(), c.muted_foreground),
             None => (
                 format!("Add it on {}'s website.", account.kind.name()),
                 c.muted_foreground,
             ),
+        };
+        let signing = self.signs_with(key);
+        // A key added for sign-in only can be added again for signing.
+        let done = match upload {
+            Some(KeyUpload::Added(KeyUse::SignInAndSigning)) => true,
+            Some(KeyUpload::Added(KeyUse::SignIn)) => !signing,
+            _ => false,
         };
         let key = key.clone();
         let target = connected.clone();
@@ -1214,12 +1288,16 @@ impl AccountsSheet {
                     )
                 },
             )
-            .when(can_add && upload != Some(KeyUpload::Added), |this| {
+            .when(can_add && !done, |this| {
                 this.child(
                     Button::new(("accounts.key.add", k * 100 + a))
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
-                        .label("Add to Account")
+                        .label(if signing {
+                            "Add for Signing"
+                        } else {
+                            "Add to Account"
+                        })
                         .disabled(upload == Some(KeyUpload::Adding))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.add_key(&key, &target, cx);
@@ -1653,6 +1731,9 @@ mod tests {
             .add_window_view(|window, cx| AccountsSheet::new(accounts, client.clone(), window, cx));
         sheet.update_in(cx, |sheet, window, cx| {
             sheet.set_ssh_dir(ssh.clone(), cx);
+            let config = dir.path().join("gitconfig");
+            std::fs::write(&config, "").unwrap();
+            sheet.set_git_config(config, cx);
             sheet.show_add(ProviderKind::GitHub, window, cx);
             sheet.set_token(Secret::new("good"), cx);
             sheet.sign_in(cx);
@@ -1672,7 +1753,7 @@ mod tests {
         sheet.read_with(cx, |sheet, _| {
             assert_eq!(
                 sheet.upload(&key.fingerprint, &connected.key()),
-                Some(&KeyUpload::Added)
+                Some(&KeyUpload::Added(KeyUse::SignIn))
             );
         });
         assert!(
@@ -1681,6 +1762,28 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|url| url == "https://api.github.com/user/keys")
+        );
+
+        // Signing with it offers to add it again, for signing.
+        sheet.update(cx, |sheet, cx| {
+            assert!(!sheet.signs_with(&key));
+            sheet.sign_with(&key, cx);
+            assert!(sheet.signs_with(&key));
+            sheet.add_key(&key, &connected, cx);
+        });
+        cx.run_until_parked();
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(
+                sheet.upload(&key.fingerprint, &connected.key()),
+                Some(&KeyUpload::Added(KeyUse::SignInAndSigning))
+            );
+        });
+        assert!(
+            fake.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|url| url == "https://api.github.com/user/ssh_signing_keys")
         );
     }
 
