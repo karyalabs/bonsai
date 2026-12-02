@@ -37,6 +37,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
         key: Some("~/.ssh/id_ed25519.pub".into()),
         prune: Some(true),
         rerere: Some(true),
+        fsmonitor: Some(true),
     };
     repository.apply_repo_settings(&edit).unwrap();
     let settings = repository.repo_settings().unwrap();
@@ -46,6 +47,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
     assert_eq!(settings.key.local.as_deref(), Some("~/.ssh/id_ed25519.pub"));
     assert_eq!(settings.prune.local.as_deref(), Some("true"));
     assert_eq!(settings.rerere.local.as_deref(), Some("true"));
+    assert_eq!(settings.fsmonitor.local.as_deref(), Some("true"));
 
     repository
         .apply_repo_settings(&RepoSettingsEdit {
@@ -55,6 +57,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
             key: None,
             prune: None,
             rerere: None,
+            fsmonitor: None,
         })
         .unwrap();
     let settings = repository.repo_settings().unwrap();
@@ -65,6 +68,31 @@ fn overrides_and_clears_identity_signing_and_pruning() {
     assert_eq!(settings.format.local, None);
     assert_eq!(settings.prune.local, None);
     assert_eq!(settings.rerere.local, None);
+    assert_eq!(settings.fsmonitor.local, None);
+}
+
+#[test]
+fn registers_for_background_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("gitconfig");
+    std::fs::write(&global, "").unwrap();
+    let git = Git::locate(None)
+        .unwrap()
+        .with_env("GIT_CONFIG_GLOBAL", &global)
+        .with_env("GIT_CONFIG_NOSYSTEM", "1");
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git, &root, Some("main")).unwrap();
+    assert!(!repository.repo_settings().unwrap().maintained);
+    // Scheduling needs launchd or cron, which test machines may lack.
+    repository.set_background_maintenance(true, false).unwrap();
+    assert!(repository.repo_settings().unwrap().maintained);
+    assert!(
+        std::fs::read_to_string(&global)
+            .unwrap()
+            .contains("[maintenance]")
+    );
+    repository.set_background_maintenance(false, false).unwrap();
+    assert!(!repository.repo_settings().unwrap().maintained);
 }
 
 fn run(root: &Path, args: &[&str]) -> String {
@@ -101,6 +129,7 @@ fn remembered_resolutions_resolve_the_same_conflict_again() {
             key: None,
             prune: None,
             rerere: Some(true),
+            fsmonitor: None,
         })
         .unwrap();
 
