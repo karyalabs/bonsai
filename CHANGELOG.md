@@ -5,6 +5,73 @@ notes come from its section here, so a version bump must add one (see
 docs/releasing.md). Write for people using Bonsai: what they can do now and
 what got fixed, grouped by feature, with the pull requests in brackets.
 
+## 0.29.0 (2026-12-02)
+
+Bonsai can now update itself, and much more of a pull request's
+housekeeping happens in the app: reviewers, assignees and drafts. Commits
+gain sign-off, notes and a way to close issues.
+
+### Updates and everyday use
+
+- **In-app updates.** Bonsai checks for new versions and shows the
+  release notes. One click downloads the update, checks that it is signed
+  by the same developer, installs it and relaunches. After an update,
+  What's New shows what changed. Settings → Updates turns automatic
+  checks off or on and has Check Now. (#131)
+- **About Bonsai** and a **Help** menu with every keyboard shortcut (⌘/).
+  (#131)
+- **Mac window commands.** Hide, Minimize, Zoom and Enter Full Screen are
+  in the menus, and Bonsai reopens its window where you left it. (#131)
+- **Show in Finder (⇧⌘R), Open in Editor (⇧⌘E)** and **Copy Repository
+  Path** for the open repository. (#131)
+- **Open Recent.** File → Open Recent and the Dock menu list your recent
+  repositories. (#131)
+
+### Commits
+
+- **Sign Off and Skip Git Hooks.** The menu beside Commit has Sign Off,
+  which adds a `Signed-off-by` line to every commit in this repository,
+  and Skip Git Hooks, which commits once without running your hooks. The
+  commit box says when either is on. (#144)
+- **Close an issue from a commit.** A new button in the commit box lists
+  the repository's open issues. Pick one to add `Fixes #N` to the
+  description, so the host closes it when the commit lands. (#143)
+- **Commit notes.** A commit's note (`git notes`) shows under its message
+  in the commit details. Add Note writes one, and the pencil changes it or
+  takes it off. (#150)
+
+### Conflicts and diffs
+
+- **Open in a merge tool.** Resolve a conflicted file in FileMerge, VS
+  Code, Kaleidoscope, Beyond Compare, Sublime Merge, P4Merge, DiffMerge or
+  Meld, or the tool set in Git's `merge.tool`. Choose one in Settings →
+  Merge tool. Changed files have Open in Diff Tool in the diff's More
+  menu. (#142)
+
+### Pull requests and issues
+
+- **Mine and To Review.** Pull Requests can show everyone's, only yours,
+  or only the ones waiting on your review, with a count. Issues can show
+  everyone's, the ones you opened, or the ones assigned to you. (#145,
+  #147)
+- **Request reviewers.** A pull request lists who has been asked to review
+  it, and a menu asks someone else, leaving out the author and anyone
+  already asked. Works on GitHub, GitLab, Gitea and Forgejo. (#146)
+- **Assignees.** Pull requests and issues show who they're assigned to.
+  The menu beside them assigns or unassigns anyone who can be assigned.
+  Works on GitHub, GitLab, Gitea and Forgejo. (#147)
+- **Drafts.** Mark a draft pull request Ready for Review, or turn an open
+  one back into a draft, on GitHub, GitLab, Gitea and Forgejo. (#148)
+- The buttons and the merge box in a pull request now wrap in a narrow
+  pane instead of running off its edge. (#148)
+
+### Repository
+
+- **Optimize Repository.** Repository → Optimize Repository… shows how
+  much room the repository's objects take and packs them with `git gc`.
+  Choose Thorough for a slower and smaller pass. Afterwards it shows how
+  much space it saved. (#149)
+
 ## 0.28.0 (2026-12-01)
 
 More of your pull request work without a trip to the browser, and a fourth
