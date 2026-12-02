@@ -214,6 +214,8 @@ impl Repository {
             SigningChoice::Ssh => (Some("true"), Some("ssh")),
         };
         self.set_local_config("commit.gpgsign", sign)?;
+        // Annotated tags follow commits, so a release tag is signed too.
+        self.set_local_config("tag.gpgSign", sign)?;
         self.set_local_config("gpg.format", format)?;
         self.set_local_config(
             "fetch.prune",

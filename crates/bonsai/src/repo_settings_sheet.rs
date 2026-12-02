@@ -577,9 +577,13 @@ impl RepoSettingsSheet {
                 format!("Your global config signs commits with {how}.")
             }
             SigningChoice::Inherit => "Your global config doesn't sign commits.".to_owned(),
-            SigningChoice::Off => "Commits here aren't signed.".to_owned(),
-            SigningChoice::OpenPgp => "Commits here are signed with GPG.".to_owned(),
-            SigningChoice::Ssh => "Commits here are signed with an SSH key.".to_owned(),
+            SigningChoice::Off => "Commits and tags here aren't signed.".to_owned(),
+            SigningChoice::OpenPgp => {
+                "Commits and annotated tags here are signed with GPG.".to_owned()
+            }
+            SigningChoice::Ssh => {
+                "Commits and annotated tags here are signed with an SSH key.".to_owned()
+            }
         }
     }
 }

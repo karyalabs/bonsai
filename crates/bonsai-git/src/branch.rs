@@ -306,6 +306,10 @@ impl Repository {
         let mut args = vec!["tag"];
         if message.is_some() {
             args.extend(["-a", "--cleanup=strip", "-F", "-"]);
+        } else {
+            // A lightweight tag can't be signed: with `tag.gpgSign` on, Git
+            // would otherwise ask for a message in an editor that never opens.
+            args.push("--no-sign");
         }
         args.extend(["--", name]);
         args.extend(target);
