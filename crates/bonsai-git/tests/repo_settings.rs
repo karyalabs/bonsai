@@ -36,6 +36,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
         signing: SigningChoice::Ssh,
         key: Some("~/.ssh/id_ed25519.pub".into()),
         prune: Some(true),
+        rerere: Some(true),
     };
     repository.apply_repo_settings(&edit).unwrap();
     let settings = repository.repo_settings().unwrap();
@@ -44,6 +45,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
     assert_eq!(settings.signing(), SigningChoice::Ssh);
     assert_eq!(settings.key.local.as_deref(), Some("~/.ssh/id_ed25519.pub"));
     assert_eq!(settings.prune.local.as_deref(), Some("true"));
+    assert_eq!(settings.rerere.local.as_deref(), Some("true"));
 
     repository
         .apply_repo_settings(&RepoSettingsEdit {
@@ -52,6 +54,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
             signing: SigningChoice::Off,
             key: None,
             prune: None,
+            rerere: None,
         })
         .unwrap();
     let settings = repository.repo_settings().unwrap();
@@ -61,6 +64,59 @@ fn overrides_and_clears_identity_signing_and_pruning() {
     assert_eq!(settings.signing(), SigningChoice::Off);
     assert_eq!(settings.format.local, None);
     assert_eq!(settings.prune.local, None);
+    assert_eq!(settings.rerere.local, None);
+}
+
+fn run(root: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn remembered_resolutions_resolve_the_same_conflict_again() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    std::fs::write(root.join("fruit.txt"), "apple\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "base"]);
+    run(root, &["checkout", "-qb", "pear"]);
+    std::fs::write(root.join("fruit.txt"), "pear\n").unwrap();
+    run(root, &["commit", "-qam", "pear"]);
+    run(root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("fruit.txt"), "plum\n").unwrap();
+    run(root, &["commit", "-qam", "plum"]);
+    repository
+        .apply_repo_settings(&RepoSettingsEdit {
+            name: None,
+            email: None,
+            signing: SigningChoice::Off,
+            key: None,
+            prune: None,
+            rerere: Some(true),
+        })
+        .unwrap();
+
+    run(root, &["merge", "-q", "pear"]);
+    std::fs::write(root.join("fruit.txt"), "pear and plum\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "merge"]);
+    run(root, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // The same merge again resolves, and stages, the conflict by itself.
+    run(root, &["merge", "-q", "pear"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("fruit.txt")).unwrap(),
+        "pear and plum\n"
+    );
+    assert_eq!(run(root, &["diff", "--name-only", "--diff-filter=U"]), "");
 }
 
 #[cfg(unix)]
