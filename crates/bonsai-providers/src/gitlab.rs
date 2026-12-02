@@ -386,16 +386,29 @@ impl<C: HttpClient> Provider for GitLab<C> {
             } else {
                 new.title.clone()
             };
-            let body = json!({
+            let mut body = json!({
                 "source_branch": new.head,
                 "target_branch": new.base,
                 "title": title,
                 "description": new.body,
             });
+            // From a fork, the merge request is made in the fork and aimed
+            // at the project by its numeric id.
+            let source = match &new.head_repo {
+                Some(fork) => {
+                    let response = self
+                        .send(Request::get(self.project_url(full_name)), Some(token))
+                        .await?;
+                    let target: ProjectId = self.parse(&response.body)?;
+                    body["target_project_id"] = json!(target.id);
+                    fork.as_str()
+                }
+                None => full_name,
+            };
             let response = self
                 .send(
                     Request::post(
-                        format!("{}/merge_requests", self.project_url(full_name)),
+                        format!("{}/merge_requests", self.project_url(source)),
                         body.to_string(),
                     )
                     .header("Content-Type", "application/json"),
@@ -2019,6 +2032,11 @@ struct Namespace {
 #[derive(Deserialize)]
 struct ProjectNamespace {
     full_path: String,
+}
+
+#[derive(Deserialize)]
+struct ProjectId {
+    id: u64,
 }
 
 #[derive(Deserialize)]

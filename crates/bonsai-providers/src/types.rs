@@ -583,10 +583,28 @@ pub struct ReleaseAsset {
 pub struct NewPullRequest {
     pub title: String,
     pub body: String,
-    /// The branch with the changes, in the same repository.
+    /// The branch with the changes.
     pub head: String,
+    /// The fork the head branch is in (`owner/name`), when it isn't in the
+    /// repository itself.
+    pub head_repo: Option<String>,
     pub base: String,
     pub draft: bool,
+}
+
+impl NewPullRequest {
+    /// The head as GitHub and Gitea name a fork's branch: `owner:branch`.
+    #[must_use]
+    pub fn qualified_head(&self) -> String {
+        match self
+            .head_repo
+            .as_deref()
+            .and_then(|repo| repo.split_once('/'))
+        {
+            Some((owner, _)) => format!("{owner}:{}", self.head),
+            None => self.head.clone(),
+        }
+    }
 }
 
 /// What a provider can do, so the UI hides what it can't.

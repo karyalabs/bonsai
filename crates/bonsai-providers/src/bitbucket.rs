@@ -567,10 +567,17 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         new: &'a NewPullRequest,
     ) -> BoxFuture<'a, Result<PullRequest>> {
         Box::pin(async move {
+            let source = match &new.head_repo {
+                Some(fork) => json!({
+                    "branch": { "name": new.head },
+                    "repository": { "full_name": fork },
+                }),
+                None => json!({ "branch": { "name": new.head } }),
+            };
             let body = json!({
                 "title": new.title,
                 "description": new.body,
-                "source": { "branch": { "name": new.head } },
+                "source": source,
                 "destination": { "branch": { "name": new.base } },
                 "draft": new.draft,
             });
