@@ -1298,6 +1298,51 @@ impl RefsPanel {
             })
     }
 
+    /// "Hide in History" for a branch or tag (`full_ref`), or "Unhide"
+    /// once hidden: All Branches leaves hidden refs out of the graph.
+    fn hide_item(&self, full_ref: String, snapshot: &Snapshot) -> MenuItem {
+        let hidden = snapshot.hidden.contains(&full_ref);
+        let model = self.model.clone();
+        let short = full_ref
+            .split_once('/')
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map_or(full_ref.as_str(), |(_, name)| name)
+            .to_owned();
+        MenuItem::new(
+            "refs.hide",
+            if hidden {
+                "Unhide in History"
+            } else {
+                "Hide in History"
+            },
+        )
+        .icon(if hidden {
+            LucideIcon::Eye
+        } else {
+            LucideIcon::EyeOff
+        })
+        .description(if hidden {
+            "Back in All Branches"
+        } else {
+            "Leave it out of All Branches"
+        })
+        .on_click(move |_, _, cx| {
+            let full_ref = full_ref.clone();
+            let name = if hidden {
+                format!("Unhide {short}")
+            } else {
+                format!("Hide {short}")
+            };
+            model.update(cx, |model, cx| {
+                model.run(
+                    name,
+                    move |repository| repository.set_hidden(&full_ref, !hidden),
+                    cx,
+                );
+            });
+        })
+    }
+
     fn local_menu(
         &self,
         branch: &Branch,
@@ -1307,6 +1352,10 @@ impl RefsPanel {
         let this = cx.entity().downgrade();
         let name = branch.name.clone();
         let mut items = vec![Self::history_item(branch.oid.clone(), cx)];
+        // The current branch always shows: HEAD reaches it.
+        if !branch.is_head {
+            items.push(self.hide_item(format!("refs/heads/{name}"), snapshot));
+        }
         let elsewhere = self
             .worktree_of(&name, snapshot, cx)
             .map(|w| w.path.clone());
@@ -1481,6 +1530,9 @@ impl RefsPanel {
             .map(|oid| Self::history_item(oid, cx))
             .into_iter()
             .collect();
+        if let Some(snapshot) = self.snapshot(cx).cloned() {
+            items.push(self.hide_item(format!("refs/remotes/{full}"), &snapshot));
+        }
         items.extend([
             MenuItem::new(
                 "refs.remote.checkout",
@@ -1615,6 +1667,7 @@ impl RefsPanel {
             .map(|oid| Self::history_item(oid, cx))
             .into_iter()
             .collect();
+        items.push(self.hide_item(format!("refs/tags/{name}"), snapshot));
         items.extend([
             MenuItem::new("refs.tag.checkout", "Switch to Tag (Detached)")
                 .icon(LucideIcon::Check)
@@ -2666,7 +2719,17 @@ impl Render for RefsPanel {
                     SharedString::from(format!("branch:{}", branch.name)),
                     branch.name.clone(),
                 )
-                .icon(icon(LucideIcon::GitBranch))
+                .icon(icon(
+                    if !branch.is_head
+                        && snapshot
+                            .hidden
+                            .contains(&format!("refs/heads/{}", branch.name))
+                    {
+                        LucideIcon::EyeOff
+                    } else {
+                        LucideIcon::GitBranch
+                    },
+                ))
                 .selected(branch.is_head);
                 let counts = branch.upstream.as_ref().and_then(|upstream| {
                     if upstream.gone {
@@ -2919,7 +2982,16 @@ impl Render for RefsPanel {
                                     )),
                                     branch.name.clone(),
                                 )
-                                .icon(icon(LucideIcon::Cloud))
+                                .icon(icon(
+                                    if snapshot
+                                        .hidden
+                                        .contains(&format!("refs/remotes/{remote}/{}", branch.name))
+                                    {
+                                        LucideIcon::EyeOff
+                                    } else {
+                                        LucideIcon::Cloud
+                                    },
+                                ))
                                 .on_activate(with(
                                     &this,
                                     move |view, _, cx| {
@@ -2957,7 +3029,13 @@ impl Render for RefsPanel {
                                 SharedString::from(format!("tag:{}", tag.name)),
                                 tag.name.clone(),
                             )
-                            .icon(icon(LucideIcon::Tag)),
+                            .icon(icon(
+                                if snapshot.hidden.contains(&format!("refs/tags/{}", tag.name)) {
+                                    LucideIcon::EyeOff
+                                } else {
+                                    LucideIcon::Tag
+                                },
+                            )),
                         )
                         .on_mouse_down(
                             MouseButton::Right,

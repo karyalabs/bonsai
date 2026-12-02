@@ -131,6 +131,57 @@ impl Repository {
         self.run_args(["branch", "-m", "--", old, new])
     }
 
+    /// Hides `full_ref` (such as `refs/heads/topic`) from History's graph
+    /// of every branch, or shows it again. Kept in the repository's config
+    /// as `bonsai.hide`, so it lasts.
+    ///
+    /// # Errors
+    /// When Git can't write the repository's config.
+    pub fn set_hidden(&self, full_ref: &str, hidden: bool) -> Result<()> {
+        let output = self.git().run_unchecked(
+            &self
+                .git()
+                .command([
+                    "config",
+                    "--unset-all",
+                    "--fixed-value",
+                    "bonsai.hide",
+                    full_ref,
+                ])
+                .cwd(self.root()),
+        )?;
+        // 5: it wasn't hidden.
+        if !output.status.success() && output.status.code() != Some(5) {
+            return Err(Error::Failed {
+                record: Box::new(output.record),
+            });
+        }
+        if hidden {
+            self.run_args(["config", "--add", "bonsai.hide", full_ref])?;
+        }
+        Ok(())
+    }
+
+    /// Shows every hidden branch and tag in History again.
+    ///
+    /// # Errors
+    /// When Git can't write the repository's config.
+    pub fn show_all_hidden(&self) -> Result<()> {
+        let output = self.git().run_unchecked(
+            &self
+                .git()
+                .command(["config", "--unset-all", "bonsai.hide"])
+                .cwd(self.root()),
+        )?;
+        if output.status.success() || output.status.code() == Some(5) {
+            Ok(())
+        } else {
+            Err(Error::Failed {
+                record: Box::new(output.record),
+            })
+        }
+    }
+
     /// Sets what `name` is for (`branch.<name>.description`), or removes
     /// the description when `text` is empty.
     ///

@@ -11,6 +11,9 @@ pub enum LogScope {
     Head,
     /// These refs or revisions.
     Refs(Vec<String>),
+    /// Like [`LogScope::All`], leaving out these branches and tags (full
+    /// ref names). Their commits still show when other refs reach them.
+    AllExcept(Vec<String>),
 }
 
 /// Narrows a log to matching commits. Empty fields match everything.
@@ -223,7 +226,10 @@ impl Repository {
         filter: &LogFilter,
         page: Option<(usize, usize)>,
     ) -> Result<Option<Vec<std::ffi::OsString>>> {
-        let unborn = matches!(scope, LogScope::Head | LogScope::All) && self.head_is_unborn()?;
+        let unborn = matches!(
+            scope,
+            LogScope::Head | LogScope::All | LogScope::AllExcept(_)
+        ) && self.head_is_unborn()?;
         if *scope == LogScope::Head && unborn {
             return Ok(None);
         }
@@ -282,6 +288,26 @@ impl Repository {
         match scope {
             LogScope::All => {
                 args.extend(["--branches", "--remotes", "--tags"].map(str::to_owned));
+                if !unborn {
+                    args.push("HEAD".to_owned());
+                }
+            }
+            LogScope::AllExcept(hidden) => {
+                // Each `--exclude` holds for the next `--branches`,
+                // `--remotes` or `--tags`, named without that prefix.
+                for (prefix, option) in [
+                    ("refs/heads/", "--branches"),
+                    ("refs/remotes/", "--remotes"),
+                    ("refs/tags/", "--tags"),
+                ] {
+                    args.extend(
+                        hidden
+                            .iter()
+                            .filter_map(|r| r.strip_prefix(prefix))
+                            .map(|name| format!("--exclude={name}")),
+                    );
+                    args.push(option.to_owned());
+                }
                 if !unborn {
                     args.push("HEAD".to_owned());
                 }

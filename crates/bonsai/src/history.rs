@@ -110,7 +110,25 @@ impl HistoryScope {
             LogScope::Refs(refs)
         };
         match self {
-            Self::All => LogScope::All,
+            Self::All => {
+                // The current branch always shows: HEAD reaches it anyway.
+                let current = match snapshot.map(|s| &s.head) {
+                    Some(Head::Branch { name, .. }) => Some(format!("refs/heads/{name}")),
+                    _ => None,
+                };
+                let hidden: Vec<String> = snapshot
+                    .map(|s| s.hidden.as_slice())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|r| Some(*r) != current.as_ref())
+                    .cloned()
+                    .collect();
+                if hidden.is_empty() {
+                    LogScope::All
+                } else {
+                    LogScope::AllExcept(hidden)
+                }
+            }
             Self::Current => match snapshot.map(|s| &s.head) {
                 Some(Head::Branch { name, oid: Some(_) }) => with_upstream(name, "HEAD"),
                 _ => LogScope::Head,
@@ -578,6 +596,9 @@ fn refs_key(snapshot: &Snapshot) -> String {
         key.push_str(&t.name);
         key.push_str(t.target.as_str());
     }
+    for hidden in &snapshot.hidden {
+        key.push_str(hidden);
+    }
     key
 }
 
@@ -1024,6 +1045,35 @@ impl HistoryView {
                 .checked(current == HistoryScope::Current)
                 .on_click(pick(HistoryScope::Current)),
         ];
+        let hidden = self.model.read(cx).snapshot().map_or(0, |s| s.hidden.len());
+        if hidden > 0 {
+            let model = self.model.clone();
+            items.push(
+                MenuItem::new(
+                    "history.scope.show-hidden",
+                    if hidden == 1 {
+                        "Show 1 Hidden Branch".to_owned()
+                    } else {
+                        format!("Show {hidden} Hidden Branches")
+                    },
+                )
+                .icon(LucideIcon::Eye)
+                .description(if hidden == 1 {
+                    "All Branches leaves it out"
+                } else {
+                    "All Branches leaves them out"
+                })
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| {
+                        model.run(
+                            "Show hidden branches",
+                            bonsai_git::Repository::show_all_hidden,
+                            cx,
+                        );
+                    });
+                }),
+            );
+        }
         let branches: Vec<String> = self
             .model
             .read(cx)
@@ -2085,6 +2135,7 @@ mod tests {
             submodules: Vec::new(),
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
+            hidden: Vec::new(),
         };
         let refs = |list: &[&str]| LogScope::Refs(list.iter().map(|r| (*r).to_owned()).collect());
         assert_eq!(HistoryScope::All.log_scope(Some(&snapshot)), LogScope::All);
@@ -2097,6 +2148,14 @@ mod tests {
             refs(&["refs/heads/topic"])
         );
         assert_eq!(HistoryScope::Current.log_scope(None), LogScope::Head);
+
+        // Hidden refs leave All Branches, except the current branch.
+        let mut snapshot = snapshot;
+        snapshot.hidden = vec!["refs/heads/main".into(), "refs/heads/topic".into()];
+        assert_eq!(
+            HistoryScope::All.log_scope(Some(&snapshot)),
+            LogScope::AllExcept(vec!["refs/heads/topic".into()])
+        );
     }
 
     #[test]
