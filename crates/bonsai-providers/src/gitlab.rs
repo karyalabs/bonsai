@@ -6,11 +6,11 @@ use serde_json::{Value, json};
 
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment,
-    LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person,
-    Provider, ProviderKind, PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery,
-    Request, Response, Result, StateFilter, Verdict, draft_title, form_encode, github::next_link,
-    oauth::Tokens, percent_encode,
+    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
+    ItemState, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease,
+    NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict,
+    draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -938,6 +938,51 @@ impl<C: HttpClient> Provider for GitLab<C> {
         true
     }
 
+    fn can_list_involved(&self) -> bool {
+        true
+    }
+
+    fn involved_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        involvement: Involvement,
+    ) -> BoxFuture<'a, Result<Vec<InvolvedPull>>> {
+        Box::pin(async move {
+            let who = match involvement {
+                Involvement::ReviewRequested => {
+                    let user = self.current_user(token).await?;
+                    format!(
+                        "scope=all&reviewer_username={}",
+                        percent_encode(&user.username)
+                    )
+                }
+                Involvement::Authored => "scope=created_by_me".to_owned(),
+            };
+            let url = format!(
+                "{}/merge_requests?state=opened&{who}&order_by=updated_at&sort=desc&per_page=50",
+                self.api
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let requests: Vec<MergeRequest> = self.parse(&response.body)?;
+            Ok(requests
+                .into_iter()
+                .map(|request| {
+                    // `group/project!12`
+                    let repository = request
+                        .references
+                        .as_ref()
+                        .and_then(|r| r.full.rsplit_once('!'))
+                        .map(|(project, _)| project.to_owned())
+                        .unwrap_or_default();
+                    InvolvedPull {
+                        repository,
+                        pull: request.into_pull_request(),
+                    }
+                })
+                .collect())
+        })
+    }
+
     fn ci_runs<'a>(
         &'a self,
         token: &'a str,
@@ -1465,6 +1510,12 @@ struct MergeRequest {
     created_at: String,
     updated_at: String,
     web_url: String,
+    references: Option<References>,
+}
+
+#[derive(Deserialize)]
+struct References {
+    full: String,
 }
 
 impl MergeRequest {
