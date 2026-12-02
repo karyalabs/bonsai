@@ -1,7 +1,7 @@
 //! The commit composer under the Changes list: summary, body, amend, signing
 //! and recent messages (CONTEXT.md: Commit).
 
-use bonsai_git::{CommitOptions, Head, Signing};
+use bonsai_git::{CommitOptions, CommitWarning, Head, Signing};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -243,6 +243,10 @@ pub struct CommitComposer {
     push_after: bool,
     /// The commit operation in flight, matched against finished operations.
     pending: Option<SharedString>,
+    /// Looking through the changes for secrets and large files.
+    checking: Option<Task<()>>,
+    /// What that found, waiting for Commit Anyway or Cancel.
+    warnings: Option<Vec<CommitWarning>>,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -362,6 +366,8 @@ impl CommitComposer {
             skip_hooks: false,
             push_after: false,
             pending: None,
+            checking: None,
+            warnings: None,
             error: None,
             _subscriptions: subscriptions,
         };
@@ -769,6 +775,8 @@ impl CommitComposer {
     fn blocker(&self, cx: &gpui_kit::App) -> Option<&'static str> {
         if self.pending.is_some() {
             Some("Committing…")
+        } else if self.checking.is_some() {
+            Some("Checking the changes…")
         } else if self.summary.read(cx).value().trim().is_empty() {
             Some("Write a summary to commit.")
         } else if self.is_template(cx) {
@@ -780,9 +788,55 @@ impl CommitComposer {
         }
     }
 
-    /// Commits (or amends) with the current message. The message stays if the
-    /// commit fails, for example when a hook rejects it.
+    /// Commits (or amends) with the current message, once a look through
+    /// the changes finds no secrets or very large files; otherwise shows
+    /// what it found. The message stays if the commit fails, for example
+    /// when a hook rejects it.
     pub fn commit(&mut self, cx: &mut Context<Self>) {
+        if self.blocker(cx).is_some() {
+            return;
+        }
+        self.warnings = None;
+        let tracked = self.commits_all(cx);
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move { repository.commit_warnings(tracked) });
+        self.checking = Some(cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.checking = None;
+                match found {
+                    Ok(warnings) if !warnings.is_empty() => {
+                        this.warnings = Some(warnings);
+                        cx.notify();
+                    }
+                    // A check that fails shouldn't stop the commit.
+                    _ => this.commit_now(cx),
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// What the last look through the changes found.
+    #[must_use]
+    pub fn warnings(&self) -> Option<&[CommitWarning]> {
+        self.warnings.as_deref()
+    }
+
+    /// Commits despite the warnings.
+    pub fn commit_anyway(&mut self, cx: &mut Context<Self>) {
+        self.warnings = None;
+        self.commit_now(cx);
+    }
+
+    /// Goes back to the changes without committing.
+    pub fn dismiss_warnings(&mut self, cx: &mut Context<Self>) {
+        self.warnings = None;
+        self.push_after = false;
+        cx.notify();
+    }
+
+    fn commit_now(&mut self, cx: &mut Context<Self>) {
         if self.blocker(cx).is_some() {
             return;
         }
@@ -844,6 +898,117 @@ impl CommitComposer {
             self.reset_message(window, cx);
         }
         cx.notify();
+    }
+}
+
+impl CommitComposer {
+    /// What the commit guard found, with Commit Anyway and Cancel.
+    fn render_warnings(
+        &self,
+        warnings: &[CommitWarning],
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        const SHOWN: usize = 4;
+        let c = &theme.colors;
+        let secret = warnings
+            .iter()
+            .any(|w| !matches!(w, CommitWarning::LargeFile { .. }));
+        let title = if secret {
+            "This commit may include secrets"
+        } else {
+            "This commit includes very large files"
+        };
+        let mut list = div().flex().flex_col().gap(px(2.));
+        for warning in warnings.iter().take(SHOWN) {
+            let reason = match warning {
+                CommitWarning::SensitiveFile { .. } => "usually holds secrets".to_owned(),
+                CommitWarning::Credential { kind, .. } => {
+                    let article = if kind.starts_with(['A', 'E', 'I', 'O', 'U']) {
+                        "an"
+                    } else {
+                        "a"
+                    };
+                    format!("adds what looks like {article} {kind}")
+                }
+                CommitWarning::LargeFile { bytes, .. } => format!(
+                    "is {}; GitHub refuses files over 100 MB",
+                    crate::releases_view::file_size(*bytes)
+                ),
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .text_xs()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(theme.fonts.mono.clone())
+                            .child(warning.path().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(c.muted_foreground)
+                            .child(reason),
+                    ),
+            );
+        }
+        if warnings.len() > SHOWN {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .child(format!("and {} more", warnings.len() - SHOWN)),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c.warning)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child(
+                        lucide(LucideIcon::ShieldAlert)
+                            .size(px(14.))
+                            .text_color(c.warning),
+                    )
+                    .child(title),
+            )
+            .child(list)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("composer.warnings.cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_warnings(cx))),
+                    )
+                    .child(
+                        Button::new("composer.warnings.commit")
+                            .variant(ButtonVariant::Destructive)
+                            .size(ButtonSize::Sm)
+                            .label("Commit Anyway")
+                            .on_click(cx.listener(|this, _, _, cx| this.commit_anyway(cx))),
+                    ),
+            )
     }
 }
 
@@ -951,6 +1116,9 @@ impl Render for CommitComposer {
                     }),
             )
             .child(Textarea::new(&self.body).aria_label("Commit description"))
+            .when_some(self.warnings.clone(), |this, warnings| {
+                this.child(self.render_warnings(&warnings, &theme, cx))
+            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -1542,6 +1710,45 @@ mod tests {
             assert!(composer.message(cx).starts_with("Merge branch 'topic'"));
             assert!(!composer.offers_prepared());
         });
+    }
+
+    #[gpui_kit::test]
+    fn warns_before_committing_a_secret(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let repository =
+            Repository::init(&Git::locate(None).unwrap(), dir.path(), Some("main")).unwrap();
+        git(dir.path(), &["config", "user.name", "Bonsai"]);
+        git(dir.path(), &["config", "user.email", "bonsai@example.com"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join(".env"), "TOKEN=1\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (composer, cx) =
+            cx.add_window_view(|window, cx| CommitComposer::new(model.clone(), window, cx));
+        cx.run_until_parked();
+
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_message("Add settings", window, cx);
+            composer.commit(cx);
+        });
+        cx.run_until_parked();
+        let repository = model.read_with(cx, |model, _| model.repository().clone());
+        composer.read_with(cx, |composer, cx| {
+            let warnings = composer.warnings().unwrap();
+            assert_eq!(warnings[0].path(), ".env");
+            assert_eq!(composer.message(cx), "Add settings");
+        });
+        assert_eq!(repository.recent_messages(5).unwrap(), Vec::<String>::new());
+
+        // Cancel keeps everything; Commit Anyway commits.
+        composer.update(cx, CommitComposer::dismiss_warnings);
+        composer.read_with(cx, |composer, _| assert!(composer.warnings().is_none()));
+        composer.update(cx, CommitComposer::commit);
+        cx.run_until_parked();
+        composer.update(cx, CommitComposer::commit_anyway);
+        cx.run_until_parked();
+        assert_eq!(repository.recent_messages(5).unwrap(), ["Add settings"]);
     }
 
     #[gpui_kit::test]
