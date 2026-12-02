@@ -60,7 +60,8 @@ Values written to one repository's own config that override the global ones:
 the committer name and email, whether and how commits are signed, whether
 fetching prunes deleted remote branches, and whether Git remembers how
 conflicts were resolved (rerere) to resolve and stage the same conflict that
-way when it comes back, and whether Git watches the working tree for
+way when it comes back, whether rebasing a branch also moves the branches
+stacked inside it (`rebase.updateRefs`), and whether Git watches the working tree for
 changes (`core.fsmonitor`, with the untracked cache) so refreshing a big
 repository looks only at changed files. Clearing one falls back to
 the global value. Background maintenance adds the repository to Git's

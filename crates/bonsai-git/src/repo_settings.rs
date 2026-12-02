@@ -60,6 +60,9 @@ pub struct RepoSettings {
     /// `rerere.enabled`: Git records how conflicts were resolved and
     /// resolves the same conflict that way next time.
     pub rerere: ConfigValue,
+    /// `rebase.updateRefs`: rebasing a branch also moves the branches
+    /// stacked inside it, whose tips are among its commits.
+    pub update_refs: ConfigValue,
     /// `core.fsmonitor`: a background process watches the working tree so
     /// status doesn't have to look at every file.
     pub fsmonitor: ConfigValue,
@@ -102,6 +105,7 @@ pub struct RepoSettingsEdit {
     pub key: Option<String>,
     pub prune: Option<bool>,
     pub rerere: Option<bool>,
+    pub update_refs: Option<bool>,
     pub fsmonitor: Option<bool>,
 }
 
@@ -183,6 +187,7 @@ impl Repository {
             key: config_value(&list, "user.signingkey"),
             prune: config_value(&list, "fetch.prune"),
             rerere: config_value(&list, "rerere.enabled"),
+            update_refs: config_value(&list, "rebase.updateRefs"),
             fsmonitor: config_value(&list, "core.fsmonitor"),
             maintained: self.is_maintained(),
             hooks: list_hooks(&hooks_dir),
@@ -223,6 +228,10 @@ impl Repository {
         };
         self.set_local_config("rerere.enabled", rerere)?;
         self.set_local_config("rerere.autoUpdate", autoupdate)?;
+        self.set_local_config(
+            "rebase.updateRefs",
+            edit.update_refs.map(|on| if on { "true" } else { "false" }),
+        )?;
         // The untracked cache goes with the monitor: together they let
         // status skip unchanged folders too.
         let (fsmonitor, untracked) = match edit.fsmonitor {

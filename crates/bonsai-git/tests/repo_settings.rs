@@ -37,6 +37,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
         key: Some("~/.ssh/id_ed25519.pub".into()),
         prune: Some(true),
         rerere: Some(true),
+        update_refs: Some(true),
         fsmonitor: Some(true),
     };
     repository.apply_repo_settings(&edit).unwrap();
@@ -47,6 +48,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
     assert_eq!(settings.key.local.as_deref(), Some("~/.ssh/id_ed25519.pub"));
     assert_eq!(settings.prune.local.as_deref(), Some("true"));
     assert_eq!(settings.rerere.local.as_deref(), Some("true"));
+    assert_eq!(settings.update_refs.local.as_deref(), Some("true"));
     assert_eq!(settings.fsmonitor.local.as_deref(), Some("true"));
 
     repository
@@ -57,6 +59,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
             key: None,
             prune: None,
             rerere: None,
+            update_refs: None,
             fsmonitor: None,
         })
         .unwrap();
@@ -68,6 +71,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
     assert_eq!(settings.format.local, None);
     assert_eq!(settings.prune.local, None);
     assert_eq!(settings.rerere.local, None);
+    assert_eq!(settings.update_refs.local, None);
     assert_eq!(settings.fsmonitor.local, None);
 }
 
@@ -129,6 +133,7 @@ fn remembered_resolutions_resolve_the_same_conflict_again() {
             key: None,
             prune: None,
             rerere: Some(true),
+            update_refs: None,
             fsmonitor: None,
         })
         .unwrap();
@@ -182,4 +187,54 @@ fn lists_hooks_and_turns_them_on_and_off() {
             .all(|h| h.enabled != (h.name == "pre-commit"))
     );
     assert!(repository.set_hook_enabled("notes.txt", true).is_err());
+}
+
+#[test]
+fn rebasing_moves_stacked_branches_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Without the signing the other tests' config turns on.
+    let git = Git::locate(None)
+        .unwrap()
+        .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .with_env("GIT_CONFIG_NOSYSTEM", "1");
+    let repository = Repository::init(&git, root, Some("main")).unwrap();
+    std::fs::write(root.join("base.txt"), "1\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "base"]);
+    run(root, &["checkout", "-qb", "part-1"]);
+    std::fs::write(root.join("one.txt"), "1\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "part 1"]);
+    run(root, &["checkout", "-qb", "part-2"]);
+    std::fs::write(root.join("two.txt"), "2\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "part 2"]);
+    run(root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("base.txt"), "2\n").unwrap();
+    run(root, &["commit", "-qam", "main moves on"]);
+    run(root, &["checkout", "-q", "part-2"]);
+    repository
+        .apply_repo_settings(&RepoSettingsEdit {
+            name: Some("Ada".into()),
+            email: Some("ada@example.com".into()),
+            signing: SigningChoice::Off,
+            key: None,
+            prune: None,
+            rerere: None,
+            update_refs: Some(true),
+            fsmonitor: None,
+        })
+        .unwrap();
+
+    repository.rebase("main").unwrap();
+    // part-1 moved with the stack: it is part-2's parent again, on main.
+    assert_eq!(
+        run(root, &["rev-parse", "part-1"]),
+        run(root, &["rev-parse", "part-2~1"])
+    );
+    assert_eq!(
+        run(root, &["rev-parse", "part-1~1"]),
+        run(root, &["rev-parse", "main"])
+    );
 }
