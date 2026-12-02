@@ -43,6 +43,13 @@ pub fn branch_items(snapshot: &Snapshot) -> Vec<CommandItem> {
         if branch.is_head {
             description.push("current".to_owned());
         }
+        if let Some(about) = snapshot
+            .descriptions
+            .get(&branch.name)
+            .and_then(|d| d.lines().next())
+        {
+            description.push(about.to_owned());
+        }
         if let Some(up) = &branch.upstream {
             if up.gone {
                 description.push(format!("{} is gone", up.name));
@@ -260,6 +267,7 @@ mod tests {
             worktrees: Vec::new(),
             submodules: Vec::new(),
             operation: None,
+            descriptions: std::collections::BTreeMap::new(),
         };
         let items = branch_items(&snapshot);
         let values: Vec<&str> = items.iter().map(|i| i.value.as_ref()).collect();

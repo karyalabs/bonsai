@@ -3,7 +3,7 @@
 mod refs;
 mod status;
 
-use std::{fmt, path::PathBuf, thread};
+use std::{collections::BTreeMap, fmt, path::PathBuf, thread};
 
 use crate::{Error, Repository, Result};
 
@@ -57,6 +57,9 @@ pub struct Snapshot {
     /// Every submodule, by path; empty without `.gitmodules`.
     pub submodules: Vec<crate::Submodule>,
     pub operation: Option<InProgress>,
+    /// Each local branch's description (`branch.<name>.description`), by
+    /// branch name.
+    pub descriptions: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,7 +269,7 @@ impl Repository {
                         "config",
                         "-z",
                         "--get-regexp",
-                        r"^remote\..*\.(url|pushurl)$",
+                        r"^(remote\..*\.(url|pushurl)|branch\..*\.description)$",
                     ])
                     .cwd(root),
                 )
@@ -292,6 +295,7 @@ impl Repository {
         });
 
         let refs = refs::parse(&refs?.stdout_lossy());
+        let remotes = remotes?;
         let head = match status.transpose()? {
             Some(output) => {
                 let status = status::parse(&output.stdout)?;
@@ -312,7 +316,8 @@ impl Repository {
             remote_branches: refs.remote_branches,
             tags: refs.tags,
             // `git config` exits 1 when nothing matches.
-            remotes: parse_remotes(&remotes?.stdout),
+            remotes: parse_remotes(&remotes.stdout),
+            descriptions: parse_descriptions(&remotes.stdout),
             stashes: parse_stashes(&stashes?.stdout_lossy()),
             worktrees: crate::parse_worktrees(&worktrees?.stdout_lossy()),
             // A submodule Git can't read shouldn't hide the repository.
@@ -378,6 +383,20 @@ impl Repository {
 }
 
 /// `git config -z --get-regexp` prints `key\nvalue\0` per entry.
+/// Branch descriptions from `git config -z --get-regexp` output.
+fn parse_descriptions(bytes: &[u8]) -> BTreeMap<String, String> {
+    bytes
+        .split(|b| *b == 0)
+        .filter_map(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            let (key, value) = entry.split_once('\n')?;
+            let name = key.strip_prefix("branch.")?.strip_suffix(".description")?;
+            let value = value.trim();
+            (!value.is_empty()).then(|| (name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
 fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
     let mut remotes: Vec<Remote> = Vec::new();
     for entry in bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
