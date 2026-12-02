@@ -431,10 +431,12 @@ pub enum Candidates {
     Failed(SharedString),
 }
 
-/// An item's title and labels while they are edited.
+/// An item's title, description and labels while they are edited.
 pub struct Editing {
     pub number: u64,
     pub title: Entity<InputState>,
+    /// The description, in Markdown.
+    pub body: Entity<TextareaState>,
     /// The chosen label names, in the order they were chosen.
     pub labels: Vec<String>,
     _enter: gpui_kit::Subscription,
@@ -1762,7 +1764,7 @@ impl HostedView {
         self.repo_labels.as_ref()
     }
 
-    /// Starts editing the selected item's title and labels.
+    /// Starts editing the selected item's title, description and labels.
     pub fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.selected().cloned() else {
             return;
@@ -1774,6 +1776,14 @@ impl HostedView {
         });
         cx.observe(&title, |_, _, cx| cx.notify()).detach();
         title.update(cx, |input, cx| input.focus(window, cx));
+        let body = cx.new(|cx| {
+            let mut input = TextareaState::new(window, cx)
+                .rows(8)
+                .placeholder("Describe it (Markdown)");
+            input.set_value(item.body.clone(), window, cx);
+            input
+        });
+        cx.observe(&body, |_, _, cx| cx.notify()).detach();
         // Enter in the title saves.
         let enter = cx.subscribe(&title, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -1783,6 +1793,7 @@ impl HostedView {
         self.editing = Some(Editing {
             number: item.number,
             title,
+            body,
             labels: item.labels.iter().map(|l| l.name.clone()).collect(),
             _enter: enter,
         });
@@ -1848,7 +1859,7 @@ impl HostedView {
         choices
     }
 
-    /// Saves the edited title and labels on the provider.
+    /// Saves the edited title, description and labels on the provider.
     pub fn save_edit(&mut self, cx: &mut Context<Self>) {
         let Some(editing) = self.editing.as_ref() else {
             return;
@@ -1868,8 +1879,10 @@ impl HostedView {
         }
         let names: Vec<String> = editing.labels.clone();
         let old: Vec<&str> = item.labels.iter().map(|l| l.name.as_str()).collect();
+        let body = editing.body.read(cx).value().trim_end().to_owned();
         let edit = ItemEdit {
             title: (title != item.title).then(|| title.clone()),
+            body: (body != item.body.trim_end()).then_some(body),
             labels: (names.iter().map(String::as_str).collect::<Vec<_>>() != old)
                 .then(|| names.clone()),
         };
@@ -1916,6 +1929,9 @@ impl HostedView {
                         if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
                             if let Some(title) = edit.title {
                                 item.title = title;
+                            }
+                            if let Some(body) = edit.body {
+                                item.body = body;
                             }
                             if edit.labels.is_some() {
                                 item.labels = labels;
@@ -2990,7 +3006,8 @@ impl HostedView {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
             })
             .child(div().h(px(1.)).bg(c.border))
-            .child(body)
+            // The editor holds the description while it is edited.
+            .when(!editing, |this| this.child(body))
             .child(section_switch)
             .when(showing_files, |this| this.child(files))
             .when(!showing_files, |this| {
@@ -3116,11 +3133,29 @@ impl HostedView {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let saving = this.saving_edit == Some(item.number);
-        let mut column = div().flex().flex_col().gap(px(10.)).child(
-            Input::new(&editing.title)
-                .aria_label("Title")
-                .disabled(saving),
-        );
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                Input::new(&editing.title)
+                    .aria_label("Title")
+                    .disabled(saving),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(c.muted_foreground)
+                            .child("Description"),
+                    )
+                    .child(Textarea::new(&editing.body).aria_label("Description")),
+            );
         if this.supports_labels() {
             let mut chips = div().flex().flex_wrap().gap(px(6.));
             for (i, label) in this.label_choices(item).into_iter().enumerate() {

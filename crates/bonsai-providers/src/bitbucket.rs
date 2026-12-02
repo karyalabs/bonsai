@@ -876,9 +876,21 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             if edit.labels.is_some() {
                 return Err(Error::Rejected("Bitbucket has no labels.".to_owned()));
             }
-            let Some(title) = &edit.title else {
+            let mut fields = serde_json::Map::new();
+            if let Some(title) = &edit.title {
+                fields.insert("title".to_owned(), json!(title));
+            }
+            if let Some(text) = &edit.body {
+                // Pull requests have a plain description; issues have
+                // content with its raw Markdown.
+                match kind {
+                    ItemKind::PullRequest => fields.insert("description".to_owned(), json!(text)),
+                    ItemKind::Issue => fields.insert("content".to_owned(), json!({ "raw": text })),
+                };
+            }
+            if fields.is_empty() {
                 return Ok(());
-            };
+            }
             let repo = repo_url(full_name)?;
             let path = match kind {
                 ItemKind::PullRequest => "pullrequests",
@@ -887,7 +899,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             self.send(
                 Request::put(
                     format!("{repo}/{path}/{number}"),
-                    json!({ "title": title }).to_string(),
+                    serde_json::Value::Object(fields).to_string(),
                 )
                 .header("Content-Type", "application/json"),
                 Some(token),

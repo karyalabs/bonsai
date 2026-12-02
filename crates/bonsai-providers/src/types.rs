@@ -145,11 +145,13 @@ pub struct Label {
     pub color: Option<String>,
 }
 
-/// A change to a pull request's or issue's title, labels, or both. A field
-/// left `None` stays as it is.
+/// A change to a pull request's or issue's title, description or labels.
+/// A field left `None` stays as it is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ItemEdit {
     pub title: Option<String>,
+    /// The new description, in Markdown.
+    pub body: Option<String>,
     /// The whole new set of label names.
     pub labels: Option<Vec<String>>,
 }

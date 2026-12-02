@@ -910,6 +910,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
             if let Some(title) = &edit.title {
                 body.insert("title".to_owned(), json!(title));
             }
+            if let Some(text) = &edit.body {
+                body.insert("description".to_owned(), json!(text));
+            }
             if let Some(labels) = &edit.labels {
                 body.insert("labels".to_owned(), json!(labels.join(",")));
             }
