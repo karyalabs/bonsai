@@ -5,11 +5,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
-    HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
-    MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind,
-    PullRequest, RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter,
-    Verdict, form_encode, oauth::Tokens, percent_encode,
+    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
+    FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
+    LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person,
+    Provider, ProviderKind, PullRequest, RemoteRepository, RepositoryQuery, Request, Response,
+    Result, StateFilter, Verdict, form_encode, oauth::Tokens, percent_encode,
 };
 
 const HOST: &str = "bitbucket.org";
@@ -261,6 +261,124 @@ fn error(response: &Response) -> Error {
             status,
         },
     }
+}
+
+impl<C: HttpClient> Bitbucket<C> {
+    /// The pipeline with this build number, from the latest 100: steps and
+    /// stopping take its UUID.
+    async fn pipeline(&self, token: &str, full_name: &str, number: u64) -> Result<Pipeline> {
+        let url = format!(
+            "{}/pipelines/?sort=-created_on&pagelen=100",
+            repo_url(full_name)?
+        );
+        let response = self.send(Request::get(url), Some(token)).await?;
+        let page: Values<Pipeline> = parse(&response.body)?;
+        page.values
+            .into_iter()
+            .find(|p| p.build_number == number)
+            .ok_or(Error::NotFound)
+    }
+}
+
+/// A pipeline's or step's state: `PENDING`, `IN_PROGRESS`, or `COMPLETED`
+/// with a result.
+fn pipeline_state(state: &PipelineStateBody) -> CheckState {
+    match (
+        state.name.as_str(),
+        state.result.as_ref().map(|r| r.name.as_str()),
+    ) {
+        ("COMPLETED", Some("SUCCESSFUL")) => CheckState::Success,
+        ("COMPLETED", Some("FAILED" | "ERROR")) => CheckState::Failure,
+        ("COMPLETED", _) => CheckState::Skipped,
+        _ => CheckState::Pending,
+    }
+}
+
+#[derive(Deserialize)]
+struct UserId {
+    uuid: String,
+}
+
+#[derive(Deserialize)]
+struct PipelineStateBody {
+    name: String,
+    result: Option<PipelineResult>,
+}
+
+#[derive(Deserialize)]
+struct PipelineResult {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Pipeline {
+    uuid: String,
+    build_number: u64,
+    #[serde(default)]
+    created_on: String,
+    state: PipelineStateBody,
+    /// Kept whole to start the same pipeline again.
+    #[serde(default)]
+    target: Value,
+    trigger: Option<PipelineTrigger>,
+    creator: Option<PipelineCreator>,
+}
+
+#[derive(Deserialize)]
+struct PipelineTrigger {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct PipelineCreator {
+    nickname: Option<String>,
+    display_name: Option<String>,
+}
+
+impl Pipeline {
+    fn into_run(self, full_name: &str) -> CiRun {
+        let text = |pointer: &str| {
+            self.target
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let branch = match text("/ref_name") {
+            name if name.is_empty() => text("/source"),
+            name => name,
+        };
+        let pattern = text("/selector/pattern");
+        CiRun {
+            id: self.build_number,
+            state: pipeline_state(&self.state),
+            name: if pattern.is_empty() {
+                "Pipeline".to_owned()
+            } else {
+                format!("Pipeline: {pattern}")
+            },
+            title: format!("Pipeline #{}", self.build_number),
+            branch,
+            sha: text("/commit/hash"),
+            event: self
+                .trigger
+                .map(|t| t.name.to_ascii_lowercase())
+                .unwrap_or_default(),
+            created_at: self.created_on,
+            url: format!(
+                "https://{HOST}/{full_name}/pipelines/results/{}",
+                self.build_number
+            ),
+            actor: self.creator.and_then(|c| c.nickname.or(c.display_name)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PipelineStep {
+    uuid: String,
+    name: Option<String>,
+    state: PipelineStateBody,
 }
 
 fn parse<'de, T: Deserialize<'de>>(body: &'de [u8]) -> Result<T> {
@@ -772,6 +890,138 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                     })
                 })
                 .collect())
+        })
+    }
+
+    fn can_add_ssh_key(&self) -> bool {
+        true
+    }
+
+    /// Bitbucket verifies no commit signatures, so a key is only for
+    /// signing in either way.
+    fn add_ssh_key<'a>(
+        &'a self,
+        token: &'a str,
+        title: &'a str,
+        key: &'a str,
+        _usage: KeyUse,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let response = self
+                .send(Request::get(format!("{API}/user")), Some(token))
+                .await?;
+            let user: UserId = parse(&response.body)?;
+            self.send(
+                Request::post(
+                    format!("{API}/users/{}/ssh-keys", percent_encode(&user.uuid)),
+                    json!({ "key": key, "label": title }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_list_runs(&self) -> bool {
+        true
+    }
+
+    /// Pipelines, by build number.
+    fn ci_runs<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        branch: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<CiRun>>> {
+        Box::pin(async move {
+            let mut url = format!(
+                "{}/pipelines/?sort=-created_on&pagelen=30",
+                repo_url(full_name)?
+            );
+            if let Some(branch) = branch {
+                url = format!("{url}&target.ref_name={}", percent_encode(branch));
+            }
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let page: Values<Pipeline> = parse(&response.body)?;
+            Ok(page
+                .values
+                .into_iter()
+                .map(|pipeline| pipeline.into_run(full_name))
+                .collect())
+        })
+    }
+
+    fn ci_run_jobs<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+    ) -> BoxFuture<'a, Result<Vec<Check>>> {
+        Box::pin(async move {
+            let pipeline = self.pipeline(token, full_name, id).await?;
+            let url = format!(
+                "{}/pipelines/{}/steps/?pagelen=100",
+                repo_url(full_name)?,
+                percent_encode(&pipeline.uuid)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let steps: Values<PipelineStep> = parse(&response.body)?;
+            Ok(steps
+                .values
+                .into_iter()
+                .map(|step| Check {
+                    state: pipeline_state(&step.state),
+                    url: Some(format!(
+                        "https://{HOST}/{full_name}/pipelines/results/{id}/steps/{}",
+                        step.uuid
+                    )),
+                    name: step.name.unwrap_or_else(|| "Step".to_owned()),
+                })
+                .collect())
+        })
+    }
+
+    /// Bitbucket can't rerun some steps of a pipeline from the API, so this
+    /// starts the same pipeline again on the same commit.
+    fn rerun_ci_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+        _failed_only: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let pipeline = self.pipeline(token, full_name, id).await?;
+            self.send(
+                Request::post(
+                    format!("{}/pipelines/", repo_url(full_name)?),
+                    json!({ "target": pipeline.target }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn cancel_ci_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let pipeline = self.pipeline(token, full_name, id).await?;
+            let url = format!(
+                "{}/pipelines/{}/stopPipeline",
+                repo_url(full_name)?,
+                percent_encode(&pipeline.uuid)
+            );
+            self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
         })
     }
 

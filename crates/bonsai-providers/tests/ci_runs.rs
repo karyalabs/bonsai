@@ -1,9 +1,9 @@
-//! CI runs on GitHub Actions and GitLab pipelines, against responses shaped
+//! CI runs on GitHub Actions, GitLab pipelines and Bitbucket Pipelines, against responses shaped
 //! like their documented ones.
 
 mod recorded;
 
-use bonsai_providers::{CheckState, GitHub, GitLab, Gitea, Method, Provider};
+use bonsai_providers::{Bitbucket, CheckState, GitHub, GitLab, Gitea, Method, Provider};
 use futures::executor::block_on;
 use recorded::{Offline, Recorded, json};
 
@@ -127,4 +127,113 @@ fn other_providers_say_runs_are_not_available() {
     assert!(!gitea.can_list_runs());
     let error = block_on(gitea.ci_runs("t", "ada/engine", None)).unwrap_err();
     assert!(error.to_string().contains("can't be listed"), "{error}");
+}
+
+const PIPELINES: &str = r#"{"pagelen":30,"values":[
+  {"uuid":"{p-2}","build_number":42,"created_on":"2026-12-02T09:00:00Z",
+   "creator":{"display_name":"Ada Lovelace","nickname":"ada"},
+   "target":{"type":"pipeline_ref_target","ref_type":"branch","ref_name":"main",
+     "commit":{"type":"commit","hash":"abc123"},"selector":{"type":"default"}},
+   "trigger":{"name":"PUSH"},"state":{"name":"IN_PROGRESS","stage":{"name":"RUNNING"}}},
+  {"uuid":"{p-1}","build_number":41,"created_on":"2026-12-01T09:00:00Z",
+   "target":{"type":"pipeline_ref_target","ref_type":"branch","ref_name":"main",
+     "commit":{"type":"commit","hash":"def456"},"selector":{"type":"custom","pattern":"deploy"}},
+   "trigger":{"name":"MANUAL"},"state":{"name":"COMPLETED","result":{"name":"FAILED"}}}
+]}"#;
+
+#[test]
+fn bitbucket_lists_reruns_and_stops_pipelines() {
+    let all = "https://api.bitbucket.org/2.0/repositories/ada/engine/pipelines/?sort=-created_on&pagelen=100";
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/repositories/ada/engine/pipelines/?sort=-created_on&pagelen=30&target.ref_name=main",
+            json(200, PIPELINES),
+        ),
+        (Method::Get, all, json(200, PIPELINES)),
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/repositories/ada/engine/pipelines/%7Bp-1%7D/steps/?pagelen=100",
+            json(
+                200,
+                r#"{"values":[
+  {"uuid":"{s-1}","name":"Build","state":{"name":"COMPLETED","result":{"name":"SUCCESSFUL"}}},
+  {"uuid":"{s-2}","name":"Deploy","state":{"name":"COMPLETED","result":{"name":"FAILED"}}}
+]}"#,
+            ),
+        ),
+        (Method::Get, all, json(200, PIPELINES)),
+        (
+            Method::Post,
+            "https://api.bitbucket.org/2.0/repositories/ada/engine/pipelines/",
+            json(201, r#"{"uuid":"{p-3}","build_number":43}"#),
+        ),
+        (Method::Get, all, json(200, PIPELINES)),
+        (
+            Method::Post,
+            "https://api.bitbucket.org/2.0/repositories/ada/engine/pipelines/%7Bp-2%7D/stopPipeline",
+            json(204, ""),
+        ),
+    ]);
+    let bitbucket = Bitbucket::new(&client);
+    assert!(bitbucket.can_list_runs());
+    let runs = block_on(bitbucket.ci_runs("t", "ada/engine", Some("main"))).unwrap();
+    let rows: Vec<(u64, &str, &str, &str, CheckState, &str)> = runs
+        .iter()
+        .map(|r| {
+            (
+                r.id,
+                r.name.as_str(),
+                r.branch.as_str(),
+                r.sha.as_str(),
+                r.state,
+                r.event.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                42,
+                "Pipeline",
+                "main",
+                "abc123",
+                CheckState::Pending,
+                "push"
+            ),
+            (
+                41,
+                "Pipeline: deploy",
+                "main",
+                "def456",
+                CheckState::Failure,
+                "manual"
+            ),
+        ]
+    );
+    assert_eq!(runs[0].actor.as_deref(), Some("ada"));
+    assert_eq!(
+        runs[0].url,
+        "https://bitbucket.org/ada/engine/pipelines/results/42"
+    );
+
+    let steps = block_on(bitbucket.ci_run_jobs("t", "ada/engine", 41)).unwrap();
+    let states: Vec<(&str, CheckState)> =
+        steps.iter().map(|s| (s.name.as_str(), s.state)).collect();
+    assert_eq!(
+        states,
+        [
+            ("Build", CheckState::Success),
+            ("Deploy", CheckState::Failure)
+        ]
+    );
+
+    block_on(bitbucket.rerun_ci_run("t", "ada/engine", 41, true)).unwrap();
+    let rerun: serde_json::Value = serde_json::from_slice(&client.requests()[4].body).unwrap();
+    assert_eq!(rerun["target"]["commit"]["hash"], "def456");
+    assert_eq!(rerun["target"]["selector"]["pattern"], "deploy");
+
+    block_on(bitbucket.cancel_ci_run("t", "ada/engine", 42)).unwrap();
+    assert!(client.finished());
 }

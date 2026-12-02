@@ -4,7 +4,7 @@ mod recorded;
 
 use bonsai_providers::{Bitbucket, Error, GitHub, GitLab, Gitea, KeyUse, Method, Provider};
 use futures::executor::block_on;
-use recorded::{Offline, Recorded, json};
+use recorded::{Recorded, json};
 
 const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f ada@example.com";
 
@@ -90,8 +90,27 @@ fn gitlab_and_gitea_add_a_key() {
 }
 
 #[test]
-fn bitbucket_points_to_its_website() {
-    let bitbucket = Bitbucket::new(Offline);
-    assert!(!bitbucket.can_add_ssh_key());
-    assert!(block_on(bitbucket.add_ssh_key("t", "Bonsai", KEY, KeyUse::SignIn)).is_err());
+fn bitbucket_adds_a_key_to_the_signed_in_user() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/user",
+            json(
+                200,
+                r#"{"username":"ada","uuid":"{0b5a-77}","display_name":"Ada"}"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://api.bitbucket.org/2.0/users/%7B0b5a-77%7D/ssh-keys",
+            json(201, r#"{"uuid":"{k-1}"}"#),
+        ),
+    ]);
+    let bitbucket = Bitbucket::new(&client);
+    assert!(bitbucket.can_add_ssh_key());
+    block_on(bitbucket.add_ssh_key("t", "Bonsai", KEY, KeyUse::SignInAndSigning)).unwrap();
+    assert_eq!(
+        body(&client),
+        serde_json::json!({ "key": KEY, "label": "Bonsai" })
+    );
 }

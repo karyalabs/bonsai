@@ -773,7 +773,8 @@ pub trait Provider: Send + Sync {
     }
 
     /// Whether the repository's CI runs can be listed, run again and
-    /// cancelled from Bonsai: GitHub Actions and GitLab pipelines can.
+    /// cancelled from Bonsai: GitHub Actions, GitLab pipelines and Bitbucket
+    /// Pipelines can.
     fn can_list_runs(&self) -> bool {
         false
     }

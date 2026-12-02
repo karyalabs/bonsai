@@ -1,5 +1,5 @@
-//! The CI Runs view: the repository's latest GitHub Actions workflow runs or
-//! GitLab pipelines, with each run's jobs, and buttons to run one again or
+//! The CI Runs view: the repository's latest GitHub Actions workflow runs,
+//! GitLab pipelines or Bitbucket Pipelines, with each run's jobs, and buttons to run one again or
 //! stop it. Read again every 20 seconds while a run is going.
 
 use std::time::Duration;
@@ -157,7 +157,7 @@ impl RunsView {
         if !provider.can_list_runs() {
             self.status = Status::Unavailable(
                 format!(
-                    "Bonsai reads CI runs from GitHub Actions and GitLab pipelines, not {} yet.",
+                    "Bonsai reads CI runs from GitHub Actions, GitLab pipelines and Bitbucket Pipelines, not {} yet.",
                     provider.kind().name()
                 )
                 .into(),
@@ -345,6 +345,8 @@ impl RunsView {
             };
             let color = check_color(run.state, cx);
             let gitlab = this.kind == Some(ProviderKind::GitLab);
+            // Bitbucket starts a whole new pipeline on the same commit.
+            let bitbucket = this.kind == Some(ProviderKind::Bitbucket);
             let finished = run.state != CheckState::Pending;
             let failed = matches!(run.state, CheckState::Failure | CheckState::Skipped);
             let meta = |label: &'static str, value: String| {
@@ -364,7 +366,7 @@ impl RunsView {
             let short: String = run.sha.chars().take(7).collect();
             let url = run.url.clone();
             let mut actions = div().flex().flex_wrap().items_center().gap(px(8.));
-            if failed && !gitlab {
+            if failed && !gitlab && !bitbucket {
                 let entity = entity.clone();
                 actions = actions.child(
                     Button::new("runs.rerun-failed")
@@ -383,7 +385,13 @@ impl RunsView {
                     Button::new("runs.rerun")
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
-                        .label(if gitlab { "Retry" } else { "Re-run All Jobs" })
+                        .label(if gitlab {
+                            "Retry"
+                        } else if bitbucket {
+                            "Run Again"
+                        } else {
+                            "Re-run All Jobs"
+                        })
                         .disabled(this.acting)
                         .on_click(move |_, _, cx| {
                             entity.update(cx, |this, cx| this.rerun(false, cx));
