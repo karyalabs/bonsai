@@ -2,23 +2,28 @@
 //! repository (to-dos on GitLab), with buttons to open each one in Bonsai
 //! or a browser and to mark it read.
 
+use std::time::{Duration, Instant};
+
 use bonsai_providers::{Notification, NotificationSubject};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AnyElement, App, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled, Task,
-    Window, div, prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     hosted::{HostedEnv, read_session},
     releases_view::when,
-    repository::RepositoryModel,
+    repository::{RepositoryEvent, RepositoryModel},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         theme::UiTheme,
     },
 };
+
+/// How long a read stays fresh before the next change reads it again.
+const STALE: Duration = Duration::from_mins(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Status {
@@ -40,7 +45,7 @@ pub enum InboxEvent {
 
 pub struct InboxView {
     model: Entity<RepositoryModel>,
-    env: HostedEnv,
+    env: Option<HostedEnv>,
     notifications: Vec<Notification>,
     status: Status,
     /// The selected notification, by its id.
@@ -48,25 +53,70 @@ pub struct InboxView {
     /// Ids being marked read.
     marking: Vec<String>,
     notice: Option<(bool, SharedString)>,
+    /// When the list was last read, to read it again when stale.
+    read_at: Option<Instant>,
     task: Option<Task<()>>,
     mark_tasks: Vec<Task<()>>,
+    _events: Subscription,
 }
 
 impl EventEmitter<InboxEvent> for InboxView {}
 
 impl InboxView {
     #[must_use]
-    pub fn new(model: Entity<RepositoryModel>, env: HostedEnv) -> Self {
+    pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
+        // Kept current in the background, so the sidebar can count unread
+        // notifications: after a fetch, and when a read is stale.
+        let events = cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
+            let force = matches!(
+                event,
+                RepositoryEvent::OperationFinished { name, error: None, .. }
+                    if name.starts_with("Fetch") || name.starts_with("Pull")
+            );
+            this.refresh(force, cx);
+        });
         Self {
             model,
-            env,
+            env: None,
             notifications: Vec::new(),
             status: Status::Loading,
             selected: None,
             marking: Vec::new(),
             notice: None,
+            read_at: None,
             task: None,
             mark_tasks: Vec::new(),
+            _events: events,
+        }
+    }
+
+    pub fn set_hosted_env(&mut self, env: HostedEnv, cx: &mut Context<Self>) {
+        self.env = Some(env);
+        self.read_at = None;
+        self.refresh(false, cx);
+    }
+
+    /// How many notifications are unread, once read.
+    #[must_use]
+    pub fn unread(&self) -> usize {
+        self.notifications.len()
+    }
+
+    /// Reads the list again when `force` is set or the last read is stale,
+    /// quietly: only a host Bonsai is signed in to is asked.
+    pub fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
+        let fresh = self.read_at.is_some_and(|at| at.elapsed() < STALE);
+        if self.task.is_some() || (fresh && !force) {
+            return;
+        }
+        let Some(env) = &self.env else {
+            return;
+        };
+        let Some((_, _, provider)) = read_session(self.model.read(cx).snapshot(), env) else {
+            return;
+        };
+        if provider.can_list_notifications() {
+            self.load(cx);
         }
     }
 
@@ -88,9 +138,11 @@ impl InboxView {
 
     /// Reads the unread notifications.
     pub fn load(&mut self, cx: &mut Context<Self>) {
-        let Some((full_name, api, provider)) =
-            read_session(self.model.read(cx).snapshot(), &self.env)
-        else {
+        let session = self
+            .env
+            .as_ref()
+            .and_then(|env| read_session(self.model.read(cx).snapshot(), env));
+        let Some((full_name, api, provider)) = session else {
             self.status = Status::Unavailable(
                 "Connect an account for this repository's host in Accounts to see your notifications."
                     .into(),
@@ -112,6 +164,7 @@ impl InboxView {
         if self.notifications.is_empty() {
             self.status = Status::Loading;
         }
+        self.read_at = Some(Instant::now());
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = provider.notifications(&api, &full_name).await;
             let _ = this.update(cx, |this, cx| {
@@ -150,8 +203,11 @@ impl InboxView {
         if ids.is_empty() {
             return;
         }
-        let Some((_, api, provider)) = read_session(self.model.read(cx).snapshot(), &self.env)
-        else {
+        let session = self
+            .env
+            .as_ref()
+            .and_then(|env| read_session(self.model.read(cx).snapshot(), env));
+        let Some((_, api, provider)) = session else {
             return;
         };
         self.marking.extend(ids.iter().cloned());
