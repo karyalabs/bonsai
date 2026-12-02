@@ -2024,11 +2024,19 @@ mod hosted {
         assert!(merged.0.ends_with("/pulls/7/merge"));
         assert_eq!(merged.1["merge_method"], "squash");
 
+        // The repository's issue template fills in the description.
+        std::fs::create_dir_all(local.join(".github/ISSUE_TEMPLATE")).unwrap();
+        std::fs::write(
+            local.join(".github/ISSUE_TEMPLATE/bug.md"),
+            "---\nname: Bug\n---\nWhat happened?\n",
+        )
+        .unwrap();
         cx.dispatch_action(commands::NewIssue);
         cx.run_until_parked();
         let sheet = workspace
             .read_with(cx, |w, _| w.new_issue_sheet().cloned())
             .expect("the sheet opens");
+        sheet.read_with(cx, |sheet, cx| assert_eq!(sheet.body(cx), "What happened?"));
         let title = sheet.read_with(cx, |sheet, _| sheet.title_input().clone());
         title.update_in(cx, |input, window, cx| input.set_value("Crash", window, cx));
         sheet.update(cx, crate::new_issue_sheet::NewIssueSheet::submit);
@@ -2041,6 +2049,7 @@ mod hosted {
             ));
         });
         assert_eq!(client.sent.lock().unwrap()[1].1["title"], "Crash");
+        assert_eq!(client.sent.lock().unwrap()[1].1["body"], "What happened?");
     }
 
     #[gpui_kit::test]

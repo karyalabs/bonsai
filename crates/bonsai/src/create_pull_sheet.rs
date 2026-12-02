@@ -16,11 +16,13 @@ use crate::{
     accounts::{Accounts, provider},
     hosted::Target,
     repository::{RepositoryEvent, RepositoryModel},
+    templates::{self, Template},
     ui::{
         button::{Button, ButtonVariant},
         checkbox::Checkbox,
         dialog::{dialog_description, dialog_footer, dialog_title},
         input::{Input, InputEvent, InputState},
+        menu::MenuState,
         textarea::{Textarea, TextareaState},
         theme::UiTheme,
     },
@@ -94,6 +96,10 @@ pub struct CreatePullSheet {
     base: Entity<InputState>,
     title: Entity<InputState>,
     body: Entity<TextareaState>,
+    /// The repository's pull request templates, and the one in use.
+    templates: Vec<Template>,
+    template: Option<usize>,
+    template_menu: Entity<MenuState>,
     draft: bool,
     phase: Phase,
     error: Option<SharedString>,
@@ -172,7 +178,8 @@ impl CreatePullSheet {
         let token = accounts
             .token(&target.connected)
             .or_else(|| crate::http::replaying().then(|| Secret::new("")));
-        Self {
+        let found = templates::pull_templates(model.read(cx).repository().root());
+        let mut this = Self {
             model,
             target,
             token,
@@ -181,13 +188,55 @@ impl CreatePullSheet {
             base,
             title,
             body,
+            templates: Vec::new(),
+            template: None,
+            template_menu: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(300.))),
             draft: false,
             phase: Phase::Form,
             error: None,
             push: None,
             tasks: Vec::new(),
             _subscriptions: subscriptions,
+        };
+        this.set_templates(found, window, cx);
+        this
+    }
+
+    /// Offers `templates`, starting from the first.
+    pub fn set_templates(
+        &mut self,
+        templates: Vec<Template>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.templates = templates;
+        templates::fill_menu(
+            &self.template_menu,
+            "create-pull.template",
+            &self.templates,
+            cx.entity().downgrade(),
+            Self::use_template,
+            cx,
+        );
+        if !self.templates.is_empty() {
+            self.use_template(0, window, cx);
         }
+    }
+
+    /// Starts the description from a template.
+    pub fn use_template(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(template) = self.templates.get(index).cloned() else {
+            return;
+        };
+        self.template = Some(index);
+        self.body
+            .update(cx, |input, cx| input.set_value(template.body, window, cx));
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn body(&self, cx: &gpui_kit::App) -> String {
+        self.body.read(cx).value().to_string()
     }
 
     #[must_use]
@@ -371,6 +420,13 @@ impl CreatePullSheet {
             .child(label("Title"))
             .child(Input::new(&self.title).aria_label("Title"))
             .child(label("Description"))
+            .when(!self.templates.is_empty(), |this| {
+                this.child(div().flex().child(templates::picker(
+                    &self.template_menu,
+                    self.template.and_then(|i| self.templates.get(i)),
+                    &theme,
+                )))
+            })
             .child(Textarea::new(&self.body).aria_label("Description"))
             .child(
                 div()
