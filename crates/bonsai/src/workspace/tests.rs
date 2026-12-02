@@ -1238,6 +1238,23 @@ mod hosted {
             assert_eq!(view.items()[0].comments, Some(3));
             assert!(view.items()[0].pull.is_none());
         });
+
+        // Work on the issue starts on a branch from the default branch,
+        // described as closing it.
+        issues.update(cx, HostedView::start_branch);
+        cx.run_until_parked();
+        assert_eq!(head(), "9-crash-on-empty-repo");
+        assert_eq!(
+            git(&local, &["rev-parse", "HEAD"]),
+            git(&local, &["rev-parse", "origin/main"])
+        );
+        assert_eq!(
+            git(
+                &local,
+                &["config", "branch.9-crash-on-empty-repo.description"]
+            ),
+            "Crash on empty repo\n\nCloses #9"
+        );
     }
 
     #[gpui_kit::test]
