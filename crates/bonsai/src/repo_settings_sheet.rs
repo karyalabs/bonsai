@@ -1,7 +1,8 @@
 //! Repository Settings: this repository's committer identity, commit
-//! signing, fetch pruning and hooks (CONTEXT.md: Repository settings).
+//! signing, fetch pruning, Git LFS, sparse checkout and hooks (CONTEXT.md:
+//! Repository settings).
 
-use bonsai_git::{RepoSettings, RepoSettingsEdit, SigningChoice};
+use bonsai_git::{RepoSettings, RepoSettingsEdit, SigningChoice, SparseCheckout};
 use gpui_icons::LucideIcon;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
@@ -38,6 +39,13 @@ pub struct RepoSettingsSheet {
     lfs_version: Option<String>,
     /// Patterns stored with Git LFS.
     lfs_patterns: Vec<String>,
+    /// The working tree's sparse checkout, as last applied.
+    sparse: SparseCheckout,
+    /// The folders a sparse checkout can choose: the top-level ones, then
+    /// any deeper ones already chosen.
+    sparse_choices: Vec<String>,
+    /// The folders picked to check out, applied with Apply.
+    sparse_chosen: Vec<String>,
     error: Option<SharedString>,
 }
 
@@ -94,6 +102,19 @@ impl RepoSettingsSheet {
         let repository = model.read(cx).repository();
         let lfs_version = repository.lfs_version();
         let lfs_patterns = repository.lfs_tracked().unwrap_or_default();
+        let sparse = repository.sparse_checkout().unwrap_or_default();
+        let mut sparse_choices = repository.top_level_folders().unwrap_or_default();
+        for folder in &sparse.folders {
+            if !sparse_choices.contains(folder) {
+                sparse_choices.push(folder.clone());
+            }
+        }
+        // Off, every folder is there; on, only the chosen ones.
+        let sparse_chosen = if sparse.enabled {
+            sparse.folders.clone()
+        } else {
+            sparse_choices.clone()
+        };
         let prune = settings
             .prune
             .local
@@ -109,8 +130,140 @@ impl RepoSettingsSheet {
             prune,
             lfs_version,
             lfs_patterns,
+            sparse,
+            sparse_choices,
+            sparse_chosen,
             error,
         }
+    }
+
+    #[must_use]
+    pub fn sparse(&self) -> &SparseCheckout {
+        &self.sparse
+    }
+
+    #[must_use]
+    pub fn sparse_chosen(&self) -> &[String] {
+        &self.sparse_chosen
+    }
+
+    /// Picks a folder to check out, or leaves it out; Apply makes it so.
+    pub fn choose_sparse_folder(&mut self, folder: &str, chosen: bool, cx: &mut Context<Self>) {
+        self.sparse_chosen.retain(|f| f != folder);
+        if chosen {
+            self.sparse_chosen.push(folder.to_owned());
+            // Keep the list's order.
+            let order = &self.sparse_choices;
+            self.sparse_chosen
+                .sort_by_key(|f| order.iter().position(|o| o == f).unwrap_or(usize::MAX));
+        }
+        cx.notify();
+    }
+
+    /// Whether Apply would change the working tree.
+    #[must_use]
+    pub fn sparse_changed(&self) -> bool {
+        if self.sparse.enabled {
+            self.sparse_chosen != self.sparse.folders
+        } else {
+            self.sparse_chosen.len() != self.sparse_choices.len()
+        }
+    }
+
+    /// Checks out only the chosen folders, right away.
+    pub fn apply_sparse(&mut self, cx: &mut Context<Self>) {
+        let folders = self.sparse_chosen.clone();
+        self.sparse = SparseCheckout {
+            enabled: true,
+            folders: folders.clone(),
+        };
+        let name = match folders.len() {
+            0 => "Check out only top-level files".to_owned(),
+            1 => format!("Check out only {}", folders[0]),
+            n => format!("Check out only {n} folders"),
+        };
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.set_sparse_folders(&folders),
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    /// Checks every folder out again, right away.
+    pub fn check_out_everything(&mut self, cx: &mut Context<Self>) {
+        self.sparse = SparseCheckout::default();
+        self.sparse_chosen = self.sparse_choices.clone();
+        self.model.update(cx, |model, cx| {
+            model.run(
+                "Check out every folder",
+                bonsai_git::Repository::disable_sparse_checkout,
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn sparse_rows(&self, theme: &UiTheme, cx: &mut Context<Self>) -> Vec<gpui_kit::Div> {
+        let c = &theme.colors;
+        let mut rows = vec![
+            div()
+                .px(px(14.))
+                .py(px(10.))
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child(if self.sparse.enabled {
+                    "Only the folders turned on are in the working tree. Files at the top of the repository always are, and history keeps everything."
+                } else {
+                    "Every folder is checked out. In a large repository, turn off the folders you don't work in and Apply to leave them out of the working tree."
+                }),
+        ];
+        for (index, folder) in self.sparse_choices.iter().enumerate() {
+            let chosen = self.sparse_chosen.contains(folder);
+            let name = folder.clone();
+            rows.push(SettingsSheet::row(
+                format!("{folder}/"),
+                if chosen { "Checked out" } else { "Left out" },
+                None,
+                Switch::new(("repo-settings.sparse", index))
+                    .checked(chosen)
+                    .aria_label(format!("Check out {folder}"))
+                    .on_change(cx.listener(move |sheet, checked: &bool, _, cx| {
+                        sheet.choose_sparse_folder(&name, *checked, cx);
+                    })),
+                theme,
+            ));
+        }
+        let changed = self.sparse_changed();
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(10.))
+                .when(self.sparse.enabled, |this| {
+                    this.child(
+                        Button::new("repo-settings.sparse.everything")
+                            .label("Check Out Everything")
+                            .variant(ButtonVariant::Outline)
+                            .on_click(
+                                cx.listener(|sheet, _, _, cx| sheet.check_out_everything(cx)),
+                            ),
+                    )
+                })
+                .child(
+                    Button::new("repo-settings.sparse.apply")
+                        .label("Apply")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!changed)
+                        .on_click(cx.listener(|sheet, _, _, cx| sheet.apply_sparse(cx))),
+                ),
+        );
+        rows
     }
 
     #[must_use]
@@ -374,6 +527,7 @@ impl Render for RepoSettingsSheet {
             ));
         }
         let lfs_rows = self.lfs_rows(&theme, cx);
+        let sparse_rows = self.sparse_rows(&theme, cx);
         let hooks_dir = self.settings.hooks_dir.display().to_string();
         let hook_rows: Vec<gpui_kit::Div> = if self.settings.hooks.is_empty() {
             vec![
@@ -472,6 +626,12 @@ impl Render for RepoSettingsSheet {
                 &theme,
             ))
             .child(SettingsSheet::section(
+                "Sparse Checkout",
+                LucideIcon::FolderTree,
+                sparse_rows,
+                &theme,
+            ))
+            .child(SettingsSheet::section(
                 "Hooks",
                 LucideIcon::Webhook,
                 hook_rows,
@@ -556,5 +716,55 @@ mod tests {
         assert_eq!(settings.signing(), SigningChoice::Ssh);
         assert_eq!(settings.prune.local.as_deref(), Some("true"));
         assert!(!settings.hooks[0].enabled);
+    }
+
+    #[gpui_kit::test]
+    fn checks_out_only_chosen_folders_and_everything_again(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None)
+            .unwrap()
+            .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .with_env("GIT_CONFIG_NOSYSTEM", "1");
+        let root = dir.path();
+        let repository = Repository::init(&git, root, Some("main")).unwrap();
+        for path in ["README.md", "app/main.rs", "docs/guide.md"] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "x\n").unwrap();
+        }
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "Start"]);
+        let model = cx.new(|cx| RepositoryModel::new(repository.clone(), false, cx));
+        let (sheet, cx) =
+            cx.add_window_view(|window, cx| RepoSettingsSheet::new(model.clone(), window, cx));
+        sheet.read_with(cx, |sheet, _| {
+            assert!(!sheet.sparse().enabled);
+            assert_eq!(sheet.sparse_chosen(), ["app", "docs"]);
+            assert!(!sheet.sparse_changed(), "nothing to apply yet");
+        });
+        sheet.update(cx, |sheet, cx| {
+            sheet.choose_sparse_folder("docs", false, cx);
+            assert!(sheet.sparse_changed());
+            sheet.apply_sparse(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(repository.sparse_checkout().unwrap().folders, ["app"]);
+        assert!(!root.join("docs/guide.md").exists());
+        assert!(root.join("app/main.rs").exists());
+
+        sheet.update(cx, RepoSettingsSheet::check_out_everything);
+        cx.run_until_parked();
+        assert!(!repository.sparse_checkout().unwrap().enabled);
+        assert!(root.join("docs/guide.md").exists());
     }
 }
