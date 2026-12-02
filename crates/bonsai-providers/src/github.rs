@@ -7,10 +7,11 @@ use serde_json::json;
 
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment,
-    LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person,
-    Provider, ProviderKind, PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery,
-    Request, Response, Result, StateFilter, Verdict, form_encode, percent_encode,
+    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
+    ItemState, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease,
+    NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict,
+    form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1083,6 +1084,36 @@ impl<C: HttpClient> Provider for GitHub<C> {
         true
     }
 
+    fn can_list_involved(&self) -> bool {
+        true
+    }
+
+    fn involved_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        involvement: Involvement,
+    ) -> BoxFuture<'a, Result<Vec<InvolvedPull>>> {
+        Box::pin(async move {
+            let who = match involvement {
+                Involvement::ReviewRequested => "review-requested:@me",
+                Involvement::Authored => "author:@me",
+            };
+            let q = format!("is:pr is:open archived:false {who}");
+            let url = format!(
+                "{}/search/issues?q={}&sort=updated&order=desc&per_page=50",
+                self.api,
+                percent_encode(&q)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let found: IssueSearch = self.parse(&response.body)?;
+            Ok(found
+                .items
+                .into_iter()
+                .map(SearchedPull::into_involved)
+                .collect())
+        })
+    }
+
     fn ci_runs<'a>(
         &'a self,
         token: &'a str,
@@ -1769,6 +1800,61 @@ impl IssueBody {
             created_at: self.created_at,
             updated_at: self.updated_at,
             web_url: self.html_url,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct IssueSearch {
+    items: Vec<SearchedPull>,
+}
+
+/// A pull request as the issue search reports it: an issue with its
+/// repository's API URL and no branches.
+#[derive(Deserialize)]
+struct SearchedPull {
+    #[serde(flatten)]
+    issue: IssueBody,
+    repository_url: String,
+    #[serde(default)]
+    draft: bool,
+}
+
+impl SearchedPull {
+    fn into_involved(self) -> InvolvedPull {
+        // `https://api.github.com/repos/owner/name`
+        let repository = self
+            .repository_url
+            .split("/repos/")
+            .nth(1)
+            .unwrap_or(&self.repository_url)
+            .to_owned();
+        let draft = self.draft;
+        let issue = self.issue.into_issue();
+        InvolvedPull {
+            repository,
+            pull: PullRequest {
+                number: issue.number,
+                title: issue.title,
+                body: issue.body,
+                author: issue.author,
+                state: if draft {
+                    ItemState::Draft
+                } else {
+                    ItemState::Open
+                },
+                head: String::new(),
+                head_fork: None,
+                head_sha: None,
+                base: String::new(),
+                labels: issue.labels,
+                reviewers: Vec::new(),
+                assignees: issue.assignees,
+                comments: issue.comments,
+                created_at: issue.created_at,
+                updated_at: issue.updated_at,
+                web_url: issue.web_url,
+            },
         }
     }
 }

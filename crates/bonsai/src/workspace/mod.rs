@@ -1879,7 +1879,7 @@ impl Workspace {
             self.accounts_path(),
             std::sync::Arc::from(bonsai_keychain::default_store()),
         );
-        let client = std::sync::Arc::new(crate::http::CurlClient::default());
+        let client = crate::http::default_client();
         self.set_remote_browser(accounts, client, window, cx);
     }
 
@@ -1898,6 +1898,12 @@ impl Workspace {
             |this, _, event: &RemoteBrowserEvent, window, cx| match event {
                 RemoteBrowserEvent::Clone(url) => this.show_clone(Some(url), window, cx),
                 RemoteBrowserEvent::Open(path) => this.open_recent(path, cx),
+                RemoteBrowserEvent::OpenPull(path, number) => {
+                    this.open_recent(path, cx);
+                    if !this.welcome {
+                        this.show_branch_pull(*number, cx);
+                    }
+                }
                 RemoteBrowserEvent::ManageAccounts => this.show_accounts(window, cx),
             },
         );

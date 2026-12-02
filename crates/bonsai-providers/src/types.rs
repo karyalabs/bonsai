@@ -343,6 +343,26 @@ pub struct Check {
     pub url: Option<String>,
 }
 
+/// How an account is involved in pull requests across every repository it
+/// can see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Involvement {
+    /// Open pull requests that ask the account for a review.
+    ReviewRequested,
+    /// Open pull requests the account opened.
+    Authored,
+}
+
+/// An open pull request in some repository, from a search across all of
+/// the account's repositories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvolvedPull {
+    /// Such as `owner/name`, or `group/subgroup/name` on GitLab.
+    pub repository: String,
+    /// The list leaves out the branches, which some searches don't report.
+    pub pull: PullRequest,
+}
+
 /// One CI run on the repository: a GitHub Actions workflow run or a GitLab
 /// pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -695,6 +715,27 @@ pub trait Provider: Send + Sync {
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} checks can't be run again from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether open pull requests across all repositories can be listed by
+    /// how the account is involved: GitHub and GitLab can.
+    fn can_list_involved(&self) -> bool {
+        false
+    }
+
+    /// Open pull requests across the account's repositories that ask it
+    /// for a review, or that it opened, most recently updated first.
+    fn involved_pull_requests<'a>(
+        &'a self,
+        _token: &'a str,
+        _involvement: Involvement,
+    ) -> BoxFuture<'a, Result<Vec<InvolvedPull>>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} can't list pull requests across repositories yet."
             )))
         })
     }

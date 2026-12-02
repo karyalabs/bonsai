@@ -1,10 +1,13 @@
 //! Browsing an account's remote repositories (CONTEXT.md: Remote
 //! repository), with search, paging, the ones already cloned marked, and
-//! one-click clone.
+//! one-click clone; and its open pull requests across every repository:
+//! the ones waiting for its review, and the ones it opened.
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
-use bonsai_providers::{HttpClient, RemoteRepository, RepositoryQuery};
+use bonsai_providers::{
+    HttpClient, InvolvedPull, Involvement, ItemState, RemoteRepository, RepositoryQuery,
+};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
@@ -27,6 +30,8 @@ pub enum RemoteBrowserEvent {
     Clone(String),
     /// Already cloned here: open it.
     Open(PathBuf),
+    /// Already cloned here: open it at this pull request.
+    OpenPull(PathBuf, u64),
     ManageAccounts,
 }
 
@@ -90,10 +95,22 @@ fn local_clones(paths: &[PathBuf]) -> HashMap<String, PathBuf> {
     found
 }
 
+/// What the browser lists for the selected account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Showing {
+    Repositories,
+    /// Open pull requests in any repository that ask for its review.
+    ReviewRequests,
+    /// Open pull requests it opened, in any repository.
+    Authored,
+}
+
 pub struct RemoteBrowser {
     accounts: Accounts,
     client: Arc<dyn HttpClient>,
     selected: usize,
+    showing: Showing,
+    pulls: Vec<InvolvedPull>,
     search: Entity<InputState>,
     repositories: Vec<RemoteRepository>,
     next: Option<String>,
@@ -127,6 +144,8 @@ impl RemoteBrowser {
             accounts,
             client,
             selected: 0,
+            showing: Showing::Repositories,
+            pulls: Vec::new(),
             search,
             repositories: Vec::new(),
             next: None,
@@ -179,7 +198,50 @@ impl RemoteBrowser {
 
     pub fn select_account(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = index;
+        if !self.can_list_pulls() {
+            self.showing = Showing::Repositories;
+        }
         self.reload(cx);
+    }
+
+    #[must_use]
+    pub fn showing(&self) -> Showing {
+        self.showing
+    }
+
+    /// The listed pull requests, when showing review requests or the
+    /// account's own.
+    #[must_use]
+    pub fn pulls(&self) -> &[InvolvedPull] {
+        &self.pulls
+    }
+
+    /// Whether the selected account's provider can list pull requests
+    /// across repositories.
+    fn can_list_pulls(&self) -> bool {
+        self.account().is_some_and(|connected| {
+            provider(
+                connected.account.kind,
+                &connected.account.host,
+                self.client.clone(),
+            )
+            .can_list_involved()
+        })
+    }
+
+    pub fn show(&mut self, showing: Showing, cx: &mut Context<Self>) {
+        if self.showing != showing {
+            self.showing = showing;
+            self.reload(cx);
+        }
+    }
+
+    /// Where a pull request's repository is cloned on this Mac, if it is.
+    #[must_use]
+    pub fn pull_path(&self, pull: &InvolvedPull) -> Option<&PathBuf> {
+        let host = &self.account()?.account.host;
+        self.local
+            .get(&format!("{host}/{}", pull.repository).to_ascii_lowercase())
     }
 
     fn reload_after(&mut self, delay: Duration, cx: &mut Context<Self>) {
@@ -195,11 +257,60 @@ impl RemoteBrowser {
         }));
     }
 
-    /// Fetches the first page for the current account and search.
+    /// Fetches the first page for the current account and search, or its
+    /// pull requests.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.repositories.clear();
+        self.pulls.clear();
         self.next = None;
-        self.fetch(None, cx);
+        match self.showing {
+            Showing::Repositories => self.fetch(None, cx),
+            Showing::ReviewRequests => self.fetch_pulls(Involvement::ReviewRequested, cx),
+            Showing::Authored => self.fetch_pulls(Involvement::Authored, cx),
+        }
+    }
+
+    fn fetch_pulls(&mut self, involvement: Involvement, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        self.error = None;
+        let Some(connected) = self.account().cloned() else {
+            self.loading = false;
+            cx.notify();
+            return;
+        };
+        let Some(token) = self
+            .accounts
+            .token(&connected)
+            .or_else(|| crate::http::replaying().then(|| bonsai_keychain::Secret::new("")))
+        else {
+            self.loading = false;
+            self.error = Some("This account has no token. Sign in again in Accounts.".into());
+            cx.notify();
+            return;
+        };
+        self.loading = true;
+        let api = connected.api_token(&token);
+        let provider = provider(
+            connected.account.kind,
+            &connected.account.host,
+            self.client.clone(),
+        );
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider.involved_pull_requests(&api, involvement).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    Ok(pulls) => this.pulls = pulls,
+                    Err(error) => this.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     pub fn load_more(&mut self, cx: &mut Context<Self>) {
@@ -217,7 +328,11 @@ impl RemoteBrowser {
             cx.notify();
             return;
         };
-        let Some(token) = self.accounts.token(&connected) else {
+        let Some(token) = self
+            .accounts
+            .token(&connected)
+            .or_else(|| crate::http::replaying().then(|| bonsai_keychain::Secret::new("")))
+        else {
             self.loading = false;
             self.error = Some("This account has no token. Sign in again in Accounts.".into());
             cx.notify();
@@ -349,6 +464,99 @@ impl RemoteBrowser {
     }
 }
 
+impl RemoteBrowser {
+    fn render_pull(
+        &self,
+        index: usize,
+        involved: &InvolvedPull,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let pull = &involved.pull;
+        let local = self.pull_path(involved).cloned();
+        let url = pull.web_url.clone();
+        let number = pull.number;
+        let mut meta = vec![format!("{} #{number}", involved.repository)];
+        if self.showing == Showing::ReviewRequests && !pull.author.username.is_empty() {
+            meta.push(format!("by {}", pull.author.username));
+        }
+        if pull.state == ItemState::Draft {
+            meta.push("Draft".to_owned());
+        }
+        meta.push(format!(
+            "updated {}",
+            crate::releases_view::when(&pull.updated_at)
+        ));
+        if let Some(comments) = pull.comments.filter(|n| *n > 0) {
+            meta.push(match comments {
+                1 => "1 comment".to_owned(),
+                n => format!("{n} comments"),
+            });
+        }
+        div()
+            .id(("remote.pull", index))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(theme.radius.md)
+            .hover(|this| this.bg(c.accent))
+            .child(
+                lucide(if pull.state == ItemState::Draft {
+                    LucideIcon::GitPullRequestDraft
+                } else {
+                    LucideIcon::GitPullRequest
+                })
+                .size(px(16.))
+                .text_color(if pull.state == ItemState::Draft {
+                    c.muted_foreground
+                } else {
+                    c.success
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_sm().truncate().child(pull.title.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(c.muted_foreground)
+                            .child(meta.join(" · ")),
+                    ),
+            )
+            .child(
+                Button::new(("remote.pull.web", index))
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .aria_label("Open in Browser")
+                    .child(
+                        lucide(LucideIcon::ExternalLink)
+                            .size(px(14.))
+                            .text_color(c.muted_foreground),
+                    )
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            )
+            .when_some(local, |row, path| {
+                row.child(
+                    Button::new(("remote.pull.open", index))
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .label("Open")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(RemoteBrowserEvent::OpenPull(path.clone(), number));
+                        })),
+                )
+            })
+    }
+}
+
 impl Render for RemoteBrowser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
@@ -404,15 +612,69 @@ impl Render for RemoteBrowser {
                     .on_click(cx.listener(move |this, _, _, cx| this.select_account(i, cx))),
             );
         }
+        let showing = self.showing;
+        let views = self.can_list_pulls().then(|| {
+            let view = |id: &'static str, label: &'static str, which: Showing| {
+                Button::new(id)
+                    .variant(if showing == which {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .size(ButtonSize::Sm)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.show(which, cx)))
+            };
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .pt(px(2.))
+                .border_t_1()
+                .border_color(c.border)
+                .child(view(
+                    "remote.view.repositories",
+                    "Repositories",
+                    Showing::Repositories,
+                ))
+                .child(view(
+                    "remote.view.reviews",
+                    "Review Requests",
+                    Showing::ReviewRequests,
+                ))
+                .child(view(
+                    "remote.view.authored",
+                    "Your Pull Requests",
+                    Showing::Authored,
+                ))
+        });
         let mut list = div().flex().flex_col().gap(px(2.));
-        let repositories = self.repositories.clone();
-        for (i, repository) in repositories.iter().enumerate() {
-            list = list.child(self.render_row(i, repository, cx));
+        if showing == Showing::Repositories {
+            let repositories = self.repositories.clone();
+            for (i, repository) in repositories.iter().enumerate() {
+                list = list.child(self.render_row(i, repository, cx));
+            }
+        } else {
+            let pulls = self.pulls.clone();
+            for (i, pull) in pulls.iter().enumerate() {
+                list = list.child(self.render_pull(i, pull, cx));
+            }
         }
+        let empty = match showing {
+            Showing::Repositories => self.repositories.is_empty(),
+            Showing::ReviewRequests | Showing::Authored => self.pulls.is_empty(),
+        };
         let status = if self.loading {
             Some("Loading…".to_owned())
-        } else if self.repositories.is_empty() && self.error.is_none() {
-            Some("No repositories match.".to_owned())
+        } else if empty && self.error.is_none() {
+            Some(
+                match showing {
+                    Showing::Repositories => "No repositories match.",
+                    Showing::ReviewRequests => "No open pull requests are waiting for your review.",
+                    Showing::Authored => "You have no open pull requests.",
+                }
+                .to_owned(),
+            )
         } else {
             None
         };
@@ -422,34 +684,37 @@ impl Render for RemoteBrowser {
             .gap(px(8.))
             .child(header)
             .child(tabs)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.search).aria_label("Search repositories")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_xs()
-                            .child(
-                                Checkbox::new("remote.ssh")
-                                    .checked(self.use_ssh)
-                                    .aria_label("Clone with SSH")
-                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.use_ssh = *checked;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child("SSH"),
-                    ),
-            )
+            .children(views)
+            .when(showing == Showing::Repositories, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.search).aria_label("Search repositories")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_xs()
+                                .child(
+                                    Checkbox::new("remote.ssh")
+                                        .checked(self.use_ssh)
+                                        .aria_label("Clone with SSH")
+                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.use_ssh = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child("SSH"),
+                        ),
+                )
+            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(div().text_sm().text_color(c.destructive).child(error))
             })
@@ -601,5 +866,108 @@ mod browse_tests {
             assert!(!browser.is_loading());
         });
         assert_eq!(client.0.lock().unwrap().len(), 2);
+    }
+
+    struct Searches(Mutex<Vec<String>>);
+
+    impl HttpClient for Searches {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            self.0.lock().unwrap().push(request.url.clone());
+            let body = if request.url.contains("review-requested") {
+                r#"{"items":[
+  {"number":42,"title":"Add the sync bar","user":{"login":"grace"},"state":"open","created_at":"2026-12-01T09:00:00Z",
+   "updated_at":"2026-12-02T09:00:00Z","html_url":"https://github.com/ada/notes/pull/42","comments":2,
+   "pull_request":{},"repository_url":"https://api.github.com/repos/ada/notes"},
+  {"number":7,"title":"Faster graph","user":{"login":"linus"},"state":"open","created_at":"2026-11-30T09:00:00Z",
+   "updated_at":"2026-12-01T09:00:00Z","html_url":"https://github.com/kernel/graph/pull/7","draft":true,
+   "pull_request":{},"repository_url":"https://api.github.com/repos/kernel/graph"}
+]}"#
+            } else if request.url.contains("search/issues") {
+                r#"{"items":[]}"#
+            } else {
+                "[]"
+            };
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.as_bytes().to_vec(),
+                })
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn lists_review_requests_across_repositories(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("notes");
+        std::fs::create_dir(&local).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/notes.git",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&local)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let mut accounts = Accounts::load(accounts_path(dir.path()), store);
+        accounts
+            .add(
+                Connected {
+                    account: Account {
+                        kind: ProviderKind::GitHub,
+                        host: "github.com".into(),
+                        api_url: "https://api.github.com".into(),
+                        username: "ada".into(),
+                        display_name: None,
+                        avatar_url: None,
+                    },
+                    method: SignInMethod::Token,
+                },
+                &Secret::new("t"),
+            )
+            .unwrap();
+        let client = Arc::new(Searches(Mutex::new(Vec::new())));
+        let shared: Arc<dyn HttpClient> = client.clone();
+        let (browser, cx) = cx.add_window_view(|window, cx| {
+            RemoteBrowser::new(accounts, shared, vec![local.clone()], window, cx)
+        });
+        cx.run_until_parked();
+        browser.update(cx, |browser, cx| browser.show(Showing::ReviewRequests, cx));
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.showing(), Showing::ReviewRequests);
+            let rows: Vec<(&str, u64)> = browser
+                .pulls()
+                .iter()
+                .map(|p| (p.repository.as_str(), p.pull.number))
+                .collect();
+            assert_eq!(rows, [("ada/notes", 42), ("kernel/graph", 7)]);
+            assert_eq!(browser.pull_path(&browser.pulls()[0]), Some(&local));
+            assert_eq!(browser.pull_path(&browser.pulls()[1]), None);
+        });
+        browser.update(cx, |browser, cx| browser.show(Showing::Authored, cx));
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| assert_eq!(browser.pulls(), []));
+        assert!(
+            client
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|url| url.contains("author%3A%40me"))
+        );
     }
 }
