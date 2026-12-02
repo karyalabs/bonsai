@@ -1521,6 +1521,39 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_create_labels(&self) -> bool {
+        true
+    }
+
+    fn create_label<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        name: &'a str,
+        color: &'a str,
+    ) -> BoxFuture<'a, Result<Label>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    Request::post(
+                        format!("{}/labels", self.project_url(full_name)),
+                        json!({ "name": name, "color": format!("#{color}") }).to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let label: LabelBody = self.parse(&response.body)?;
+            Ok(Label {
+                name: label.name,
+                color: label
+                    .color
+                    .map(|c| c.trim_start_matches('#').to_owned())
+                    .filter(|c| c.len() == 6),
+            })
+        })
+    }
+
     fn pull_request_ref(&self, number: u64) -> Option<String> {
         Some(format!("merge-requests/{number}/head"))
     }

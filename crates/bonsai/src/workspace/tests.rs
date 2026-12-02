@@ -2967,6 +2967,11 @@ mod hosted {
                     r#"[{"name":"bug","color":"d73a4a"},{"name":"ui","color":"a2eeef"}]"#.into(),
                 ),
                 (Method::Patch, "/issues/7", r#"{"number":7}"#.into()),
+                (
+                    Method::Post,
+                    "/labels",
+                    r#"{"name":"needs review","color":"fbca04"}"#.into(),
+                ),
             ],
             sent: std::sync::Mutex::new(Vec::new()),
         });
@@ -2987,6 +2992,7 @@ mod hosted {
         cx.run_until_parked();
         let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
         view.update_in(cx, HostedView::start_edit);
+        let new_label = view.read_with(cx, |view, _| view.editing().unwrap().new_label.clone());
         cx.run_until_parked();
         let title = view.read_with(cx, |view, _| {
             assert!(view.supports_labels());
@@ -3007,7 +3013,29 @@ mod hosted {
             assert_eq!(view.editing().unwrap().labels, ["ui"]);
             view.toggle_edit_label("bug", cx);
             view.toggle_edit_label("ui", cx);
+            assert!(view.can_create_labels());
         });
+        // A name the repository has is just chosen; a new one is added.
+        new_label.update_in(cx, |input, window, cx| input.set_value("UI", window, cx));
+        view.update_in(cx, HostedView::create_label);
+        new_label.update_in(cx, |input, window, cx| {
+            assert_eq!(input.value(), "");
+            input.set_value("needs review", window, cx);
+        });
+        view.update_in(cx, HostedView::create_label);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.label_error(), None);
+            assert_eq!(
+                view.editing().unwrap().labels,
+                ["bug", "ui", "needs review"]
+            );
+            let Some(crate::hosted::RepoLabels::Loaded(labels)) = view.repo_labels() else {
+                panic!("the repository's labels stay loaded");
+            };
+            assert_eq!(labels.len(), 3);
+        });
+        view.update(cx, |view, cx| view.toggle_edit_label("ui", cx));
         view.update(cx, HostedView::save_edit);
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
@@ -3016,8 +3044,9 @@ mod hosted {
             assert_eq!(item.title, "Add the sync bar to the toolbar");
             assert_eq!(item.body, "Fetches in the background.\n\n- Shows progress");
             let names: Vec<_> = item.labels.iter().map(|l| l.name.as_str()).collect();
-            assert_eq!(names, ["bug"]);
+            assert_eq!(names, ["bug", "needs review"]);
             assert_eq!(item.labels[0].color.as_deref(), Some("d73a4a"));
+            assert_eq!(item.labels[1].color.as_deref(), Some("fbca04"));
         });
         let sent = client.sent.lock().unwrap();
         let edit = sent
@@ -3025,7 +3054,12 @@ mod hosted {
             .find(|(url, _)| url.ends_with("/issues/7"))
             .unwrap();
         assert_eq!(edit.1["title"], "Add the sync bar to the toolbar");
-        assert_eq!(edit.1["labels"], serde_json::json!(["bug"]));
+        assert_eq!(edit.1["labels"], serde_json::json!(["bug", "needs review"]));
+        let created = sent
+            .iter()
+            .find(|(url, _)| url.ends_with("/labels"))
+            .unwrap();
+        assert_eq!(created.1["name"], "needs review");
         assert_eq!(
             edit.1["body"],
             "Fetches in the background.\n\n- Shows progress"

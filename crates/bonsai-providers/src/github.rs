@@ -1833,6 +1833,33 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    fn can_create_labels(&self) -> bool {
+        true
+    }
+
+    fn create_label<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        name: &'a str,
+        color: &'a str,
+    ) -> BoxFuture<'a, Result<Label>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    Request::post(
+                        format!("{}/labels", self.repo_url(full_name)?),
+                        json!({ "name": name, "color": color }).to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let label: LabelBody = self.parse(&response.body)?;
+            Ok(label.into_label())
+        })
+    }
+
     fn pull_request_ref(&self, number: u64) -> Option<String> {
         Some(format!("pull/{number}/head"))
     }

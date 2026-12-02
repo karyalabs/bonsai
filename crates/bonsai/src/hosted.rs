@@ -326,6 +326,19 @@ fn state_icon(kind: HostedKind, state: ItemState) -> LucideIcon {
     }
 }
 
+/// A color for a new label, picked from its name so the same name always
+/// gets the same one.
+fn label_color_for(name: &str) -> &'static str {
+    const COLORS: [&str; 10] = [
+        "d73a4a", "e99695", "f9d0c4", "fbca04", "0e8a16", "c2e0c6", "1d76db", "bfdadc", "5319e7",
+        "d4c5f9",
+    ];
+    let sum = name.bytes().fold(0usize, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(usize::from(byte))
+    });
+    COLORS[sum % COLORS.len()]
+}
+
 fn label_color(label: &Label) -> Option<gpui_kit::Rgba> {
     let hex = label.color.as_deref()?.trim_start_matches('#');
     (hex.len() == 6)
@@ -430,6 +443,10 @@ pub struct HostedView {
     repo_labels: Option<RepoLabels>,
     /// The item whose edit is being saved.
     saving_edit: Option<u64>,
+    /// A label being added to the repository, and why the last one failed.
+    creating_label: Option<String>,
+    label_error: Option<SharedString>,
+    create_label_task: Option<Task<()>>,
     /// Who can be asked to review, loaded when a pull request is first
     /// shown.
     candidates: Option<Candidates>,
@@ -579,7 +596,10 @@ pub struct Editing {
     pub body: Entity<TextareaState>,
     /// The chosen label names, in the order they were chosen.
     pub labels: Vec<String>,
+    /// A label name to add to the repository.
+    pub new_label: Entity<InputState>,
     _enter: gpui_kit::Subscription,
+    _new_label_enter: gpui_kit::Subscription,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -801,6 +821,9 @@ impl HostedView {
             editing: None,
             repo_labels: None,
             saving_edit: None,
+            creating_label: None,
+            label_error: None,
+            create_label_task: None,
             candidates: None,
             reviewers_menu,
             reviewers_menu_for: None,
@@ -2456,13 +2479,27 @@ impl HostedView {
                 this.save_edit(cx);
             }
         });
+        let new_label = cx.new(|cx| InputState::new(window, cx).placeholder("New label"));
+        cx.observe(&new_label, |_, _, cx| cx.notify()).detach();
+        let new_label_enter = cx.subscribe_in(
+            &new_label,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.create_label(window, cx);
+                }
+            },
+        );
         self.editing = Some(Editing {
             number: item.number,
             title,
             body,
             labels: item.labels.iter().map(|l| l.name.clone()).collect(),
+            new_label,
             _enter: enter,
+            _new_label_enter: new_label_enter,
         });
+        self.label_error = None;
         self.action_error = None;
         if self.supports_labels() && !matches!(self.repo_labels, Some(RepoLabels::Loaded(_))) {
             self.load_repo_labels(cx);
@@ -2508,6 +2545,91 @@ impl HostedView {
             editing.labels.push(name.to_owned());
         }
         cx.notify();
+    }
+
+    /// Whether labels can be added to the repository from the editor.
+    #[must_use]
+    pub fn can_create_labels(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_create_labels())
+    }
+
+    /// Why the last label couldn't be added, if it couldn't.
+    #[must_use]
+    pub fn label_error(&self) -> Option<&SharedString> {
+        self.label_error.as_ref()
+    }
+
+    /// Adds the label named in the editor to the repository and to the
+    /// edit. A name the repository already has is just chosen.
+    pub fn create_label(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating_label.is_some() {
+            return;
+        }
+        let Some(editing) = self.editing.as_ref() else {
+            return;
+        };
+        let name = editing.new_label.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let input = editing.new_label.clone();
+        input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.label_error = None;
+        let existing = self.selected().and_then(|item| {
+            self.label_choices(item)
+                .into_iter()
+                .find(|label| label.name.eq_ignore_ascii_case(&name))
+        });
+        if let Some(label) = existing {
+            if self
+                .editing
+                .as_ref()
+                .is_some_and(|editing| !editing.labels.contains(&label.name))
+            {
+                self.toggle_edit_label(&label.name, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.label_error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let color = label_color_for(&name);
+        self.creating_label = Some(name.clone());
+        cx.notify();
+        self.create_label_task = Some(cx.spawn(async move |this, cx| {
+            let result = provider
+                .create_label(&api, &target.full_name, &name, color)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.creating_label = None;
+                this.create_label_task = None;
+                match result {
+                    Ok(label) => {
+                        if let Some(RepoLabels::Loaded(labels)) = &mut this.repo_labels {
+                            labels.push(label.clone());
+                        } else {
+                            this.repo_labels = Some(RepoLabels::Loaded(vec![label.clone()]));
+                        }
+                        if let Some(editing) = this.editing.as_mut()
+                            && !editing.labels.contains(&label.name)
+                        {
+                            editing.labels.push(label.name);
+                        }
+                    }
+                    Err(error) => {
+                        this.label_error = Some(format!("Couldn't add {name}: {error}").into());
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// The labels an edit can choose from: the repository's, then any the
@@ -4762,6 +4884,42 @@ impl HostedView {
                 }
                 _ => None,
             };
+            let status = this
+                .label_error
+                .as_ref()
+                .map(|error| (error.to_string(), c.destructive))
+                .or(status);
+            let creator = this.can_create_labels().then(|| {
+                let creating = this.creating_label.is_some();
+                let empty = editing.new_label.read(cx).value().trim().is_empty();
+                let create = view.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div().w(px(200.)).child(
+                            Input::new(&editing.new_label)
+                                .aria_label("New label")
+                                .disabled(saving || creating),
+                        ),
+                    )
+                    .child(
+                        Button::new("hosted.create-label")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .child(
+                                lucide(LucideIcon::Plus)
+                                    .size(px(14.))
+                                    .text_color(c.foreground),
+                            )
+                            .label(if creating { "Adding…" } else { "Add Label" })
+                            .disabled(saving || creating || empty)
+                            .on_click(move |_, window, cx| {
+                                create.update(cx, |this, cx| this.create_label(window, cx));
+                            }),
+                    )
+            });
             column = column.child(
                 div()
                     .flex()
@@ -4775,6 +4933,7 @@ impl HostedView {
                             .child("Labels"),
                     )
                     .child(chips)
+                    .children(creator)
                     .when_some(status, |this, (text, color)| {
                         this.child(div().text_xs().text_color(color).child(text))
                     }),
