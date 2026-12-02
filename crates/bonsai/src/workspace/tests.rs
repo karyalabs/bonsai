@@ -2492,6 +2492,69 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn shows_the_issue_a_pull_request_closes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let issue = |number: u64, state: &str| {
+            format!(
+                r#"{{"number":{number},"title":"Issue {number}","body":null,"user":{{"login":"linus"}},"state":"{state}","labels":[],"comments":0,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/issues/{number}"}}"#
+            )
+        };
+        let closing = pull(7, "feature/sync", "ada/engine", false)
+            .replace("About **feature/sync**.", "Fixes #51");
+        let client = Canned(vec![
+            ("/pulls?", format!("[{closing}]")),
+            ("/issues?state=open", format!("[{}]", issue(48, "open"))),
+            (
+                "/issues?state=all",
+                format!("[{},{}]", issue(51, "closed"), issue(48, "open")),
+            ),
+            ("/comments", "[]".to_owned()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |_, cx| {
+            cx.emit(crate::hosted::HostedEvent::ShowIssue(51));
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| assert_eq!(w.section(), Section::Issues));
+        let issues = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        issues.read_with(cx, |issues, _| {
+            let selected = issues.selected().expect("the closed issue is found");
+            assert_eq!(selected.number, 51);
+            assert_eq!(issues.filter(), bonsai_providers::StateFilter::All);
+        });
+    }
+
+    #[gpui_kit::test]
     fn closes_issues_as_not_planned(cx: &mut TestAppContext) {
         use bonsai_providers::Method;
         let dir = tempfile::tempdir().unwrap();

@@ -2690,6 +2690,9 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            HostedEvent::ShowIssue(number) => {
+                this.show_hosted_item(Section::Issues, *number, cx);
+            }
             HostedEvent::ShowCommit(sha) => {
                 if let Some(history) = this.tabs.get(this.active).map(|tab| tab.history.clone()) {
                     let oid = Oid::new(sha.clone());
