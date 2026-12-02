@@ -8,8 +8,8 @@ use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
     FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment,
     LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person,
-    Provider, ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request,
-    Response, Result, StateFilter, Verdict, draft_title, form_encode, github::next_link,
+    Provider, ProviderKind, PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery,
+    Request, Response, Result, StateFilter, Verdict, draft_title, form_encode, github::next_link,
     oauth::Tokens, percent_encode,
 };
 
@@ -508,21 +508,40 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 )
                 .await?;
             let release: ReleaseBody = self.parse(&response.body)?;
-            let web_url = release
-                .links
-                .and_then(|links| links.this)
-                .unwrap_or_else(|| {
-                    format!(
-                        "https://{}/{full_name}/-/releases/{}",
-                        self.host,
-                        percent_encode(&release.tag_name)
-                    )
-                });
-            Ok(Release {
-                name: release.name.unwrap_or_else(|| release.tag_name.clone()),
-                tag: release.tag_name,
-                web_url,
-            })
+            Ok(self.release(full_name, release))
+        })
+    }
+
+    fn releases<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Release>>> {
+        Box::pin(async move {
+            let url = format!("{}/releases?per_page=30", self.project_url(full_name));
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let releases: Vec<ReleaseBody> = self.parse(&response.body)?;
+            Ok(releases
+                .into_iter()
+                .map(|release| self.release(full_name, release))
+                .collect())
+        })
+    }
+
+    fn delete_release<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        release: &'a Release,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/releases/{}",
+                self.project_url(full_name),
+                percent_encode(&release.tag)
+            );
+            self.send(Request::delete(url), Some(token)).await?;
+            Ok(())
         })
     }
 
@@ -1150,6 +1169,47 @@ impl<C: HttpClient> Provider for GitLab<C> {
 }
 
 impl<C: HttpClient> GitLab<C> {
+    /// A release from its body, with a link to its page when GitLab sends
+    /// none.
+    fn release(&self, full_name: &str, release: ReleaseBody) -> Release {
+        let web_url = release
+            .links
+            .and_then(|links| links.this)
+            .unwrap_or_else(|| {
+                format!(
+                    "https://{}/{full_name}/-/releases/{}",
+                    self.host,
+                    percent_encode(&release.tag_name)
+                )
+            });
+        Release {
+            id: None,
+            name: release
+                .name
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| release.tag_name.clone()),
+            tag: release.tag_name,
+            web_url,
+            body: release.description.unwrap_or_default(),
+            draft: false,
+            prerelease: release.upcoming_release,
+            published_at: release.released_at.or(release.created_at),
+            author: release.author.map(|author| author.username),
+            assets: release
+                .assets
+                .map(|assets| assets.links)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|link| ReleaseAsset {
+                    name: link.name,
+                    url: link.url,
+                    size: None,
+                    downloads: None,
+                })
+                .collect(),
+        }
+    }
+
     /// The id of the user named `username`.
     async fn user_id(&self, token: &str, username: &str) -> Result<u64> {
         let response = self
@@ -1213,6 +1273,30 @@ struct ReleaseBody {
     name: Option<String>,
     #[serde(rename = "_links")]
     links: Option<ReleaseLinks>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    released_at: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    upcoming_release: bool,
+    #[serde(default)]
+    author: Option<PipelineUser>,
+    #[serde(default)]
+    assets: Option<ReleaseAssets>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseAssets {
+    #[serde(default)]
+    links: Vec<ReleaseLink>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseLink {
+    name: String,
+    url: String,
 }
 
 #[derive(Deserialize)]

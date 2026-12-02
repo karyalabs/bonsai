@@ -395,11 +395,32 @@ pub struct NewRelease {
 }
 
 /// A published release.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Release {
+    /// The host's id for it: GitHub and Gitea have one, GitLab names
+    /// releases by their tag.
+    pub id: Option<u64>,
     pub tag: String,
     pub name: String,
     pub web_url: String,
+    /// Its notes, in Markdown.
+    pub body: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    /// RFC 3339: when it was published, or created for a draft.
+    pub published_at: Option<String>,
+    pub author: Option<String>,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// A file attached to a release.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    /// In bytes, where the host says.
+    pub size: Option<u64>,
+    pub downloads: Option<u64>,
 }
 
 /// A pull request to open.
@@ -556,6 +577,27 @@ pub trait Provider: Send + Sync {
         _full_name: &'a str,
         _new: &'a NewRelease,
     ) -> BoxFuture<'a, Result<Release>> {
+        let name = self.kind().name();
+        Box::pin(async move { Err(Error::Rejected(format!("{name} has no releases."))) })
+    }
+
+    /// The repository's releases, newest first: the first 30.
+    fn releases<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Release>>> {
+        let name = self.kind().name();
+        Box::pin(async move { Err(Error::Rejected(format!("{name} has no releases."))) })
+    }
+
+    /// Deletes a release. Its tag stays.
+    fn delete_release<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _release: &'a Release,
+    ) -> BoxFuture<'a, Result<()>> {
         let name = self.kind().name();
         Box::pin(async move { Err(Error::Rejected(format!("{name} has no releases."))) })
     }

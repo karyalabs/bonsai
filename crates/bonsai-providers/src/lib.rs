@@ -23,7 +23,7 @@ pub use types::{
     Account, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error, FileChange,
     Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod,
     NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider, ProviderKind,
-    PullRequest, Release, RemoteRepository, RepositoryQuery, Result, StateFilter, Verdict,
-    count_lines, draft_title,
+    PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Result, StateFilter,
+    Verdict, count_lines, draft_title,
 };
 pub use web_links::WebRepository;
