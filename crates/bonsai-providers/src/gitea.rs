@@ -6,11 +6,11 @@ use serde_json::json;
 
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
-    HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
-    MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
-    ProviderKind, PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request,
-    Response, Result, StateFilter, Verdict, count_lines, draft_title, github::next_link,
-    percent_encode,
+    HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label,
+    LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository,
+    Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset, RemoteRepository,
+    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, count_lines, draft_title,
+    github::next_link, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -520,6 +520,32 @@ impl<C: HttpClient> Provider for Gitea<C> {
             let url = format!("{}/releases?limit=30", self.repo_url(full_name)?);
             let releases: Vec<ReleaseBody> = self.get(token, url).await?;
             Ok(releases.into_iter().map(Release::from).collect())
+        })
+    }
+
+    fn can_list_involved(&self) -> bool {
+        true
+    }
+
+    fn involved_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        involvement: Involvement,
+    ) -> BoxFuture<'a, Result<Vec<InvolvedPull>>> {
+        Box::pin(async move {
+            let who = match involvement {
+                Involvement::ReviewRequested => "review_requested=true",
+                Involvement::Authored => "created=true",
+            };
+            let url = format!(
+                "{}/repos/issues/search?type=pulls&state=open&{who}&limit={PER_PAGE}",
+                self.api
+            );
+            let found: Vec<SearchedIssue> = self.get(token, url).await?;
+            Ok(found
+                .into_iter()
+                .map(SearchedIssue::into_involved)
+                .collect())
         })
     }
 
@@ -1233,6 +1259,56 @@ impl Pull {
             created_at: self.created_at,
             updated_at: self.updated_at,
             web_url: self.html_url,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchedIssue {
+    #[serde(flatten)]
+    issue: IssueBody,
+    repository: Option<SearchedRepository>,
+}
+
+#[derive(Deserialize)]
+struct SearchedRepository {
+    full_name: String,
+}
+
+impl SearchedIssue {
+    fn into_involved(self) -> InvolvedPull {
+        let draft = self
+            .issue
+            .pull_request
+            .as_ref()
+            .and_then(|p| p.get("draft"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let issue = self.issue.into_issue();
+        InvolvedPull {
+            repository: self.repository.map(|r| r.full_name).unwrap_or_default(),
+            pull: PullRequest {
+                number: issue.number,
+                title: issue.title,
+                body: issue.body,
+                author: issue.author,
+                state: if draft {
+                    ItemState::Draft
+                } else {
+                    ItemState::Open
+                },
+                head: String::new(),
+                head_fork: None,
+                head_sha: None,
+                base: String::new(),
+                labels: issue.labels,
+                reviewers: Vec::new(),
+                assignees: issue.assignees,
+                comments: issue.comments,
+                created_at: issue.created_at,
+                updated_at: issue.updated_at,
+                web_url: issue.web_url,
+            },
         }
     }
 }

@@ -167,7 +167,8 @@ merge request. Bonsai lists a repository's pull requests and issues from the
 first remote, `origin` first, on a host with a signed-in account. The
 Welcome screen also lists an account's open pull requests across every
 repository: Review Requests (waiting for its review) and Your Pull Requests
-(ones it opened), on GitHub and GitLab; Open goes to one in a local clone.
+(ones it opened), on GitHub, GitLab and Gitea; Open goes to one in a local
+clone.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
 
 **Publish**:

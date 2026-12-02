@@ -3,7 +3,9 @@
 
 mod recorded;
 
-use bonsai_providers::{GitHub, GitLab, Gitea, Involvement, ItemState, Method, Provider};
+use bonsai_providers::{
+    Bitbucket, GitHub, GitLab, Gitea, Involvement, ItemState, Method, Provider,
+};
 use futures::executor::block_on;
 use recorded::{Offline, Recorded, json};
 
@@ -101,8 +103,41 @@ fn gitlab_lists_merge_requests_to_review_and_opened() {
 }
 
 #[test]
+fn gitea_searches_pulls_to_review_and_opened() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&limit=50",
+            json(
+                200,
+                r#"[{"number":5,"title":"Port to Forgejo 9","body":"","user":{"id":2,"login":"grace"},"state":"open",
+  "labels":[],"comments":1,"created_at":"2026-12-01T09:00:00Z","updated_at":"2026-12-02T09:00:00Z",
+  "html_url":"https://codeberg.org/ada/engine/pulls/5","pull_request":{"draft":true,"merged":false},
+  "repository":{"id":3,"name":"engine","owner":"ada","full_name":"ada/engine"}}]"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/issues/search?type=pulls&state=open&created=true&limit=50",
+            json(200, "[]"),
+        ),
+    ]);
+    let gitea = Gitea::new(&client, "codeberg.org");
+    assert!(gitea.can_list_involved());
+    let pulls = block_on(gitea.involved_pull_requests("t", Involvement::ReviewRequested)).unwrap();
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(pulls[0].repository, "ada/engine");
+    assert_eq!(pulls[0].pull.state, ItemState::Draft);
+    assert_eq!(pulls[0].pull.author.username, "grace");
+    assert_eq!(
+        block_on(gitea.involved_pull_requests("t", Involvement::Authored)).unwrap(),
+        Vec::new()
+    );
+}
+
+#[test]
 fn other_providers_say_they_cant() {
-    let gitea = Gitea::new(Offline, "git.example.com");
-    assert!(!gitea.can_list_involved());
-    assert!(block_on(gitea.involved_pull_requests("t", Involvement::Authored)).is_err());
+    let bitbucket = Bitbucket::new(Offline);
+    assert!(!bitbucket.can_list_involved());
+    assert!(block_on(bitbucket.involved_pull_requests("t", Involvement::Authored)).is_err());
 }

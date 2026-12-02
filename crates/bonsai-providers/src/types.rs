@@ -720,7 +720,7 @@ pub trait Provider: Send + Sync {
     }
 
     /// Whether open pull requests across all repositories can be listed by
-    /// how the account is involved: GitHub and GitLab can.
+    /// how the account is involved: GitHub, GitLab and Gitea can.
     fn can_list_involved(&self) -> bool {
         false
     }
