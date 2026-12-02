@@ -9,9 +9,9 @@ use crate::{
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
     ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
-    Provider, ProviderKind, PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery,
-    Request, Response, Result, StateFilter, Verdict, draft_title, form_encode, github::next_link,
-    oauth::Tokens, percent_encode,
+    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, RemoteRepository,
+    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, draft_title, form_encode,
+    github::next_link, oauth::Tokens, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -798,6 +798,38 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         deletions,
                         patch: (!diff.diff.is_empty()).then_some(diff.diff),
                     }
+                })
+                .collect())
+        })
+    }
+
+    fn pull_commits<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/merge_requests/{number}/commits?per_page=100",
+                self.project_url(full_name)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let commits: Vec<MergeRequestCommit> = self.parse(&response.body)?;
+            // GitLab lists the newest first.
+            Ok(commits
+                .into_iter()
+                .rev()
+                .map(|commit| PullCommit {
+                    title: if commit.title.is_empty() {
+                        crate::commit_title(&commit.message)
+                    } else {
+                        commit.title
+                    },
+                    author: commit.author_name,
+                    created_at: commit.authored_date,
+                    web_url: commit.web_url,
+                    sha: commit.id,
                 })
                 .collect())
         })
@@ -1787,6 +1819,20 @@ struct NotePosition {
     new_path: Option<String>,
     old_line: Option<u32>,
     new_line: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct MergeRequestCommit {
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    author_name: String,
+    #[serde(default)]
+    authored_date: String,
+    web_url: Option<String>,
 }
 
 #[derive(Deserialize)]

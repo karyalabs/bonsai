@@ -8,8 +8,8 @@ use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
     FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
     LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person,
-    Provider, ProviderKind, PullRequest, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, StateFilter, Verdict, form_encode, oauth::Tokens, percent_encode,
+    Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request,
+    Response, Result, StateFilter, Verdict, form_encode, oauth::Tokens, percent_encode,
 };
 
 const HOST: &str = "bitbucket.org";
@@ -1055,6 +1055,41 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
+    fn pull_commits<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/pullrequests/{number}/commits?pagelen=100",
+                repo_url(full_name)?
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let page: Values<PullRequestCommit> = parse(&response.body)?;
+            // Bitbucket lists the newest first.
+            Ok(page
+                .values
+                .into_iter()
+                .rev()
+                .map(|commit| PullCommit {
+                    title: crate::commit_title(&commit.message),
+                    author: commit
+                        .author
+                        .user
+                        .map_or_else(|| author_name(&commit.author.raw), |user| user.display_name),
+                    created_at: commit.date,
+                    web_url: commit
+                        .links
+                        .and_then(|links| links.html)
+                        .map(|link| link.href),
+                    sha: commit.hash,
+                })
+                .collect())
+        })
+    }
+
     fn checks<'a>(
         &'a self,
         token: &'a str,
@@ -1271,6 +1306,45 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
     fn pull_request_ref(&self, _: u64) -> Option<String> {
         None
     }
+}
+
+#[derive(Deserialize)]
+struct PullRequestCommit {
+    hash: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    date: String,
+    #[serde(default)]
+    author: CommitAuthor,
+    links: Option<CommitLinks>,
+}
+
+#[derive(Deserialize, Default)]
+struct CommitAuthor {
+    #[serde(default)]
+    raw: String,
+    user: Option<CommitUser>,
+}
+
+#[derive(Deserialize)]
+struct CommitUser {
+    display_name: String,
+}
+
+#[derive(Deserialize)]
+struct CommitLinks {
+    html: Option<CommitLink>,
+}
+
+#[derive(Deserialize)]
+struct CommitLink {
+    href: String,
+}
+
+/// `Ada Lovelace <ada@example.com>` without the address.
+fn author_name(raw: &str) -> String {
+    raw.split('<').next().unwrap_or_default().trim().to_owned()
 }
 
 #[derive(Deserialize)]

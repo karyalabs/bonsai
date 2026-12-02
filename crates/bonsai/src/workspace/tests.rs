@@ -2417,6 +2417,81 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn lists_a_pull_requests_commits_and_shows_local_ones_in_history(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &["commit", "-q", "--allow-empty", "-m", "Add the sync bar"],
+        );
+        let sha = git(&local, &["rev-parse", "HEAD"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Canned(vec![
+            (
+                "/pulls?",
+                format!("[{}]", pull(7, "feature/sync", "ada/engine", false)),
+            ),
+            (
+                "/pulls/7/commits",
+                format!(
+                    r#"[{{"sha":"{sha}","html_url":null,"commit":{{"message":"Add the sync bar","author":{{"name":"Ada","date":"2026-11-16T09:00:00Z"}}}},"author":{{"login":"ada"}}}}]"#
+                ),
+            ),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| {
+            view.show_section(crate::hosted::DetailSection::Commits, cx);
+        });
+        cx.run_until_parked();
+        let commit = view.read_with(cx, |view, _| {
+            let Some(crate::hosted::Commits::Loaded(commits)) = view.commits(7) else {
+                panic!("commits load");
+            };
+            assert_eq!(commits.len(), 1);
+            assert_eq!(commits[0].title, "Add the sync bar");
+            assert_eq!(commits[0].author, "ada");
+            commits[0].clone()
+        });
+        view.update(cx, |view, cx| view.open_commit(&commit, cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| assert_eq!(w.section(), Section::History));
+        let history = workspace.read_with(cx, |w, _| w.history_view().unwrap());
+        history.read_with(cx, |history, _| {
+            let selected = history.selected_commits();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].oid.as_str(), sha);
+        });
+    }
+
+    #[gpui_kit::test]
     fn closes_issues_as_not_planned(cx: &mut TestAppContext) {
         use bonsai_providers::Method;
         let dir = tempfile::tempdir().unwrap();

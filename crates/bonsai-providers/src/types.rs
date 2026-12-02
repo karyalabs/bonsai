@@ -408,6 +408,25 @@ pub struct ChangedFile {
     pub patch: Option<String>,
 }
 
+/// One commit on a pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullCommit {
+    pub sha: String,
+    /// The message's first line.
+    pub title: String,
+    /// The login, or the author's name when the host doesn't know them.
+    pub author: String,
+    /// RFC 3339; empty when unknown.
+    pub created_at: String,
+    pub web_url: Option<String>,
+}
+
+/// The first line of a commit message.
+#[must_use]
+pub fn commit_title(message: &str) -> String {
+    message.lines().next().unwrap_or_default().trim().to_owned()
+}
+
 /// `title` with a draft marker such as `Draft: ` or `WIP: ` taken off, or
 /// with `prefix` put on, for hosts that mark drafts in the title.
 #[must_use]
@@ -839,6 +858,14 @@ pub trait Provider: Send + Sync {
         full_name: &'a str,
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<ChangedFile>>>;
+
+    /// A pull request's commits, oldest first, the first 100.
+    fn pull_commits<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PullCommit>>>;
 
     /// The CI checks on a commit, by name.
     fn checks<'a>(

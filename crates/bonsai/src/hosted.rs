@@ -15,8 +15,8 @@ use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
     ChangedFile, Check, CheckState, Comment, FileChange, HttpClient, Issue, ItemEdit, ItemKind,
     ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod, Milestone, Person, Provider,
-    ProviderKind, PullRequest, REACTIONS, Reaction, StateFilter, Verdict, hosted_repository,
-    reaction_emoji,
+    ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, StateFilter, Verdict,
+    hosted_repository, reaction_emoji,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -74,6 +74,8 @@ pub enum HostedEvent {
     /// Open this folder (a worktree a pull request was checked out in) in
     /// a tab.
     OpenRepository(PathBuf),
+    /// Select this commit, which is in the local repository, in History.
+    ShowCommit(String),
 }
 
 /// A merged pull request's branch still on the remote.
@@ -589,8 +591,10 @@ pub struct HostedView {
     resolving: Option<String>,
     /// The pull request a line comment is being sent on.
     posting_line: Option<u64>,
-    /// Whether a pull request's detail shows its conversation or its files.
-    showing_files: bool,
+    /// Each pull request's commits, loaded when Commits is first shown.
+    commits: std::collections::HashMap<u64, Commits>,
+    /// What a pull request's detail shows below its description.
+    section: DetailSection,
     merge_method: MergeMethod,
     /// The pull request being merged.
     merging: Option<u64>,
@@ -803,6 +807,39 @@ pub enum Conversation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Commits {
+    Loading,
+    Loaded(Vec<PullCommit>),
+    Failed(SharedString),
+}
+
+/// What a pull request's detail shows below its description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailSection {
+    Conversation,
+    Commits,
+    Files,
+}
+
+impl DetailSection {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Commits => "commits",
+            Self::Files => "files",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "commits" => Self::Commits,
+            "files" => Self::Files,
+            _ => Self::Conversation,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Files {
     Loading,
     Loaded(Vec<ChangedFile>),
@@ -998,7 +1035,8 @@ impl HostedView {
             expanded_threads: std::collections::HashSet::new(),
             resolving: None,
             posting_line: None,
-            showing_files: false,
+            commits: std::collections::HashMap::new(),
+            section: DetailSection::Conversation,
             merge_method: MergeMethod::Merge,
             merging: None,
             merge_preview: None,
@@ -1181,18 +1219,87 @@ impl HostedView {
 
     #[must_use]
     pub fn showing_files(&self) -> bool {
-        self.showing_files
+        self.section == DetailSection::Files
+    }
+
+    #[must_use]
+    pub fn section(&self) -> DetailSection {
+        self.section
     }
 
     /// Shows the selected pull request's changed files, or its conversation.
     pub fn show_files(&mut self, show: bool, cx: &mut Context<Self>) {
-        self.showing_files = show;
+        self.show_section(
+            if show {
+                DetailSection::Files
+            } else {
+                DetailSection::Conversation
+            },
+            cx,
+        );
+    }
+
+    /// Shows the selected pull request's conversation, commits or files.
+    pub fn show_section(&mut self, section: DetailSection, cx: &mut Context<Self>) {
+        self.section = section;
         self.load_files(cx);
+        self.load_commits(cx);
         cx.notify();
     }
 
+    /// A pull request's commits, if they have been asked for.
+    #[must_use]
+    pub fn commits(&self, number: u64) -> Option<&Commits> {
+        self.commits.get(&number)
+    }
+
+    fn load_commits(&mut self, cx: &mut Context<Self>) {
+        if self.section != DetailSection::Commits {
+            return;
+        }
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let number = item.number;
+        if item.pull.is_none() || self.commits.contains_key(&number) {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.commits.insert(number, Commits::Failed(error));
+                return;
+            }
+        };
+        self.commits.insert(number, Commits::Loading);
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider.pull_commits(&api, &target.full_name, number).await;
+            let _ = this.update(cx, |this, cx| {
+                this.commits.insert(
+                    number,
+                    match result {
+                        Ok(commits) => Commits::Loaded(commits),
+                        Err(error) => Commits::Failed(error.to_string().into()),
+                    },
+                );
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Shows a pull request's commit in History when the repository has
+    /// it, or on the host when it doesn't.
+    pub fn open_commit(&mut self, commit: &PullCommit, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        if repository.has_commit(&commit.sha) {
+            cx.emit(HostedEvent::ShowCommit(commit.sha.clone()));
+        } else if let Some(url) = &commit.web_url {
+            cx.open_url(url);
+        }
+    }
+
     fn load_files(&mut self, cx: &mut Context<Self>) {
-        if !self.showing_files {
+        if self.section != DetailSection::Files {
             return;
         }
         let Some(item) = self.selected() else {
@@ -1374,6 +1481,7 @@ impl HostedView {
         self.load_merge_preview(cx);
         self.load_checks(cx);
         self.load_files(cx);
+        self.load_commits(cx);
         self.load_candidates(cx);
         self.load_milestones(cx);
         let Some(number) = self.selected else {
@@ -4488,16 +4596,24 @@ impl HostedView {
                 list.into_any_element()
             }
         };
-        let showing_files = item.pull.is_some() && this.showing_files;
-        let files = if showing_files {
-            Self::render_files(view, item.number, cx)
+        let section = if item.pull.is_some() {
+            this.section
         } else {
-            div().into_any_element()
+            DetailSection::Conversation
+        };
+        let files = match section {
+            DetailSection::Files => Self::render_files(view, item.number, cx),
+            DetailSection::Commits => Self::render_commits(view, item.number, cx),
+            DetailSection::Conversation => div().into_any_element(),
         };
         let section_switch = if item.pull.is_some() {
             let count = match this.files(item.number) {
                 Some(Files::Loaded(files)) => format!("Files ({})", files.len()),
                 _ => "Files".to_owned(),
+            };
+            let commit_count = match this.commits(item.number) {
+                Some(Commits::Loaded(commits)) => format!("Commits ({})", commits.len()),
+                _ => "Commits".to_owned(),
             };
             let on_switch = view.clone();
             div()
@@ -4507,15 +4623,16 @@ impl HostedView {
                     ToggleGroup::new("hosted.section")
                         .aria_label("Show")
                         .segmented(true)
-                        .value(Some(SharedString::from(if showing_files {
-                            "files"
-                        } else {
-                            "conversation"
-                        })))
+                        .value(Some(SharedString::from(section.key())))
                         .item(
                             ToggleGroupItem::new("hosted.section.conversation", "conversation")
                                 .aria_label("Conversation")
                                 .child(div().text_xs().child("Conversation")),
+                        )
+                        .item(
+                            ToggleGroupItem::new("hosted.section.commits", "commits")
+                                .aria_label("Commits")
+                                .child(div().text_xs().child(commit_count)),
                         )
                         .item(
                             ToggleGroupItem::new("hosted.section.files", "files")
@@ -4523,8 +4640,10 @@ impl HostedView {
                                 .child(div().text_xs().child(count)),
                         )
                         .on_change(move |next, _, cx| {
-                            let files = next.first().is_some_and(|v| v.as_ref() == "files");
-                            on_switch.update(cx, |this, cx| this.show_files(files, cx));
+                            let section = next.first().map_or(DetailSection::Conversation, |v| {
+                                DetailSection::from_key(v.as_ref())
+                            });
+                            on_switch.update(cx, |this, cx| this.show_section(section, cx));
                         }),
                 )
                 .into_any_element()
@@ -4804,8 +4923,8 @@ impl HostedView {
             // The editor holds the description while it is edited.
             .when(!editing, |this| this.child(body))
             .child(section_switch)
-            .when(showing_files, |this| this.child(files))
-            .when(!showing_files, |this| {
+            .when(section != DetailSection::Conversation, |this| this.child(files))
+            .when(section == DetailSection::Conversation, |this| {
                 this.child(conversation).children(reply)
             })
             .into_any_element()
@@ -5449,6 +5568,99 @@ impl HostedView {
                     ),
             )
             .into_any_element()
+    }
+
+    /// A pull request's commits, oldest first. A commit the repository has
+    /// opens in History; one it doesn't opens on the host.
+    fn render_commits(view: &Entity<Self>, number: u64, cx: &App) -> AnyElement {
+        let theme = UiTheme::read(cx);
+        let c = &theme.colors;
+        let this = view.read(cx);
+        let commits = match this.commits(number) {
+            None | Some(Commits::Loading) => {
+                return div()
+                    .text_sm()
+                    .text_color(c.muted_foreground)
+                    .child("Loading commits…")
+                    .into_any_element();
+            }
+            Some(Commits::Failed(error)) => {
+                return div()
+                    .text_sm()
+                    .text_color(c.destructive)
+                    .child(error.clone())
+                    .into_any_element();
+            }
+            Some(Commits::Loaded(commits)) if commits.is_empty() => {
+                return div()
+                    .text_sm()
+                    .text_color(c.muted_foreground)
+                    .child("No commits.")
+                    .into_any_element();
+            }
+            Some(Commits::Loaded(commits)) => commits,
+        };
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c.border)
+            .flex_shrink_0()
+            .overflow_hidden();
+        for (i, commit) in commits.iter().enumerate() {
+            let short: String = commit.sha.chars().take(7).collect();
+            let meta = if commit.created_at.is_empty() {
+                commit.author.clone()
+            } else {
+                format!("{} · {}", commit.author, when(&commit.created_at))
+            };
+            let on_open = view.clone();
+            let target = commit.clone();
+            list = list.child(
+                div()
+                    .id(("hosted.commit", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .when(i > 0, |row| row.border_t_1().border_color(c.border))
+                    .cursor_pointer()
+                    .hover(|row| row.bg(c.accent))
+                    .on_click(move |_, _, cx| {
+                        on_open.update(cx, |this, cx| this.open_commit(&target, cx));
+                    })
+                    .child(
+                        lucide(LucideIcon::GitCommitHorizontal)
+                            .size(px(14.))
+                            .text_color(c.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(commit.title.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .truncate()
+                                    .child(meta),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(theme.fonts.mono.clone())
+                            .text_color(c.muted_foreground)
+                            .child(short),
+                    ),
+            );
+        }
+        list.into_any_element()
     }
 
     fn render_files(view: &Entity<Self>, number: u64, cx: &App) -> AnyElement {

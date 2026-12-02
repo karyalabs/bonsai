@@ -24,7 +24,8 @@ pub use types::{
     InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
     LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
     NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
-    PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, RemoteRepository, RepositoryQuery,
-    Result, StateFilter, Verdict, count_lines, draft_title, reaction_emoji,
+    PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, RemoteRepository,
+    RepositoryQuery, Result, StateFilter, Verdict, commit_title, count_lines, draft_title,
+    reaction_emoji,
 };
 pub use web_links::WebRepository;
