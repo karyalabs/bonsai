@@ -1323,6 +1323,30 @@ impl<C: HttpClient> Provider for GitHub<C> {
         true
     }
 
+    fn can_update_branch(&self) -> bool {
+        true
+    }
+
+    fn update_branch<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::put(
+                    format!("{}/pulls/{number}/update-branch", self.repo_url(full_name)?),
+                    "{}",
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn can_set_draft(&self) -> bool {
         true
     }

@@ -931,6 +931,29 @@ impl<C: HttpClient> Provider for Gitea<C> {
         true
     }
 
+    fn can_update_branch(&self) -> bool {
+        true
+    }
+
+    fn update_branch<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::post(
+                    format!("{}/pulls/{number}/update", self.repo_url(full_name)?),
+                    "",
+                ),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn can_set_draft(&self) -> bool {
         true
     }

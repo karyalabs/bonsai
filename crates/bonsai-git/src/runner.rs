@@ -74,7 +74,7 @@ impl CommandRecord {
             | "cat-file" | "ls-tree" | "ls-files" | "merge-base" | "symbolic-ref" | "version"
             | "blame" | "shortlog" | "describe" | "check-ignore" | "check-ref-format" | "var"
             | "show-ref" | "name-rev" | "count-objects" | "diff-tree" | "diff-index"
-            | "diff-files" | "fast-export" | "grep" => true,
+            | "diff-files" | "fast-export" | "grep" | "merge-tree" => true,
             "config" => rest
                 .iter()
                 .any(|a| a.starts_with("--get") || *a == "--list" || *a == "-l"),

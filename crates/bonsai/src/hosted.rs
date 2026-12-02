@@ -10,7 +10,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use bonsai_git::Snapshot;
+use bonsai_git::{MergePreview, Snapshot};
 use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
     ChangedFile, Check, CheckState, Comment, FileChange, HttpClient, Issue, ItemEdit, ItemKind,
@@ -390,6 +390,12 @@ pub struct HostedView {
     merge_method: MergeMethod,
     /// The pull request being merged.
     merging: Option<u64>,
+    /// What merging the selected pull request would meet, worked out from
+    /// the local copies of its branches: see [`MergeKey`].
+    merge_preview: Option<(MergeKey, Option<MergePreview>)>,
+    merge_preview_task: Option<Task<()>>,
+    /// The pull request whose branch the host is bringing up to date.
+    updating_branch: Option<u64>,
     /// Why the last merge, comment or close failed, by item.
     action_error: Option<(u64, SharedString)>,
     /// The new comment, created on first render.
@@ -426,6 +432,18 @@ pub struct HostedView {
     /// The pull request being made a draft, or ready for review.
     drafting: Option<u64>,
     tasks: Vec<Task<()>>,
+}
+
+/// The pull request a merge preview is for, and the base and head
+/// revisions it merged: it is worked out again when either moves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeKey {
+    pub number: u64,
+    pub base: String,
+    pub head: String,
+    /// The head's remote-tracking branch, for when the head commit hasn't
+    /// been fetched.
+    pub fallback: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -626,6 +644,9 @@ impl HostedView {
             showing_files: false,
             merge_method: MergeMethod::Merge,
             merging: None,
+            merge_preview: None,
+            merge_preview_task: None,
+            updating_branch: None,
             action_error: None,
             composer: None,
             posting: None,
@@ -975,6 +996,7 @@ impl HostedView {
 
     /// Loads the selected item's comments the first time it is shown.
     pub fn load_conversation(&mut self, cx: &mut Context<Self>) {
+        self.load_merge_preview(cx);
         self.load_checks(cx);
         self.load_files(cx);
         self.load_candidates(cx);
@@ -1984,6 +2006,154 @@ impl HostedView {
         cx.notify();
     }
 
+    /// The revisions a merge preview of the selected open pull request
+    /// would merge: its base's remote-tracking branch, and its head commit,
+    /// or the head's remote-tracking branch when the host doesn't report
+    /// one. `None` when the base hasn't been fetched.
+    fn merge_key(&self, cx: &App) -> Option<MergeKey> {
+        let item = self.selected()?;
+        let pull = item.pull.as_ref()?;
+        if item.state != ItemState::Open {
+            return None;
+        }
+        let Availability::Ready(target) = &self.availability else {
+            return None;
+        };
+        let snapshot = self.model.read(cx).snapshot()?;
+        let tracking = |name: &str| {
+            snapshot
+                .remote_branches
+                .iter()
+                .find(|b| b.remote == target.remote && b.name == name)
+                .map(|b| b.oid.as_str().to_owned())
+        };
+        let base = tracking(&pull.base)?;
+        let fallback = if pull.head_fork.is_none() {
+            tracking(&pull.head)
+        } else {
+            None
+        };
+        let head = pull.head_sha.clone().or_else(|| fallback.clone())?;
+        Some(MergeKey {
+            number: item.number,
+            base,
+            head,
+            fallback,
+        })
+    }
+
+    /// Works out what merging the selected pull request would meet, when
+    /// it or its branches have changed since the last time.
+    fn load_merge_preview(&mut self, cx: &mut Context<Self>) {
+        let key = self.merge_key(cx);
+        if self.merge_preview.as_ref().map(|(k, _)| k) == key.as_ref() {
+            return;
+        }
+        let Some(key) = key else {
+            self.merge_preview = None;
+            self.merge_preview_task = None;
+            return;
+        };
+        self.merge_preview = Some((key.clone(), None));
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn({
+            let key = key.clone();
+            // A head commit that hasn't been fetched yet has no preview,
+            // unless its branch's last fetched commit stands in.
+            async move {
+                repository
+                    .merge_preview(&key.base, &key.head)
+                    .ok()
+                    .or_else(|| {
+                        let fallback = key.fallback.as_ref()?;
+                        repository.merge_preview(&key.base, fallback).ok()
+                    })
+            }
+        });
+        self.merge_preview_task = Some(cx.spawn(async move |this, cx| {
+            let preview = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((shown, slot)) = &mut this.merge_preview
+                    && *shown == key
+                {
+                    *slot = preview;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// What merging the selected pull request would meet, once worked out.
+    #[must_use]
+    pub fn merge_preview(&self) -> Option<&MergePreview> {
+        let (key, preview) = self.merge_preview.as_ref()?;
+        (Some(key.number) == self.selected).then_some(preview.as_ref()?)
+    }
+
+    /// Whether the selected pull request's host can bring its branch up to
+    /// date.
+    fn can_update_branch(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_update_branch())
+    }
+
+    /// Asks the host to bring the selected pull request's branch up to date
+    /// with its base, then fetches and reloads the list once it has had a
+    /// moment to.
+    pub fn update_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(number) = self.selected else {
+            return;
+        };
+        if self.updating_branch.is_some() {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        self.updating_branch = Some(number);
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .update_branch(&api, &target.full_name, number)
+                .await;
+            if result.is_ok() {
+                cx.background_executor().timer(RERUN_SETTLE).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.updating_branch = None;
+                match result {
+                    Ok(()) => {
+                        let remote = target.remote.clone();
+                        this.model.update(cx, |model, cx| {
+                            model.run_network(
+                                format!("Fetch {remote}"),
+                                move |repository, progress, cancel| {
+                                    repository.fetch(
+                                        Some(&remote),
+                                        false,
+                                        Some(progress),
+                                        Some(cancel),
+                                    )
+                                },
+                                cx,
+                            );
+                        });
+                        this.checks.remove(&number);
+                        this.reload(cx);
+                    }
+                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     /// Merges the selected pull request on the provider, with the chosen
     /// method, then reloads the list.
     pub fn merge(&mut self, cx: &mut Context<Self>) {
@@ -2680,14 +2850,59 @@ impl HostedView {
             .as_ref()
             .filter(|(n, _)| *n == item.number)
             .map(|(_, e)| e.clone());
-        let (merge_note, merge_color) = match this.checks(item.number) {
-            Some(Checks::Loaded(checks)) if !checks.is_empty() => match checks_summary(checks).0 {
-                CheckState::Failure => ("Some checks failed", c.destructive),
-                CheckState::Pending => ("Checks are still running", c.warning),
-                _ => ("Ready to merge", c.success),
-            },
-            _ => ("Ready to merge", c.success),
+        let base = item.pull.as_ref().map_or("", |p| p.base.as_str());
+        let preview = this.merge_preview();
+        let conflicts = preview.map_or(&[][..], |p| p.conflicts.as_slice());
+        let behind = preview.map_or(0, |p| p.behind);
+        let (merge_note, merge_color): (SharedString, _) = if conflicts.is_empty() {
+            match this.checks(item.number) {
+                Some(Checks::Loaded(checks)) if !checks.is_empty() => {
+                    match checks_summary(checks).0 {
+                        CheckState::Failure => ("Some checks failed".into(), c.destructive),
+                        CheckState::Pending => ("Checks are still running".into(), c.warning),
+                        _ => ("Ready to merge".into(), c.success),
+                    }
+                }
+                _ => ("Ready to merge".into(), c.success),
+            }
+        } else {
+            (conflict_note(conflicts, base).into(), c.destructive)
         };
+        let updating_branch = this.updating_branch == Some(item.number);
+        let can_update_branch = this.can_update_branch();
+        let behind_row = (item.state == ItemState::Open && behind > 0).then(|| {
+            let on_update = view.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.border)
+                .child(
+                    lucide(LucideIcon::GitBranch)
+                        .size(px(16.))
+                        .text_color(c.warning),
+                )
+                .child(div().flex_1().text_sm().child(behind_note(behind, base)))
+                .when(can_update_branch, |this| {
+                    this.child(
+                        Button::new("hosted.update-branch")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label(if updating_branch {
+                                "Updating…"
+                            } else {
+                                "Update Branch"
+                            })
+                            .disabled(updating_branch)
+                            .on_click(move |_, _, cx| {
+                                on_update.update(cx, Self::update_branch);
+                            }),
+                    )
+                })
+        });
         let merge_row = mergeable.then(|| {
             let selected = MERGE_METHODS
                 .iter()
@@ -2736,7 +2951,19 @@ impl HostedView {
                         .size(px(16.))
                         .text_color(merge_color),
                 )
-                .child(div().flex_1().text_sm().child(merge_note))
+                .child(
+                    div()
+                        .id("hosted.merge-note")
+                        .flex_1()
+                        .text_sm()
+                        .child(merge_note)
+                        .when(!conflicts.is_empty(), |this| {
+                            let list = SharedString::from(conflicts.join("\n"));
+                            this.tooltip(move |_, cx| {
+                                crate::ui::tooltip::text_tooltip(list.clone(), cx)
+                            })
+                        }),
+                )
                 .child(group)
                 .child(
                     Button::new("hosted.merge")
@@ -3036,6 +3263,7 @@ impl HostedView {
             )
             .children(checks_box)
             .children(draft_row)
+            .children(behind_row)
             .children(merge_row)
             .when_some(action_error, |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
@@ -3770,6 +3998,26 @@ fn branch_chip(name: String, cx: &App) -> impl IntoElement {
         .child(name)
 }
 
+/// Why a pull request can't merge cleanly: the files that conflict with
+/// its base.
+fn conflict_note(conflicts: &[String], base: &str) -> String {
+    match conflicts {
+        [] => String::new(),
+        [one] => format!("{one} conflicts with {base}"),
+        [first, rest @ ..] => format!(
+            "{first} and {} more {} conflict with {base}",
+            rest.len(),
+            if rest.len() == 1 { "file" } else { "files" }
+        ),
+    }
+}
+
+/// How far a pull request's branch is behind its base.
+fn behind_note(behind: u32, base: &str) -> String {
+    let commits = if behind == 1 { "commit" } else { "commits" };
+    format!("This branch is {behind} {commits} behind {base}.")
+}
+
 impl Render for HostedView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.load_conversation(cx);
@@ -4112,5 +4360,25 @@ mod tests {
         assert_eq!(at("2026-11-02T09:00:00.000000+00:00"), 1_793_610_000);
         assert_eq!(at("2026-11-12T10:30:00+01:30"), 1_794_474_000);
         assert_eq!(parse_time("yesterday"), None);
+    }
+
+    #[test]
+    fn says_what_a_merge_would_meet() {
+        assert_eq!(
+            conflict_note(&["a.rs".into()], "main"),
+            "a.rs conflicts with main"
+        );
+        assert_eq!(
+            conflict_note(&["a.rs".into(), "b.rs".into(), "c.rs".into()], "main"),
+            "a.rs and 2 more files conflict with main"
+        );
+        assert_eq!(
+            behind_note(1, "main"),
+            "This branch is 1 commit behind main."
+        );
+        assert_eq!(
+            behind_note(3, "dev"),
+            "This branch is 3 commits behind dev."
+        );
     }
 }

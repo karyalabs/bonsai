@@ -26,6 +26,7 @@ mod integrate;
 mod lfs;
 mod log;
 mod maintenance;
+mod merge_preview;
 mod patch;
 mod path;
 mod purge;
@@ -84,6 +85,7 @@ pub use log::{
     CommitDetails, CommitInfo, LineRange, LogFilter, LogReader, LogScope, SignatureStatus,
 };
 pub use maintenance::{StorageStats, parse_count_objects};
+pub use merge_preview::MergePreview;
 pub use patch::{ApplyMode, LinePosition, LineSide, hunk_changes, partial_patch};
 pub use purge::{
     HistoryScan, PurgeBlocker, PurgeReport, PurgeScan, PurgeStep, PurgeTarget, RefChange,
