@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease,
-    NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict,
-    draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest,
+    NewRelease, NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release,
+    ReleaseAsset, RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter,
+    Verdict, draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -951,12 +951,17 @@ impl<C: HttpClient> Provider for GitLab<C> {
         token: &'a str,
         title: &'a str,
         key: &'a str,
+        usage: KeyUse,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            let usage_type = match usage {
+                KeyUse::SignIn => "auth",
+                KeyUse::SignInAndSigning => "auth_and_signing",
+            };
             self.send(
                 Request::post(
                     format!("{}/user/keys", self.api),
-                    json!({ "title": title, "key": key }).to_string(),
+                    json!({ "title": title, "key": key, "usage_type": usage_type }).to_string(),
                 )
                 .header("Content-Type", "application/json"),
                 Some(token),

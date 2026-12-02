@@ -172,6 +172,73 @@ pub fn connection_result(text: &str) -> Result<String, String> {
     ))
 }
 
+/// `git config --global`, reading and writing `file` instead of the
+/// usual global config when given.
+fn git_config(file: Option<&Path>) -> Command {
+    let mut command = Command::new("git");
+    command.args(["config", "--global"]);
+    if let Some(file) = file {
+        command.env("GIT_CONFIG_GLOBAL", file);
+    }
+    command
+}
+
+/// The global Git setting for a key, or `None` when it isn't set.
+fn global_config(file: Option<&Path>, name: &str) -> Option<String> {
+    git_config(file)
+        .args(["--get", name])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// The key Git signs commits with everywhere: `user.signingkey` when
+/// `gpg.format` is `ssh`. It may name the public or the private file.
+/// `file` stands in for the global config in tests.
+#[must_use]
+pub fn signing_key(file: Option<&Path>) -> Option<PathBuf> {
+    (global_config(file, "gpg.format").as_deref() == Some("ssh"))
+        .then(|| global_config(file, "user.signingkey"))
+        .flatten()
+        .map(|key| match key.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME").map_or_else(
+                || PathBuf::from(&key),
+                |home| PathBuf::from(home).join(rest),
+            ),
+            None => PathBuf::from(key),
+        })
+}
+
+/// Whether `key` is the one named by [`signing_key`].
+#[must_use]
+pub fn signs_with(key: &SshKey, signing: Option<&Path>) -> bool {
+    signing.is_some_and(|path| path == key.path || path == key.path.with_extension(""))
+}
+
+/// Makes Git sign every commit and tag with `key`, in the global config:
+/// `gpg.format=ssh`, `user.signingkey`, `commit.gpgsign` and `tag.gpgsign`.
+/// Repository Settings can still turn it off for one repository.
+pub fn sign_with(key: &SshKey, file: Option<&Path>) -> Result<(), String> {
+    let path = key.path.to_string_lossy().into_owned();
+    for (name, value) in [
+        ("gpg.format", "ssh"),
+        ("user.signingkey", path.as_str()),
+        ("commit.gpgsign", "true"),
+        ("tag.gpgsign", "true"),
+    ] {
+        let output = git_config(file)
+            .args([name, value])
+            .output()
+            .map_err(|e| format!("Couldn't run git: {e}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// What to call this Mac in a key's title: its name in Sharing settings,
 /// else its host name.
 #[must_use]
@@ -255,6 +322,22 @@ mod tests {
                 .contains("didn't accept")
         );
         assert!(connection_result("").is_err());
+    }
+
+    #[test]
+    fn sets_a_key_for_signing_in_the_global_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gitconfig");
+        std::fs::write(&config, "").unwrap();
+        let file = Some(config.as_path());
+        let key = SshKey::parse("id_ed25519", dir.path().join("id_ed25519.pub"), KEY).unwrap();
+        assert_eq!(signing_key(file), None);
+        sign_with(&key, file).unwrap();
+        let signing = signing_key(file);
+        assert!(signs_with(&key, signing.as_deref()));
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("gpgsign = true"), "{text}");
+        assert!(signs_with(&key, Some(&dir.path().join("id_ed25519"))));
     }
 
     #[test]

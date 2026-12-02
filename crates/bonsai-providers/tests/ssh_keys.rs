@@ -2,7 +2,7 @@
 
 mod recorded;
 
-use bonsai_providers::{Bitbucket, Error, GitHub, GitLab, Gitea, Method, Provider};
+use bonsai_providers::{Bitbucket, Error, GitHub, GitLab, Gitea, KeyUse, Method, Provider};
 use futures::executor::block_on;
 use recorded::{Offline, Recorded, json};
 
@@ -29,15 +29,40 @@ fn github_adds_a_key_and_explains_a_missing_scope() {
     ]);
     let github = GitHub::new(&client);
     assert!(github.can_add_ssh_key());
-    block_on(github.add_ssh_key("t", "Bonsai on Ada's Mac", KEY)).unwrap();
+    block_on(github.add_ssh_key("t", "Bonsai on Ada's Mac", KEY, KeyUse::SignIn)).unwrap();
     assert_eq!(
         body(&client),
         serde_json::json!({ "title": "Bonsai on Ada's Mac", "key": KEY })
     );
-    let Err(Error::Rejected(message)) = block_on(github.add_ssh_key("t", "Bonsai", KEY)) else {
+    let Err(Error::Rejected(message)) =
+        block_on(github.add_ssh_key("t", "Bonsai", KEY, KeyUse::SignIn))
+    else {
         panic!("a 404 should explain the scope");
     };
     assert!(message.contains("write:public_key"));
+    assert!(client.finished());
+}
+
+#[test]
+fn github_adds_a_signing_key_too_and_skips_one_already_there() {
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            "https://api.github.com/user/keys",
+            json(
+                422,
+                r#"{"message":"Validation Failed","errors":[{"resource":"PublicKey","code":"custom","field":"key","message":"key is already in use"}]}"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://api.github.com/user/ssh_signing_keys",
+            json(201, r#"{"id":2}"#),
+        ),
+    ]);
+    let github = GitHub::new(&client);
+    block_on(github.add_ssh_key("t", "Bonsai", KEY, KeyUse::SignInAndSigning)).unwrap();
+    assert_eq!(body(&client)["key"], KEY);
     assert!(client.finished());
 }
 
@@ -50,7 +75,7 @@ fn gitlab_and_gitea_add_a_key() {
     )]);
     let gitlab = GitLab::new(&client);
     assert!(gitlab.can_add_ssh_key());
-    block_on(gitlab.add_ssh_key("t", "Bonsai", KEY)).unwrap();
+    block_on(gitlab.add_ssh_key("t", "Bonsai", KEY, KeyUse::SignIn)).unwrap();
     assert_eq!(body(&client)["key"], KEY);
 
     let client = Recorded::new(vec![(
@@ -60,7 +85,7 @@ fn gitlab_and_gitea_add_a_key() {
     )]);
     let gitea = Gitea::new(&client, "codeberg.org");
     assert!(gitea.can_add_ssh_key());
-    block_on(gitea.add_ssh_key("t", "Bonsai", KEY)).unwrap();
+    block_on(gitea.add_ssh_key("t", "Bonsai", KEY, KeyUse::SignIn)).unwrap();
     assert_eq!(body(&client)["title"], "Bonsai");
 }
 
@@ -68,5 +93,5 @@ fn gitlab_and_gitea_add_a_key() {
 fn bitbucket_points_to_its_website() {
     let bitbucket = Bitbucket::new(Offline);
     assert!(!bitbucket.can_add_ssh_key());
-    assert!(block_on(bitbucket.add_ssh_key("t", "Bonsai", KEY)).is_err());
+    assert!(block_on(bitbucket.add_ssh_key("t", "Bonsai", KEY, KeyUse::SignIn)).is_err());
 }

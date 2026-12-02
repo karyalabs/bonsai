@@ -8,10 +8,10 @@ use serde_json::json;
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease,
-    NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict,
-    form_encode, percent_encode,
+    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest,
+    NewRelease, NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release,
+    ReleaseAsset, RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter,
+    Verdict, form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1097,25 +1097,39 @@ impl<C: HttpClient> Provider for GitHub<C> {
         token: &'a str,
         title: &'a str,
         key: &'a str,
+        usage: KeyUse,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.send(
-                Request::post(
-                    format!("{}/user/keys", self.api),
-                    json!({ "title": title, "key": key }).to_string(),
-                )
-                .header("Content-Type", "application/json"),
-                Some(token),
-            )
-            .await
-            .map_err(|error| match error {
-                // A token without the write:public_key scope gets 404.
-                Error::NotFound => Error::Rejected(
-                    "This sign-in can't add SSH keys: its token needs the write:public_key scope."
-                        .to_owned(),
-                ),
-                error => error,
-            })?;
+            // GitHub keeps signing keys apart from authentication keys, each
+            // behind its own token scope.
+            let mut lists = vec![("keys", "write:public_key")];
+            if usage == KeyUse::SignInAndSigning {
+                lists.push(("ssh_signing_keys", "write:ssh_signing_key"));
+            }
+            for (list, scope) in lists {
+                let added = self
+                    .send(
+                        Request::post(
+                            format!("{}/user/{list}", self.api),
+                            json!({ "title": title, "key": key }).to_string(),
+                        )
+                        .header("Content-Type", "application/json"),
+                        Some(token),
+                    )
+                    .await;
+                match added {
+                    Ok(_) => {}
+                    // A token without the scope gets 404.
+                    Err(Error::NotFound) => {
+                        return Err(Error::Rejected(format!(
+                            "This sign-in can't add SSH keys: its token needs the {scope} scope."
+                        )));
+                    }
+                    // Already there, from an earlier try or by hand.
+                    Err(Error::Rejected(message)) if message.contains("already in use") => {}
+                    Err(error) => return Err(error),
+                }
+            }
             Ok(())
         })
     }

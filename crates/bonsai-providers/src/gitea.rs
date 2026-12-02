@@ -6,11 +6,11 @@ use serde_json::json;
 
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
-    HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label,
-    LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository,
-    Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, count_lines, draft_title,
-    github::next_link, percent_encode,
+    HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
+    Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease,
+    NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict,
+    count_lines, draft_title, github::next_link, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -536,6 +536,8 @@ impl<C: HttpClient> Provider for Gitea<C> {
         token: &'a str,
         title: &'a str,
         key: &'a str,
+        // Gitea verifies SSH signatures with the account's keys.
+        _usage: KeyUse,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let body = json!({ "title": title, "key": key });

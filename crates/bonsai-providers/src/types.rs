@@ -343,6 +343,15 @@ pub struct Check {
     pub url: Option<String>,
 }
 
+/// What an SSH key added to an account is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyUse {
+    /// Pushing and pulling over SSH.
+    SignIn,
+    /// Pushing and pulling, and showing commits it signs as verified.
+    SignInAndSigning,
+}
+
 /// How an account is involved in pull requests across every repository it
 /// can see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -747,12 +756,13 @@ pub trait Provider: Send + Sync {
     }
 
     /// Adds `key` (a whole public key line) to the signed-in account under
-    /// `title`, so Git over SSH can use it.
+    /// `title`, so Git over SSH can use it, and for signing too if asked.
     fn add_ssh_key<'a>(
         &'a self,
         _token: &'a str,
         _title: &'a str,
         _key: &'a str,
+        _usage: KeyUse,
     ) -> BoxFuture<'a, Result<()>> {
         let name = self.kind().name();
         Box::pin(async move {
