@@ -378,6 +378,13 @@ pub struct LineTarget {
     pub new_line: Option<u32>,
 }
 
+/// A line comment held back to be sent with a review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftComment {
+    pub target: LineTarget,
+    pub body: String,
+}
+
 /// What a review says about a pull request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Verdict {
@@ -808,6 +815,44 @@ pub trait Provider: Send + Sync {
     /// Whether [`Provider::review`] can ask for changes.
     fn can_request_changes(&self) -> bool {
         true
+    }
+
+    /// Sends a review of a pull request at `head_sha`, its head commit: the
+    /// line comments held back for it, then the verdict with `body`, or
+    /// just `body` as a comment when there is no verdict. Hosts with a
+    /// review API send it all at once.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        head_sha: &'a str,
+        verdict: Option<Verdict>,
+        body: &'a str,
+        comments: &'a [DraftComment],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            for comment in comments {
+                self.add_line_comment(
+                    token,
+                    full_name,
+                    number,
+                    head_sha,
+                    &comment.target,
+                    &comment.body,
+                )
+                .await?;
+            }
+            match verdict {
+                Some(verdict) => self.review(token, full_name, number, verdict, body).await,
+                None if body.trim().is_empty() => Ok(()),
+                None => self
+                    .add_comment(token, full_name, ItemKind::PullRequest, number, body)
+                    .await
+                    .map(|_| ()),
+            }
+        })
     }
 
     /// Review comments on lines of a pull request's diff, oldest first: the

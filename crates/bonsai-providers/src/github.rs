@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
+    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, DraftComment,
+    Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
     ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset,
@@ -839,6 +839,60 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 Request::post(
                     format!("{}/pulls/{number}/reviews", self.repo_url(full_name)?),
                     json!({ "event": event, "body": body }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn submit_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        head_sha: &'a str,
+        verdict: Option<Verdict>,
+        body: &'a str,
+        comments: &'a [DraftComment],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let event = match verdict {
+                Some(Verdict::Approve) => "APPROVE",
+                Some(Verdict::RequestChanges) => "REQUEST_CHANGES",
+                None => "COMMENT",
+            };
+            let comments = comments
+                .iter()
+                .map(|comment| {
+                    let target = &comment.target;
+                    let (line, side) = match (target.new_line, target.old_line) {
+                        (Some(line), _) => (line, "RIGHT"),
+                        (None, Some(line)) => (line, "LEFT"),
+                        (None, None) => {
+                            return Err(Error::Rejected("Pick a line to comment on.".into()));
+                        }
+                    };
+                    Ok(json!({
+                        "path": target.path,
+                        "line": line,
+                        "side": side,
+                        "body": comment.body,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            self.send(
+                Request::post(
+                    format!("{}/pulls/{number}/reviews", self.repo_url(full_name)?),
+                    json!({
+                        "commit_id": head_sha,
+                        "event": event,
+                        "body": body,
+                        "comments": comments,
+                    })
+                    .to_string(),
                 )
                 .header("Content-Type", "application/json"),
                 Some(token),

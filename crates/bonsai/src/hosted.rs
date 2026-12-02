@@ -13,9 +13,9 @@ use std::{
 use bonsai_git::{MergePreview, NewWorktree, Snapshot};
 use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
-    ChangedFile, Check, CheckState, Comment, FileChange, HttpClient, Issue, ItemEdit, ItemKind,
-    ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod, Milestone, Person, Provider,
-    ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, StateFilter, Verdict,
+    ChangedFile, Check, CheckState, Comment, DraftComment, FileChange, HttpClient, Issue, ItemEdit,
+    ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod, Milestone, Person,
+    Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, StateFilter, Verdict,
     hosted_repository, reaction_emoji,
 };
 use gpui_icons::{LucideIcon, lucide};
@@ -623,6 +623,8 @@ pub struct HostedView {
     reviewing: Option<u64>,
     /// Reviews sent from here, by pull request.
     reviewed: std::collections::HashMap<u64, Verdict>,
+    /// Line comments held back to send with a review, by pull request.
+    drafts: std::collections::HashMap<u64, Vec<DraftComment>>,
     /// The title and labels being edited.
     editing: Option<Editing>,
     /// The repository's labels, loaded when an edit first starts.
@@ -1050,6 +1052,7 @@ impl HostedView {
             fork: ForkState::Idle,
             reviewing: None,
             reviewed: std::collections::HashMap::new(),
+            drafts: std::collections::HashMap::new(),
             editing: None,
             repo_labels: None,
             saving_edit: None,
@@ -2621,8 +2624,68 @@ impl HostedView {
     }
 
     /// Approves the selected pull request, or asks for changes, with the
-    /// composer's text as the review's message.
+    /// composer's text as the review's message and the line comments held
+    /// back for it.
     pub fn review(&mut self, verdict: Verdict, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_review(Some(verdict), window, cx);
+    }
+
+    /// Line comments held back to send with a review of pull request
+    /// `number`.
+    #[must_use]
+    pub fn drafts(&self, number: u64) -> &[DraftComment] {
+        self.drafts.get(&number).map_or(&[], Vec::as_slice)
+    }
+
+    /// Holds the line composer's text back to send with a review, instead
+    /// of sending it now.
+    pub fn add_to_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((number, target)), Some(composer)) =
+            (self.line_target.clone(), self.line_composer.clone())
+        else {
+            return;
+        };
+        let body = composer.read(cx).value().trim().to_owned();
+        if body.is_empty() {
+            return;
+        }
+        self.drafts
+            .entry(number)
+            .or_default()
+            .push(DraftComment { target, body });
+        self.line_target = None;
+        composer.update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Takes a held-back line comment out of the review.
+    pub fn remove_draft(&mut self, number: u64, index: usize, cx: &mut Context<Self>) {
+        if let Some(drafts) = self.drafts.get_mut(&number)
+            && index < drafts.len()
+        {
+            drafts.remove(index);
+            if drafts.is_empty() {
+                self.drafts.remove(&number);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Drops every line comment held back for pull request `number`.
+    pub fn discard_drafts(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.drafts.remove(&number);
+        cx.notify();
+    }
+
+    /// Sends a review of the selected pull request: the held-back line
+    /// comments, and the composer's text with `verdict`, or as a comment
+    /// when there is none.
+    pub fn submit_review(
+        &mut self,
+        verdict: Option<Verdict>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(item) = self.selected().cloned() else {
             return;
         };
@@ -2633,29 +2696,52 @@ impl HostedView {
         if item.pull.is_none() || !item.state.is_open() || self.reviewing.is_some() {
             return;
         }
-        if verdict == Verdict::RequestChanges && body.is_empty() {
+        let number = item.number;
+        let drafts = self.drafts(number).to_vec();
+        if verdict == Some(Verdict::RequestChanges) && body.is_empty() {
             return;
         }
+        if verdict.is_none() && drafts.is_empty() && body.is_empty() {
+            return;
+        }
+        let Some(sha) = item.pull.as_ref().and_then(|p| p.head_sha.clone()) else {
+            return;
+        };
         let (target, api, provider) = match self.session() {
             Ok(session) => session,
             Err(error) => {
-                self.action_error = Some((item.number, error));
+                self.action_error = Some((number, error));
                 cx.notify();
                 return;
             }
         };
-        let number = item.number;
         self.reviewing = Some(number);
         self.action_error = None;
         self.tasks.push(cx.spawn_in(window, async move |this, cx| {
             let result = provider
-                .review(&api, &target.full_name, number, verdict, &body)
+                .submit_review(
+                    &api,
+                    &target.full_name,
+                    number,
+                    &sha,
+                    verdict,
+                    &body,
+                    &drafts,
+                )
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.reviewing = None;
                 match result {
                     Ok(()) => {
-                        this.reviewed.insert(number, verdict);
+                        if let Some(verdict) = verdict {
+                            this.reviewed.insert(number, verdict);
+                        }
+                        if !drafts.is_empty() {
+                            this.drafts.remove(&number);
+                            // Read the line comments again, now with these.
+                            this.files.remove(&number);
+                            this.load_files(cx);
+                        }
                         if !body.is_empty() {
                             // The review's message joins the conversation.
                             this.conversations.remove(&number);
@@ -4181,6 +4267,7 @@ impl HostedView {
         let reviewing = this.reviewing == Some(item.number);
         let can_request_changes = this.can_request_changes();
         let reviewed = this.reviewed(item.number);
+        let pending = this.drafts(item.number).len();
         let reply = this.composer.clone().map(|composer| {
             let empty = composer.read(cx).value().trim().is_empty();
             let send = view.clone();
@@ -4274,6 +4361,29 @@ impl HostedView {
                             .text_xs()
                             .child(lucide(icon).size(px(14.)).text_color(color))
                             .child(text),
+                    )
+                })
+                .when(reviewable && pending > 0, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::MessageSquareMore)
+                                    .size(px(14.))
+                                    .text_color(c.warning),
+                            )
+                            .child(if pending == 1 {
+                                "Your 1 pending line comment is sent with Approve or Request Changes."
+                                    .to_owned()
+                            } else {
+                                format!(
+                                    "Your {pending} pending line comments are sent with Approve or Request Changes."
+                                )
+                            }),
                     )
                 })
                 .child(Textarea::new(&composer).aria_label("New comment"))
@@ -5684,7 +5794,11 @@ impl HostedView {
             }
             Some(Files::Loaded(files)) => files,
         };
-        let mut list = div().flex().flex_col().gap(px(10.));
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .children(Self::render_review_bar(view, number, &theme, cx));
         let viewed_count = files.iter().filter(|f| this.is_viewed(number, f)).count();
         if !files.is_empty() {
             list = list.child(
@@ -5840,6 +5954,16 @@ impl HostedView {
                             line.to_owned()
                         }));
                         lines = lines.children(Self::render_threads(view, &here, &theme, cx));
+                        if old.is_some() || new.is_some() {
+                            lines = lines.children(Self::render_drafts(
+                                view,
+                                number,
+                                &file.path,
+                                (old, new),
+                                &theme,
+                                cx,
+                            ));
+                        }
                         if open_here {
                             lines = lines.children(Self::render_line_composer(view, &theme, cx));
                         }
@@ -6074,6 +6198,150 @@ impl HostedView {
         out
     }
 
+    /// The line comments held back for a review on one line of a diff.
+    fn render_drafts(
+        view: &Entity<Self>,
+        number: u64,
+        path: &str,
+        (old, new): (Option<u32>, Option<u32>),
+        theme: &UiTheme,
+        cx: &App,
+    ) -> Vec<AnyElement> {
+        let c = &theme.colors;
+        view.read(cx)
+            .drafts(number)
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.target.path == path && d.target.old_line == old && d.target.new_line == new
+            })
+            .map(|(index, draft)| {
+                let remove = view.clone();
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .font_family(theme.fonts.body.clone())
+                    .whitespace_normal()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(gpui_kit::Hsla::from(c.warning).opacity(0.6))
+                            .bg(c.background)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .rounded(px(4.))
+                                            .bg(gpui_kit::Hsla::from(c.warning).opacity(0.15))
+                                            .text_color(c.warning)
+                                            .child("Pending"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_color(c.muted_foreground)
+                                            .child("Sent with your review"),
+                                    )
+                                    .child(
+                                        Button::new(("hosted.draft.remove", index))
+                                            .variant(ButtonVariant::Ghost)
+                                            .size(ButtonSize::IconSm)
+                                            .aria_label("Remove from review")
+                                            .child(
+                                                lucide(LucideIcon::X)
+                                                    .size(px(13.))
+                                                    .text_color(c.muted_foreground),
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                remove.update(cx, |this, cx| {
+                                                    this.remove_draft(number, index, cx);
+                                                });
+                                            }),
+                                    ),
+                            )
+                            .child(div().text_sm().child(draft.body.clone())),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The review being written: how many line comments wait in it, and
+    /// buttons to send them or drop them.
+    fn render_review_bar(
+        view: &Entity<Self>,
+        number: u64,
+        theme: &UiTheme,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let this = view.read(cx);
+        let count = this.drafts(number).len();
+        if count == 0 {
+            return None;
+        }
+        let c = &theme.colors;
+        let reviewing = this.reviewing == Some(number);
+        let discard = view.clone();
+        let submit = view.clone();
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(gpui_kit::Hsla::from(c.warning).opacity(0.6))
+                .bg(gpui_kit::Hsla::from(c.warning).opacity(0.08))
+                .child(
+                    lucide(LucideIcon::MessageSquareMore)
+                        .size(px(14.))
+                        .text_color(c.warning),
+                )
+                .child(div().flex_1().text_sm().child(if count == 1 {
+                    "1 comment waits in your review".to_owned()
+                } else {
+                    format!("{count} comments wait in your review")
+                }))
+                .child(
+                    Button::new("hosted.review.discard")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .label("Discard")
+                        .disabled(reviewing)
+                        .on_click(move |_, _, cx| {
+                            discard.update(cx, |this, cx| this.discard_drafts(number, cx));
+                        }),
+                )
+                .child(
+                    Button::new("hosted.review.submit")
+                        .size(ButtonSize::Sm)
+                        .label(if reviewing {
+                            "Sending…"
+                        } else {
+                            "Send Comments"
+                        })
+                        .disabled(reviewing)
+                        .on_click(move |_, window, cx| {
+                            submit.update(cx, |this, cx| this.submit_review(None, window, cx));
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_line_composer(
         view: &Entity<Self>,
         theme: &UiTheme,
@@ -6094,6 +6362,7 @@ impl HostedView {
         let c = &theme.colors;
         let cancel = view.clone();
         let send = view.clone();
+        let hold = view.clone();
         Some(
             div()
                 .px(px(10.))
@@ -6130,13 +6399,27 @@ impl HostedView {
                                             });
                                         }),
                                 )
+                                .when(!replying, |row| {
+                                    row.child(
+                                        Button::new("hosted.line-comment.draft")
+                                            .variant(ButtonVariant::Outline)
+                                            .size(ButtonSize::Sm)
+                                            .label("Add to Review")
+                                            .disabled(empty || posting)
+                                            .on_click(move |_, window, cx| {
+                                                hold.update(cx, |this, cx| {
+                                                    this.add_to_review(window, cx);
+                                                });
+                                            }),
+                                    )
+                                })
                                 .child(
                                     Button::new("hosted.line-comment.send")
                                         .size(ButtonSize::Sm)
                                         .label(match (posting, replying) {
                                             (true, _) => "Sending…",
                                             (false, true) => "Reply",
-                                            (false, false) => "Comment",
+                                            (false, false) => "Comment Now",
                                         })
                                         .disabled(empty || posting)
                                         .on_click(move |_, window, cx| {
