@@ -35,6 +35,7 @@ pub(super) struct RepoMenuKey {
     tabs: Vec<SharedString>,
     active: Option<usize>,
     recents: Vec<PathBuf>,
+    pinned: Vec<PathBuf>,
 }
 
 /// The current branch as the title bar shows it.
@@ -133,6 +134,7 @@ impl Workspace {
             tabs: self.tabs.iter().map(|t| t.title.clone()).collect(),
             active,
             recents: self.session.recents.clone(),
+            pinned: self.session.pinned.clone(),
         };
         if key == self.repo_menu_key {
             return;
@@ -161,30 +163,48 @@ impl Workspace {
             .iter()
             .map(|t| t.model.read(cx).repository().root().to_path_buf())
             .collect();
+        let pinned: Vec<PathBuf> = self
+            .session
+            .pinned
+            .iter()
+            .filter(|path| !open.contains(path))
+            .cloned()
+            .collect();
         let recents: Vec<PathBuf> = self
             .session
-            .recents
-            .iter()
+            .unpinned_recents()
             .filter(|path| !open.contains(path))
             .take(8)
             .cloned()
             .collect();
-        if !recents.is_empty() {
+        for (label, icon, paths) in [
+            ("Pinned", LucideIcon::Pin, pinned),
+            ("Recent", LucideIcon::Folder, recents),
+        ] {
+            if paths.is_empty() {
+                continue;
+            }
             items.push(MenuItem::separator());
-            items.push(MenuItem::label("repo.recent.label", "Recent"));
-            for (index, path) in recents.into_iter().enumerate() {
+            items.push(MenuItem::label(
+                SharedString::from(format!("repo.{label}.label")),
+                label,
+            ));
+            for path in paths {
                 let this = this.clone();
                 let description = path
                     .parent()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
                 items.push(
-                    MenuItem::new(("repo.recent", index), tab_title(&path))
-                        .icon(LucideIcon::Folder)
-                        .description(description)
-                        .on_click(move |_, _, cx| {
-                            let _ = this.update(cx, |this, cx| this.open_recent(&path, cx));
-                        }),
+                    MenuItem::new(
+                        SharedString::from(format!("repo.{label}.{}", path.display())),
+                        tab_title(&path),
+                    )
+                    .icon(icon)
+                    .description(description)
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| this.open_recent(&path, cx));
+                    }),
                 );
             }
         }
