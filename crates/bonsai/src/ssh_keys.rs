@@ -219,7 +219,9 @@ pub fn signs_with(key: &SshKey, signing: Option<&Path>) -> bool {
 
 /// Makes Git sign every commit and tag with `key`, in the global config:
 /// `gpg.format=ssh`, `user.signingkey`, `commit.gpgsign` and `tag.gpgsign`.
-/// Repository Settings can still turn it off for one repository.
+/// Repository Settings can still turn it off for one repository. It also
+/// trusts the key for your email (see [`trust_key`]), so History shows your
+/// own signed commits as verified.
 pub fn sign_with(key: &SshKey, file: Option<&Path>) -> Result<(), String> {
     let path = key.path.to_string_lossy().into_owned();
     for (name, value) in [
@@ -236,7 +238,67 @@ pub fn sign_with(key: &SshKey, file: Option<&Path>) -> Result<(), String> {
             return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
         }
     }
+    trust_key(key, file)
+}
+
+/// Adds `key` for the global `user.email` to Git's allowed signers file
+/// (`gpg.ssh.allowedSignersFile`, set to `allowed_signers` beside the key
+/// when it isn't set), which Git needs to check SSH signatures. Without an
+/// email there is no one to trust it for, and nothing changes.
+pub fn trust_key(key: &SshKey, file: Option<&Path>) -> Result<(), String> {
+    let Some(email) = global_config(file, "user.email") else {
+        return Ok(());
+    };
+    let signers = if let Some(path) = global_config(file, "gpg.ssh.allowedSignersFile") {
+        expand_home(&path)
+    } else {
+        let path = key.path.with_file_name("allowed_signers");
+        let output = git_config(file)
+            .args(["gpg.ssh.allowedSignersFile", &path.to_string_lossy()])
+            .output()
+            .map_err(|e| format!("Couldn't run git: {e}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+        path
+    };
+    let existing = std::fs::read_to_string(&signers).unwrap_or_default();
+    let updated = with_signer(&existing, &email, &key.public);
+    if updated != existing {
+        std::fs::write(&signers, updated)
+            .map_err(|e| format!("Couldn't write {}: {e}", signers.display()))?;
+    }
     Ok(())
+}
+
+/// `existing` allowed signers with a line trusting `public` for `email`,
+/// unless one already does.
+#[must_use]
+pub fn with_signer(existing: &str, email: &str, public: &str) -> String {
+    let key: Vec<&str> = public.split_whitespace().take(2).collect();
+    let trusted = existing.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields
+            .first()
+            .is_some_and(|principals| principals.split(',').any(|p| p == email || p == "*"))
+            && fields.windows(2).any(|pair| pair == key.as_slice())
+    });
+    if trusted {
+        return existing.to_owned();
+    }
+    let mut text = existing.to_owned();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    format!("{text}{email} namespaces=\"git\" {}\n", key.join(" "))
+}
+
+/// `~/x` with the home folder written out.
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(path),
+    }
 }
 
 /// What to call this Mac in a key's title: its name in Sharing settings,
@@ -338,6 +400,41 @@ mod tests {
         let text = std::fs::read_to_string(&config).unwrap();
         assert!(text.contains("gpgsign = true"), "{text}");
         assert!(signs_with(&key, Some(&dir.path().join("id_ed25519"))));
+        // No email yet, so no one to trust the key for.
+        assert!(!dir.path().join("allowed_signers").exists());
+
+        std::fs::write(&config, "[user]\n\temail = ada@example.com\n").unwrap();
+        sign_with(&key, file).unwrap();
+        sign_with(&key, file).unwrap();
+        let signers = std::fs::read_to_string(dir.path().join("allowed_signers")).unwrap();
+        let public: Vec<&str> = KEY.split_whitespace().take(2).collect();
+        assert_eq!(
+            signers,
+            format!("ada@example.com namespaces=\"git\" {}\n", public.join(" "))
+        );
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("allowedSignersFile"), "{text}");
+    }
+
+    #[test]
+    fn adds_a_signer_once() {
+        let line = "ada@example.com namespaces=\"git\" ssh-ed25519 AAAA\n";
+        assert_eq!(
+            with_signer("", "ada@example.com", "ssh-ed25519 AAAA ada"),
+            line
+        );
+        assert_eq!(
+            with_signer(line, "ada@example.com", "ssh-ed25519 AAAA x"),
+            line
+        );
+        assert_eq!(
+            with_signer(
+                "bob@example.com ssh-ed25519 AAAA",
+                "ada@example.com",
+                "ssh-ed25519 AAAA"
+            ),
+            format!("bob@example.com ssh-ed25519 AAAA\n{line}")
+        );
     }
 
     #[test]

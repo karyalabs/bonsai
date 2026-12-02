@@ -215,7 +215,8 @@ signed-in GitHub, GitLab, Gitea or Bitbucket account,
 and tests whether a host accepts one. Sign Commits makes a key the one Git
 signs every commit and tag with (global `gpg.format=ssh`); adding that key
 to an account then adds it for signing too, so the host shows its commits
-as verified.
+as verified. It also trusts the key for your Git email in Git's allowed
+signers file, so History shows your own signed commits as verified too.
 _Avoid_: Deploy key (a key for one repository), certificate
 
 **Template**:
