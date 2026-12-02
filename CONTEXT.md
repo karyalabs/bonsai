@@ -87,6 +87,13 @@ Folders start ticked, single files (often settings or secrets such as
 `.env`) don't. Removing them deletes them from disk and can't be undone.
 _Avoid_: Clean (Git's command, which also removes untracked files), junk
 
+**Deleted file**:
+A file some commit on the current branch removed that isn't in the working
+tree now. Restore Deleted Files finds them in history (newest deletion
+first, each file once) and writes the chosen ones back as they were just
+before that commit, as new changes to commit.
+_Avoid_: Lost file, undelete
+
 **New repository**:
 A repository started on this Mac from File > New Repository: a folder, a
 first branch, and optional starting files (a `.gitignore` for the project's
