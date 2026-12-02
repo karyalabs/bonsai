@@ -3257,6 +3257,13 @@ mod hosted {
         let root = dir.path().canonicalize().unwrap();
         let local = root.join("engine");
         Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        // Who owns the changed files shows on each one.
+        std::fs::create_dir_all(local.join(".github")).unwrap();
+        std::fs::write(
+            local.join(".github/CODEOWNERS"),
+            "* @ada\nsrc/ @grace @org/sync\n",
+        )
+        .unwrap();
         git(
             &local,
             &[
@@ -3345,6 +3352,11 @@ mod hosted {
             };
             assert_eq!(files[0].path, "src/sync.rs");
             assert_eq!(files[0].additions, 2);
+            assert_eq!(
+                view.file_owners("src/sync.rs").as_deref(),
+                Some("@grace @org/sync")
+            );
+            assert_eq!(view.file_owners("README.md").as_deref(), Some("@ada"));
             assert_eq!(view.line_comments(7)[0].comment.body, "Why?");
         });
         // Marking a file viewed folds it until its diff changes.
