@@ -404,7 +404,9 @@ impl Repository {
 
     /// The local branches stacked under `branch`: those whose tips are
     /// among its commits that `onto` (such as `origin/main`) lacks, lowest
-    /// first, then `branch` itself.
+    /// first, then `branch` itself. The branch `onto` stands for (`main`,
+    /// tracking `origin/main`) isn't part of a stack, even when it has
+    /// commits `onto` lacks.
     ///
     /// # Errors
     /// When Git can't list the branches.
@@ -414,7 +416,7 @@ impl Repository {
                 .git()
                 .command([
                     "for-each-ref",
-                    "--format=%(refname:short)",
+                    "--format=%(refname:short)%00%(upstream:short)",
                     &format!("--merged=refs/heads/{branch}"),
                     &format!("--no-merged={onto}"),
                     "refs/heads/",
@@ -422,7 +424,12 @@ impl Repository {
                 .cwd(self.root()),
         )?;
         let mut stack: Vec<(usize, String)> = Vec::new();
-        for name in output.stdout_lossy().lines().filter(|l| !l.is_empty()) {
+        let text = output.stdout_lossy();
+        let names = text.lines().filter_map(|line| {
+            let (name, upstream) = line.split_once('\0').unwrap_or((line, ""));
+            (!name.is_empty() && name != onto && upstream != onto).then_some(name)
+        });
+        for name in names {
             let count = self.git().run(
                 &self
                     .git()

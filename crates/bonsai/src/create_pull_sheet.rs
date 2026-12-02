@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bonsai_git::{Head, PushRequest, Snapshot};
 use bonsai_keychain::Secret;
 use bonsai_providers::{HttpClient, NewPullRequest, PullRequest};
+use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, Styled, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
@@ -70,6 +71,29 @@ pub fn default_base(snapshot: &Snapshot, remote: &str, head: &str) -> String {
         .to_owned()
 }
 
+/// The branch a stacked `head` merges into: the one just below it in
+/// `stack` (lowest first), by its name on `remote`, when it is there.
+#[must_use]
+pub fn stacked_base(
+    snapshot: &Snapshot,
+    remote: &str,
+    head: &str,
+    stack: &[String],
+) -> Option<String> {
+    let index = stack.iter().position(|name| name == head)?;
+    let below = stack.get(index.checked_sub(1)?)?;
+    let on_remote = crate::sync_bar::upstream_request(snapshot, below)
+        .filter(|request| request.remote == remote)
+        .map(|request| request.remote_branch.unwrap_or(request.branch));
+    on_remote.or_else(|| {
+        snapshot
+            .remote_branches
+            .iter()
+            .any(|b| b.remote == remote && &b.name == below)
+            .then(|| below.clone())
+    })
+}
+
 /// Whether `head` has commits the remote lacks: it has no upstream on
 /// `remote`, or is ahead of it.
 #[must_use]
@@ -100,6 +124,8 @@ pub struct CreatePullSheet {
     templates: Vec<Template>,
     template: Option<usize>,
     template_menu: Entity<MenuState>,
+    /// The branch below this one in its stack, which the base starts as.
+    stacked_on: Option<String>,
     draft: bool,
     phase: Phase,
     error: Option<SharedString>,
@@ -191,6 +217,7 @@ impl CreatePullSheet {
             templates: Vec::new(),
             template: None,
             template_menu: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(300.))),
+            stacked_on: None,
             draft: false,
             phase: Phase::Form,
             error: None,
@@ -199,7 +226,51 @@ impl CreatePullSheet {
             _subscriptions: subscriptions,
         };
         this.set_templates(found, window, cx);
+        this.find_stack(window, cx);
         this
+    }
+
+    /// When the branch is stacked on another, starts the base as that one,
+    /// unless the base was already changed by hand.
+    fn find_stack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.model.read(cx).snapshot().cloned() else {
+            return;
+        };
+        let Some(head) = self.head.clone() else {
+            return;
+        };
+        let Some(onto) = crate::sync_bar::main_base(&snapshot, &head) else {
+            return;
+        };
+        let untouched = Self::value(&self.base, cx);
+        let remote = self.target.remote.clone();
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn({
+            let head = head.clone();
+            async move { repository.branch_stack(&head, &onto) }
+        });
+        self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+            let Ok(stack) = task.await else {
+                return;
+            };
+            let Some(below) = stacked_base(&snapshot, &remote, &head, &stack) else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if Self::value(&this.base, cx) != untouched {
+                    return;
+                }
+                this.base
+                    .update(cx, |input, cx| input.set_value(below.clone(), window, cx));
+                this.stacked_on = Some(below);
+                cx.notify();
+            });
+        }));
+    }
+
+    #[must_use]
+    pub fn stacked_on(&self) -> Option<&str> {
+        self.stacked_on.as_deref()
     }
 
     /// Offers `templates`, starting from the first.
@@ -417,6 +488,29 @@ impl CreatePullSheet {
                             ),
                     ),
             )
+            .when_some(
+                self.stacked_on
+                    .clone()
+                    .filter(|below| Self::value(&self.base, cx) == *below),
+                |this, below| {
+                    this.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::Layers)
+                                    .size(px(12.))
+                                    .text_color(c.muted_foreground),
+                            )
+                            .child(div().flex_1().min_w_0().child(format!(
+                                "Stacked on {below}, so it merges into that branch first."
+                            ))),
+                    )
+                },
+            )
             .child(label("Title"))
             .child(Input::new(&self.title).aria_label("Title"))
             .child(label("Description"))
@@ -515,7 +609,53 @@ impl Render for CreatePullSheet {
 
 #[cfg(test)]
 mod tests {
-    use super::title_from_branch;
+    use super::{stacked_base, title_from_branch};
+
+    #[test]
+    fn a_stacked_branch_merges_into_the_one_below() {
+        let git = bonsai_git::Git::locate(None).unwrap();
+        let run = |dir: &std::path::Path, args: &[&str]| {
+            git.run(&git.command(args.iter().copied()).cwd(dir))
+                .unwrap();
+        };
+        let remote = tempfile::tempdir().unwrap();
+        run(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = bonsai_git::Repository::init(&git, root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada"),
+            ("user.email", "ada@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run(root, &["config", key, value]);
+        }
+        run(
+            root,
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        run(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        run(root, &["push", "-q", "-u", "origin", "main"]);
+        run(root, &["switch", "-q", "-c", "part-1"]);
+        run(root, &["commit", "-q", "--allow-empty", "-m", "part 1"]);
+        run(root, &["switch", "-q", "-c", "part-2"]);
+        run(root, &["commit", "-q", "--allow-empty", "-m", "part 2"]);
+
+        let stack = repository.branch_stack("part-2", "origin/main").unwrap();
+        // part-1 isn't on the remote yet, so it can't be the base.
+        let snapshot = repository.snapshot().unwrap();
+        assert_eq!(stacked_base(&snapshot, "origin", "part-2", &stack), None);
+
+        run(root, &["push", "-q", "-u", "origin", "part-1:stack/one"]);
+        let snapshot = repository.snapshot().unwrap();
+        assert_eq!(
+            stacked_base(&snapshot, "origin", "part-2", &stack).as_deref(),
+            Some("stack/one")
+        );
+        assert_eq!(stacked_base(&snapshot, "fork", "part-2", &stack), None);
+        // The lowest branch merges into the main branch as usual.
+        assert_eq!(stacked_base(&snapshot, "origin", "part-1", &stack), None);
+    }
 
     #[test]
     fn titles_come_from_branch_names() {
