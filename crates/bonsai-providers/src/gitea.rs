@@ -7,7 +7,7 @@ use serde_json::json;
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
     HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
-    Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease,
+    Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
     NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset,
     RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict,
     count_lines, draft_title, github::next_link, percent_encode,
@@ -1033,6 +1033,56 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn can_set_milestone(&self) -> bool {
+        true
+    }
+
+    fn milestones<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Milestone>>> {
+        Box::pin(async move {
+            let bodies: Vec<MilestoneBody> = self
+                .get(
+                    token,
+                    format!(
+                        "{}/milestones?state=open&limit={PER_PAGE}",
+                        self.repo_url(full_name)?
+                    ),
+                )
+                .await?;
+            let mut milestones: Vec<Milestone> = bodies
+                .into_iter()
+                .map(MilestoneBody::into_milestone)
+                .collect();
+            crate::types::sort_milestones(&mut milestones);
+            Ok(milestones)
+        })
+    }
+
+    fn set_milestone<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+        id: Option<u64>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // The issues endpoint sets a pull request's milestone too, and 0
+            // takes it out of its milestone.
+            self.send_json(
+                Request::patch,
+                token,
+                format!("{}/issues/{number}", self.repo_url(full_name)?),
+                &json!({ "milestone": id.unwrap_or(0) }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn repo_labels<'a>(
         &'a self,
         token: &'a str,
@@ -1302,10 +1352,29 @@ struct Pull {
     requested_reviewers: Option<Vec<User>>,
     #[serde(default)]
     assignees: Option<Vec<User>>,
+    milestone: Option<MilestoneBody>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
     html_url: String,
+}
+
+#[derive(Deserialize)]
+struct MilestoneBody {
+    id: u64,
+    title: String,
+    /// RFC 3339.
+    due_on: Option<String>,
+}
+
+impl MilestoneBody {
+    fn into_milestone(self) -> Milestone {
+        Milestone {
+            id: self.id,
+            title: self.title,
+            due_on: self.due_on.map(|due| due.chars().take(10).collect()),
+        }
+    }
 }
 
 impl Pull {
@@ -1342,6 +1411,7 @@ impl Pull {
                 .map(|r| r.login)
                 .collect(),
             assignees: logins(self.assignees),
+            milestone: self.milestone.map(MilestoneBody::into_milestone),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1392,6 +1462,7 @@ impl SearchedIssue {
                 labels: issue.labels,
                 reviewers: Vec::new(),
                 assignees: issue.assignees,
+                milestone: issue.milestone,
                 comments: issue.comments,
                 created_at: issue.created_at,
                 updated_at: issue.updated_at,
@@ -1412,6 +1483,7 @@ struct IssueBody {
     labels: Vec<LabelBody>,
     #[serde(default)]
     assignees: Option<Vec<User>>,
+    milestone: Option<MilestoneBody>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1433,6 +1505,7 @@ impl IssueBody {
             },
             labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
             assignees: logins(self.assignees),
+            milestone: self.milestone.map(MilestoneBody::into_milestone),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,

@@ -7,10 +7,11 @@ use serde_json::{Value, json};
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest,
-    NewRelease, NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release,
-    ReleaseAsset, RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter,
-    Verdict, draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
+    NewPullRequest, NewRelease, NewRepository, Page, Person, Provider, ProviderKind, PullRequest,
+    Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request, Response, Result,
+    StateFilter, Verdict, draft_title, form_encode, github::next_link, oauth::Tokens,
+    percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1286,6 +1287,62 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_set_milestone(&self) -> bool {
+        true
+    }
+
+    fn milestones<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Milestone>>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    Request::get(format!(
+                        "{}/milestones?state=active&per_page=100",
+                        self.project_url(full_name)
+                    )),
+                    Some(token),
+                )
+                .await?;
+            let bodies: Vec<MilestoneBody> = self.parse(&response.body)?;
+            let mut milestones: Vec<Milestone> = bodies
+                .into_iter()
+                .map(MilestoneBody::into_milestone)
+                .collect();
+            crate::types::sort_milestones(&mut milestones);
+            Ok(milestones)
+        })
+    }
+
+    fn set_milestone<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        id: Option<u64>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // 0 takes it out of its milestone.
+            self.send(
+                Request::put(
+                    format!(
+                        "{}/{}/{number}",
+                        self.project_url(full_name),
+                        item_path(kind)
+                    ),
+                    json!({ "milestone_id": id.unwrap_or(0) }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn repo_labels<'a>(
         &'a self,
         token: &'a str,
@@ -1583,6 +1640,23 @@ struct LabelBody {
     color: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct MilestoneBody {
+    id: u64,
+    title: String,
+    due_date: Option<String>,
+}
+
+impl MilestoneBody {
+    fn into_milestone(self) -> Milestone {
+        Milestone {
+            id: self.id,
+            title: self.title,
+            due_on: self.due_date,
+        }
+    }
+}
+
 fn item_path(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::PullRequest => "merge_requests",
@@ -1614,6 +1688,7 @@ struct MergeRequest {
     reviewers: Vec<User>,
     #[serde(default)]
     assignees: Vec<User>,
+    milestone: Option<MilestoneBody>,
     user_notes_count: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1653,6 +1728,7 @@ impl MergeRequest {
             labels: labels(self.labels),
             reviewers: self.reviewers.into_iter().map(|r| r.username).collect(),
             assignees: self.assignees.into_iter().map(|a| a.username).collect(),
+            milestone: self.milestone.map(MilestoneBody::into_milestone),
             comments: self.user_notes_count,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1672,6 +1748,7 @@ struct IssueBody {
     labels: Vec<String>,
     #[serde(default)]
     assignees: Vec<User>,
+    milestone: Option<MilestoneBody>,
     user_notes_count: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1692,6 +1769,7 @@ impl IssueBody {
             },
             labels: labels(self.labels),
             assignees: self.assignees.into_iter().map(|a| a.username).collect(),
+            milestone: self.milestone.map(MilestoneBody::into_milestone),
             comments: self.user_notes_count,
             created_at: self.created_at,
             updated_at: self.updated_at,

@@ -1336,6 +1336,7 @@ impl Pull {
             auto_merge: false,
             labels: Vec::new(),
             assignees: Vec::new(),
+            milestone: None,
             reviewers: self
                 .reviewers
                 .into_iter()
@@ -1433,6 +1434,7 @@ impl IssueBody {
                 .map(|a| a.into_person().username)
                 .into_iter()
                 .collect(),
+            milestone: None,
             comments: None,
             created_at: self.created_on,
             updated_at: self.updated_on,

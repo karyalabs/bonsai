@@ -181,6 +181,8 @@ pub struct PullRequest {
     pub reviewers: Vec<String>,
     /// Usernames it is assigned to.
     pub assignees: Vec<String>,
+    /// The milestone it is in.
+    pub milestone: Option<Milestone>,
     /// Comments, when the list reports them.
     pub comments: Option<u32>,
     /// RFC 3339.
@@ -200,10 +202,31 @@ pub struct Issue {
     pub labels: Vec<Label>,
     /// Usernames it is assigned to.
     pub assignees: Vec<String>,
+    /// The milestone it is in.
+    pub milestone: Option<Milestone>,
     pub comments: Option<u32>,
     pub created_at: String,
     pub updated_at: String,
     pub web_url: String,
+}
+
+/// A milestone pull requests and issues can be grouped under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Milestone {
+    /// What the API names it by when setting it: its number on GitHub, its
+    /// id on GitLab and Gitea.
+    pub id: u64,
+    pub title: String,
+    /// `YYYY-MM-DD`, when it has a due date.
+    pub due_on: Option<String>,
+}
+
+/// Orders milestones soonest due first, then those with no due date, by
+/// title.
+pub(crate) fn sort_milestones(milestones: &mut [Milestone]) {
+    milestones.sort_by(|a, b| {
+        (a.due_on.is_none(), &a.due_on, &a.title).cmp(&(b.due_on.is_none(), &b.due_on, &b.title))
+    });
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -915,6 +938,39 @@ pub trait Provider: Send + Sync {
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} items can't be assigned from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether pull requests and issues can be put in a milestone from
+    /// Bonsai.
+    fn can_set_milestone(&self) -> bool {
+        false
+    }
+
+    /// A repository's open milestones, soonest due first, the first 100.
+    fn milestones<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Milestone>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Puts a pull request or issue in the milestone with `id`
+    /// ([`Milestone::id`]), or takes it out of its milestone with `None`.
+    fn set_milestone<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _kind: ItemKind,
+        _number: u64,
+        _id: Option<u64>,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} milestones can't be set from Bonsai."
             )))
         })
     }

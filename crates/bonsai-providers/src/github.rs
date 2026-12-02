@@ -8,10 +8,10 @@ use serde_json::json;
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest,
-    NewRelease, NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release,
-    ReleaseAsset, RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter,
-    Verdict, form_encode, percent_encode,
+    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
+    NewPullRequest, NewRelease, NewRepository, Page, Person, Provider, ProviderKind, PullRequest,
+    Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request, Response, Result,
+    StateFilter, Verdict, form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1462,6 +1462,56 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    fn can_set_milestone(&self) -> bool {
+        true
+    }
+
+    fn milestones<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Milestone>>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    Request::get(format!(
+                        "{}/milestones?state=open&sort=due_on&direction=asc&per_page=100",
+                        self.repo_url(full_name)?
+                    )),
+                    Some(token),
+                )
+                .await?;
+            let milestones: Vec<MilestoneBody> = self.parse(&response.body)?;
+            Ok(milestones
+                .into_iter()
+                .map(MilestoneBody::into_milestone)
+                .collect())
+        })
+    }
+
+    fn set_milestone<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+        id: Option<u64>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // The issues endpoint sets a pull request's milestone too.
+            self.send(
+                Request::patch(
+                    format!("{}/issues/{number}", self.repo_url(full_name)?),
+                    json!({ "milestone": id }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn add_comment<'a>(
         &'a self,
         token: &'a str,
@@ -1866,10 +1916,29 @@ struct Pull {
     requested_reviewers: Vec<Author>,
     #[serde(default)]
     assignees: Vec<Author>,
+    milestone: Option<MilestoneBody>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
     html_url: String,
+}
+
+#[derive(Deserialize)]
+struct MilestoneBody {
+    number: u64,
+    title: String,
+    /// RFC 3339.
+    due_on: Option<String>,
+}
+
+impl MilestoneBody {
+    fn into_milestone(self) -> Milestone {
+        Milestone {
+            id: self.number,
+            title: self.title,
+            due_on: self.due_on.map(|due| due.chars().take(10).collect()),
+        }
+    }
 }
 
 impl Pull {
@@ -1902,6 +1971,7 @@ impl Pull {
                 .map(|r| r.login)
                 .collect(),
             assignees: self.assignees.into_iter().map(|a| a.login).collect(),
+            milestone: self.milestone.map(MilestoneBody::into_milestone),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1921,6 +1991,7 @@ struct IssueBody {
     labels: Vec<LabelBody>,
     #[serde(default)]
     assignees: Vec<Author>,
+    milestone: Option<MilestoneBody>,
     comments: Option<u32>,
     created_at: String,
     updated_at: String,
@@ -1942,6 +2013,7 @@ impl IssueBody {
             },
             labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
             assignees: self.assignees.into_iter().map(|a| a.login).collect(),
+            milestone: self.milestone.map(MilestoneBody::into_milestone),
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1997,6 +2069,7 @@ impl SearchedPull {
                 labels: issue.labels,
                 reviewers: Vec::new(),
                 assignees: issue.assignees,
+                milestone: issue.milestone,
                 comments: issue.comments,
                 created_at: issue.created_at,
                 updated_at: issue.updated_at,

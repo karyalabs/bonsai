@@ -222,6 +222,7 @@ mod tests {
             labels: Vec::new(),
             reviewers: Vec::new(),
             assignees: Vec::new(),
+            milestone: None,
             comments: None,
             created_at: String::new(),
             updated_at: String::new(),
