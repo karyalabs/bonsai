@@ -3039,6 +3039,28 @@ mod hosted {
             assert_eq!(files[0].additions, 2);
             assert_eq!(view.line_comments(7)[0].comment.body, "Why?");
         });
+        // Marking a file viewed folds it until its diff changes.
+        let file = view.read_with(cx, |view, _| {
+            let Some(crate::hosted::Files::Loaded(files)) = view.files(7) else {
+                panic!("files load");
+            };
+            files[0].clone()
+        });
+        view.update(cx, |view, cx| view.set_viewed(7, &file, true, cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.is_viewed(7, &file));
+            assert!(
+                !view.is_viewed(8, &file),
+                "another pull request's files are its own"
+            );
+            let mut changed = file.clone();
+            changed.patch = Some("@@ -1 +1 @@\n-old\n+newer".into());
+            assert!(!view.is_viewed(7, &changed), "a changed diff is unviewed");
+        });
+        let saved = std::fs::read_to_string(root.join("viewed-files.json")).unwrap();
+        assert!(saved.contains("ada/engine#7"), "{saved}");
+        view.update(cx, |view, cx| view.set_viewed(7, &file, false, cx));
+        assert!(!view.read_with(cx, |view, _| view.is_viewed(7, &file)));
         view.update(cx, |view, cx| {
             view.set_line_target(
                 Some(bonsai_providers::LineTarget {
