@@ -269,6 +269,7 @@ mod tests {
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
+            skipped: Vec::new(),
         };
         let items = branch_items(&snapshot);
         let values: Vec<&str> = items.iter().map(|i| i.value.as_ref()).collect();

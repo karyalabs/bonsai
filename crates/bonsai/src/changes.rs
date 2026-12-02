@@ -25,11 +25,11 @@ use crate::{
     file_icon::file_icon,
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
-        button::{Button, ButtonSize, ButtonVariant},
+        button::{Button, ButtonSize, ButtonVariant, style_button},
         context_menu::context_menu,
         dialog::{DialogHandle, dialog},
         input::{Input, InputEvent, InputState},
-        menu::{MenuItem, MenuState},
+        menu::{Menu, MenuItem, MenuState},
         theme::UiTheme,
         toggle_group::{ToggleGroup, ToggleGroupItem},
         tooltip::text_tooltip,
@@ -331,6 +331,8 @@ pub struct ChangesView {
     /// Folders the person closed; every other folder opens.
     collapsed: HashSet<SharedString>,
     menu: Entity<MenuState>,
+    /// Lists the files whose changes Git skips, to track them again.
+    skipped_menu: Entity<MenuState>,
     discard: DialogHandle,
     /// What the open Discard dialog will throw away.
     pending_discard: Targets,
@@ -468,6 +470,7 @@ impl ChangesView {
         tree.set_selection_mode(ListSelectionMode::Multiple);
         let tree_mode = crate::settings::get(cx).changes_tree;
         let menu = cx.new(|cx| MenuState::new(Vec::new(), cx));
+        let skipped_menu = cx.new(|cx| MenuState::new(Vec::new(), cx));
         let events = cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
             if matches!(event, RepositoryEvent::SnapshotChanged) {
                 this.sync(cx);
@@ -481,6 +484,7 @@ impl ChangesView {
             tree_mode,
             collapsed: HashSet::new(),
             menu,
+            skipped_menu,
             discard: DialogHandle::new(false),
             pending_discard: Targets::default(),
             composer: None,
@@ -581,6 +585,7 @@ impl ChangesView {
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_skipped_menu(cx);
         let filter = self.filter_text.trim().to_lowercase();
         let rows = self
             .model
@@ -771,6 +776,134 @@ impl ChangesView {
         self.pending_discard = targets;
         self.discard.open(window, cx);
         cx.notify();
+    }
+
+    /// Makes Git skip, or stop skipping, the changes to tracked `paths`
+    /// (CONTEXT.md: Skipped file).
+    pub fn set_skipped(&mut self, paths: Vec<PathBuf>, skip: bool, cx: &mut Context<Self>) {
+        let name = describe(
+            if skip {
+                "Skip changes to"
+            } else {
+                "Track changes to"
+            },
+            &paths,
+        );
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.set_skipped(&paths, skip),
+                cx,
+            );
+        });
+    }
+
+    /// The selected files Git can skip: tracked, edited only in the work
+    /// tree, and not submodules.
+    fn skippable(&self, targets: &Targets, cx: &gpui_kit::App) -> Vec<PathBuf> {
+        let Some(snapshot) = self.model.read(cx).snapshot() else {
+            return Vec::new();
+        };
+        skippable(&snapshot.changes, &targets.unstaged)
+    }
+
+    /// Lists the skipped files in their menu, each to track again.
+    fn rebuild_skipped_menu(&mut self, cx: &mut Context<Self>) {
+        let skipped = self
+            .model
+            .read(cx)
+            .snapshot()
+            .map(|s| s.skipped.clone())
+            .unwrap_or_default();
+        let this = cx.entity().downgrade();
+        let track = |id: SharedString, label: String, paths: Vec<PathBuf>| {
+            let this = this.clone();
+            MenuItem::new(id, label).on_click(move |_, _, cx| {
+                let paths = paths.clone();
+                let _ = this.update(cx, |view, cx| view.set_skipped(paths, false, cx));
+            })
+        };
+        let mut items: Vec<MenuItem> = skipped
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                track(
+                    format!("changes.skipped.{index}").into(),
+                    path.to_string_lossy().into_owned(),
+                    vec![path.clone()],
+                )
+                .icon(LucideIcon::Eye)
+                .description("Track changes again")
+            })
+            .collect();
+        if skipped.len() > 1 {
+            items.push(MenuItem::separator());
+            items.push(
+                track(
+                    "changes.skipped.all".into(),
+                    "Track All Again".to_owned(),
+                    skipped,
+                )
+                .icon(LucideIcon::Eye),
+            );
+        }
+        self.skipped_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// A bar under the list naming how many files Git skips, with a menu to
+    /// track them again.
+    fn render_skipped(&self, theme: &UiTheme, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let count = self
+            .model
+            .read(cx)
+            .snapshot()
+            .map_or(0, |s| s.skipped.len());
+        if count == 0 {
+            return None;
+        }
+        let c = &theme.colors;
+        let label = if count == 1 {
+            "1 skipped file".to_owned()
+        } else {
+            format!("{count} skipped files")
+        };
+        let style = theme.clone();
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .px(px(8.))
+                .py(px(2.))
+                .border_t_1()
+                .border_color(c.border)
+                .child(
+                    Menu::new(&self.skipped_menu, "Skipped files")
+                        .trigger_style_with(move |button| {
+                            style_button(
+                                button,
+                                false,
+                                ButtonVariant::Ghost,
+                                ButtonSize::Sm,
+                                &style,
+                            )
+                        })
+                        .trigger(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child(
+                                    lucide(LucideIcon::EyeOff)
+                                        .size(px(13.))
+                                        .text_color(c.muted_foreground),
+                                )
+                                .child(label),
+                        ),
+                ),
+        )
     }
 
     pub fn ignore(&mut self, rule: IgnoreRule, cx: &mut Context<Self>) {
@@ -1058,6 +1191,28 @@ impl ChangesView {
             items.push(
                 MenuItem::submenu("changes.ignore", "Ignore", ignore).icon(LucideIcon::EyeOff),
             );
+        }
+        let skippable = self.skippable(&targets, cx);
+        if !skippable.is_empty() {
+            let label = if let [path] = skippable.as_slice() {
+                format!("Skip Changes to “{}”", path.to_string_lossy())
+            } else {
+                format!("Skip Changes to {} Files", skippable.len())
+            };
+            items.push(
+                MenuItem::new("changes.skip", label)
+                    .icon(LucideIcon::EyeOff)
+                    .description("Keeps your edits on disk but out of Changes and commits")
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            let paths = skippable.clone();
+                            let _ = this.update(cx, |view, cx| view.set_skipped(paths, true, cx));
+                        }
+                    }),
+            );
+        }
+        if let Some(path) = targets.single() {
             let lfs_item = |id: &'static str, label: String, pattern: String| {
                 let this = this.clone();
                 MenuItem::new(id, label).on_click(move |_, _, cx| {
@@ -1518,6 +1673,26 @@ fn discard_description(targets: &Targets) -> String {
 
 /// An operation name for the activity log, such as `Stage src/main.rs` or
 /// `Stage 12 files`.
+/// Which of `paths` Git can skip the changes to: tracked files edited only
+/// in the work tree. Staged or deleted files, and submodules, can't be.
+fn skippable(changes: &[Change], paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| {
+            changes.iter().any(|change| {
+                &change.path == *path
+                    && !change.submodule
+                    && change.kind
+                        == ChangeKind::Tracked {
+                            index: None,
+                            work_tree: Some(EntryStatus::Modified),
+                        }
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 fn describe(verb: &str, paths: &[PathBuf]) -> String {
     match paths {
         [one] => format!("{verb} {}", one.to_string_lossy()),
@@ -1701,6 +1876,7 @@ impl Render for ChangesView {
                     }))
                     .child(context_menu(&self.menu, "Change actions", list).size_full()),
             )
+            .children(self.render_skipped(&theme, cx))
             .child(self.render_discard(window, cx))
             .child(composer)
     }
@@ -1717,6 +1893,25 @@ mod tests {
             kind,
             submodule: false,
         }
+    }
+
+    #[test]
+    fn only_files_edited_in_the_work_tree_can_be_skipped() {
+        let tracked = |index, work_tree| ChangeKind::Tracked { index, work_tree };
+        let changes = [
+            change("local.toml", tracked(None, Some(EntryStatus::Modified))),
+            change(
+                "staged.rs",
+                tracked(Some(EntryStatus::Modified), Some(EntryStatus::Modified)),
+            ),
+            change("gone.txt", tracked(None, Some(EntryStatus::Deleted))),
+            Change {
+                submodule: true,
+                ..change("vendor/lib", tracked(None, Some(EntryStatus::Modified)))
+            },
+        ];
+        let paths: Vec<PathBuf> = changes.iter().map(|c| c.path.clone()).collect();
+        assert_eq!(skippable(&changes, &paths), [PathBuf::from("local.toml")]);
     }
 
     #[test]

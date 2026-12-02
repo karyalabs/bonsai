@@ -828,6 +828,7 @@ mod tests {
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
+            skipped: Vec::new(),
         }
     }
 

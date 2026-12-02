@@ -43,6 +43,7 @@ mod repo_settings;
 mod repository;
 mod runner;
 mod scaffold;
+mod skipped;
 mod snapshot;
 mod sparse;
 mod stash;

@@ -63,6 +63,9 @@ pub struct Snapshot {
     /// Branches and tags History's graph leaves out, as full ref names
     /// (`bonsai.hide` in the repository's config).
     pub hidden: Vec<String>,
+    /// Tracked files whose local changes Git skips, so they never show in
+    /// [`Snapshot::changes`] (CONTEXT.md: Skipped file).
+    pub skipped: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,53 +252,56 @@ impl Repository {
     pub fn snapshot(&self) -> Result<Snapshot> {
         let git = self.git();
         let root = self.root();
-        let (status, refs, remotes, stashes, worktrees, submodules) = thread::scope(|scope| {
-            let status = (!self.is_bare()).then(|| {
-                scope.spawn(|| {
-                    git.run(
+        let (status, refs, remotes, stashes, worktrees, submodules, skipped) =
+            thread::scope(|scope| {
+                let status = (!self.is_bare()).then(|| {
+                    scope.spawn(|| {
+                        git.run(
+                            &git.command([
+                                "status",
+                                "--porcelain=v2",
+                                "-z",
+                                "--branch",
+                                "--untracked-files=all",
+                            ])
+                            .cwd(root),
+                        )
+                    })
+                });
+                let refs =
+                    scope.spawn(|| git.run(&git.command(["for-each-ref", refs::FORMAT]).cwd(root)));
+                let remotes = scope.spawn(|| {
+                    git.run_unchecked(
                         &git.command([
-                            "status",
-                            "--porcelain=v2",
+                            "config",
                             "-z",
-                            "--branch",
-                            "--untracked-files=all",
+                            "--get-regexp",
+                            r"^(remote\..*\.(url|pushurl)|branch\..*\.description|bonsai\.hide)$",
                         ])
                         .cwd(root),
                     )
-                })
-            });
-            let refs =
-                scope.spawn(|| git.run(&git.command(["for-each-ref", refs::FORMAT]).cwd(root)));
-            let remotes = scope.spawn(|| {
-                git.run_unchecked(
-                    &git.command([
-                        "config",
-                        "-z",
-                        "--get-regexp",
-                        r"^(remote\..*\.(url|pushurl)|branch\..*\.description|bonsai\.hide)$",
-                    ])
-                    .cwd(root),
+                });
+                let stashes = scope.spawn(|| {
+                    git.run_unchecked(
+                        &git.command(["stash", "list", "-z", "--format=%H%x1f%gs"])
+                            .cwd(root),
+                    )
+                });
+                let worktrees = scope.spawn(|| {
+                    git.run_unchecked(&git.command(["worktree", "list", "--porcelain"]).cwd(root))
+                });
+                let submodules = scope.spawn(|| self.submodules());
+                let skipped = scope.spawn(|| self.skipped_files());
+                (
+                    status.map(|h| h.join().expect("status thread")),
+                    refs.join().expect("refs thread"),
+                    remotes.join().expect("remotes thread"),
+                    stashes.join().expect("stash thread"),
+                    worktrees.join().expect("worktree thread"),
+                    submodules.join().expect("submodule thread"),
+                    skipped.join().expect("skipped thread"),
                 )
             });
-            let stashes = scope.spawn(|| {
-                git.run_unchecked(
-                    &git.command(["stash", "list", "-z", "--format=%H%x1f%gs"])
-                        .cwd(root),
-                )
-            });
-            let worktrees = scope.spawn(|| {
-                git.run_unchecked(&git.command(["worktree", "list", "--porcelain"]).cwd(root))
-            });
-            let submodules = scope.spawn(|| self.submodules());
-            (
-                status.map(|h| h.join().expect("status thread")),
-                refs.join().expect("refs thread"),
-                remotes.join().expect("remotes thread"),
-                stashes.join().expect("stash thread"),
-                worktrees.join().expect("worktree thread"),
-                submodules.join().expect("submodule thread"),
-            )
-        });
 
         let refs = refs::parse(&refs?.stdout_lossy());
         let remotes = remotes?;
@@ -326,6 +332,7 @@ impl Repository {
             worktrees: crate::parse_worktrees(&worktrees?.stdout_lossy()),
             // A submodule Git can't read shouldn't hide the repository.
             submodules: submodules.unwrap_or_default(),
+            skipped: skipped.unwrap_or_default(),
             operation: self.in_progress(),
         })
     }
