@@ -2555,6 +2555,76 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn keeps_an_unsent_comment_with_its_pull_request(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Canned(vec![
+            (
+                "/pulls?",
+                format!(
+                    "[{},{}]",
+                    pull(7, "feature/sync", "ada/engine", false),
+                    pull(8, "feature/bar", "ada/engine", false)
+                ),
+            ),
+            ("/comments", "[]".to_owned()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(7, cx));
+        cx.run_until_parked();
+        let composer = view
+            .read_with(cx, |view, _| view.composer().cloned())
+            .expect("the comment box is shown");
+        composer.update_in(cx, |input, window, cx| {
+            input.set_value("Half a thought", window, cx);
+        });
+        view.update(cx, |view, cx| view.select(8, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            composer.read_with(cx, |input, _| input.value().to_string()),
+            "",
+            "the other pull request starts empty"
+        );
+        assert!(view.read_with(cx, |view, _| view.has_unsent(7)));
+        view.update(cx, |view, cx| view.select(7, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            composer.read_with(cx, |input, _| input.value().to_string()),
+            "Half a thought"
+        );
+        assert!(!view.read_with(cx, |view, _| view.has_unsent(7)));
+    }
+
+    #[gpui_kit::test]
     fn closes_issues_as_not_planned(cx: &mut TestAppContext) {
         use bonsai_providers::Method;
         let dir = tempfile::tempdir().unwrap();
