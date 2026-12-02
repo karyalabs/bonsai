@@ -418,6 +418,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.refresh",
         "repository.commit",
         "repository.commit-push",
+        "repository.absorb",
         "repository.fetch",
         "repository.pull",
         "repository.push",
@@ -1623,7 +1624,7 @@ mod hosted {
         let composer = changes
             .read_with(cx, |changes, _| changes.composer().cloned())
             .expect("the commit box is shown");
-        composer.update(cx, crate::composer::CommitComposer::plan_absorb);
+        cx.dispatch_action(commands::AbsorbStaged);
         cx.run_until_parked();
         composer.read_with(cx, |composer, _| {
             let Some(Ok(plan)) = composer.absorb_plan() else {
