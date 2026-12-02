@@ -178,6 +178,14 @@ repository: Review Requests (waiting for its review) and Your Pull Requests
 clone.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
 
+**SSH key**:
+A key pair in `~/.ssh` that Git uses for remotes like
+`git@github.com:owner/repo`. Accounts > SSH Keys lists the public keys with
+their fingerprints, creates `id_ed25519` when there is none, adds a key to a
+signed-in GitHub, GitLab or Gitea account (Bitbucket's website otherwise),
+and tests whether a host accepts one.
+_Avoid_: Deploy key (a key for one repository), certificate
+
 **Publish**:
 Creating a remote repository on a provider for a local repository that has no
 remote, adding it as `origin` and pushing the current branch.

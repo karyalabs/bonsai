@@ -527,6 +527,29 @@ impl<C: HttpClient> Provider for Gitea<C> {
         true
     }
 
+    fn can_add_ssh_key(&self) -> bool {
+        true
+    }
+
+    fn add_ssh_key<'a>(
+        &'a self,
+        token: &'a str,
+        title: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let body = json!({ "title": title, "key": key });
+            self.send_json(
+                Request::post,
+                token,
+                format!("{}/user/keys", self.api),
+                &body,
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn involved_pull_requests<'a>(
         &'a self,
         token: &'a str,

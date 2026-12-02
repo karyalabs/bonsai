@@ -942,6 +942,30 @@ impl<C: HttpClient> Provider for GitLab<C> {
         true
     }
 
+    fn can_add_ssh_key(&self) -> bool {
+        true
+    }
+
+    fn add_ssh_key<'a>(
+        &'a self,
+        token: &'a str,
+        title: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::post(
+                    format!("{}/user/keys", self.api),
+                    json!({ "title": title, "key": key }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn involved_pull_requests<'a>(
         &'a self,
         token: &'a str,

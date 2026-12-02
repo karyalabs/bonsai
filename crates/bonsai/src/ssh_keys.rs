@@ -1,0 +1,287 @@
+//! SSH keys on this Mac (CONTEXT.md: SSH key): the public keys in `~/.ssh`,
+//! making a new one, and checking that a host accepts it.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use base64::Engine as _;
+use sha2::{Digest as _, Sha256};
+
+/// The file a new key is written to: the name SSH tries by default.
+pub const DEFAULT_KEY: &str = "id_ed25519";
+
+/// One public key in the SSH folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshKey {
+    /// The file name without `.pub`, such as `id_ed25519`.
+    pub name: String,
+    /// The `.pub` file.
+    pub path: PathBuf,
+    /// The whole public key line, as a provider wants it.
+    pub public: String,
+    /// The algorithm in Git hosts' words: `ED25519`, `RSA`, `ECDSA`.
+    pub kind: String,
+    /// The comment at the end of the line, often an email address.
+    pub comment: String,
+    /// `SHA256:` and the key's hash, as `ssh-keygen -l` and providers show it.
+    pub fingerprint: String,
+}
+
+impl SshKey {
+    /// Reads a public key line: `type base64 [comment]`.
+    #[must_use]
+    pub fn parse(name: &str, path: PathBuf, line: &str) -> Option<Self> {
+        let line = line.trim();
+        let mut parts = line.splitn(3, char::is_whitespace);
+        let algorithm = parts.next()?;
+        let blob = parts.next()?;
+        let comment = parts.next().unwrap_or("").trim().to_owned();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(blob)
+            .ok()?;
+        let kind = match algorithm {
+            "ssh-ed25519" => "ED25519".to_owned(),
+            "ssh-rsa" => "RSA".to_owned(),
+            a if a.starts_with("ecdsa-") => "ECDSA".to_owned(),
+            a if a.starts_with("sk-ssh-ed25519") => "ED25519-SK".to_owned(),
+            a if a.starts_with("sk-ecdsa-") => "ECDSA-SK".to_owned(),
+            "ssh-dss" => "DSA".to_owned(),
+            _ => return None,
+        };
+        let hash = Sha256::digest(&bytes);
+        Some(Self {
+            name: name.to_owned(),
+            path,
+            public: line.to_owned(),
+            kind,
+            comment,
+            fingerprint: format!(
+                "SHA256:{}",
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(hash)
+            ),
+        })
+    }
+}
+
+/// `~/.ssh`.
+#[must_use]
+pub fn ssh_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ssh"))
+}
+
+/// The public keys in `dir`, by name. Files that aren't keys are skipped.
+#[must_use]
+pub fn list_keys(dir: &Path) -> Vec<SshKey> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<SshKey> = read
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?.strip_suffix(".pub")?.to_owned();
+            let text = std::fs::read_to_string(&path).ok()?;
+            SshKey::parse(&name, path, text.lines().next()?)
+        })
+        .collect();
+    keys.sort_by(|a, b| a.name.cmp(&b.name));
+    keys
+}
+
+/// Makes an Ed25519 key at `dir/id_ed25519` with no passphrase, creating
+/// the folder (readable only by you) if needed. Refuses to replace a key.
+pub fn generate_key(dir: &Path, comment: &str) -> Result<SshKey, String> {
+    let private = dir.join(DEFAULT_KEY);
+    if private.exists() || private.with_extension("pub").exists() {
+        return Err(format!("{} already exists.", private.display()));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let output = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"])
+        .arg(&private)
+        .output()
+        .map_err(|e| format!("Couldn't run ssh-keygen: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    let path = dir.join(format!("{DEFAULT_KEY}.pub"));
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    text.lines()
+        .next()
+        .and_then(|line| SshKey::parse(DEFAULT_KEY, path.clone(), line))
+        .ok_or_else(|| "ssh-keygen wrote a key Bonsai can't read.".to_owned())
+}
+
+/// Connects to `git@host` over SSH without running a command and reports
+/// whether the host accepted a key. A host seen for the first time is
+/// trusted and remembered.
+pub fn test_connection(host: &str) -> Result<String, String> {
+    let output = Command::new("ssh")
+        .args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+        ])
+        .arg(format!("git@{host}"))
+        .output()
+        .map_err(|e| format!("Couldn't run ssh: {e}"))?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    connection_result(&text)
+}
+
+/// What a host's greeting says: `Ok` with the greeting when it accepted the
+/// key, `Err` with why not.
+pub fn connection_result(text: &str) -> Result<String, String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("Warning: Permanently added"))
+        .collect();
+    let accepted = lines.iter().find(|line| {
+        let lower = line.to_lowercase();
+        lower.contains("successfully authenticated")
+            || lower.starts_with("welcome to gitlab")
+            || lower.starts_with("authenticated via")
+            || lower.contains("you've successfully authenticated")
+            || (lower.starts_with("hi ") && lower.contains('!'))
+    });
+    if let Some(line) = accepted {
+        return Ok((*line).to_owned());
+    }
+    if lines.iter().any(|line| line.contains("Permission denied")) {
+        return Err("The host didn't accept any of your keys. Add one to your account.".to_owned());
+    }
+    Err(lines.last().map_or_else(
+        || "No answer from the host.".to_owned(),
+        |l| (*l).to_owned(),
+    ))
+}
+
+/// What to call this Mac in a key's title: its name in Sharing settings,
+/// else its host name.
+#[must_use]
+pub fn machine_name() -> String {
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|name| !name.is_empty())
+    };
+    run("scutil", &["--get", "ComputerName"])
+        .or_else(|| run("hostname", &["-s"]))
+        .unwrap_or_else(|| "this Mac".to_owned())
+}
+
+/// The comment for a new key: the global Git email, as GitHub's guide
+/// suggests, or the Mac's name.
+#[must_use]
+pub fn key_comment() -> String {
+    Command::new("git")
+        .args(["config", "--global", "user.email"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|email| !email.is_empty())
+        .unwrap_or_else(machine_name)
+}
+
+/// The page where a key is added by hand on each provider.
+#[must_use]
+pub fn keys_page(kind: bonsai_providers::ProviderKind, host: &str) -> String {
+    use bonsai_providers::ProviderKind;
+    match kind {
+        ProviderKind::GitHub => format!("https://{host}/settings/ssh/new"),
+        ProviderKind::GitLab => format!("https://{host}/-/user_settings/ssh_keys"),
+        ProviderKind::Gitea => format!("https://{host}/user/settings/keys"),
+        ProviderKind::Bitbucket => "https://bitbucket.org/account/settings/ssh-keys/".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A made-up Ed25519 key (bytes 0 to 31).
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f ada@example.com";
+
+    #[test]
+    fn reads_a_public_key() {
+        let key = SshKey::parse("id_ed25519", PathBuf::from("k.pub"), KEY).unwrap();
+        assert_eq!(key.kind, "ED25519");
+        assert_eq!(key.comment, "ada@example.com");
+        assert_eq!(
+            key.fingerprint,
+            "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA"
+        );
+        assert_eq!(key.public, KEY);
+        assert_eq!(SshKey::parse("x", PathBuf::new(), "not a key"), None);
+        assert_eq!(SshKey::parse("x", PathBuf::new(), "ssh-ed25519 !!!"), None);
+    }
+
+    #[test]
+    fn reads_what_hosts_say() {
+        assert_eq!(
+            connection_result(
+                "Hi ada! You've successfully authenticated, but GitHub does not provide shell access.\n"
+            ),
+            Ok("Hi ada! You've successfully authenticated, but GitHub does not provide shell access.".to_owned())
+        );
+        assert_eq!(
+            connection_result("Welcome to GitLab, @ada!"),
+            Ok("Welcome to GitLab, @ada!".to_owned())
+        );
+        assert!(
+            connection_result("git@github.com: Permission denied (publickey).")
+                .unwrap_err()
+                .contains("didn't accept")
+        );
+        assert!(connection_result("").is_err());
+    }
+
+    #[test]
+    fn makes_lists_and_never_replaces_a_key() {
+        if Command::new("ssh-keygen").arg("-?").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("config"), "Host *\n").unwrap();
+        std::fs::write(ssh.join("old.pub"), format!("{KEY}\n")).unwrap();
+        let made = generate_key(&ssh, "ada@example.com").unwrap();
+        assert_eq!(made.name, DEFAULT_KEY);
+        assert_eq!(made.kind, "ED25519");
+        assert!(ssh.join(DEFAULT_KEY).exists());
+        let keys = list_keys(&ssh);
+        let names: Vec<&str> = keys.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, [DEFAULT_KEY, "old"]);
+        assert!(generate_key(&ssh, "again").is_err());
+        // ssh-keygen agrees on the fingerprint.
+        let listed = Command::new("ssh-keygen")
+            .arg("-lf")
+            .arg(ssh.join("old.pub"))
+            .output()
+            .unwrap();
+        let old = keys.iter().find(|k| k.name == "old").unwrap();
+        assert!(String::from_utf8_lossy(&listed.stdout).contains(&old.fingerprint));
+    }
+}

@@ -13,6 +13,7 @@ bonsai-git = { path = "../bonsai-git" }
 bonsai-graph = { path = "../bonsai-graph" }
 bonsai-keychain = { path = "../bonsai-keychain" }
 bonsai-providers = { path = "../bonsai-providers" }
+base64 = "0.22"
 # gpuicn pins: keep these four together and move them with `gpuicn update`.
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit"] }
 gpui-icons = "=0.7.0"
