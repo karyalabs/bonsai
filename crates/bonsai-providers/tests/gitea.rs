@@ -197,6 +197,7 @@ fn opens_merges_reviews_and_edits() {
             title: "Sync".into(),
             body: String::new(),
             head: "feature".into(),
+            head_repo: None,
             base: "main".into(),
             draft: true,
         },

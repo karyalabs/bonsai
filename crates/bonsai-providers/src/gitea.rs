@@ -392,7 +392,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
             let body = json!({
                 "title": title,
                 "body": new.body,
-                "head": new.head,
+                "head": new.qualified_head(),
                 "base": new.base,
             });
             let response = self

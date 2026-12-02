@@ -94,6 +94,54 @@ pub fn stacked_base(
     })
 }
 
+/// The remote `head` is pushed to and, when it is the account's fork, the
+/// fork's `owner/name`: a remote on the same host owned by the account
+/// (the one `head` tracks first, then one named like the repository), or
+/// else the repository's own remote.
+#[must_use]
+pub fn head_remote(snapshot: &Snapshot, target: &Target, head: &str) -> (String, Option<String>) {
+    let me = &target.connected.account.username;
+    let name = target
+        .full_name
+        .rsplit_once('/')
+        .map_or(target.full_name.as_str(), |(_, name)| name);
+    let forks: Vec<(&str, String)> = snapshot
+        .remotes
+        .iter()
+        .filter_map(|remote| {
+            let (host, full_name) = remote
+                .fetch_url
+                .as_deref()
+                .and_then(bonsai_providers::hosted_repository)?;
+            let (owner, _) = full_name.split_once('/')?;
+            (host.eq_ignore_ascii_case(&target.host)
+                && owner.eq_ignore_ascii_case(me)
+                && !full_name.eq_ignore_ascii_case(&target.full_name))
+            .then_some((remote.name.as_str(), full_name))
+        })
+        .collect();
+    let tracked = snapshot
+        .branches
+        .iter()
+        .find(|b| b.name == head)
+        .and_then(|b| b.upstream.as_ref())
+        .map(|upstream| upstream.name.as_str());
+    let fork = forks
+        .iter()
+        .find(|(remote, _)| tracked.is_some_and(|t| t.starts_with(&format!("{remote}/"))))
+        .or_else(|| {
+            forks.iter().find(|(_, full_name)| {
+                full_name
+                    .rsplit_once('/')
+                    .is_some_and(|(_, n)| n.eq_ignore_ascii_case(name))
+            })
+        });
+    match fork {
+        Some((remote, full_name)) => ((*remote).to_owned(), Some(full_name.clone())),
+        None => (target.remote.clone(), None),
+    }
+}
+
 /// Whether `head` has commits the remote lacks: it has no upstream on
 /// `remote`, or is ahead of it.
 #[must_use]
@@ -362,17 +410,17 @@ impl CreatePullSheet {
             return;
         }
         self.error = None;
+        let remote = self.head_remote(cx).0;
         let push = self
             .model
             .read(cx)
             .snapshot()
-            .is_some_and(|s| needs_push(s, &self.target.remote, &head));
+            .is_some_and(|s| needs_push(s, &remote, &head));
         if !push {
             self.create(cx);
             return;
         }
         let name: SharedString = format!("Push {head}").into();
-        let remote = self.target.remote.clone();
         self.push = Some(name.clone());
         self.phase = Phase::Pushing;
         self.model.update(cx, |model, cx| {
@@ -391,14 +439,24 @@ impl CreatePullSheet {
         cx.notify();
     }
 
+    /// Where the branch goes: see [`head_remote`].
+    fn head_remote(&self, cx: &gpui_kit::App) -> (String, Option<String>) {
+        match (self.model.read(cx).snapshot(), &self.head) {
+            (Some(snapshot), Some(head)) => head_remote(snapshot, &self.target, head),
+            _ => (self.target.remote.clone(), None),
+        }
+    }
+
     fn create(&mut self, cx: &mut Context<Self>) {
         let (Some(head), Some(token)) = (self.head.clone(), self.token.clone()) else {
             return;
         };
+        let head_repo = self.head_remote(cx).1;
         let new = NewPullRequest {
             title: Self::value(&self.title, cx),
             body: self.body.read(cx).value().trim().to_owned(),
             head,
+            head_repo,
             base: Self::value(&self.base, cx),
             draft: self.draft,
         };
@@ -434,18 +492,20 @@ impl CreatePullSheet {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let busy = matches!(self.phase, Phase::Pushing | Phase::Creating);
+        let (remote, fork) = self.head_remote(cx);
         let pushes = self.head.as_deref().is_some_and(|head| {
             self.model
                 .read(cx)
                 .snapshot()
-                .is_some_and(|s| needs_push(s, &self.target.remote, head))
+                .is_some_and(|s| needs_push(s, &remote, head))
         });
+        let from = fork.map_or_else(String::new, |fork| format!(" from your fork {fork}"));
         let description = match &self.head {
             Some(head) if pushes => format!(
-                "Pushes {head} to {}, then opens a pull request on {}.",
-                self.target.remote, self.target.full_name
+                "Pushes {head} to {remote}, then opens a pull request on {}{from}.",
+                self.target.full_name
             ),
-            Some(_) => format!("Opens a pull request on {}.", self.target.full_name),
+            Some(_) => format!("Opens a pull request on {}{from}.", self.target.full_name),
             None => "Switch to a branch with commits to open a pull request.".to_owned(),
         };
         let label = |text: &'static str| {

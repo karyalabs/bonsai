@@ -100,6 +100,7 @@ fn github_lists_pull_requests_and_issues() {
             title: "Polish".into(),
             body: String::new(),
             head: "polish".into(),
+            head_repo: None,
             base: "main".into(),
             draft: true,
         },
@@ -166,6 +167,7 @@ fn gitlab_reads_merge_requests_with_closed_and_merged_together() {
             title: "Polish".into(),
             body: String::new(),
             head: "polish".into(),
+            head_repo: None,
             base: "main".into(),
             draft: true,
         },
@@ -1705,4 +1707,61 @@ fn edits_descriptions_on_each_provider() {
     let issue: serde_json::Value = serde_json::from_slice(&client.requests()[1].body).unwrap();
     assert_eq!(sent(&client)["description"], "Fixes the **sync** bar.");
     assert_eq!(issue["content"]["raw"], "Fixes the **sync** bar.");
+}
+
+#[test]
+fn opens_pull_requests_from_a_fork() {
+    let fork = |head_repo: &str| NewPullRequest {
+        title: "Fix a typo".into(),
+        body: String::new(),
+        head: "fix-typo".into(),
+        head_repo: Some(head_repo.into()),
+        base: "main".into(),
+        draft: false,
+    };
+    let github_client = Recorded::new(vec![(
+        Method::Post,
+        "https://api.github.com/repos/grace/engine/pulls",
+        json(
+            201,
+            r#"{"number":9,"title":"Fix a typo","body":null,"user":{"login":"ada"},"state":"open","draft":false,"merged_at":null,
+   "head":{"ref":"fix-typo","repo":{"full_name":"ada/engine"}},"base":{"ref":"main","repo":{"full_name":"grace/engine"}},
+   "created_at":"2026-11-16T09:00:00Z","updated_at":"2026-11-16T09:00:00Z","html_url":"https://github.com/grace/engine/pull/9"}"#,
+        ),
+    )]);
+    let github = GitHub::new(&github_client);
+    let created =
+        block_on(github.create_pull_request("t", "grace/engine", &fork("ada/engine"))).unwrap();
+    assert_eq!(created.head_fork.as_deref(), Some("ada/engine"));
+    let sent: serde_json::Value =
+        serde_json::from_slice(&github_client.requests()[0].body).unwrap();
+    assert_eq!(sent["head"], "ada:fix-typo");
+    assert!(github_client.finished());
+
+    // GitLab makes it in the fork, aimed at the project by its id.
+    let gitlab_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/grace%2Fengine",
+            json(200, r#"{"id":41,"path_with_namespace":"grace/engine"}"#),
+        ),
+        (
+            Method::Post,
+            "https://gitlab.com/api/v4/projects/ada%2Fengine/merge_requests",
+            json(
+                201,
+                r#"{"iid":5,"title":"Fix a typo","description":"","author":{"username":"ada"},"state":"opened","draft":false,
+   "source_branch":"fix-typo","target_branch":"main","source_project_id":77,"target_project_id":41,
+   "created_at":"2026-11-16T09:00:00Z","updated_at":"2026-11-16T09:00:00Z",
+   "web_url":"https://gitlab.com/grace/engine/-/merge_requests/5"}"#,
+            ),
+        ),
+    ]);
+    let gitlab = GitLab::new(&gitlab_client);
+    block_on(gitlab.create_pull_request("t", "grace/engine", &fork("ada/engine"))).unwrap();
+    let sent: serde_json::Value =
+        serde_json::from_slice(&gitlab_client.requests()[1].body).unwrap();
+    assert_eq!(sent["target_project_id"], 41);
+    assert_eq!(sent["source_branch"], "fix-typo");
+    assert!(gitlab_client.finished());
 }

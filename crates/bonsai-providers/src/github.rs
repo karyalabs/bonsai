@@ -351,7 +351,7 @@ impl<C: HttpClient> GitHub<C> {
         let body = json!({
             "title": new.title,
             "body": new.body,
-            "head": new.head,
+            "head": new.qualified_head(),
             "base": new.base,
             "draft": new.draft,
         });

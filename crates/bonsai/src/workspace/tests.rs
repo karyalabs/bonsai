@@ -2612,6 +2612,68 @@ mod hosted {
         });
     }
 
+    #[gpui_kit::test]
+    fn opens_a_pull_request_from_the_accounts_fork(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        for (remote, owner) in [("origin", "grace"), ("ada", "ada")] {
+            let bare = root.join(format!("{owner}.git"));
+            std::fs::create_dir(&bare).unwrap();
+            git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+            let hosted = format!("https://github.com/{owner}/engine.git");
+            git(&local, &["remote", "add", remote, &hosted]);
+            git(
+                &local,
+                &[
+                    "config",
+                    &format!("url.{}.insteadOf", bare.display()),
+                    &hosted,
+                ],
+            );
+            git(&local, &["push", "-q", remote, "main"]);
+        }
+        git(&local, &["branch", "-q", "-u", "origin/main", "main"]);
+        git(&local, &["switch", "-q", "-c", "fix-typo"]);
+        git(
+            &local,
+            &["commit", "-q", "--allow-empty", "-m", "Fix a typo"],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Arc::new(Creates(std::sync::Mutex::new(Vec::new())));
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::CreatePullRequest);
+        cx.run_until_parked();
+        let sheet = workspace
+            .read_with(cx, |w, _| w.create_pull_sheet().cloned())
+            .expect("the sheet opens");
+        sheet.update(cx, crate::create_pull_sheet::CreatePullSheet::submit);
+        cx.run_until_parked();
+        sheet.read_with(cx, |sheet, _| assert_eq!(sheet.error(), None));
+        let sent = client.0.lock().unwrap()[0].clone();
+        // Opened on the repository, from the branch in the fork.
+        assert_eq!(sent["head"], "ada:fix-typo");
+        assert_eq!(
+            git(&local, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+            "ada/fix-typo"
+        );
+    }
+
     /// Answers by method and URL substring, and records what it was sent.
     struct Routes {
         routes: Vec<(bonsai_providers::Method, &'static str, String)>,
