@@ -881,7 +881,7 @@ impl DiffPane {
         self.more.update(cx, |menu, cx| menu.set_items(items, cx));
     }
 
-    /// The line actions the shown diff offers: none for commits, untracked
+    /// The line actions the shown diff offers: none for untracked
     /// files, or while whitespace is hidden (the patch would not apply).
     fn line_actions(&self) -> Vec<DiffAction> {
         if self.whitespace != Whitespace::Show {
@@ -901,6 +901,10 @@ impl DiffPane {
                 DiffAction::new("apply", "Apply Lines").icon(LucideIcon::Cherry),
                 DiffAction::new("revert", "Revert Lines").icon(LucideIcon::Undo2),
             ],
+            // A stash, or a comparison of two commits: bring its lines over.
+            Some(DiffTarget::Range { .. }) => {
+                vec![DiffAction::new("apply", "Apply Lines").icon(LucideIcon::Cherry)]
+            }
             _ => Vec::new(),
         };
         if self.target.is_some() {
@@ -925,7 +929,8 @@ impl DiffPane {
     }
 
     /// The gutter button beside each hunk: Stage for unstaged changes,
-    /// Unstage for staged ones, Revert for a commit's.
+    /// Unstage for staged ones, Revert for a commit's, Apply for a stash or
+    /// comparison.
     fn hunk_action(&self) -> Option<DiffAction> {
         if self.whitespace != Whitespace::Show {
             return None;
@@ -939,6 +944,9 @@ impl DiffPane {
             }
             Some(DiffTarget::Commit(_)) => {
                 Some(DiffAction::new("revert", "Revert Hunk").icon(LucideIcon::Undo2))
+            }
+            Some(DiffTarget::Range { .. }) => {
+                Some(DiffAction::new("apply", "Apply Hunk").icon(LucideIcon::Cherry))
             }
             _ => None,
         }
@@ -2908,6 +2916,57 @@ mod tests {
             run(&["show", ":f.txt"]),
             "a\nb\nc\nd\n",
             "the index is untouched"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn applies_part_of_a_stash(cx: &mut TestAppContext) {
+        use crate::ui::diff::DiffIntent;
+        use gpui_kit::component::diff::{DiffLineRange, DiffSide};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            git.run(&git.command(args.iter().copied()).cwd(dir.path()))
+                .unwrap()
+                .stdout_lossy()
+        };
+        run(&["config", "user.name", "Ada"]);
+        run(&["config", "user.email", "ada@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "a\nb\nc\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        std::fs::write(&file, "a\nX\nb\nY\nc\n").unwrap();
+        run(&["stash", "push", "-q", "-m", "ideas"]);
+        let stash = Oid::new(run(&["rev-parse", "stash@{0}"]).trim());
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (pane, cx) = cx.add_window_view(|_, cx| DiffPane::new(model.clone(), cx));
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            pane.show(Some(bonsai_git::stash_diff(&stash)), "ideas".into(), cx);
+        });
+        cx.run_until_parked();
+        pane.update_in(cx, |pane, window, cx| {
+            assert_eq!(pane.line_actions().len(), 2, "Apply Lines and Find");
+            assert!(pane.hunk_action().is_some());
+            let intent = DiffIntent {
+                action: "apply".into(),
+                path: "f.txt".into(),
+                range: Some(DiffLineRange::new("f.txt", DiffSide::Modified, 2, 2)),
+            };
+            pane.act(&intent, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nX\nb\nc\n");
+        assert_eq!(
+            run(&["stash", "list"]).lines().count(),
+            1,
+            "the stash stays"
         );
     }
 
