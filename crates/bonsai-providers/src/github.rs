@@ -7,12 +7,12 @@ use serde_json::json;
 
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, DraftComment,
-    Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
+    Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
+    ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict,
-    form_encode, percent_encode,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent,
+    Verdict, form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1098,6 +1098,27 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     deletions: file.deletions,
                     patch: file.patch,
                 })
+                .collect())
+        })
+    }
+
+    fn events<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<TimelineEvent>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/issues/{number}/events?per_page=100",
+                self.repo_url(full_name)?
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let events: Vec<IssueEvent> = self.parse(&response.body)?;
+            Ok(events
+                .into_iter()
+                .filter_map(IssueEvent::into_event)
                 .collect())
         })
     }
@@ -2586,5 +2607,74 @@ mod tests {
             next_link(r#"<https://api.github.com/user/repos?page=1>; rel="prev""#),
             None
         );
+    }
+}
+
+/// One entry of `issues/N/events`.
+#[derive(Deserialize)]
+struct IssueEvent {
+    event: String,
+    actor: Option<Login>,
+    created_at: String,
+    label: Option<Named>,
+    assignee: Option<Login>,
+    requested_reviewer: Option<Login>,
+    requested_team: Option<Named>,
+    milestone: Option<Titled>,
+    rename: Option<Rename>,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Titled {
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct Rename {
+    from: String,
+    to: String,
+}
+
+impl IssueEvent {
+    fn into_event(self) -> Option<TimelineEvent> {
+        let login = |who: Option<Login>| who.map(|w| w.login).unwrap_or_default();
+        let kind = match self.event.as_str() {
+            "labeled" => EventKind::Labeled(self.label?.name),
+            "unlabeled" => EventKind::Unlabeled(self.label?.name),
+            "assigned" => EventKind::Assigned(login(self.assignee)),
+            "unassigned" => EventKind::Unassigned(login(self.assignee)),
+            "review_requested" => EventKind::ReviewRequested(
+                self.requested_reviewer
+                    .map(|r| r.login)
+                    .or_else(|| self.requested_team.map(|t| t.name))?,
+            ),
+            "milestoned" => EventKind::Milestoned(self.milestone?.title),
+            "demilestoned" => EventKind::Demilestoned(self.milestone?.title),
+            "renamed" => {
+                let rename = self.rename?;
+                EventKind::Renamed {
+                    from: rename.from,
+                    to: rename.to,
+                }
+            }
+            "closed" => EventKind::Closed,
+            "reopened" => EventKind::Reopened,
+            "merged" => EventKind::Merged,
+            "head_ref_force_pushed" => EventKind::ForcePushed,
+            "head_ref_deleted" => EventKind::BranchDeleted,
+            "locked" => EventKind::Locked,
+            "unlocked" => EventKind::Unlocked,
+            _ => return None,
+        };
+        Some(TimelineEvent {
+            actor: login(self.actor),
+            created_at: self.created_at,
+            kind,
+        })
     }
 }
