@@ -905,6 +905,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Pins a repository to the top of the Welcome screen, or unpins it.
+    fn toggle_pin(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.session.toggle_pin(path);
+        self.save_session();
+        cx.notify();
+    }
+
     fn forget_recent(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.session.forget(path);
         self.save_session();
@@ -1995,8 +2002,9 @@ impl Workspace {
         };
         let paths: Vec<PathBuf> = self
             .session
-            .recents
+            .pinned
             .iter()
+            .chain(self.session.unpinned_recents())
             .filter(|path| path.exists())
             .cloned()
             .collect();
@@ -3622,78 +3630,120 @@ impl Workspace {
                     this.on_click(cx.listener(|this, _, window, cx| this.show_new_repo(window, cx)))
                 }),
             );
-        let recents = self.session.recents.clone();
+        let pinned = self.session.pinned.clone();
+        let recents: Vec<PathBuf> = self.session.unpinned_recents().cloned().collect();
+        let mut pinned_list = div().flex().flex_col().gap(px(2.));
         let mut list = div().flex().flex_col().gap(px(2.));
-        for (index, path) in recents.iter().enumerate() {
+        let rows = pinned
+            .iter()
+            .map(|path| (path, true))
+            .chain(recents.iter().map(|path| (path, false)));
+        for (index, (path, is_pinned)) in rows.enumerate() {
             let missing = !path.exists();
             let open_path = path.clone();
             let forget_path = path.clone();
+            let pin_path = path.clone();
             let name = tab_title(path);
-            list = list.child(
-                div()
-                    .id(("welcome.recent", index))
-                    .group("recent")
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(theme.radius.md)
-                    .cursor_pointer()
-                    .hover(|this| this.bg(c.accent))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_recent(&open_path, cx)))
-                    .child(
-                        lucide(if missing {
-                            LucideIcon::FolderX
-                        } else {
-                            LucideIcon::FolderGit2
-                        })
-                        .size(px(16.))
-                        .text_color(c.muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .when(missing, |this| this.text_color(c.muted_foreground))
-                                    .child(name),
+            let row = div()
+                .id(("welcome.recent", index))
+                .group("recent")
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(theme.radius.md)
+                .cursor_pointer()
+                .hover(|this| this.bg(c.accent))
+                .on_click(cx.listener(move |this, _, _, cx| this.open_recent(&open_path, cx)))
+                .child(
+                    lucide(if missing {
+                        LucideIcon::FolderX
+                    } else {
+                        LucideIcon::FolderGit2
+                    })
+                    .size(px(16.))
+                    .text_color(c.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_sm()
+                                .when(missing, |this| this.text_color(c.muted_foreground))
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .text_color(c.muted_foreground)
+                                .child(if missing {
+                                    format!("Missing · {}", path.display())
+                                } else {
+                                    path.display().to_string()
+                                }),
+                        ),
+                )
+                .when_some(
+                    self.recent_summaries.get(path).filter(|_| !missing),
+                    |this, summary| this.child(recent_summary(summary, c)),
+                )
+                .child(
+                    div()
+                        .id(("welcome.recent.pin", index))
+                        .tooltip(move |_, cx| {
+                            crate::ui::tooltip::text_tooltip(
+                                if is_pinned { "Unpin" } else { "Pin to Top" }.into(),
+                                cx,
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(c.muted_foreground)
-                                    .child(if missing {
-                                        format!("Missing · {}", path.display())
+                        })
+                        .child(
+                            Button::new(("welcome.recent.pin.button", index))
+                                .variant(ButtonVariant::Ghost)
+                                .aria_label(if is_pinned {
+                                    format!("Unpin {}", path.display())
+                                } else {
+                                    format!("Pin {} to the top", path.display())
+                                })
+                                .child(
+                                    lucide(if is_pinned {
+                                        LucideIcon::PinOff
                                     } else {
-                                        path.display().to_string()
-                                    }),
-                            ),
-                    )
-                    .when_some(
-                        self.recent_summaries.get(path).filter(|_| !missing),
-                        |this, summary| this.child(recent_summary(summary, c)),
-                    )
-                    .child(
-                        Button::new(("welcome.recent.remove", index))
-                            .variant(ButtonVariant::Ghost)
-                            .aria_label(format!("Remove {} from Recent", path.display()))
-                            .child(
-                                lucide(LucideIcon::X)
+                                        LucideIcon::Pin
+                                    })
                                     .size(px(12.))
                                     .text_color(c.muted_foreground),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.forget_recent(&forget_path, cx);
-                            })),
-                    ),
-            );
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_pin(&pin_path, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    Button::new(("welcome.recent.remove", index))
+                        .variant(ButtonVariant::Ghost)
+                        .aria_label(format!("Remove {} from Recent", path.display()))
+                        .child(
+                            lucide(LucideIcon::X)
+                                .size(px(12.))
+                                .text_color(c.muted_foreground),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.forget_recent(&forget_path, cx);
+                        })),
+                );
+            if is_pinned {
+                pinned_list = pinned_list.child(row);
+            } else {
+                list = list.child(row);
+            }
         }
         let header = div()
             .flex()
@@ -3729,6 +3779,9 @@ impl Workspace {
             .overflow_y_scroll()
             .flex()
             .justify_center()
+            // The column takes its content's height, not the window's, so
+            // a long Recent list scrolls instead of running off the bottom.
+            .items_start()
             .child(
                 div()
                     .w_full()
@@ -3744,6 +3797,29 @@ impl Workspace {
                         self.remote_browser().cloned(),
                         gpui_kit::ParentElement::child,
                     )
+                    .when(!pinned.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(c.muted_foreground)
+                                        .child("PINNED"),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(4.))
+                                        .rounded(px(10.))
+                                        .border_1()
+                                        .border_color(c.border)
+                                        .child(pinned_list),
+                                ),
+                        )
+                    })
                     .when(!recents.is_empty(), |this| {
                         this.child(
                             div()

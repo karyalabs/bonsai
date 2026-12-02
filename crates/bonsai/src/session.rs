@@ -21,6 +21,9 @@ pub struct Session {
     pub list_width: f32,
     /// Recently opened repositories, most recent first.
     pub recents: Vec<PathBuf>,
+    /// Repositories pinned to the top of the Welcome screen, in the order
+    /// they were pinned. Clearing Recent keeps them.
+    pub pinned: Vec<PathBuf>,
     /// The folder the last clone went into.
     pub clone_parent: Option<PathBuf>,
     /// Where the window was, restored on the next launch.
@@ -65,6 +68,7 @@ impl Default for Session {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             list_width: DEFAULT_DETAIL_WIDTH,
             recents: Vec::new(),
+            pinned: Vec::new(),
             clone_parent: None,
             window: None,
             last_version: None,
@@ -80,9 +84,29 @@ impl Session {
         self.recents.truncate(MAX_RECENTS);
     }
 
-    /// Removes `path` from the recents.
+    /// Removes `path` from the recents, and unpins it.
     pub fn forget(&mut self, path: &Path) {
         self.recents.retain(|recent| recent != path);
+        self.pinned.retain(|pinned| pinned != path);
+    }
+
+    /// Pins `path` to the top of the Welcome screen, or unpins it.
+    /// Returns whether it is pinned now.
+    pub fn toggle_pin(&mut self, path: &Path) -> bool {
+        if self.pinned.iter().any(|pinned| pinned == path) {
+            self.pinned.retain(|pinned| pinned != path);
+            false
+        } else {
+            self.pinned.push(path.to_path_buf());
+            true
+        }
+    }
+
+    /// The recents that aren't pinned, most recent first.
+    pub fn unpinned_recents(&self) -> impl Iterator<Item = &PathBuf> {
+        self.recents
+            .iter()
+            .filter(|recent| !self.pinned.contains(recent))
     }
 
     /// Reads the session, falling back to the default when the file is
@@ -152,6 +176,28 @@ mod tests {
     }
 
     #[test]
+    fn pinned_repositories_stay_apart_from_recents() {
+        let mut session = Session::default();
+        for name in ["/a", "/b", "/c"] {
+            session.remember(Path::new(name));
+        }
+        assert!(session.toggle_pin(Path::new("/a")));
+        assert!(session.toggle_pin(Path::new("/z")));
+        let unpinned: Vec<_> = session.unpinned_recents().cloned().collect();
+        assert_eq!(unpinned, [PathBuf::from("/c"), PathBuf::from("/b")]);
+        // Pins outlast a full recents list and an old file without them.
+        for i in 0..25 {
+            session.remember(Path::new(&format!("/r{i}")));
+        }
+        assert_eq!(session.pinned, [PathBuf::from("/a"), PathBuf::from("/z")]);
+        assert!(!session.toggle_pin(Path::new("/z")));
+        session.forget(Path::new("/a"));
+        assert_eq!(session.pinned, Vec::<PathBuf>::new());
+        let old: Session = serde_json::from_str(r#"{"recents":["/a"]}"#).unwrap();
+        assert_eq!(old.pinned, Vec::<PathBuf>::new());
+    }
+
+    #[test]
     fn recents_are_most_recent_first_unique_and_capped() {
         let mut session = Session::default();
         for i in 0..25 {
@@ -191,6 +237,7 @@ mod tests {
             sidebar_width: 300.,
             list_width: 400.,
             recents: vec!["/b".into()],
+            pinned: vec!["/c".into()],
             clone_parent: Some("/src".into()),
             window: Some(WindowState {
                 x: 10.,
