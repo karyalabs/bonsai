@@ -22,8 +22,8 @@ pub use remote_url::hosted_repository;
 pub use types::{
     Account, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error, FileChange,
     InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
-    LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository,
-    Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset, RemoteRepository,
-    RepositoryQuery, Result, StateFilter, Verdict, count_lines, draft_title,
+    LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
+    NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset,
+    RemoteRepository, RepositoryQuery, Result, StateFilter, Verdict, count_lines, draft_title,
 };
 pub use web_links::WebRepository;

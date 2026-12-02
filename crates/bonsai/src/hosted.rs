@@ -14,7 +14,7 @@ use bonsai_git::{MergePreview, NewWorktree, Snapshot};
 use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
     ChangedFile, Check, CheckState, Comment, FileChange, HttpClient, Issue, ItemEdit, ItemKind,
-    ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod, Person, Provider,
+    ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod, Milestone, Person, Provider,
     ProviderKind, PullRequest, StateFilter, Verdict, hosted_repository,
 };
 use gpui_icons::{LucideIcon, lucide};
@@ -205,6 +205,7 @@ pub struct Item {
     pub labels: Vec<Label>,
     /// Usernames it is assigned to.
     pub assignees: Vec<String>,
+    pub milestone: Option<Milestone>,
     pub comments: Option<u32>,
     pub created_at: String,
     pub updated_at: String,
@@ -222,6 +223,7 @@ impl From<PullRequest> for Item {
             state: p.state,
             labels: p.labels,
             assignees: p.assignees,
+            milestone: p.milestone,
             comments: p.comments,
             created_at: p.created_at,
             updated_at: p.updated_at,
@@ -248,6 +250,7 @@ impl From<Issue> for Item {
             state: i.state,
             labels: i.labels,
             assignees: i.assignees,
+            milestone: i.milestone,
             comments: i.comments,
             created_at: i.created_at,
             updated_at: i.updated_at,
@@ -441,6 +444,15 @@ pub struct HostedView {
     assignees_menu_for: Option<(u64, Vec<String>)>,
     /// The item whose assignees are being changed.
     assigning: Option<u64>,
+    /// The repository's open milestones, loaded when an item is first
+    /// shown.
+    milestones: Option<Milestones>,
+    /// Puts the selected item in a milestone, or takes it out.
+    milestone_menu: Entity<MenuState>,
+    /// The item, and its milestone, the menu was built for.
+    milestone_menu_for: Option<(u64, Option<u64>)>,
+    /// The item whose milestone is being changed.
+    setting_milestone: Option<u64>,
     /// The pull request being made a draft, or ready for review.
     drafting: Option<u64>,
     tasks: Vec<Task<()>>,
@@ -463,6 +475,28 @@ pub enum Candidates {
     Loading,
     Loaded(Vec<Person>),
     Failed(SharedString),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Milestones {
+    Loading,
+    Loaded(Vec<Milestone>),
+    Failed(SharedString),
+}
+
+/// How a milestone's due date reads: "Due Dec 10, 2026".
+#[must_use]
+pub fn due_text(due_on: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = due_on.splitn(3, '-').map(str::parse::<usize>);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(year)), Some(Ok(month @ 1..=12)), Some(Ok(day))) => {
+            format!("Due {} {day}, {year}", MONTHS[month - 1])
+        }
+        _ => format!("Due {due_on}"),
+    }
 }
 
 /// An item's title, description and labels while they are edited.
@@ -625,6 +659,7 @@ impl HostedView {
     ) -> Self {
         let reviewers_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let assignees_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
+        let milestone_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let open_after: Arc<Mutex<Option<(SharedString, PathBuf)>>> = Arc::default();
         let model_events = cx.subscribe(&model, {
             let open_after = open_after.clone();
@@ -701,6 +736,10 @@ impl HostedView {
             assignees_menu,
             assignees_menu_for: None,
             assigning: None,
+            milestones: None,
+            milestone_menu,
+            milestone_menu_for: None,
+            setting_milestone: None,
             drafting: None,
             tasks: Vec::new(),
         }
@@ -1038,6 +1077,7 @@ impl HostedView {
         self.load_checks(cx);
         self.load_files(cx);
         self.load_candidates(cx);
+        self.load_milestones(cx);
         let Some(number) = self.selected else {
             return;
         };
@@ -1299,6 +1339,157 @@ impl HostedView {
                     Err(error) => {
                         this.action_error =
                             Some((number, format!("Couldn't change assignees: {error}").into()));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Whether this account can put pull requests and issues in
+    /// milestones from here.
+    #[must_use]
+    pub fn can_set_milestone(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_set_milestone())
+    }
+
+    #[must_use]
+    pub fn milestones(&self) -> Option<&Milestones> {
+        self.milestones.as_ref()
+    }
+
+    fn load_milestones(&mut self, cx: &mut Context<Self>) {
+        if self.milestones.is_some() || self.selected().is_none() {
+            return;
+        }
+        let Ok((target, api, provider)) = self.session() else {
+            return;
+        };
+        if !provider.can_set_milestone() {
+            return;
+        }
+        self.milestones = Some(Milestones::Loading);
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider.milestones(&api, &target.full_name).await;
+            let _ = this.update(cx, |this, cx| {
+                this.milestones = Some(match result {
+                    Ok(milestones) => Milestones::Loaded(milestones),
+                    Err(error) => Milestones::Failed(error.to_string().into()),
+                });
+                this.milestone_menu_for = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The milestones `item` can be put in: its own first when the open
+    /// list leaves it out, such as a closed one.
+    #[must_use]
+    pub fn milestone_choices(&self, item: &Item) -> Vec<Milestone> {
+        let mut choices = match &self.milestones {
+            Some(Milestones::Loaded(milestones)) => milestones.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(current) = &item.milestone
+            && !choices.iter().any(|m| m.id == current.id)
+        {
+            choices.insert(0, current.clone());
+        }
+        choices
+    }
+
+    fn update_milestone_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected().cloned() else {
+            return;
+        };
+        let current = item.milestone.as_ref().map(|m| m.id);
+        let key = (item.number, current);
+        if self.milestone_menu_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.milestone_menu_for = Some(key);
+        let this = cx.entity().downgrade();
+        let mut items = vec![MenuItem::label("hosted.milestone.heading", "Milestone")];
+        let choices = self.milestone_choices(&item);
+        if choices.is_empty() {
+            let note = match &self.milestones {
+                Some(Milestones::Loading) => "Loading…",
+                Some(Milestones::Failed(_)) => "Couldn't load milestones.",
+                _ => "This repository has no open milestones.",
+            };
+            items.push(MenuItem::label("hosted.milestone.none", note));
+        }
+        for (index, milestone) in choices.into_iter().enumerate() {
+            let this = this.clone();
+            let mut entry =
+                MenuItem::new(("hosted.milestone.choice", index), milestone.title.clone())
+                    .checked(current == Some(milestone.id));
+            if let Some(due) = &milestone.due_on {
+                entry = entry.description(due_text(due));
+            }
+            items.push(entry.on_click(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_milestone(Some(milestone.clone()), cx);
+                });
+            }));
+        }
+        if current.is_some() {
+            items.push(MenuItem::separator());
+            items.push(
+                MenuItem::new("hosted.milestone.clear", "Remove from Milestone").on_click(
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| this.set_milestone(None, cx));
+                    },
+                ),
+            );
+        }
+        self.milestone_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Puts the selected item in `milestone`, or takes it out of its
+    /// milestone with `None`. Choosing the milestone it is in takes it out.
+    pub fn set_milestone(&mut self, milestone: Option<Milestone>, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let number = item.number;
+        if self.setting_milestone.is_some() {
+            return;
+        }
+        let current = item.milestone.as_ref().map(|m| m.id);
+        let milestone = milestone.filter(|m| Some(m.id) != current);
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        let kind = self.item_kind();
+        let id = milestone.as_ref().map(|m| m.id);
+        self.setting_milestone = Some(number);
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .set_milestone(&api, &target.full_name, kind, number, id)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.setting_milestone = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                            item.milestone = milestone;
+                        }
+                    }
+                    Err(error) => {
+                        this.action_error = Some((
+                            number,
+                            format!("Couldn't change the milestone: {error}").into(),
+                        ));
                     }
                 }
                 cx.notify();
@@ -2871,6 +3062,7 @@ impl HostedView {
         let delete_branch = view.clone();
         let reviewers_row = Self::render_reviewers(this, &item, cx);
         let assignees_row = Self::render_assignees(this, &item, cx);
+        let milestone_row = Self::render_milestone(this, &item, cx);
         let color = state_color(item.state, cx);
         let web = item.web_url.clone();
         let mut meta = format!(
@@ -3469,6 +3661,7 @@ impl HostedView {
                 this.child(labels)
             })
             .children(assignees_row)
+            .children(milestone_row)
             .children(reviewers_row)
             .child(
                 div()
@@ -3695,6 +3888,60 @@ impl HostedView {
                     })
                     .trigger(
                         lucide(LucideIcon::UserCog)
+                            .size(px(14.))
+                            .text_color(c.muted_foreground),
+                    ),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
+    /// The milestone an item is in, and a menu to change it.
+    fn render_milestone(this: &Self, item: &Item, cx: &App) -> Option<AnyElement> {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let can_set = this.can_set_milestone();
+        if item.milestone.is_none() && !can_set {
+            return None;
+        }
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .text_xs()
+            .child(div().text_color(c.muted_foreground).child("Milestone"));
+        match &item.milestone {
+            Some(milestone) => {
+                row = row.child(
+                    Tag::new("hosted.milestone", milestone.title.clone())
+                        .icon(LucideIcon::Milestone),
+                );
+                if let Some(due) = &milestone.due_on {
+                    row = row.child(div().text_color(c.muted_foreground).child(due_text(due)));
+                }
+            }
+            None => {
+                row = row.child(div().italic().text_color(c.muted_foreground).child("None"));
+            }
+        }
+        if this.setting_milestone == Some(item.number) {
+            row = row.child(div().text_color(c.muted_foreground).child("Saving…"));
+        } else if can_set {
+            let style = theme.clone();
+            row = row.child(
+                Menu::new(&this.milestone_menu, "Change milestone")
+                    .trigger_style_with(move |button| {
+                        style_button(
+                            button,
+                            false,
+                            ButtonVariant::Ghost,
+                            ButtonSize::IconSm,
+                            &style,
+                        )
+                    })
+                    .trigger(
+                        lucide(LucideIcon::Milestone)
                             .size(px(14.))
                             .text_color(c.muted_foreground),
                     ),
@@ -4574,6 +4821,7 @@ impl Render for HostedView {
         self.load_conversation(cx);
         self.update_reviewers_menu(cx);
         self.update_assignees_menu(cx);
+        self.update_milestone_menu(cx);
         self.ensure_composer(window, cx);
         let search = self.ensure_search(window, cx);
         let theme = UiTheme::read(cx).clone();
@@ -4849,6 +5097,7 @@ mod tests {
                 color: None,
             }],
             assignees: Vec::new(),
+            milestone: None,
             comments: None,
             created_at: String::new(),
             updated_at: String::new(),
@@ -4965,6 +5214,13 @@ mod tests {
             thread: "1".into(),
             resolved: false,
         }
+    }
+
+    #[test]
+    fn reads_due_dates() {
+        assert_eq!(due_text("2026-12-10"), "Due Dec 10, 2026");
+        assert_eq!(due_text("2027-01-05"), "Due Jan 5, 2027");
+        assert_eq!(due_text("soon"), "Due soon");
     }
 
     #[test]

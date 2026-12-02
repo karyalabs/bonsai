@@ -4,8 +4,8 @@
 mod recorded;
 
 use bonsai_providers::{
-    Bitbucket, GitHub, GitLab, Gitea, ItemKind, ItemQuery, ItemState, Method, NewPullRequest,
-    Provider, StateFilter,
+    Bitbucket, GitHub, GitLab, Gitea, ItemKind, ItemQuery, ItemState, Method, Milestone,
+    NewPullRequest, Provider, StateFilter,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json, with_header};
@@ -1247,6 +1247,135 @@ fn assigns_pull_requests_and_issues() {
         r#"{"assignee_ids":[12]}"#
     );
     assert!(gitlab_client.finished());
+}
+
+#[test]
+fn puts_items_in_milestones() {
+    let github_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/issues?state=open&sort=updated&direction=desc&per_page=50",
+            json(
+                200,
+                r#"[{"number":4,"title":"Crash","body":null,"user":{"login":"grace"},"state":"open","labels":[],"milestone":{"number":3,"title":"1.0","due_on":"2026-12-10T08:00:00Z"},"comments":0,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/issues/4"}]"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/milestones?state=open&sort=due_on&direction=asc&per_page=100",
+            json(
+                200,
+                r#"[{"number":3,"title":"1.0","due_on":"2026-12-10T08:00:00Z"},{"number":5,"title":"Later","due_on":null}]"#,
+            ),
+        ),
+        (
+            Method::Patch,
+            "https://api.github.com/repos/ada/engine/issues/4",
+            json(200, "{}"),
+        ),
+        (
+            Method::Patch,
+            "https://api.github.com/repos/ada/engine/issues/4",
+            json(200, "{}"),
+        ),
+    ]);
+    let github = GitHub::new(&github_client);
+    assert!(github.can_set_milestone());
+    let query = ItemQuery {
+        state: StateFilter::Open,
+        cursor: None,
+    };
+    let page = block_on(github.issues("t", "ada/engine", &query)).unwrap();
+    let one = Milestone {
+        id: 3,
+        title: "1.0".to_owned(),
+        due_on: Some("2026-12-10".to_owned()),
+    };
+    assert_eq!(page.items[0].milestone, Some(one.clone()));
+    let milestones = block_on(github.milestones("t", "ada/engine")).unwrap();
+    assert_eq!(milestones.len(), 2);
+    assert_eq!(milestones[0], one);
+    assert_eq!(milestones[1].due_on, None);
+    block_on(github.set_milestone("t", "ada/engine", ItemKind::Issue, 4, Some(5))).unwrap();
+    block_on(github.set_milestone("t", "ada/engine", ItemKind::Issue, 4, None)).unwrap();
+    let requests = github_client.requests();
+    assert_eq!(
+        String::from_utf8_lossy(&requests[2].body),
+        r#"{"milestone":5}"#
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&requests[3].body),
+        r#"{"milestone":null}"#
+    );
+    assert!(github_client.finished());
+
+    let gitlab_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/milestones?state=active&per_page=100",
+            json(
+                200,
+                r#"[{"id":40,"iid":2,"title":"Someday","due_date":null},{"id":41,"iid":3,"title":"Beta","due_date":"2027-01-15"},{"id":42,"iid":4,"title":"Alpha","due_date":"2026-12-20"}]"#,
+            ),
+        ),
+        (
+            Method::Put,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/7",
+            json(200, "{}"),
+        ),
+        (
+            Method::Put,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/issues/8",
+            json(200, "{}"),
+        ),
+    ]);
+    let gitlab = GitLab::new(&gitlab_client);
+    let titles: Vec<String> = block_on(gitlab.milestones("t", "team/engine"))
+        .unwrap()
+        .into_iter()
+        .map(|m| m.title)
+        .collect();
+    assert_eq!(titles, ["Alpha", "Beta", "Someday"]);
+    block_on(gitlab.set_milestone("t", "team/engine", ItemKind::PullRequest, 7, Some(41))).unwrap();
+    block_on(gitlab.set_milestone("t", "team/engine", ItemKind::Issue, 8, None)).unwrap();
+    let requests = gitlab_client.requests();
+    assert_eq!(
+        String::from_utf8_lossy(&requests[1].body),
+        r#"{"milestone_id":41}"#
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&requests[2].body),
+        r#"{"milestone_id":0}"#
+    );
+    assert!(gitlab_client.finished());
+
+    let gitea_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/ada/engine/milestones?state=open&limit=50",
+            json(
+                200,
+                r#"[{"id":9,"title":"v2","due_on":"2027-02-01T00:00:00Z"}]"#,
+            ),
+        ),
+        (
+            Method::Patch,
+            "https://codeberg.org/api/v1/repos/ada/engine/issues/7",
+            json(201, "{}"),
+        ),
+    ]);
+    let gitea = Gitea::new(&gitea_client, "codeberg.org");
+    let milestones = block_on(gitea.milestones("t", "ada/engine")).unwrap();
+    assert_eq!(milestones[0].due_on.as_deref(), Some("2027-02-01"));
+    block_on(gitea.set_milestone("t", "ada/engine", ItemKind::PullRequest, 7, None)).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&gitea_client.requests()[1].body),
+        r#"{"milestone":0}"#
+    );
+    assert!(gitea_client.finished());
+
+    let bitbucket_client = Recorded::new(Vec::new());
+    assert!(!Bitbucket::new(&bitbucket_client).can_set_milestone());
 }
 
 #[test]

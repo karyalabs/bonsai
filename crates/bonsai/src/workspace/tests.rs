@@ -1996,6 +1996,85 @@ mod hosted {
         assert_eq!(assigned, Vec::<String>::new());
     }
 
+    #[gpui_kit::test]
+    fn puts_issues_in_milestones(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Canned(vec![
+            (
+                "/milestones",
+                r#"[{"number":3,"title":"1.0","due_on":"2026-12-10T08:00:00Z"},{"number":5,"title":"Later","due_on":null}]"#.to_owned(),
+            ),
+            (
+                "/repos/ada/engine/issues?",
+                r#"[{"number":4,"title":"Crash","body":null,"user":{"login":"linus"},"state":"open","labels":[],"milestone":{"number":1,"title":"0.9","due_on":null},"comments":0,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/issues/4"}]"#.to_owned(),
+            ),
+            ("/issues/4", "{}".to_owned()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowIssues);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(4, cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.can_set_milestone()));
+        let titles = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.milestone_choices(view.selected().unwrap())
+                    .into_iter()
+                    .map(|m| m.title)
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Its closed milestone stays a choice, ahead of the open ones.
+        assert_eq!(titles(cx), ["0.9", "1.0", "Later"]);
+        let one = view.read_with(cx, |view, _| {
+            view.milestone_choices(view.selected().unwrap())[1].clone()
+        });
+        view.update(cx, |view, cx| view.set_milestone(Some(one), cx));
+        cx.run_until_parked();
+        let current = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.selected()
+                    .unwrap()
+                    .milestone
+                    .as_ref()
+                    .map(|m| m.title.clone())
+            })
+        };
+        assert_eq!(current(cx).as_deref(), Some("1.0"));
+        assert_eq!(titles(cx), ["1.0", "Later"]);
+        view.update(cx, |view, cx| view.set_milestone(None, cx));
+        cx.run_until_parked();
+        assert_eq!(current(cx), None);
+    }
+
     /// GitHub that lists no pull requests and records the one created.
     struct Creates(std::sync::Mutex<Vec<serde_json::Value>>);
 
