@@ -827,6 +827,7 @@ mod tests {
             submodules: Vec::new(),
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
+            hidden: Vec::new(),
         }
     }
 

@@ -268,6 +268,7 @@ mod tests {
             submodules: Vec::new(),
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
+            hidden: Vec::new(),
         };
         let items = branch_items(&snapshot);
         let values: Vec<&str> = items.iter().map(|i| i.value.as_ref()).collect();

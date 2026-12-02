@@ -60,6 +60,9 @@ pub struct Snapshot {
     /// Each local branch's description (`branch.<name>.description`), by
     /// branch name.
     pub descriptions: BTreeMap<String, String>,
+    /// Branches and tags History's graph leaves out, as full ref names
+    /// (`bonsai.hide` in the repository's config).
+    pub hidden: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,7 +272,7 @@ impl Repository {
                         "config",
                         "-z",
                         "--get-regexp",
-                        r"^(remote\..*\.(url|pushurl)|branch\..*\.description)$",
+                        r"^(remote\..*\.(url|pushurl)|branch\..*\.description|bonsai\.hide)$",
                     ])
                     .cwd(root),
                 )
@@ -318,6 +321,7 @@ impl Repository {
             // `git config` exits 1 when nothing matches.
             remotes: parse_remotes(&remotes.stdout),
             descriptions: parse_descriptions(&remotes.stdout),
+            hidden: parse_hidden(&remotes.stdout),
             stashes: parse_stashes(&stashes?.stdout_lossy()),
             worktrees: crate::parse_worktrees(&worktrees?.stdout_lossy()),
             // A submodule Git can't read shouldn't hide the repository.
@@ -383,6 +387,21 @@ impl Repository {
 }
 
 /// `git config -z --get-regexp` prints `key\nvalue\0` per entry.
+/// The refs hidden from History, from `git config -z --get-regexp` output.
+fn parse_hidden(bytes: &[u8]) -> Vec<String> {
+    let mut hidden: Vec<String> = bytes
+        .split(|b| *b == 0)
+        .filter_map(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            let (key, value) = entry.split_once('\n')?;
+            (key == "bonsai.hide" && !value.trim().is_empty()).then(|| value.trim().to_owned())
+        })
+        .collect();
+    hidden.sort();
+    hidden.dedup();
+    hidden
+}
+
 /// Branch descriptions from `git config -z --get-regexp` output.
 fn parse_descriptions(bytes: &[u8]) -> BTreeMap<String, String> {
     bytes

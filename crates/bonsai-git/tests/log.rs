@@ -487,3 +487,47 @@ fn shows_the_names_in_the_mailmap() {
     let found: Vec<&str> = found.iter().map(|c| c.summary.as_str()).collect();
     assert_eq!(found, ["early"], "the old identity matches its mapped name");
 }
+
+#[test]
+fn hidden_branches_and_tags_leave_the_graph_of_every_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let repository = Repository::init(&git(), dir.path(), Some("main")).unwrap();
+    run(dir.path(), &["commit", "--allow-empty", "-qm", "base"]);
+    run(dir.path(), &["switch", "-qc", "spike"]);
+    run(
+        dir.path(),
+        &["commit", "--allow-empty", "-qm", "spike work"],
+    );
+    run(dir.path(), &["tag", "experiment"]);
+    run(dir.path(), &["switch", "-qc", "wip", "main"]);
+    run(dir.path(), &["commit", "--allow-empty", "-qm", "wip work"]);
+    run(dir.path(), &["switch", "-q", "main"]);
+    let summaries = |scope: &LogScope| -> Vec<String> {
+        repository
+            .log(scope, 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.summary)
+            .collect()
+    };
+
+    repository.set_hidden("refs/heads/spike", true).unwrap();
+    repository.set_hidden("refs/heads/spike", true).unwrap();
+    repository.set_hidden("refs/heads/wip", true).unwrap();
+    let snapshot = repository.snapshot().unwrap();
+    assert_eq!(snapshot.hidden, ["refs/heads/spike", "refs/heads/wip"]);
+    // The tag still reaches the spike's commit.
+    assert_eq!(
+        summaries(&LogScope::AllExcept(snapshot.hidden.clone())),
+        ["spike work", "base"]
+    );
+    let mut hidden = snapshot.hidden;
+    hidden.push("refs/tags/experiment".into());
+    assert_eq!(summaries(&LogScope::AllExcept(hidden)), ["base"]);
+
+    repository.set_hidden("refs/heads/wip", false).unwrap();
+    assert_eq!(repository.snapshot().unwrap().hidden, ["refs/heads/spike"]);
+    repository.show_all_hidden().unwrap();
+    repository.show_all_hidden().unwrap();
+    assert_eq!(repository.snapshot().unwrap().hidden, Vec::<String>::new());
+}
