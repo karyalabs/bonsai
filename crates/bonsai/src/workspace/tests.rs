@@ -3115,6 +3115,31 @@ mod hosted {
         let composer = view
             .read_with(cx, |view, _| view.composer().cloned())
             .expect("the comment box is shown");
+        // A reply saved once can be put into the box again later.
+        composer.update_in(cx, |input, window, cx| {
+            input.set_value("Thanks!\nI'll take a look.", window, cx);
+        });
+        view.update(cx, HostedView::save_reply);
+        view.update(cx, HostedView::save_reply);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.saved_replies().to_vec()),
+            ["Thanks!\nI'll take a look."]
+        );
+        assert!(
+            std::fs::read_to_string(root.join("saved-replies.json"))
+                .unwrap()
+                .contains("take a look")
+        );
+        composer.update_in(cx, |input, window, cx| input.set_value("Hi", window, cx));
+        view.update_in(cx, |view, window, cx| {
+            view.insert_saved_reply("Thanks!", window, cx);
+        });
+        assert_eq!(
+            composer.read_with(cx, |input, _| input.value().to_string()),
+            "Hi\n\nThanks!"
+        );
+        view.update(cx, |view, cx| view.remove_saved_reply(0, cx));
+        assert!(view.read_with(cx, |view, _| view.saved_replies().is_empty()));
         composer.update_in(cx, |input, window, cx| {
             input.set_value("Looks good", window, cx);
         });

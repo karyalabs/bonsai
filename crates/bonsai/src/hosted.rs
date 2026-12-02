@@ -454,6 +454,90 @@ impl ViewedFiles {
     }
 }
 
+/// Replies kept for reuse in comments, on this Mac, beside the accounts
+/// file, newest last.
+#[derive(Debug, Default)]
+struct SavedReplies {
+    path: PathBuf,
+    replies: Vec<String>,
+}
+
+impl SavedReplies {
+    fn load(path: PathBuf) -> Self {
+        let replies = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self { path, replies }
+    }
+
+    fn save(&self) {
+        if let Ok(json) = serde_json::to_vec_pretty(&self.replies) {
+            let _ = std::fs::write(&self.path, json);
+        }
+    }
+}
+
+/// A saved reply's first line, shortened, for its menu entry.
+fn reply_title(reply: &str) -> String {
+    let first = reply
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    if first.chars().count() > 48 {
+        format!("{}…", first.chars().take(47).collect::<String>())
+    } else {
+        first.to_owned()
+    }
+}
+
+fn reply_items(replies: &[String], this: &gpui_kit::WeakEntity<HostedView>) -> Vec<MenuItem> {
+    let mut items = vec![MenuItem::label("hosted.replies.heading", "Saved Replies")];
+    if replies.is_empty() {
+        items.push(MenuItem::label(
+            "hosted.replies.none",
+            "Write a reply, then save it here to use it again.",
+        ));
+    }
+    for (index, reply) in replies.iter().enumerate() {
+        let this = this.clone();
+        let text = reply.clone();
+        let mut item = MenuItem::new(("hosted.replies.use", index), reply_title(reply));
+        if reply.lines().count() > 1 {
+            item = item.description(format!("{} lines", reply.lines().count()));
+        }
+        items.push(item.on_click(move |_, window, cx| {
+            let _ = this.update(cx, |this, cx| this.insert_saved_reply(&text, window, cx));
+        }));
+    }
+    items.push(MenuItem::separator());
+    let save = this.clone();
+    items.push(
+        MenuItem::new("hosted.replies.save", "Save This Reply")
+            .icon(LucideIcon::BookmarkPlus)
+            .on_click(move |_, _, cx| {
+                let _ = save.update(cx, HostedView::save_reply);
+            }),
+    );
+    if !replies.is_empty() {
+        let remove: Vec<MenuItem> = replies
+            .iter()
+            .enumerate()
+            .map(|(index, reply)| {
+                let this = this.clone();
+                MenuItem::new(("hosted.replies.remove", index), reply_title(reply)).on_click(
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| this.remove_saved_reply(index, cx));
+                    },
+                )
+            })
+            .collect();
+        items.push(MenuItem::submenu("hosted.replies.remove", "Remove", remove));
+    }
+    items
+}
+
 /// Forking the repository into the account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ForkState {
@@ -587,6 +671,8 @@ pub struct HostedView {
     tasks: Vec<Task<()>>,
     /// Files marked viewed in pull requests.
     viewed: ViewedFiles,
+    saved_replies: SavedReplies,
+    replies_menu: Entity<MenuState>,
 }
 
 /// The pull request a merge preview is for, and the base and head
@@ -876,6 +962,12 @@ impl HostedView {
             }
         });
         let viewed = ViewedFiles::load(env.accounts_path.with_file_name("viewed-files.json"));
+        let saved_replies =
+            SavedReplies::load(env.accounts_path.with_file_name("saved-replies.json"));
+        let weak = cx.entity().downgrade();
+        let replies_menu = cx.new(|cx| {
+            MenuState::new(reply_items(&saved_replies.replies, &weak), cx).width(px(300.))
+        });
         Self {
             open_after,
             _model_events: model_events,
@@ -946,6 +1038,8 @@ impl HostedView {
             drafting: None,
             tasks: Vec::new(),
             viewed,
+            saved_replies,
+            replies_menu,
         }
     }
 
@@ -2515,6 +2609,63 @@ impl HostedView {
         cx.notify();
     }
 
+    /// The replies saved for reuse.
+    #[must_use]
+    pub fn saved_replies(&self) -> &[String] {
+        &self.saved_replies.replies
+    }
+
+    fn update_replies_menu(&mut self, cx: &mut Context<Self>) {
+        let items = reply_items(&self.saved_replies.replies, &cx.entity().downgrade());
+        self.replies_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Saves the comment being written as a reply to reuse.
+    pub fn save_reply(&mut self, cx: &mut Context<Self>) {
+        let Some(composer) = &self.composer else {
+            return;
+        };
+        let text = composer.read(cx).value().trim().to_owned();
+        if text.is_empty() || self.saved_replies.replies.contains(&text) {
+            return;
+        }
+        self.saved_replies.replies.push(text);
+        self.saved_replies.save();
+        self.update_replies_menu(cx);
+        cx.notify();
+    }
+
+    /// Forgets the saved reply at `index`.
+    pub fn remove_saved_reply(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.saved_replies.replies.len() {
+            return;
+        }
+        self.saved_replies.replies.remove(index);
+        self.saved_replies.save();
+        self.update_replies_menu(cx);
+        cx.notify();
+    }
+
+    /// Puts a saved reply into the comment being written, after what is
+    /// there.
+    pub fn insert_saved_reply(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(composer) = self.composer.clone() else {
+            return;
+        };
+        composer.update(cx, |input, cx| {
+            let current = input.value().trim_end().to_owned();
+            let next = if current.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{current}\n\n{text}")
+            };
+            input.set_value(next, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Whether the repository can be forked into the signed-in account: it
     /// isn't the account's own and no remote points at its fork yet.
     #[must_use]
@@ -3927,10 +4078,29 @@ impl HostedView {
             let send = view.clone();
             let approve = view.clone();
             let request = view.clone();
+            let style = theme.clone();
             let buttons = div()
                 .flex()
                 .justify_end()
                 .gap(px(8.))
+                .child(
+                    Menu::new(&this.replies_menu, "Saved replies")
+                        .trigger_style_with(move |button| {
+                            style_button(
+                                button,
+                                false,
+                                ButtonVariant::Ghost,
+                                ButtonSize::IconSm,
+                                &style,
+                            )
+                        })
+                        .trigger(
+                            lucide(LucideIcon::MessageSquareText)
+                                .size(px(14.))
+                                .text_color(c.muted_foreground),
+                        ),
+                )
+                .child(div().flex_1())
                 .when(reviewable, |this| {
                     this.when(can_request_changes, |this| {
                         this.child(
