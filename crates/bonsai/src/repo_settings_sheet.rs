@@ -46,6 +46,7 @@ pub struct RepoSettingsSheet {
     signing: SigningChoice,
     prune: Option<bool>,
     rerere: Option<bool>,
+    fsmonitor: Option<bool>,
     /// The installed Git LFS version, if any.
     lfs_version: Option<String>,
     /// Patterns stored with Git LFS.
@@ -131,6 +132,7 @@ impl RepoSettingsSheet {
             |v: &str| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
         let prune = settings.prune.local.as_deref().map(is_true);
         let rerere = settings.rerere.local.as_deref().map(is_true);
+        let fsmonitor = settings.fsmonitor.local.as_deref().map(is_true);
         let mut this = Self {
             model,
             settings,
@@ -140,6 +142,7 @@ impl RepoSettingsSheet {
             signing,
             prune,
             rerere,
+            fsmonitor,
             lfs_version,
             lfs_patterns,
             sparse,
@@ -343,6 +346,30 @@ impl RepoSettingsSheet {
         cx.notify();
     }
 
+    pub fn set_fsmonitor(&mut self, fsmonitor: Option<bool>, cx: &mut Context<Self>) {
+        self.fsmonitor = fsmonitor;
+        cx.notify();
+    }
+
+    /// Adds the repository to Git's scheduled maintenance, or takes it out,
+    /// right away.
+    pub fn set_maintained(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.maintained = on;
+        let name = if on {
+            "Start background maintenance"
+        } else {
+            "Stop background maintenance"
+        };
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.set_background_maintenance(on, true),
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
     /// The edit the fields describe.
     #[must_use]
     pub fn edit(&self, cx: &gpui_kit::App) -> RepoSettingsEdit {
@@ -356,6 +383,7 @@ impl RepoSettingsSheet {
             key: text(&self.key),
             prune: self.prune,
             rerere: self.rerere,
+            fsmonitor: self.fsmonitor,
         }
     }
 
@@ -640,6 +668,36 @@ impl Render for RepoSettingsSheet {
             }
             _ => "Each conflict is resolved by hand, even one you've resolved before.",
         };
+        let fsmonitor = choice(
+            "repo-settings.fsmonitor",
+            "Watch for file changes",
+            self.fsmonitor,
+            &[(None, "Global"), (Some(true), "On"), (Some(false), "Off")],
+            RepoSettingsSheet::set_fsmonitor,
+            cx,
+        );
+        let fsmonitor_caption = match self.fsmonitor.or_else(|| {
+            self.settings
+                .fsmonitor
+                .inherited
+                .as_deref()
+                .map(|v| v.eq_ignore_ascii_case("true"))
+        }) {
+            Some(true) => {
+                "Git watches the working tree, so refreshing looks only at files that changed."
+            }
+            _ => "Each refresh looks at every file. Turn on for big repositories.",
+        };
+        let maintained = self.settings.maintained;
+        let maintenance = Switch::new("repo-settings.maintenance")
+            .aria_label("Background maintenance")
+            .checked(maintained)
+            .on_change(cx.listener(|this, on: &bool, _, cx| this.set_maintained(*on, cx)));
+        let maintenance_caption = if maintained {
+            "Git fetches, packs and indexes this repository on a schedule, so it stays fast."
+        } else {
+            "Git tidies this repository only when it decides to, during other commands."
+        };
         let signs = match self.signing {
             SigningChoice::Inherit => self.settings.inherits_signing(),
             SigningChoice::Off => false,
@@ -775,6 +833,27 @@ impl Render for RepoSettingsSheet {
                 &theme,
             ))
             .child(SettingsSheet::section(
+                "Performance",
+                LucideIcon::Gauge,
+                vec![
+                    SettingsSheet::row(
+                        "Watch for file changes",
+                        fsmonitor_caption,
+                        None,
+                        fsmonitor,
+                        &theme,
+                    ),
+                    SettingsSheet::row(
+                        "Background maintenance",
+                        maintenance_caption,
+                        None,
+                        maintenance,
+                        &theme,
+                    ),
+                ],
+                &theme,
+            ))
+            .child(SettingsSheet::section(
                 "Git LFS",
                 LucideIcon::HardDrive,
                 lfs_rows,
@@ -869,6 +948,7 @@ mod tests {
             sheet.set_signing(SigningChoice::Ssh, cx);
             sheet.set_prune(Some(true), cx);
             sheet.set_rerere(Some(true), cx);
+            sheet.set_fsmonitor(Some(true), cx);
             sheet.set_hook("pre-commit".into(), false, cx);
             sheet.save(cx);
         });
@@ -880,6 +960,7 @@ mod tests {
         assert_eq!(settings.signing(), SigningChoice::Ssh);
         assert_eq!(settings.prune.local.as_deref(), Some("true"));
         assert_eq!(settings.rerere.local.as_deref(), Some("true"));
+        assert_eq!(settings.fsmonitor.local.as_deref(), Some("true"));
         assert!(!settings.hooks[0].enabled);
     }
 

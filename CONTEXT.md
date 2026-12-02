@@ -60,8 +60,12 @@ Values written to one repository's own config that override the global ones:
 the committer name and email, whether and how commits are signed, whether
 fetching prunes deleted remote branches, and whether Git remembers how
 conflicts were resolved (rerere) to resolve and stage the same conflict that
-way when it comes back. Clearing one falls back to
-the global value. Hooks are listed there too, and turned off by removing
+way when it comes back, and whether Git watches the working tree for
+changes (`core.fsmonitor`, with the untracked cache) so refreshing a big
+repository looks only at changed files. Clearing one falls back to
+the global value. Background maintenance adds the repository to Git's
+scheduled maintenance (`git maintenance start`), which prefetches, packs
+and writes the commit graph on a schedule. Hooks are listed there too, and turned off by removing
 their executable bit.
 _Avoid_: Preferences (that's Settings, for the whole app)
 

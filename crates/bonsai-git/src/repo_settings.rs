@@ -60,6 +60,12 @@ pub struct RepoSettings {
     /// `rerere.enabled`: Git records how conflicts were resolved and
     /// resolves the same conflict that way next time.
     pub rerere: ConfigValue,
+    /// `core.fsmonitor`: a background process watches the working tree so
+    /// status doesn't have to look at every file.
+    pub fsmonitor: ConfigValue,
+    /// Whether the repository is in the global `maintenance.repo` list, so
+    /// Git's scheduled maintenance keeps it fast.
+    pub maintained: bool,
     /// Where Git looks for hooks.
     pub hooks_dir: PathBuf,
     pub hooks: Vec<Hook>,
@@ -96,6 +102,7 @@ pub struct RepoSettingsEdit {
     pub key: Option<String>,
     pub prune: Option<bool>,
     pub rerere: Option<bool>,
+    pub fsmonitor: Option<bool>,
 }
 
 fn is_true(value: &str) -> bool {
@@ -176,6 +183,8 @@ impl Repository {
             key: config_value(&list, "user.signingkey"),
             prune: config_value(&list, "fetch.prune"),
             rerere: config_value(&list, "rerere.enabled"),
+            fsmonitor: config_value(&list, "core.fsmonitor"),
+            maintained: self.is_maintained(),
             hooks: list_hooks(&hooks_dir),
             hooks_dir,
         })
@@ -214,6 +223,44 @@ impl Repository {
         };
         self.set_local_config("rerere.enabled", rerere)?;
         self.set_local_config("rerere.autoUpdate", autoupdate)?;
+        // The untracked cache goes with the monitor: together they let
+        // status skip unchanged folders too.
+        let (fsmonitor, untracked) = match edit.fsmonitor {
+            None => (None, None),
+            Some(true) => (Some("true"), Some("true")),
+            Some(false) => (Some("false"), None),
+        };
+        self.set_local_config("core.fsmonitor", fsmonitor)?;
+        self.set_local_config("core.untrackedCache", untracked)?;
+        Ok(())
+    }
+
+    /// Whether Git's scheduled maintenance includes this repository.
+    #[must_use]
+    pub fn is_maintained(&self) -> bool {
+        let Ok(output) = self.config_git(["config", "--global", "--get-all", "maintenance.repo"])
+        else {
+            return false;
+        };
+        let root = std::fs::canonicalize(self.root()).unwrap_or_else(|_| self.root().to_owned());
+        output.stdout_lossy().lines().any(|line| {
+            let path = std::path::Path::new(line.trim());
+            path == root || std::fs::canonicalize(path).is_ok_and(|p| p == root)
+        })
+    }
+
+    /// Adds this repository to Git's scheduled maintenance, or takes it
+    /// out. Adding also starts the schedule (hourly prefetch and commit
+    /// graph, daily loose objects, weekly repack) when `schedule` is set;
+    /// taking one out leaves the schedule running for the others.
+    pub fn set_background_maintenance(&self, on: bool, schedule: bool) -> Result<()> {
+        let args: &[&str] = match (on, schedule) {
+            (true, true) => &["maintenance", "start"],
+            (true, false) => &["maintenance", "register"],
+            (false, _) => &["maintenance", "unregister"],
+        };
+        self.git()
+            .run(&self.git().command(args.iter().copied()).cwd(self.root()))?;
         Ok(())
     }
 
