@@ -21,6 +21,53 @@ fn repo() -> (tempfile::TempDir, Repository) {
     (dir, repository)
 }
 
+/// A value in the repository's own config.
+fn config(repository: &Repository, key: &str) -> Option<String> {
+    let git = git();
+    let output = git
+        .run_unchecked(
+            &git.command(["config", "--local", "--get", key])
+                .cwd(repository.root()),
+        )
+        .unwrap();
+    output
+        .status
+        .success()
+        .then(|| output.stdout_lossy().trim().to_owned())
+}
+
+#[test]
+fn a_lightweight_tag_skips_signing_that_needs_a_message() {
+    let (dir, repository) = repo();
+    let run = |args: &[&str]| {
+        let git = git();
+        git.run(&git.command(args.iter().copied()).cwd(dir.path()))
+            .unwrap();
+    };
+    run(&[
+        "-c",
+        "user.name=A",
+        "-c",
+        "user.email=a@x",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "one",
+    ]);
+    run(&["config", "tag.gpgSign", "true"]);
+    repository.create_tag("v1", None, None).unwrap();
+    assert!(
+        repository
+            .snapshot()
+            .unwrap()
+            .tags
+            .iter()
+            .any(|t| t.name == "v1")
+    );
+}
+
 #[test]
 fn overrides_and_clears_identity_signing_and_pruning() {
     let (_dir, repository) = repo();
@@ -45,6 +92,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
     assert_eq!(settings.name.effective(), Some("Ada"));
     assert_eq!(settings.email.local.as_deref(), Some("ada@example.com"));
     assert_eq!(settings.signing(), SigningChoice::Ssh);
+    assert_eq!(config(&repository, "tag.gpgSign").as_deref(), Some("true"));
     assert_eq!(settings.key.local.as_deref(), Some("~/.ssh/id_ed25519.pub"));
     assert_eq!(settings.prune.local.as_deref(), Some("true"));
     assert_eq!(settings.rerere.local.as_deref(), Some("true"));
@@ -68,6 +116,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
     assert_eq!(settings.name.effective(), Some("Ada Lovelace"));
     assert_eq!(settings.email.local, None);
     assert_eq!(settings.signing(), SigningChoice::Off);
+    assert_eq!(config(&repository, "tag.gpgSign").as_deref(), Some("false"));
     assert_eq!(settings.format.local, None);
     assert_eq!(settings.prune.local, None);
     assert_eq!(settings.rerere.local, None);
