@@ -816,6 +816,50 @@ impl FilesView {
                         }
                     }),
             );
+            if let Some(snapshot) = self.model.read(cx).snapshot() {
+                let skipped = snapshot.skipped.contains(&path);
+                // Staged or untracked files can't be skipped.
+                let skippable = snapshot.changes.iter().all(|change| {
+                    change.path != path
+                        || change.kind
+                            == bonsai_git::ChangeKind::Tracked {
+                                index: None,
+                                work_tree: Some(bonsai_git::EntryStatus::Modified),
+                            }
+                });
+                if skipped || skippable {
+                    let target = path.clone();
+                    items.push(
+                        MenuItem::new(
+                            "files.skip",
+                            if skipped {
+                                "Track Changes Again"
+                            } else {
+                                "Skip Changes"
+                            },
+                        )
+                        .icon(if skipped {
+                            LucideIcon::Eye
+                        } else {
+                            LucideIcon::EyeOff
+                        })
+                        .description(if skipped {
+                            "Your edits show in Changes again"
+                        } else {
+                            "Keeps your edits on disk but out of Changes and commits"
+                        })
+                        .on_click({
+                            let this = this.clone();
+                            move |_, _, cx| {
+                                let path = target.clone();
+                                let _ = this.update(cx, |view, cx| {
+                                    view.set_skipped(path, !skipped, cx);
+                                });
+                            }
+                        }),
+                    );
+                }
+            }
             let repository = self.model.read(cx).repository();
             if repository
                 .lfs_tracked()
@@ -916,6 +960,23 @@ impl FilesView {
 
     /// Removes `path` from the index and adds it to `.gitignore`, keeping
     /// the file. Changes shows the staged removal, ready to commit.
+    /// Makes Git skip, or stop skipping, the changes to `path`
+    /// (CONTEXT.md: Skipped file).
+    pub fn set_skipped(&mut self, path: PathBuf, skip: bool, cx: &mut Context<Self>) {
+        let name = format!(
+            "{} changes to {}",
+            if skip { "Skip" } else { "Track" },
+            path.to_string_lossy()
+        );
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.set_skipped(&[path], skip),
+                cx,
+            );
+        });
+    }
+
     pub fn stop_tracking(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let name = format!("Stop tracking {}", path.to_string_lossy());
         self.model.update(cx, |model, cx| {
