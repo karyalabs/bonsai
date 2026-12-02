@@ -1515,6 +1515,7 @@ impl IssueBody {
             created_at: self.created_on,
             updated_at: self.updated_on,
             web_url: self.links.html.href,
+            not_planned: false,
         }
     }
 }
