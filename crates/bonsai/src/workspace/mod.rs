@@ -2045,8 +2045,17 @@ impl Workspace {
         };
         let env = self.hosted_env();
         let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
-        let sheet =
-            cx.new(|cx| NewIssueSheet::new(target, &accounts, env.client.clone(), window, cx));
+        let root = self.tabs[self.active]
+            .model
+            .read(cx)
+            .repository()
+            .root()
+            .to_owned();
+        let sheet = cx.new(|cx| {
+            let mut sheet = NewIssueSheet::new(target, &accounts, env.client.clone(), window, cx);
+            sheet.set_templates(crate::templates::issue_templates(&root), window, cx);
+            sheet
+        });
         let list = view.downgrade();
         let events = cx.subscribe_in(
             &sheet,

@@ -209,6 +209,16 @@ to an account then adds it for signing too, so the host shows its commits
 as verified.
 _Avoid_: Deploy key (a key for one repository), certificate
 
+**Template**:
+A starting description for a new pull request or issue that the
+repository keeps in its working tree, where GitHub, GitLab, Gitea and
+Bitbucket look (`.github/pull_request_template.md`,
+`.github/ISSUE_TEMPLATE/*.md`, `.gitlab/merge_request_templates/*.md` and
+the like). New Pull Request and New Issue start from the first and offer
+the others; an issue template's front matter can also give a title.
+Issue forms (`.yml`) aren't read.
+_Avoid_: Commit template (`commit.template`, for commit messages)
+
 **Publish**:
 Creating a remote repository on a provider for a local repository that has no
 remote, adding it as `origin` and pushing the current branch.

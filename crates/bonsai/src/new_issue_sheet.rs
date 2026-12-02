@@ -13,10 +13,12 @@ use gpui_kit::{
 use crate::{
     accounts::{Accounts, provider},
     hosted::Target,
+    templates::{self, Template},
     ui::{
         button::{Button, ButtonVariant},
         dialog::{dialog_description, dialog_footer, dialog_title},
         input::{Input, InputEvent, InputState},
+        menu::MenuState,
         textarea::{Textarea, TextareaState},
         theme::UiTheme,
     },
@@ -40,6 +42,10 @@ pub struct NewIssueSheet {
     client: Arc<dyn HttpClient>,
     title: Entity<InputState>,
     body: Entity<TextareaState>,
+    /// The repository's issue templates, and the one in use.
+    templates: Vec<Template>,
+    template: Option<usize>,
+    template_menu: Entity<MenuState>,
     phase: Phase,
     error: Option<SharedString>,
     tasks: Vec<Task<()>>,
@@ -79,11 +85,64 @@ impl NewIssueSheet {
             client,
             title,
             body,
+            templates: Vec::new(),
+            template: None,
+            template_menu: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(300.))),
             phase: Phase::Form,
             error: None,
             tasks: Vec::new(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Offers `templates`, starting from the first.
+    pub fn set_templates(
+        &mut self,
+        templates: Vec<Template>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.templates = templates;
+        templates::fill_menu(
+            &self.template_menu,
+            "new-issue.template",
+            &self.templates,
+            cx.entity().downgrade(),
+            Self::use_template,
+            cx,
+        );
+        if !self.templates.is_empty() {
+            self.use_template(0, window, cx);
+        }
+    }
+
+    /// Starts the description (and an empty title) from a template.
+    pub fn use_template(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(template) = self.templates.get(index).cloned() else {
+            return;
+        };
+        // A title still as the last template left it follows the new one.
+        let current = self.title.read(cx).value().to_string();
+        let untouched = current.trim().is_empty()
+            || self
+                .template
+                .and_then(|i| self.templates.get(i))
+                .and_then(|t| t.title.as_deref())
+                .is_some_and(|title| title == current);
+        self.template = Some(index);
+        self.body
+            .update(cx, |input, cx| input.set_value(template.body, window, cx));
+        if untouched {
+            let title = template.title.unwrap_or_default();
+            self.title
+                .update(cx, |input, cx| input.set_value(title, window, cx));
+        }
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn body(&self, cx: &gpui_kit::App) -> String {
+        self.body.read(cx).value().to_string()
     }
 
     #[must_use]
@@ -194,6 +253,13 @@ impl Render for NewIssueSheet {
                     .child(format!("Opens an issue on {}.", self.target.full_name)),
             )
             .child(Input::new(&self.title).aria_label("Title"))
+            .when(!self.templates.is_empty(), |this| {
+                this.child(div().flex().child(templates::picker(
+                    &self.template_menu,
+                    self.template.and_then(|i| self.templates.get(i)),
+                    &theme,
+                )))
+            })
             .child(Textarea::new(&self.body).aria_label("Description"))
             .when_some(self.error.clone(), |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
