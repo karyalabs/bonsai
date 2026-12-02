@@ -721,6 +721,8 @@ pub struct HostedView {
     /// The work tree's `CODEOWNERS` rules, read when a pull request's files
     /// are loaded.
     code_owners: Option<CodeOwners>,
+    /// The pull request `code_owners` was last read for.
+    code_owners_for: Option<u64>,
     /// Each pull request's CI checks, by number, loaded with its comments.
     checks: std::collections::HashMap<u64, Checks>,
     /// Reads the selected pull request's checks again while some run.
@@ -796,7 +798,7 @@ pub struct HostedView {
     /// Asks someone to review the selected pull request.
     reviewers_menu: Entity<MenuState>,
     /// The pull request, and the reviewers, the menu was built for.
-    reviewers_menu_for: Option<(u64, Vec<String>)>,
+    reviewers_menu_for: Option<(u64, Vec<String>, Vec<String>)>,
     /// The pull request a reviewer is being asked on.
     requesting_review: Option<u64>,
     /// Assigns the selected item to someone, or takes it off them.
@@ -1184,6 +1186,7 @@ impl HostedView {
             conversations: std::collections::HashMap::new(),
             events: std::collections::HashMap::new(),
             code_owners: None,
+            code_owners_for: None,
             checks: std::collections::HashMap::new(),
             checks_poll: None,
             rerunning: None,
@@ -1545,9 +1548,6 @@ impl HostedView {
     }
 
     fn load_files(&mut self, cx: &mut Context<Self>) {
-        if self.section != DetailSection::Files {
-            return;
-        }
         let Some(item) = self.selected() else {
             return;
         };
@@ -1555,7 +1555,15 @@ impl HostedView {
         if item.pull.is_none() || self.files.contains_key(&number) {
             return;
         }
-        self.code_owners = self.model.read(cx).repository().code_owners();
+        if self.code_owners_for != Some(number) {
+            self.code_owners_for = Some(number);
+            self.code_owners = self.model.read(cx).repository().code_owners();
+        }
+        // With code owners, the files also say who should review.
+        let owned = self.code_owners.as_ref().is_some_and(|o| !o.is_empty());
+        if self.section != DetailSection::Files && !owned {
+            return;
+        }
         let (target, api, provider) = match self.session() {
             Ok(session) => session,
             Err(error) => {
@@ -1860,8 +1868,37 @@ impl HostedView {
         }));
     }
 
+    /// The people `CODEOWNERS` names for `item`'s changed files, by
+    /// username, once its files are loaded: not teams or email addresses,
+    /// and not its author.
+    #[must_use]
+    pub fn owners_of(&self, item: &Item) -> Vec<String> {
+        let (Some(rules), Some(Files::Loaded(files))) =
+            (self.code_owners.as_ref(), self.files.get(&item.number))
+        else {
+            return Vec::new();
+        };
+        let mut owners: Vec<String> = Vec::new();
+        for file in files {
+            for owner in rules.owners(&file.path) {
+                let Some(name) = owner.strip_prefix('@') else {
+                    continue;
+                };
+                if name.contains('/')
+                    || name.eq_ignore_ascii_case(&item.author.username)
+                    || owners.iter().any(|o| o.eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                owners.push(name.to_owned());
+            }
+        }
+        owners
+    }
+
     /// The people who can still be asked to review `item`: not its author
-    /// and not anyone already asked.
+    /// and not anyone already asked. Code owners of its changed files come
+    /// first.
     #[must_use]
     pub fn reviewer_choices(&self, item: &Item) -> Vec<Person> {
         let Some(Candidates::Loaded(people)) = &self.candidates else {
@@ -1871,7 +1908,7 @@ impl HostedView {
             .pull
             .as_ref()
             .map_or(&[][..], |p| p.reviewers.as_slice());
-        people
+        let mut choices = people
             .iter()
             .filter(|person| !person.username.eq_ignore_ascii_case(&item.author.username))
             .filter(|person| {
@@ -1880,7 +1917,14 @@ impl HostedView {
                     .any(|name| name.eq_ignore_ascii_case(&person.username))
             })
             .cloned()
-            .collect()
+            .collect::<Vec<_>>();
+        let owners = self.owners_of(item);
+        choices.sort_by_key(|person| {
+            !owners
+                .iter()
+                .any(|owner| owner.eq_ignore_ascii_case(&person.username))
+        });
+        choices
     }
 
     /// Builds the reviewer menu for the selected pull request when it, or
@@ -1894,7 +1938,8 @@ impl HostedView {
             .as_ref()
             .map(|p| p.reviewers.clone())
             .unwrap_or_default();
-        let key = (item.number, asked);
+        let owners = self.owners_of(&item);
+        let key = (item.number, asked, owners.clone());
         if self.reviewers_menu_for.as_ref() == Some(&key) {
             return;
         }
@@ -1916,8 +1961,16 @@ impl HostedView {
                     let username = person.username.clone();
                     let mut entry =
                         MenuItem::new(("hosted.reviewer.choice", index), person.name().to_owned());
-                    if person.display_name.is_some() {
-                        entry = entry.description(person.username.clone());
+                    let owner = owners
+                        .iter()
+                        .any(|owner| owner.eq_ignore_ascii_case(&person.username));
+                    match (owner, person.display_name.is_some()) {
+                        (true, true) => {
+                            entry = entry.description(format!("{} · Code owner", person.username));
+                        }
+                        (true, false) => entry = entry.description("Code owner"),
+                        (false, true) => entry = entry.description(person.username.clone()),
+                        (false, false) => {}
                     }
                     entry.on_click(move |_, _, cx| {
                         let _ = this.update(cx, |this, cx| {

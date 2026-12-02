@@ -1667,6 +1667,8 @@ mod hosted {
         let local = root.join("engine");
         Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
         git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        // Linus owns the changed file, so he is offered first.
+        std::fs::write(local.join("CODEOWNERS"), "src/ @linus @org/sync\n").unwrap();
         git(
             &local,
             &[
@@ -1685,6 +1687,11 @@ mod hosted {
                 r#"[{"login":"grace"},{"login":"ada"},{"login":"linus"}]"#.to_owned(),
             ),
             ("/requested_reviewers", "{}".to_owned()),
+            (
+                "/pulls/1/files",
+                r#"[{"filename":"src/sync.rs","status":"modified","additions":1,"deletions":0,"patch":"@@ -1 +1,2 @@\n a\n+b"}]"#
+                    .to_owned(),
+            ),
             ("/repos/ada/engine/pulls?", format!("[{pull}]")),
         ]);
         let (workspace, cx) = setup(cx, Session::default(), None);
@@ -1716,7 +1723,11 @@ mod hosted {
         };
         // Grace opened it, so she can't review it.
         assert!(view.read_with(cx, |view, _| view.can_request_reviewers()));
-        assert_eq!(choices(cx), ["ada", "linus"]);
+        assert_eq!(choices(cx), ["linus", "ada"]);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.owners_of(view.selected().unwrap())),
+            ["linus"]
+        );
         view.update(cx, |view, cx| view.request_review("linus", cx));
         cx.run_until_parked();
         let asked = view.read_with(cx, |view, _| {
