@@ -31,10 +31,15 @@ fn github_lists_reruns_and_cancels_workflow_runs() {
             json(
                 200,
                 r#"{"total_count":2,"jobs":[
-  {"name":"core","status":"completed","conclusion":"success","html_url":"https://github.com/ada/engine/actions/runs/10/job/1"},
-  {"name":"macos","status":"completed","conclusion":"failure","html_url":null}
+  {"id":1,"name":"core","status":"completed","conclusion":"success","html_url":"https://github.com/ada/engine/actions/runs/10/job/1"},
+  {"id":2,"name":"macos","status":"completed","conclusion":"failure","html_url":null}
 ]}"#,
             ),
+        ),
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/actions/jobs/2/logs",
+            json(200, "2026-12-01T09:00:01.0000000Z ##[error]test failed\n"),
         ),
         (
             Method::Post,
@@ -66,6 +71,9 @@ fn github_lists_reruns_and_cancels_workflow_runs() {
         jobs.iter().map(|job| job.state).collect::<Vec<_>>(),
         [CheckState::Success, CheckState::Failure]
     );
+    assert_eq!(jobs[1].job.as_deref(), Some("2"));
+    let log = block_on(github.ci_job_log("t", "ada/engine", 10, "2")).unwrap();
+    assert!(log.contains("##[error]test failed"), "{log}");
     block_on(github.rerun_ci_run("t", "ada/engine", 10, true)).unwrap();
     block_on(github.rerun_ci_run("t", "ada/engine", 10, false)).unwrap();
     block_on(github.cancel_ci_run("t", "ada/engine", 11)).unwrap();
@@ -92,8 +100,13 @@ fn gitlab_lists_retries_and_cancels_pipelines() {
             "https://gitlab.com/api/v4/projects/team%2Fengine/pipelines/500/jobs?per_page=100",
             json(
                 200,
-                r#"[{"name":"test","status":"canceled","web_url":"https://gitlab.com/team/engine/-/jobs/9"}]"#,
+                r#"[{"id":9,"name":"test","status":"canceled","web_url":"https://gitlab.com/team/engine/-/jobs/9"}]"#,
             ),
+        ),
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/jobs/9/trace",
+            json(200, "$ cargo test\nerror: 1 test failed\n"),
         ),
         (
             Method::Post,
@@ -116,6 +129,8 @@ fn gitlab_lists_retries_and_cancels_pipelines() {
     assert_eq!(runs[1].actor.as_deref(), Some("ada"));
     let jobs = block_on(gitlab.ci_run_jobs("t", "team/engine", 500)).unwrap();
     assert_eq!(jobs[0].name, "test");
+    let log = block_on(gitlab.ci_job_log("t", "team/engine", 500, "9")).unwrap();
+    assert_eq!(log, "$ cargo test\nerror: 1 test failed\n");
     block_on(gitlab.rerun_ci_run("t", "team/engine", 500, false)).unwrap();
     block_on(gitlab.cancel_ci_run("t", "team/engine", 501)).unwrap();
     assert!(client.finished());
@@ -161,6 +176,12 @@ fn bitbucket_lists_reruns_and_stops_pipelines() {
   {"uuid":"{s-2}","name":"Deploy","state":{"name":"COMPLETED","result":{"name":"FAILED"}}}
 ]}"#,
             ),
+        ),
+        (Method::Get, all, json(200, PIPELINES)),
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/repositories/ada/engine/pipelines/%7Bp-1%7D/steps/%7Bs-2%7D/log",
+            json(200, "+ ./deploy.sh\nPermission denied\n"),
         ),
         (Method::Get, all, json(200, PIPELINES)),
         (
@@ -229,8 +250,12 @@ fn bitbucket_lists_reruns_and_stops_pipelines() {
         ]
     );
 
+    assert_eq!(steps[1].job.as_deref(), Some("{s-2}"));
+    let log = block_on(bitbucket.ci_job_log("t", "ada/engine", 41, "{s-2}")).unwrap();
+    assert!(log.contains("Permission denied"), "{log}");
+
     block_on(bitbucket.rerun_ci_run("t", "ada/engine", 41, true)).unwrap();
-    let rerun: serde_json::Value = serde_json::from_slice(&client.requests()[4].body).unwrap();
+    let rerun: serde_json::Value = serde_json::from_slice(&client.requests()[6].body).unwrap();
     assert_eq!(rerun["target"]["commit"]["hash"], "def456");
     assert_eq!(rerun["target"]["selector"]["pattern"], "deploy");
 

@@ -1030,6 +1030,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 .check_runs
                 .into_iter()
                 .map(|run| Check {
+                    job: None,
                     state: run_state(&run.status, run.conclusion.as_deref()),
                     name: run.name,
                     url: run.html_url,
@@ -1214,8 +1215,25 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     state: run_state(&job.status, job.conclusion.as_deref()),
                     name: job.name,
                     url: job.html_url,
+                    job: job.id.map(|id| id.to_string()),
                 })
                 .collect())
+        })
+    }
+
+    /// GitHub answers with a redirect to the log file, which the client
+    /// follows without the token.
+    fn ci_job_log<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _run: u64,
+        job: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let url = format!("{}/actions/jobs/{job}/logs", self.repo_url(full_name)?);
+            let response = self.send(Request::get(url), Some(token)).await?;
+            Ok(String::from_utf8_lossy(&response.body).into_owned())
         })
     }
 
@@ -1721,6 +1739,8 @@ struct WorkflowJobs {
 
 #[derive(Deserialize)]
 struct WorkflowJob {
+    #[serde(default)]
+    id: Option<u64>,
     name: String,
     status: String,
     conclusion: Option<String>,

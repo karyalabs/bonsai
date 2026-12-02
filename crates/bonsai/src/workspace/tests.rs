@@ -1523,9 +1523,13 @@ mod hosted {
         let client = Canned(vec![
             ("/actions/runs/10/rerun-failed-jobs", "{}".to_owned()),
             (
+                "/actions/jobs/22/logs",
+                "2026-12-01T09:00:01.0000000Z ##[group]Run cargo test\n2026-12-01T09:00:02.0000000Z ##[endgroup]\n2026-12-01T09:00:03.0000000Z \u{1b}[31merror\u{1b}[0m: 1 test failed\n".to_owned(),
+            ),
+            (
                 "/actions/runs/10/jobs",
-                r#"{"jobs":[{"name":"core","status":"completed","conclusion":"success","html_url":null},
-  {"name":"macos","status":"completed","conclusion":"failure","html_url":null}]}"#
+                r#"{"jobs":[{"id":21,"name":"core","status":"completed","conclusion":"success","html_url":null},
+  {"id":22,"name":"macos","status":"completed","conclusion":"failure","html_url":null}]}"#
                     .to_owned(),
             ),
             (
@@ -1561,7 +1565,22 @@ mod hosted {
                 .map(|j| j.name.as_str())
                 .collect();
             assert_eq!(jobs, ["core", "macos"]);
+            // The failed job's log opens on its own, cleaned up.
+            let (job, log) = view.open_log().unwrap();
+            assert_eq!(job, "22");
+            let lines: Vec<(&str, bool)> = log
+                .unwrap()
+                .lines
+                .iter()
+                .map(|line| (line.text.as_str(), line.error))
+                .collect();
+            assert_eq!(
+                lines,
+                [("▸ Run cargo test", false), ("error: 1 test failed", true)]
+            );
         });
+        view.update(cx, |view, cx| view.toggle_log("22".into(), cx));
+        assert!(view.read_with(cx, |view, _| view.open_log().is_none()));
         view.update(cx, |view, cx| view.rerun(true, cx));
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| {

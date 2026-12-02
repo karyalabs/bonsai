@@ -789,6 +789,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 .statuses
                 .into_iter()
                 .map(|s| Check {
+                    job: None,
                     state: match s.status.as_str() {
                         "success" => CheckState::Success,
                         "failure" | "error" => CheckState::Failure,

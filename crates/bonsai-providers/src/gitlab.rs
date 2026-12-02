@@ -800,6 +800,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
             Ok(statuses
                 .into_iter()
                 .map(|status| Check {
+                    job: None,
                     state: status_state(&status.status),
                     name: status.name,
                     url: status.target_url,
@@ -1062,8 +1063,23 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     state: status_state(&job.status),
                     name: job.name,
                     url: job.web_url,
+                    job: job.id.map(|id| id.to_string()),
                 })
                 .collect())
+        })
+    }
+
+    fn ci_job_log<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _run: u64,
+        job: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let url = format!("{}/jobs/{job}/trace", self.project_url(full_name));
+            let response = self.send(Request::get(url), Some(token)).await?;
+            Ok(String::from_utf8_lossy(&response.body).into_owned())
         })
     }
 
@@ -1478,6 +1494,8 @@ struct PipelineUser {
 
 #[derive(Deserialize)]
 struct PipelineJob {
+    #[serde(default)]
+    id: Option<u64>,
     name: String,
     status: String,
     web_url: Option<String>,
