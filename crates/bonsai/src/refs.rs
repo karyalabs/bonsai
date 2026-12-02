@@ -1226,17 +1226,14 @@ impl RefsPanel {
             inputs.url.clone(),
             inputs.message.clone(),
         );
-        name.update(cx, |input, cx| {
-            input.set_value(initial, window, cx);
-            if !edit_url {
-                input.focus(window, cx);
-            }
-        });
-        url.update(cx, |input, cx| {
-            input.set_value(initial_url, window, cx);
-            if edit_url {
-                input.focus(window, cx);
-            }
+        name.update(cx, |input, cx| input.set_value(initial, window, cx));
+        url.update(cx, |input, cx| input.set_value(initial_url, window, cx));
+        // A field takes focus only once it is on screen, which is the next
+        // frame for a dialog that is just opening.
+        let first = if edit_url { url } else { name };
+        window.on_next_frame(move |window, cx| {
+            first.update(cx, |input, cx| input.focus(window, cx));
+            window.refresh();
         });
         let description = match &self.dialog {
             Some(RefDialog::DescribeBranch { name }) => self
