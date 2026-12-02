@@ -10,6 +10,7 @@ mod clone;
 mod new_repo;
 mod optimize;
 mod remove_ignored;
+mod restore_deleted;
 pub(crate) mod title_bar;
 
 use bonsai_git::{DiffTarget, Git, Oid, Repository, Snapshot};
@@ -26,6 +27,7 @@ use gpui_kit::{
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
 pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
 pub use remove_ignored::{RemoveIgnoredDialog, RemoveIgnoredEvent};
+pub use restore_deleted::{RestoreDeletedDialog, RestoreDeletedEvent, matches_filter};
 pub use title_bar::BranchSummary;
 
 use crate::{
@@ -177,6 +179,8 @@ pub struct Workspace {
     clean_up: Option<(Entity<CleanUpDialog>, Subscription)>,
     remove_ignored_handle: DialogHandle,
     remove_ignored: Option<(Entity<RemoveIgnoredDialog>, Subscription)>,
+    restore_deleted_handle: DialogHandle,
+    restore_deleted: Option<(Entity<RestoreDeletedDialog>, Subscription)>,
     optimize_handle: DialogHandle,
     optimize: Option<(Entity<OptimizeDialog>, Subscription)>,
     repo_settings: Option<(Entity<RepoSettingsSheet>, Subscription)>,
@@ -272,6 +276,8 @@ impl Workspace {
             clean_up: None,
             remove_ignored_handle: DialogHandle::new(false),
             remove_ignored: None,
+            restore_deleted_handle: DialogHandle::new(false),
+            restore_deleted: None,
             optimize_handle: DialogHandle::new(false),
             optimize: None,
             repo_settings: None,
@@ -1340,6 +1346,76 @@ impl Workspace {
         .on_cancel(move |_, _, cx| {
             let _ = this.update(cx, |workspace, cx| {
                 workspace.remove_ignored = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Opens Restore Deleted Files for the active repository.
+    pub fn show_restore_deleted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| RestoreDeletedDialog::new(model, window, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &RestoreDeletedEvent, window, cx| match event {
+                RestoreDeletedEvent::Done => {
+                    this.restore_deleted_handle.close(window, cx);
+                    this.restore_deleted = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.restore_deleted = Some((dialog, events));
+        self.restore_deleted_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn restore_deleted_dialog(&self) -> Option<&Entity<RestoreDeletedDialog>> {
+        self.restore_deleted.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_restore_deleted(
+        &mut self,
+        _: &commands::RestoreDeletedFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_restore_deleted(window, cx);
+    }
+
+    fn render_restore_deleted(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup(
+            "workspace.restore-deleted.popup",
+            "Restore Deleted Files",
+            cx,
+        )
+        .max_w(px(560.))
+        .when_some(
+            self.restore_deleted
+                .as_ref()
+                .map(|(dialog, _)| dialog.clone()),
+            gpui_kit::ParentElement::child,
+        );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.restore-deleted",
+            &self.restore_deleted_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.restore_deleted = None;
                 cx.notify();
             });
             true
@@ -3822,6 +3898,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_repo_settings))
             .on_action(cx.listener(Self::on_clean_up))
             .on_action(cx.listener(Self::on_remove_ignored))
+            .on_action(cx.listener(Self::on_restore_deleted))
             .on_action(cx.listener(Self::on_optimize))
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_redo))
@@ -3881,6 +3958,7 @@ impl Render for Workspace {
             .child(self.render_repo_settings(window, cx))
             .child(self.render_clean_up(window, cx))
             .child(self.render_remove_ignored(window, cx))
+            .child(self.render_restore_deleted(window, cx))
             .child(self.render_optimize(window, cx))
             .child(self.render_publish(window, cx))
             .child(self.render_create_pull(window, cx))

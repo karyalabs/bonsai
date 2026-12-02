@@ -13,6 +13,7 @@ mod clone;
 mod commit;
 mod compare;
 mod conflict;
+mod deleted;
 mod diff;
 mod error;
 mod external_tool;
@@ -53,6 +54,7 @@ pub use clone::{CloneOptions, CloneProgress, clone_name};
 pub use commit::{CommitOptions, Signing};
 pub use compare::Comparison;
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};
+pub use deleted::{DeletedFile, parse_deleted};
 pub use diff::{
     DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts, Whitespace,
     parse_numstat,

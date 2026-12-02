@@ -425,6 +425,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.settings",
         "repository.clean-up-branches",
         "repository.remove-ignored",
+        "repository.restore-deleted",
         "repository.optimize",
         "repository.apply-patch",
         "edit.redo",
@@ -752,6 +753,63 @@ fn removes_ignored_folders_and_keeps_ignored_files_unless_chosen(cx: &mut TestAp
     });
     assert!(!root.join("target").exists());
     assert!(root.join(".env").exists());
+}
+
+#[gpui_kit::test]
+fn finds_a_deleted_file_and_restores_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    std::fs::write(root.join("notes.md"), "first notes\n").unwrap();
+    std::fs::write(root.join("plan.md"), "plan\n").unwrap();
+    for args in [
+        vec!["add", "."],
+        vec!["commit", "-q", "-m", "Start"],
+        vec!["rm", "-q", "notes.md", "plan.md"],
+        vec!["commit", "-q", "-m", "Tidy up"],
+    ] {
+        let mut full = vec![
+            "-c",
+            "user.name=Ada Lovelace",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        full.extend(args);
+        git.run(&git.command(full).cwd(&root)).unwrap();
+    }
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::RestoreDeletedFiles);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.restore_deleted_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, cx| {
+        let mut paths: Vec<&str> = dialog.files().iter().map(|f| f.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["notes.md", "plan.md"]);
+        assert!(dialog.files().iter().all(|f| f.summary == "Tidy up"));
+        assert_eq!(dialog.visible(cx).len(), 2);
+        assert!(super::matches_filter(&dialog.files()[0], "TIDY"));
+        assert!(!super::matches_filter(&dialog.files()[0], "tidy nothing"));
+    });
+    dialog.update(cx, |dialog, cx| dialog.toggle("notes.md", cx));
+    dialog.update(cx, super::restore_deleted::RestoreDeletedDialog::restore);
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, _| {
+        assert!(workspace.restore_deleted_dialog().is_none());
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.md")).unwrap(),
+        "first notes\n"
+    );
+    assert!(!root.join("plan.md").exists());
 }
 
 #[gpui_kit::test]
