@@ -426,6 +426,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.clean-up-branches",
         "repository.remove-ignored",
         "repository.restore-deleted",
+        "repository.branch-versions",
         "repository.optimize",
         "repository.apply-patch",
         "edit.redo",
