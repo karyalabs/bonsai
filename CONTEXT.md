@@ -70,6 +70,13 @@ on the LFS server. Storing a file with LFS adds its pattern; files already in
 history stay as they are until purged or rewritten.
 _Avoid_: Large files (any big file), annex
 
+**Sparse checkout**:
+A working tree with only some of the repository's folders on disk, chosen in
+Repository Settings (Git's cone mode: whole folders, plus the files at the
+top of the repository). Left-out folders are still in every commit and
+come back with Check Out Everything.
+_Avoid_: Partial clone (that skips downloading objects), shallow clone
+
 **New repository**:
 A repository started on this Mac from File > New Repository: a folder, a
 first branch, and optional starting files (a `.gitignore` for the project's
