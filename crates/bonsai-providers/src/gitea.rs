@@ -8,9 +8,9 @@ use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
     HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
     Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
-    NewRepository, Page, Person, Provider, ProviderKind, PullRequest, Release, ReleaseAsset,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict,
-    count_lines, draft_title, github::next_link, percent_encode,
+    NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
+    PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request, Response,
+    Result, StateFilter, Verdict, count_lines, draft_title, github::next_link, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1079,6 +1079,75 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn can_list_notifications(&self) -> bool {
+        true
+    }
+
+    fn notifications<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Notification>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/notifications?status-types=unread&limit=50",
+                self.repo_url(full_name)?
+            );
+            let threads: Vec<ThreadBody> = self.get(token, url).await?;
+            Ok(threads
+                .into_iter()
+                .map(|thread| {
+                    let subject = match thread.subject.kind.as_str() {
+                        "Pull" => NotificationSubject::PullRequest,
+                        "Issue" => NotificationSubject::Issue,
+                        "Commit" => NotificationSubject::Commit,
+                        _ => NotificationSubject::Other,
+                    };
+                    let number = match subject {
+                        NotificationSubject::PullRequest | NotificationSubject::Issue => thread
+                            .subject
+                            .url
+                            .as_deref()
+                            .and_then(|url| url.rsplit('/').next())
+                            .and_then(|last| last.parse().ok()),
+                        _ => None,
+                    };
+                    let reason = match thread.subject.state.as_deref() {
+                        Some("closed") => "Closed",
+                        Some("merged") => "Merged",
+                        _ => "Updated",
+                    };
+                    Notification {
+                        id: thread.id.to_string(),
+                        title: thread.subject.title,
+                        subject,
+                        number,
+                        reason: reason.to_owned(),
+                        web_url: thread.subject.html_url.filter(|url| !url.is_empty()),
+                        updated_at: thread.updated_at,
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn mark_notification_read<'a>(
+        &'a self,
+        token: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/notifications/threads/{}?to-status=read",
+                self.api,
+                percent_encode(id)
+            );
+            self.send(Request::patch(url, Vec::new()), Some(token))
+                .await?;
+            Ok(())
+        })
+    }
+
     fn can_set_milestone(&self) -> bool {
         true
     }
@@ -1607,6 +1676,23 @@ impl Repo {
             updated_at: self.updated_at,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ThreadBody {
+    id: u64,
+    updated_at: String,
+    subject: ThreadSubject,
+}
+
+#[derive(Deserialize)]
+struct ThreadSubject {
+    title: String,
+    url: Option<String>,
+    html_url: Option<String>,
+    #[serde(rename = "type")]
+    kind: String,
+    state: Option<String>,
 }
 
 #[cfg(test)]

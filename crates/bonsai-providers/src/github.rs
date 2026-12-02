@@ -9,9 +9,10 @@ use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
     ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
-    NewPullRequest, NewRelease, NewRepository, Page, Person, Provider, ProviderKind, PullRequest,
-    REACTIONS, Reaction, Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request,
-    Response, Result, StateFilter, Verdict, form_encode, percent_encode,
+    NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
+    Provider, ProviderKind, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict,
+    form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1633,6 +1634,80 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    fn can_list_notifications(&self) -> bool {
+        true
+    }
+
+    fn notifications<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Notification>>> {
+        Box::pin(async move {
+            let url = format!("{}/notifications?per_page=50", self.repo_url(full_name)?);
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let threads: Vec<ThreadBody> = self.parse(&response.body)?;
+            Ok(threads
+                .into_iter()
+                .map(|thread| {
+                    let last = thread
+                        .subject
+                        .url
+                        .as_deref()
+                        .and_then(|url| url.rsplit('/').next())
+                        .map(str::to_owned);
+                    let number = last.as_deref().and_then(|last| last.parse().ok());
+                    let repo = format!("https://{}/{full_name}", self.host);
+                    let (subject, web_url) = match thread.subject.kind.as_str() {
+                        "PullRequest" => (
+                            NotificationSubject::PullRequest,
+                            number.map(|n| format!("{repo}/pull/{n}")),
+                        ),
+                        "Issue" => (
+                            NotificationSubject::Issue,
+                            number.map(|n| format!("{repo}/issues/{n}")),
+                        ),
+                        "Release" => (
+                            NotificationSubject::Release,
+                            Some(format!("{repo}/releases")),
+                        ),
+                        "Commit" => (
+                            NotificationSubject::Commit,
+                            last.map(|sha| format!("{repo}/commit/{sha}")),
+                        ),
+                        _ => (NotificationSubject::Other, Some(repo)),
+                    };
+                    let number = match subject {
+                        NotificationSubject::PullRequest | NotificationSubject::Issue => number,
+                        _ => None,
+                    };
+                    Notification {
+                        id: thread.id,
+                        title: thread.subject.title,
+                        subject,
+                        number,
+                        reason: crate::types::reason_text(&thread.reason),
+                        web_url,
+                        updated_at: thread.updated_at,
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn mark_notification_read<'a>(
+        &'a self,
+        token: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/notifications/threads/{}", self.api, percent_encode(id));
+            self.send(Request::patch(url, Vec::new()), Some(token))
+                .await?;
+            Ok(())
+        })
+    }
+
     fn can_set_milestone(&self) -> bool {
         true
     }
@@ -2289,6 +2364,22 @@ impl Repo {
             updated_at: self.updated_at,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ThreadBody {
+    id: String,
+    reason: String,
+    updated_at: String,
+    subject: ThreadSubject,
+}
+
+#[derive(Deserialize)]
+struct ThreadSubject {
+    title: String,
+    url: Option<String>,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[cfg(test)]

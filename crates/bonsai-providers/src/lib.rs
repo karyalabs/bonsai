@@ -23,8 +23,8 @@ pub use types::{
     Account, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error, FileChange,
     InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
     LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
-    NewRepository, Page, Person, Provider, ProviderKind, PullRequest, REACTIONS, Reaction, Release,
-    ReleaseAsset, RemoteRepository, RepositoryQuery, Result, StateFilter, Verdict, count_lines,
-    draft_title, reaction_emoji,
+    NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
+    PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, RemoteRepository, RepositoryQuery,
+    Result, StateFilter, Verdict, count_lines, draft_title, reaction_emoji,
 };
 pub use web_links::WebRepository;

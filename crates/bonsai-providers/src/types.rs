@@ -244,6 +244,63 @@ pub enum ItemKind {
     Issue,
 }
 
+/// What an inbox notification is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationSubject {
+    PullRequest,
+    Issue,
+    Release,
+    Commit,
+    Other,
+}
+
+/// One unread notification or to-do in the account's inbox, for a
+/// repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notification {
+    /// What the host calls it by, to mark it read.
+    pub id: String,
+    pub title: String,
+    pub subject: NotificationSubject,
+    /// The pull request's or issue's number, when it is one.
+    pub number: Option<u64>,
+    /// Why it reached the account, in words: "Review requested",
+    /// "Mentioned".
+    pub reason: String,
+    /// Where it opens in a browser, when the host says.
+    pub web_url: Option<String>,
+    /// RFC 3339.
+    pub updated_at: String,
+}
+
+/// Puts a host's reason for a notification into words.
+#[must_use]
+pub(crate) fn reason_text(reason: &str) -> String {
+    match reason {
+        "assign" | "assigned" => "Assigned".to_owned(),
+        "author" => "You opened it".to_owned(),
+        "comment" | "commented" => "New comment".to_owned(),
+        "ci_activity" | "build_failed" => "CI finished".to_owned(),
+        "invitation" | "member_access_requested" => "Invitation".to_owned(),
+        "manual" => "Subscribed".to_owned(),
+        "mention" | "mentioned" | "directly_addressed" => "Mentioned".to_owned(),
+        "review_requested" | "review_submitted" => "Review requested".to_owned(),
+        "security_alert" => "Security alert".to_owned(),
+        "state_change" | "marked" => "State changed".to_owned(),
+        "subscribed" => "Watching".to_owned(),
+        "team_mention" => "Team mentioned".to_owned(),
+        "approval_required" | "unmergeable" | "merge_train_removed" => "Needs attention".to_owned(),
+        other => {
+            let words = other.replace('_', " ");
+            let mut chars = words.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
 /// One comment in a pull request's or issue's conversation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Comment {
@@ -1081,6 +1138,33 @@ pub trait Provider: Send + Sync {
                 "{name} comments can't be deleted from Bonsai."
             )))
         })
+    }
+
+    /// Whether the account's notifications for a repository can be listed
+    /// and marked read: GitHub, GitLab (to-dos) and Gitea can.
+    fn can_list_notifications(&self) -> bool {
+        false
+    }
+
+    /// The account's unread notifications for a repository, newest first:
+    /// the first 50.
+    fn notifications<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Notification>>> {
+        let name = self.kind().name();
+        Box::pin(async move { Err(Error::Rejected(format!("{name} has no notifications."))) })
+    }
+
+    /// Marks one notification read, or a to-do done.
+    fn mark_notification_read<'a>(
+        &'a self,
+        _token: &'a str,
+        _id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move { Err(Error::Rejected(format!("{name} has no notifications."))) })
     }
 
     /// Whether pull requests and issues can be put in a milestone from
