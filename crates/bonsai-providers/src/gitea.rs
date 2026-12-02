@@ -6,12 +6,12 @@ use serde_json::json;
 
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, DraftComment, Error,
-    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
+    EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
+    ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, count_lines, draft_title,
-    github::next_link, percent_encode,
+    RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent, Verdict, count_lines,
+    draft_title, github::next_link, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -809,6 +809,27 @@ impl<C: HttpClient> Provider for Gitea<C> {
                         patch,
                     }
                 })
+                .collect())
+        })
+    }
+
+    fn events<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<TimelineEvent>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/issues/{number}/timeline?limit=50",
+                self.repo_url(full_name)?
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let entries: Vec<TimelineEntry> = self.parse(&response.body)?;
+            Ok(entries
+                .into_iter()
+                .filter_map(TimelineEntry::into_event)
                 .collect())
         })
     }
@@ -1861,5 +1882,79 @@ mod tests {
         assert_eq!(files[0], ("a.rs".into(), "@@ -1 +1 @@\n-old\n+new".into()));
         assert_eq!(files[1].0, "b c.rs");
         assert_eq!(files[1].1, "@@ -0,0 +1 @@\n+hi");
+    }
+}
+
+/// One entry of `issues/N/timeline`; comments are read separately.
+#[derive(Deserialize)]
+struct TimelineEntry {
+    #[serde(rename = "type")]
+    kind: String,
+    user: Option<EventUser>,
+    created_at: String,
+    #[serde(default)]
+    body: String,
+    label: Option<EventNamed>,
+    assignee: Option<EventUser>,
+    #[serde(default)]
+    removed_assignee: bool,
+    milestone: Option<EventTitled>,
+    old_milestone: Option<EventTitled>,
+    #[serde(default)]
+    old_title: String,
+    #[serde(default)]
+    new_title: String,
+}
+
+#[derive(Deserialize)]
+struct EventUser {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct EventNamed {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct EventTitled {
+    title: String,
+}
+
+impl TimelineEntry {
+    fn into_event(self) -> Option<TimelineEvent> {
+        let kind = match self.kind.as_str() {
+            // Gitea marks an added label with "1" and a removed one with "".
+            "label" if self.body == "1" => EventKind::Labeled(self.label?.name),
+            "label" => EventKind::Unlabeled(self.label?.name),
+            "assignees" if self.removed_assignee => EventKind::Unassigned(self.assignee?.login),
+            "assignees" => EventKind::Assigned(self.assignee?.login),
+            "review_request" if !self.removed_assignee => {
+                EventKind::ReviewRequested(self.assignee?.login)
+            }
+            "milestone" => match (self.milestone, self.old_milestone) {
+                (Some(milestone), _) if !milestone.title.is_empty() => {
+                    EventKind::Milestoned(milestone.title)
+                }
+                (_, Some(old)) => EventKind::Demilestoned(old.title),
+                _ => return None,
+            },
+            "change_title" => EventKind::Renamed {
+                from: self.old_title,
+                to: self.new_title,
+            },
+            "close" => EventKind::Closed,
+            "reopen" => EventKind::Reopened,
+            "merge_pull" => EventKind::Merged,
+            "delete_branch" => EventKind::BranchDeleted,
+            "lock" => EventKind::Locked,
+            "unlock" => EventKind::Unlocked,
+            _ => return None,
+        };
+        Some(TimelineEvent {
+            actor: self.user.map(|u| u.login).unwrap_or_default(),
+            created_at: self.created_at,
+            kind,
+        })
     }
 }

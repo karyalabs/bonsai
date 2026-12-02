@@ -13,10 +13,10 @@ use std::{
 use bonsai_git::{MergePreview, NewWorktree, Snapshot};
 use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
-    ChangedFile, Check, CheckState, Comment, DraftComment, FileChange, HttpClient, Issue, ItemEdit,
-    ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod, Milestone, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, StateFilter, Verdict,
-    hosted_repository, reaction_emoji,
+    ChangedFile, Check, CheckState, Comment, DraftComment, EventKind, FileChange, HttpClient,
+    Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod,
+    Milestone, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction,
+    StateFilter, TimelineEvent, Verdict, hosted_repository, reaction_emoji,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -714,6 +714,10 @@ pub struct HostedView {
     started: bool,
     /// Each item's comments, by number, loaded when it is first shown.
     conversations: std::collections::HashMap<u64, Conversation>,
+    /// Each item's events besides comments, by number, with the item's
+    /// `updated_at` when they were read so a newer item reads them again.
+    /// `None` while loading; a host that fails to give them gives none.
+    events: std::collections::HashMap<u64, (String, Option<Vec<TimelineEvent>>)>,
     /// Each pull request's CI checks, by number, loaded with its comments.
     checks: std::collections::HashMap<u64, Checks>,
     /// Reads the selected pull request's checks again while some run.
@@ -1175,6 +1179,7 @@ impl HostedView {
             generation: 0,
             started: false,
             conversations: std::collections::HashMap::new(),
+            events: std::collections::HashMap::new(),
             checks: std::collections::HashMap::new(),
             checks_poll: None,
             rerunning: None,
@@ -1721,6 +1726,7 @@ impl HostedView {
         self.load_commits(cx);
         self.load_candidates(cx);
         self.load_milestones(cx);
+        self.load_events(cx);
         let Some(number) = self.selected else {
             return;
         };
@@ -1750,6 +1756,52 @@ impl HostedView {
                     },
                 );
                 cx.notify();
+            });
+        }));
+    }
+
+    /// The selected item's events besides comments, once read.
+    #[must_use]
+    pub fn events(&self, number: u64) -> &[TimelineEvent] {
+        self.events
+            .get(&number)
+            .and_then(|(_, events)| events.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// Reads the selected item's events the first time it is shown, and
+    /// again once the host says it changed.
+    fn load_events(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let number = item.number;
+        let stamp = item.updated_at.clone();
+        if self
+            .events
+            .get(&number)
+            .is_some_and(|(read, _)| *read == stamp)
+        {
+            return;
+        }
+        let Ok((target, api, provider)) = self.session() else {
+            return;
+        };
+        let kind = self.item_kind();
+        let kept = self.events.remove(&number).and_then(|(_, events)| events);
+        self.events.insert(number, (stamp.clone(), kept));
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider.events(&api, &target.full_name, kind, number).await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .events
+                    .get(&number)
+                    .is_some_and(|(read, _)| *read == stamp)
+                {
+                    this.events
+                        .insert(number, (stamp, Some(result.unwrap_or_default())));
+                    cx.notify();
+                }
             });
         }));
     }
@@ -5039,22 +5091,24 @@ impl HostedView {
                 .text_color(c.destructive)
                 .child(error.clone())
                 .into_any_element(),
-            Some(Conversation::Loaded(comments)) if comments.is_empty() => div()
-                .text_sm()
-                .text_color(c.muted_foreground)
-                .child("No comments yet.")
-                .into_any_element(),
+            Some(Conversation::Loaded(comments))
+                if comments.is_empty() && this.events(item.number).is_empty() =>
+            {
+                div()
+                    .text_sm()
+                    .text_color(c.muted_foreground)
+                    .child("No comments yet.")
+                    .into_any_element()
+            }
             Some(Conversation::Loaded(comments)) => {
                 let mut list = div().flex().flex_col().gap(px(10.));
-                for (i, comment) in comments.iter().enumerate() {
-                    list = list.child(Self::render_comment(
-                        view,
-                        this,
-                        item.number,
-                        i,
-                        comment,
-                        cx,
-                    ));
+                for entry in timeline(comments, this.events(item.number)) {
+                    list = list.child(match entry {
+                        Entry::Comment(i, comment) => {
+                            Self::render_comment(view, this, item.number, i, comment, cx)
+                        }
+                        Entry::Event(event) => Self::render_event(event, cx),
+                    });
                 }
                 list.into_any_element()
             }
@@ -5443,6 +5497,68 @@ impl HostedView {
             );
         }
         Some(row.into_any_element())
+    }
+
+    /// One event in an item's conversation, as a line between comments.
+    fn render_event(event: &TimelineEvent, cx: &App) -> AnyElement {
+        let theme = UiTheme::read(cx);
+        let c = &theme.colors;
+        let icon = match &event.kind {
+            EventKind::Labeled(_) | EventKind::Unlabeled(_) => LucideIcon::Tag,
+            EventKind::Assigned(_) => LucideIcon::UserPlus,
+            EventKind::Unassigned(_) => LucideIcon::UserMinus,
+            EventKind::ReviewRequested(_) => LucideIcon::Eye,
+            EventKind::Milestoned(_) | EventKind::Demilestoned(_) => LucideIcon::Milestone,
+            EventKind::Renamed { .. } => LucideIcon::Pencil,
+            EventKind::Closed => LucideIcon::CircleX,
+            EventKind::Reopened => LucideIcon::CircleDot,
+            EventKind::Merged => LucideIcon::GitMerge,
+            EventKind::ForcePushed => LucideIcon::GitCommitHorizontal,
+            EventKind::BranchDeleted => LucideIcon::Trash2,
+            EventKind::Locked => LucideIcon::Lock,
+            EventKind::Unlocked => LucideIcon::LockOpen,
+        };
+        let actor = if event.actor.is_empty() {
+            "Someone".to_owned()
+        } else {
+            event.actor.clone()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .text_xs()
+            .text_color(c.muted_foreground)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .size(px(22.))
+                    .rounded_full()
+                    .bg(c.muted)
+                    .child(lucide(icon).size(px(12.)).text_color(c.muted_foreground)),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    gpui_kit::StyledText::new(format!(
+                        "{actor} {} · {}",
+                        event.describe(),
+                        when(&event.created_at)
+                    ))
+                    .with_highlights([(
+                        0..actor.len(),
+                        gpui_kit::HighlightStyle {
+                            color: Some(c.foreground.into()),
+                            font_weight: Some(gpui_kit::FontWeight::MEDIUM),
+                            ..Default::default()
+                        },
+                    )]),
+                ),
+            )
+            .into_any_element()
     }
 
     /// One comment in an item's conversation, with Edit and Delete on the
@@ -7117,6 +7233,34 @@ fn conflict_note(conflicts: &[String], base: &str) -> String {
             if rest.len() == 1 { "file" } else { "files" }
         ),
     }
+}
+
+/// One entry in an item's conversation.
+pub(crate) enum Entry<'a> {
+    Comment(usize, &'a Comment),
+    Event(&'a TimelineEvent),
+}
+
+/// Comments and events together, oldest first. Comments keep their index
+/// for editing; at the same moment a comment comes first.
+pub(crate) fn timeline<'a>(comments: &'a [Comment], events: &'a [TimelineEvent]) -> Vec<Entry<'a>> {
+    let mut entries: Vec<(&str, Entry<'a>)> = comments
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.created_at.as_str(), Entry::Comment(i, c)))
+        .chain(
+            events
+                .iter()
+                .map(|e| (e.created_at.as_str(), Entry::Event(e))),
+        )
+        .collect();
+    // Hosts write times in different shapes, so compare moments; unreadable
+    // ones go last.
+    entries.sort_by_key(|(time, _)| {
+        let moment = parse_time(time);
+        (moment.is_none(), moment)
+    });
+    entries.into_iter().map(|(_, entry)| entry).collect()
 }
 
 /// How far a pull request's branch is behind its base.

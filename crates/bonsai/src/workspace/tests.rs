@@ -2577,6 +2577,84 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn shows_events_between_comments(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Canned(vec![
+            (
+                "/pulls?",
+                format!("[{}]", pull(7, "feature/sync", "ada/engine", false)),
+            ),
+            (
+                "/issues/7/comments",
+                r#"[{"id":1,"user":{"login":"grace"},"body":"Looks good","created_at":"2026-11-11T10:00:00Z"}]"#
+                    .to_owned(),
+            ),
+            (
+                "/issues/7/events",
+                r#"[{"event":"labeled","actor":{"login":"ada"},"created_at":"2026-11-11T09:00:00Z","label":{"name":"ui"}},
+                    {"event":"subscribed","actor":{"login":"ada"},"created_at":"2026-11-11T09:30:00Z"},
+                    {"event":"review_requested","actor":{"login":"ada"},"created_at":"2026-11-11T11:00:00Z","requested_reviewer":{"login":"grace"}}]"#
+                    .to_owned(),
+            ),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(7, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let Some(crate::hosted::Conversation::Loaded(comments)) = view.conversation(7) else {
+                panic!("the comments load");
+            };
+            let order: Vec<String> = crate::hosted::timeline(comments, view.events(7))
+                .into_iter()
+                .map(|entry| match entry {
+                    crate::hosted::Entry::Comment(_, c) => {
+                        format!("{}: {}", c.author.username, c.body)
+                    }
+                    crate::hosted::Entry::Event(e) => format!("{} {}", e.actor, e.describe()),
+                })
+                .collect();
+            assert_eq!(
+                order,
+                vec![
+                    "ada added the ui label",
+                    "grace: Looks good",
+                    "ada requested a review from grace",
+                ]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn keeps_an_unsent_comment_with_its_pull_request(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

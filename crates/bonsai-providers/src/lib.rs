@@ -21,11 +21,11 @@ pub use oauth::{Pkce, Tokens};
 pub use remote_url::hosted_repository;
 pub use types::{
     Account, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, DraftComment, Error,
-    FileChange, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
-    Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
-    NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
-    PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, RemoteRepository,
-    RepositoryQuery, Result, StateFilter, Verdict, commit_title, count_lines, draft_title,
-    reaction_emoji,
+    EventKind, FileChange, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
+    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
+    NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
+    Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset,
+    RemoteRepository, RepositoryQuery, Result, StateFilter, TimelineEvent, Verdict, commit_title,
+    count_lines, draft_title, reaction_emoji,
 };
 pub use web_links::WebRepository;

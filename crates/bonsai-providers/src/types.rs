@@ -303,6 +303,70 @@ pub(crate) fn reason_text(reason: &str) -> String {
     }
 }
 
+/// Something that happened to a pull request or issue besides a comment,
+/// shown between the comments in its conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineEvent {
+    /// Who did it, by login; empty when the host does not say.
+    pub actor: String,
+    /// RFC 3339.
+    pub created_at: String,
+    pub kind: EventKind,
+}
+
+/// What a [`TimelineEvent`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Labeled(String),
+    Unlabeled(String),
+    Assigned(String),
+    Unassigned(String),
+    ReviewRequested(String),
+    Milestoned(String),
+    Demilestoned(String),
+    Renamed { from: String, to: String },
+    Closed,
+    Reopened,
+    Merged,
+    ForcePushed,
+    BranchDeleted,
+    Locked,
+    Unlocked,
+}
+
+impl TimelineEvent {
+    /// The event as a phrase that follows the actor's name, such as
+    /// "added the bug label".
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match &self.kind {
+            EventKind::Labeled(label) => format!("added the {label} label"),
+            EventKind::Unlabeled(label) => format!("removed the {label} label"),
+            EventKind::Assigned(who) if *who == self.actor => "self-assigned this".to_owned(),
+            EventKind::Assigned(who) => format!("assigned {who}"),
+            EventKind::Unassigned(who) if *who == self.actor => {
+                "removed their assignment".to_owned()
+            }
+            EventKind::Unassigned(who) => format!("unassigned {who}"),
+            EventKind::ReviewRequested(who) => format!("requested a review from {who}"),
+            EventKind::Milestoned(title) => format!("added this to the {title} milestone"),
+            EventKind::Demilestoned(title) => {
+                format!("removed this from the {title} milestone")
+            }
+            EventKind::Renamed { from, to } => {
+                format!("changed the title from \u{201c}{from}\u{201d} to \u{201c}{to}\u{201d}")
+            }
+            EventKind::Closed => "closed this".to_owned(),
+            EventKind::Reopened => "reopened this".to_owned(),
+            EventKind::Merged => "merged this".to_owned(),
+            EventKind::ForcePushed => "force-pushed the branch".to_owned(),
+            EventKind::BranchDeleted => "deleted the branch".to_owned(),
+            EventKind::Locked => "locked the conversation".to_owned(),
+            EventKind::Unlocked => "unlocked the conversation".to_owned(),
+        }
+    }
+}
+
 /// One comment in a pull request's or issue's conversation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Comment {
@@ -903,6 +967,19 @@ pub trait Provider: Send + Sync {
         full_name: &'a str,
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<ChangedFile>>>;
+
+    /// What happened to a pull request or issue besides comments, such as
+    /// labels, assignments, renames and state changes, oldest first. Hosts
+    /// that do not report them give none.
+    fn events<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _kind: ItemKind,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<Vec<TimelineEvent>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 
     /// A pull request's commits, oldest first, the first 100.
     fn pull_commits<'a>(

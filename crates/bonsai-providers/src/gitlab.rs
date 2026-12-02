@@ -6,12 +6,12 @@ use serde_json::{Value, json};
 
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
+    EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
+    ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, draft_title, form_encode,
-    github::next_link, oauth::Tokens, percent_encode,
+    RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent, Verdict, draft_title,
+    form_encode, github::next_link, oauth::Tokens, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -800,6 +800,83 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     }
                 })
                 .collect())
+        })
+    }
+
+    fn events<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<TimelineEvent>>> {
+        Box::pin(async move {
+            let base = format!(
+                "{}/{}/{number}",
+                self.project_url(full_name),
+                item_path(kind)
+            );
+            let mut events = Vec::new();
+            let response = self
+                .send(
+                    Request::get(format!("{base}/resource_label_events?per_page=100")),
+                    Some(token),
+                )
+                .await?;
+            let labels: Vec<LabelEvent> = self.parse(&response.body)?;
+            events.extend(labels.into_iter().filter_map(|e| {
+                let label = e.label?.name;
+                Some(TimelineEvent {
+                    actor: e.user.map(|u| u.username).unwrap_or_default(),
+                    created_at: e.created_at,
+                    kind: if e.action == "remove" {
+                        EventKind::Unlabeled(label)
+                    } else {
+                        EventKind::Labeled(label)
+                    },
+                })
+            }));
+            let response = self
+                .send(
+                    Request::get(format!("{base}/resource_milestone_events?per_page=100")),
+                    Some(token),
+                )
+                .await?;
+            let milestones: Vec<MilestoneEvent> = self.parse(&response.body)?;
+            events.extend(milestones.into_iter().filter_map(|e| {
+                let title = e.milestone?.title;
+                Some(TimelineEvent {
+                    actor: e.user.map(|u| u.username).unwrap_or_default(),
+                    created_at: e.created_at,
+                    kind: if e.action == "remove" {
+                        EventKind::Demilestoned(title)
+                    } else {
+                        EventKind::Milestoned(title)
+                    },
+                })
+            }));
+            let response = self
+                .send(
+                    Request::get(format!("{base}/resource_state_events?per_page=100")),
+                    Some(token),
+                )
+                .await?;
+            let states: Vec<StateEvent> = self.parse(&response.body)?;
+            events.extend(states.into_iter().filter_map(|e| {
+                let kind = match e.state.as_str() {
+                    "closed" => EventKind::Closed,
+                    "reopened" => EventKind::Reopened,
+                    "merged" => EventKind::Merged,
+                    _ => return None,
+                };
+                Some(TimelineEvent {
+                    actor: e.user.map(|u| u.username).unwrap_or_default(),
+                    created_at: e.created_at,
+                    kind,
+                })
+            }));
+            events.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            Ok(events)
         })
     }
 
@@ -2145,4 +2222,45 @@ struct TodoProject {
 struct TodoTarget {
     iid: Option<u64>,
     title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EventUser {
+    username: String,
+}
+
+/// One entry of `resource_label_events`.
+#[derive(Deserialize)]
+struct LabelEvent {
+    action: String,
+    user: Option<EventUser>,
+    created_at: String,
+    label: Option<EventLabel>,
+}
+
+#[derive(Deserialize)]
+struct EventLabel {
+    name: String,
+}
+
+/// One entry of `resource_milestone_events`.
+#[derive(Deserialize)]
+struct MilestoneEvent {
+    action: String,
+    user: Option<EventUser>,
+    created_at: String,
+    milestone: Option<EventMilestone>,
+}
+
+#[derive(Deserialize)]
+struct EventMilestone {
+    title: String,
+}
+
+/// One entry of `resource_state_events`.
+#[derive(Deserialize)]
+struct StateEvent {
+    state: String,
+    user: Option<EventUser>,
+    created_at: String,
 }
