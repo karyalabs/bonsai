@@ -125,6 +125,85 @@ pub fn split_message(message: &str) -> (String, String) {
     (summary, body)
 }
 
+/// The Conventional Commits types offered first, with what each is for.
+pub const COMMIT_TYPES: [(&str, &str); 11] = [
+    ("feat", "A new feature"),
+    ("fix", "A bug fix"),
+    ("docs", "Documentation only"),
+    ("refactor", "Neither fixes a bug nor adds a feature"),
+    ("perf", "Makes something faster"),
+    ("test", "Adds or corrects tests"),
+    ("build", "The build system or dependencies"),
+    ("ci", "CI configuration and scripts"),
+    ("style", "Formatting, no change in meaning"),
+    ("chore", "Other changes that don't touch the code"),
+    ("revert", "Reverts an earlier commit"),
+];
+
+/// A summary's Conventional Commits prefix, `type(scope)!: `, split into
+/// the type, the scope with its parentheses and `!` (possibly empty), and
+/// the rest of the summary.
+#[must_use]
+pub fn conventional_prefix(summary: &str) -> Option<(&str, &str, &str)> {
+    let (head, rest) = summary.split_once(": ")?;
+    let kind_end = head
+        .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'))
+        .unwrap_or(head.len());
+    let (kind, tail) = head.split_at(kind_end);
+    let scope_ok = tail.is_empty()
+        || tail == "!"
+        || (tail.starts_with('(')
+            && (tail.ends_with(')') || tail.ends_with(")!"))
+            && !tail[1..].contains('('));
+    // Types are lowercase words, so `Mill: add a` isn't one.
+    (kind.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && scope_ok)
+        .then_some((kind, tail, rest))
+}
+
+/// Whether most of these commit messages follow Conventional Commits, so
+/// the composer offers commit types.
+#[must_use]
+pub fn uses_conventional_commits(messages: &[String]) -> bool {
+    let matching = messages
+        .iter()
+        .filter(|message| conventional_prefix(&split_message(message).0).is_some())
+        .count();
+    messages.len() >= 3 && matching * 5 >= messages.len() * 3
+}
+
+/// `summary` with its Conventional Commits type set to `kind`, keeping any
+/// scope and `!`.
+#[must_use]
+pub fn with_commit_type(summary: &str, kind: &str) -> String {
+    match conventional_prefix(summary) {
+        Some((_, tail, rest)) => format!("{kind}{tail}: {rest}"),
+        None => format!("{kind}: {}", summary.trim_start()),
+    }
+}
+
+/// The types to offer: the ones this repository's recent messages use,
+/// most used first, then the standard ones.
+#[must_use]
+pub fn commit_types(messages: &[String]) -> Vec<String> {
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for message in messages {
+        if let Some((kind, ..)) = conventional_prefix(&split_message(message).0) {
+            match seen.iter_mut().find(|(k, _)| k == kind) {
+                Some((_, count)) => *count += 1,
+                None => seen.push((kind.to_owned(), 1)),
+            }
+        }
+    }
+    seen.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let mut types: Vec<String> = seen.into_iter().map(|(kind, _)| kind).collect();
+    for (kind, _) in COMMIT_TYPES {
+        if !types.iter().any(|k| k == kind) {
+            types.push(kind.to_owned());
+        }
+    }
+    types
+}
+
 // Amend, sign-off and skipping hooks are independent switches.
 #[allow(clippy::struct_excessive_bools)]
 pub struct CommitComposer {
@@ -145,6 +224,9 @@ pub struct CommitComposer {
     /// People who recently committed here, offered as co-authors.
     authors: Vec<(String, String)>,
     authors_menu: Entity<MenuState>,
+    /// The recent messages follow Conventional Commits: offer types.
+    conventional: bool,
+    types_menu: Entity<MenuState>,
     /// Where open issues are read from, for Close an Issue.
     hosted: Option<HostedEnv>,
     /// Open issues on the hosted repository, newest activity first.
@@ -181,6 +263,7 @@ impl CommitComposer {
         let authors_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(320.)));
         let issues_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(360.)));
         let commit_menu = cx.new(|cx| MenuState::new(Vec::new(), cx));
+        let types_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(300.)));
         let subscriptions = vec![
             cx.subscribe_in(&summary, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter {
@@ -268,6 +351,8 @@ impl CommitComposer {
             prepared: None,
             authors: Vec::new(),
             authors_menu,
+            conventional: false,
+            types_menu,
             hosted: None,
             issues: Vec::new(),
             issues_menu,
@@ -476,8 +561,10 @@ impl CommitComposer {
                 if untouched && !this.amend {
                     this.reset_message(window, cx);
                 }
+                this.conventional = uses_conventional_commits(&this.recent);
                 this.rebuild_recent_menu(cx);
                 this.rebuild_authors_menu(cx);
+                this.rebuild_types_menu(cx);
                 cx.notify();
             });
         })
@@ -501,6 +588,51 @@ impl CommitComposer {
             .collect();
         self.recent_menu
             .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Whether the composer offers Conventional Commits types.
+    #[must_use]
+    pub fn offers_types(&self) -> bool {
+        self.conventional
+    }
+
+    fn rebuild_types_menu(&mut self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let heading = MenuItem::label("composer.types", "Commit Type");
+        let items: Vec<MenuItem> = std::iter::once(heading)
+            .chain(
+                commit_types(&self.recent)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, kind)| {
+                        let description = COMMIT_TYPES
+                            .iter()
+                            .find(|(k, _)| *k == kind)
+                            .map(|(_, d)| *d);
+                        let this = this.clone();
+                        let item = MenuItem::new(("composer.type", index), kind.clone());
+                        let item = match description {
+                            Some(description) => item.description(description),
+                            None => item,
+                        };
+                        item.on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| this.set_type(&kind, window, cx));
+                        })
+                    }),
+            )
+            .collect();
+        self.types_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Sets the summary's Conventional Commits type, keeping its scope.
+    pub fn set_type(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let summary = with_commit_type(&self.summary.read(cx).value(), kind);
+        self.summary.update(cx, |input, cx| {
+            input.set_value(summary, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
     }
 
     fn rebuild_authors_menu(&mut self, cx: &mut Context<Self>) {
@@ -914,6 +1046,42 @@ impl Render for CommitComposer {
                         )
                     })
                     .child(div().flex_1())
+                    .when(self.conventional, |this| {
+                        let theme = theme.clone();
+                        let summary = self.summary.read(cx).value().to_string();
+                        let current = conventional_prefix(&summary)
+                            .map(|(kind, ..)| kind.to_owned());
+                        this.child(
+                            Menu::new(&self.types_menu, "Commit type")
+                                .trigger_style_with(move |button| {
+                                    style_button(
+                                        button,
+                                        false,
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        &theme,
+                                    )
+                                })
+                                .trigger(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_xs()
+                                        .text_color(if current.is_some() {
+                                            c.foreground
+                                        } else {
+                                            c.muted_foreground
+                                        })
+                                        .child(
+                                            lucide(LucideIcon::Tag)
+                                                .size(px(13.))
+                                                .text_color(c.muted_foreground),
+                                        )
+                                        .child(current.unwrap_or_else(|| "type".to_owned())),
+                                ),
+                        )
+                    })
                     .when(!self.authors.is_empty(), |this| {
                         let theme = theme.clone();
                         this.child(
@@ -1083,6 +1251,42 @@ mod tests {
             add_issue_reference("Why.\nNote: it works", "Fixes #3"),
             "Why.\nNote: it works\n\nFixes #3"
         );
+    }
+
+    #[test]
+    fn reads_and_sets_conventional_commit_types() {
+        assert_eq!(
+            conventional_prefix("feat(ui)!: new sidebar"),
+            Some(("feat", "(ui)!", "new sidebar"))
+        );
+        assert_eq!(
+            conventional_prefix("fix: crash"),
+            Some(("fix", "", "crash"))
+        );
+        assert_eq!(conventional_prefix("Mill: add a"), None);
+        assert_eq!(conventional_prefix("Add a mill"), None);
+        assert_eq!(conventional_prefix("fix(a(b)): x"), None);
+        assert_eq!(
+            with_commit_type("feat(ui): new sidebar", "fix"),
+            "fix(ui): new sidebar"
+        );
+        assert_eq!(
+            with_commit_type("  New sidebar", "feat"),
+            "feat: New sidebar"
+        );
+        assert_eq!(with_commit_type("", "docs"), "docs: ");
+
+        let messages: Vec<String> = ["fix: a", "fix(ui): b", "docs: c", "Tidy up", "ci: d"]
+            .map(str::to_owned)
+            .to_vec();
+        assert!(uses_conventional_commits(&messages));
+        assert!(!uses_conventional_commits(&messages[3..]));
+        assert!(!uses_conventional_commits(
+            &["Add a", "Fix b", "feat: c"].map(str::to_owned)
+        ));
+        let types = commit_types(&messages);
+        assert_eq!(&types[..4], ["fix", "docs", "ci", "feat"]);
+        assert_eq!(types.len(), COMMIT_TYPES.len());
     }
 
     #[test]
@@ -1437,5 +1641,41 @@ mod tests {
             repository.recent_messages(5).unwrap(),
             ["Mill: add a\n\nIt grinds."]
         );
+    }
+
+    #[gpui_kit::test]
+    fn offers_commit_types_where_history_uses_them(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let repository =
+            Repository::init(&Git::locate(None).unwrap(), dir.path(), Some("main")).unwrap();
+        git(dir.path(), &["config", "user.name", "Bonsai"]);
+        git(dir.path(), &["config", "user.email", "bonsai@example.com"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        for message in ["feat: start", "fix(io): read", "docs: readme"] {
+            git(
+                dir.path(),
+                &["commit", "-q", "--allow-empty", "-m", message],
+            );
+        }
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (composer, cx) =
+            cx.add_window_view(|window, cx| CommitComposer::new(model.clone(), window, cx));
+        cx.run_until_parked();
+        composer.read_with(cx, |composer, _| assert!(composer.offers_types()));
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_message("write files", window, cx);
+            composer.set_type("feat", window, cx);
+        });
+        composer.read_with(cx, |composer, cx| {
+            assert_eq!(composer.message(cx), "feat: write files");
+        });
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_message("feat(io): write files", window, cx);
+            composer.set_type("fix", window, cx);
+        });
+        composer.read_with(cx, |composer, cx| {
+            assert_eq!(composer.message(cx), "fix(io): write files");
+        });
     }
 }

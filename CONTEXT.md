@@ -121,6 +121,13 @@ trailer at the end of its message, which GitHub and GitLab show beside the
 author. Bonsai offers the people who recently committed to the repository.
 _Avoid_: Pair, contributor
 
+**Commit type**:
+The `type(scope):` prefix of a Conventional Commits summary, such as `feat`
+or `fix(api)`. When most recent commits use one, the commit composer shows a
+type menu (the repository's own types first) that sets or swaps the prefix,
+keeping any scope.
+_Avoid_: Tag (a Git ref), label, category
+
 **Amend**:
 Folding the staged changes into a commit, keeping its message. For the last
 commit that is `git commit --amend`; for an earlier one on the current branch
