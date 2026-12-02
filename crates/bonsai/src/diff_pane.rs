@@ -1000,6 +1000,7 @@ impl DiffPane {
         let short = |oid: &bonsai_git::Oid| oid.as_str().chars().take(7).collect::<String>();
         let dark = theme.mode == crate::ui::theme::ThemeMode::Dark;
         let full_hash = details.oid.as_str().to_owned();
+        let co_authors = co_authors(&details.message, &details.author_email);
         let mut byline = format!("authored {}", when(details.author_time));
         if details.committer_email != details.author_email {
             byline.push_str(" · committed by ");
@@ -1191,12 +1192,23 @@ impl DiffPane {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(crate::avatar::avatar(
-                        &details.author_name,
-                        &details.author_email,
-                        px(28.),
-                        dark,
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .child(crate::avatar::avatar(
+                                &details.author_name,
+                                &details.author_email,
+                                px(28.),
+                                dark,
+                            ))
+                            .children(co_authors.iter().take(3).map(|(name, email)| {
+                                crate::avatar::avatar(name, email, px(28.), dark)
+                                    .ml(px(-8.))
+                                    .border_2()
+                                    .border_color(c.background)
+                            })),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1210,8 +1222,12 @@ impl DiffPane {
                                     .text_sm()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .child(details.author_name.clone()),
+                                            .child(with_co_authors(
+                                                &details.author_name,
+                                                &co_authors,
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -2366,10 +2382,75 @@ impl Render for DiffPane {
     }
 }
 
+/// The people a commit message credits with `Co-authored-by` trailers, as
+/// (name, email), without the author and each person once.
+#[must_use]
+pub fn co_authors(message: &str, author_email: &str) -> Vec<(String, String)> {
+    let mut people: Vec<(String, String)> = Vec::new();
+    for line in message.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("co-authored-by") {
+            continue;
+        }
+        let value = value.trim();
+        let (name, email) = match value.rsplit_once('<') {
+            Some((name, email)) => (name.trim(), email.trim_end_matches('>').trim()),
+            None => (value, ""),
+        };
+        if name.is_empty()
+            || (!email.is_empty() && email.eq_ignore_ascii_case(author_email))
+            || people
+                .iter()
+                .any(|(n, e)| (!email.is_empty() && e.eq_ignore_ascii_case(email)) || n == name)
+        {
+            continue;
+        }
+        people.push((name.to_owned(), email.to_owned()));
+    }
+    people
+}
+
+/// `Ada`, `Ada and Grace`, `Ada, Grace and Alan`, `Ada and 3 others`.
+#[must_use]
+pub fn with_co_authors(author: &str, co_authors: &[(String, String)]) -> String {
+    match co_authors {
+        [] => author.to_owned(),
+        [one] => format!("{author} and {}", one.0),
+        [one, two] => format!("{author}, {} and {}", one.0, two.0),
+        more => format!("{author} and {} others", more.len()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bonsai_git::{Git, Repository};
     use gpui_kit::TestAppContext;
+
+    #[test]
+    fn reads_co_authors_from_trailers() {
+        let message = "Plant the orchard\n\nBody text: not a trailer.\n\nCo-authored-by: Grace Hopper <grace@example.com>\nco-authored-by: Ada <ADA@example.com>\nCo-Authored-By: Grace Hopper <grace@example.com>\nCo-authored-by: Alan\n";
+        let people = super::co_authors(message, "ada@example.com");
+        assert_eq!(
+            people,
+            [
+                ("Grace Hopper".to_owned(), "grace@example.com".to_owned()),
+                ("Alan".to_owned(), String::new()),
+            ]
+        );
+        assert_eq!(super::with_co_authors("Ada", &[]), "Ada");
+        assert_eq!(
+            super::with_co_authors("Ada", &people),
+            "Ada, Grace Hopper and Alan"
+        );
+        assert_eq!(
+            super::with_co_authors("Ada", &people[..1]),
+            "Ada and Grace Hopper"
+        );
+        let many = vec![people[0].clone(); 3];
+        assert_eq!(super::with_co_authors("Ada", &many), "Ada and 3 others");
+    }
 
     use super::*;
 

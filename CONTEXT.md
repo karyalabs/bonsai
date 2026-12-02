@@ -131,7 +131,8 @@ _Avoid_: Find in files, filter (Files' filter matches names)
 **Co-author**:
 Someone else credited on a commit with a `Co-authored-by: Name <email>`
 trailer at the end of its message, which GitHub and GitLab show beside the
-author. Bonsai offers the people who recently committed to the repository.
+author. Bonsai offers the people who recently committed to the repository,
+and a commit's details show its co-authors beside the author too.
 _Avoid_: Pair, contributor
 
 **Commit type**:
