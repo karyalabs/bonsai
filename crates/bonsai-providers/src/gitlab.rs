@@ -10,8 +10,8 @@ use crate::{
     ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent, Verdict, draft_title,
-    form_encode, github::next_link, oauth::Tokens, percent_encode,
+    RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
+    draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1223,6 +1223,43 @@ impl<C: HttpClient> Provider for GitLab<C> {
         Box::pin(async move {
             let url = format!("{}/pipelines/{id}/retry", self.project_url(full_name));
             self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
+        })
+    }
+
+    fn can_start_runs(&self) -> bool {
+        true
+    }
+
+    fn workflows<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Workflow>>> {
+        Box::pin(async {
+            Ok(vec![Workflow {
+                id: "pipeline".to_owned(),
+                name: "Pipeline".to_owned(),
+                path: ".gitlab-ci.yml".to_owned(),
+            }])
+        })
+    }
+
+    fn start_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _workflow: &'a str,
+        branch: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/pipeline", self.project_url(full_name));
+            self.send(
+                Request::post(url, json!({ "ref": branch }).to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
             Ok(())
         })
     }

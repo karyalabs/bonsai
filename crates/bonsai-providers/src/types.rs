@@ -303,6 +303,16 @@ pub(crate) fn reason_text(reason: &str) -> String {
     }
 }
 
+/// A CI workflow or pipeline that can be started by hand on a branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Workflow {
+    /// What the host calls it by to start it.
+    pub id: String,
+    pub name: String,
+    /// Its file in the repository, such as `.github/workflows/ci.yml`.
+    pub path: String,
+}
+
 /// Something that happened to a pull request or issue besides a comment,
 /// shown between the comments in its conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1128,6 +1138,38 @@ pub trait Provider: Send + Sync {
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} CI runs can't be run again from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether CI can be started by hand from Bonsai: GitHub Actions
+    /// workflows that allow it, GitLab pipelines and Bitbucket Pipelines.
+    fn can_start_runs(&self) -> bool {
+        false
+    }
+
+    /// The workflows that can be started by hand. GitLab and Bitbucket
+    /// have one pipeline.
+    fn workflows<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Workflow>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Starts a workflow on a branch.
+    fn start_run<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _workflow: &'a str,
+        _branch: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} CI can't be started from Bonsai."
             )))
         })
     }

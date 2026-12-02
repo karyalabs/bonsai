@@ -9,7 +9,7 @@ use crate::{
     FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
     LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request,
-    Response, Result, StateFilter, Verdict, form_encode, oauth::Tokens, percent_encode,
+    Response, Result, StateFilter, Verdict, Workflow, form_encode, oauth::Tokens, percent_encode,
 };
 
 const HOST: &str = "bitbucket.org";
@@ -1030,6 +1030,49 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                     json!({ "target": pipeline.target }).to_string(),
                 )
                 .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_start_runs(&self) -> bool {
+        true
+    }
+
+    fn workflows<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Workflow>>> {
+        Box::pin(async {
+            Ok(vec![Workflow {
+                id: "pipeline".to_owned(),
+                name: "Pipeline".to_owned(),
+                path: "bitbucket-pipelines.yml".to_owned(),
+            }])
+        })
+    }
+
+    fn start_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _workflow: &'a str,
+        branch: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/pipelines/", repo_url(full_name)?);
+            let body = json!({
+                "target": {
+                    "type": "pipeline_ref_target",
+                    "ref_type": "branch",
+                    "ref_name": branch,
+                }
+            });
+            self.send(
+                Request::post(url, body.to_string()).header("Content-Type", "application/json"),
                 Some(token),
             )
             .await?;
