@@ -53,6 +53,39 @@ fn opens_tabs_once_and_saves_them(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_tabs_menu_moves_and_closes_tabs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let names = ["alpha", "beta", "gamma", "delta"];
+    let paths: Vec<_> = names.iter().map(|n| repository(dir.path(), n)).collect();
+    let session_path = dir.path().join("session.json");
+    let (workspace, cx) = setup(cx, Session::default(), Some(session_path.clone()));
+    workspace.update(cx, |workspace, cx| {
+        for path in &paths {
+            workspace.open_path(path, true, cx).unwrap();
+        }
+        workspace.select_tab(1, cx);
+        assert_eq!(workspace.tab_menu_items(0, cx).len(), 10);
+        assert_eq!(workspace.tab_menu_items(9, cx).len(), 0, "no such tab");
+
+        // Moving keeps beta selected wherever it goes.
+        workspace.move_tab(1, 3, cx);
+        assert_eq!(workspace.tab_titles(), ["alpha", "gamma", "delta", "beta"]);
+        assert_eq!(workspace.active_index(), 3);
+        workspace.move_tab(0, 1, cx);
+        assert_eq!(workspace.tab_titles(), ["gamma", "alpha", "delta", "beta"]);
+        assert_eq!(workspace.active_index(), 3);
+
+        workspace.close_tabs_except(1, true, cx);
+        assert_eq!(workspace.tab_titles(), ["gamma", "alpha"]);
+        assert_eq!(workspace.active_index(), 1, "the kept tab takes over");
+        workspace.close_tabs_except(0, false, cx);
+        assert_eq!(workspace.tab_titles(), ["gamma"]);
+        assert_eq!(workspace.active_index(), 0);
+    });
+    assert_eq!(Session::load(&session_path).tabs, [paths[2].clone()]);
+}
+
+#[gpui_kit::test]
 fn restores_tabs_and_skips_missing_ones(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let alpha = repository(dir.path(), "alpha");

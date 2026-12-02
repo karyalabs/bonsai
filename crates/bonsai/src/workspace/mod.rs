@@ -72,9 +72,10 @@ use crate::{
     ui::{
         button::{Button, ButtonVariant},
         command::{CommandEvent, CommandItem, CommandState, command_dialog_popup},
+        context_menu::context_menu,
         dialog::{DialogHandle, dialog, dialog_popup, dialog_with},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
-        menu::MenuState,
+        menu::{MenuItem, MenuState},
         resizable::{PaneLimits, Resizable},
         sidebar::{Sidebar, SidebarItem, sidebar_badge},
         tabs::{Tab, Tabs},
@@ -232,6 +233,8 @@ pub struct Workspace {
     toasted: Option<SharedString>,
     toasts: Entity<ToastState>,
     repo_menu: Entity<MenuState>,
+    /// The menu a right-click on a tab opens.
+    tab_menu: Entity<MenuState>,
     repo_menu_key: title_bar::RepoMenuKey,
     branch_handle: DialogHandle,
     file_handle: DialogHandle,
@@ -332,6 +335,7 @@ impl Workspace {
                 toasts
             }),
             repo_menu: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(300.))),
+            tab_menu: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(240.))),
             repo_menu_key: title_bar::RepoMenuKey::default(),
             branch_handle: DialogHandle::new(false),
             file_handle: DialogHandle::new(false),
@@ -836,6 +840,118 @@ impl Workspace {
         }
         self.sync_session_tabs(cx);
         cx.notify();
+    }
+
+    /// Moves the tab at `from` to `to`, keeping the same tab selected.
+    pub fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let active = self.tabs.get(self.active).map(|tab| tab.id);
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(index) = active.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
+            self.active = index;
+        }
+        self.sync_session_tabs(cx);
+        cx.notify();
+    }
+
+    /// Closes every tab but the one at `index`, or only those after it
+    /// when `right_only`.
+    pub fn close_tabs_except(&mut self, index: usize, right_only: bool, cx: &mut Context<Self>) {
+        let Some(keep) = self.tabs.get(index).map(|tab| tab.id) else {
+            return;
+        };
+        let active = self.tabs.get(self.active).map(|tab| tab.id);
+        let mut position = 0;
+        self.tabs.retain(|tab| {
+            let stays = tab.id == keep || (right_only && position < index);
+            position += 1;
+            stays
+        });
+        self.active = active
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+            .unwrap_or_else(|| self.tabs.iter().position(|t| t.id == keep).unwrap_or(0));
+        self.sync_session_tabs(cx);
+        cx.notify();
+    }
+
+    /// What a right-click on the tab at `index` offers.
+    fn tab_menu_items(&self, index: usize, cx: &Context<Self>) -> Vec<MenuItem> {
+        let Some(root) = self
+            .tabs
+            .get(index)
+            .map(|tab| tab.model.read(cx).repository().root().to_path_buf())
+        else {
+            return Vec::new();
+        };
+        let this = cx.entity().downgrade();
+        let count = self.tabs.len();
+        let act = |f: fn(&mut Self, usize, &mut Context<Self>)| {
+            let this = this.clone();
+            move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
+                let _ = this.update(cx, |this, cx| f(this, index, cx));
+            }
+        };
+        let pinned = self.session.pinned.contains(&root);
+        let (reveal, copy, pin) = (root.clone(), root.clone(), root);
+        vec![
+            MenuItem::new("tab.close", "Close Tab")
+                .icon(LucideIcon::X)
+                .on_click(act(Self::close_tab)),
+            MenuItem::new("tab.close-others", "Close Other Tabs")
+                .icon(LucideIcon::CopyX)
+                .disabled(count < 2)
+                .on_click(act(|this, index, cx| {
+                    this.close_tabs_except(index, false, cx);
+                })),
+            MenuItem::new("tab.close-right", "Close Tabs to the Right")
+                .icon(LucideIcon::ArrowRightToLine)
+                .disabled(index + 1 >= count)
+                .on_click(act(|this, index, cx| {
+                    this.close_tabs_except(index, true, cx);
+                })),
+            MenuItem::separator(),
+            MenuItem::new("tab.move-left", "Move Left")
+                .icon(LucideIcon::ArrowLeft)
+                .disabled(index == 0)
+                .on_click(act(|this, index, cx| this.move_tab(index, index - 1, cx))),
+            MenuItem::new("tab.move-right", "Move Right")
+                .icon(LucideIcon::ArrowRight)
+                .disabled(index + 1 >= count)
+                .on_click(act(|this, index, cx| this.move_tab(index, index + 1, cx))),
+            MenuItem::separator(),
+            MenuItem::new(
+                "tab.pin",
+                if pinned {
+                    "Unpin from Welcome"
+                } else {
+                    "Pin to Welcome"
+                },
+            )
+            .icon(if pinned {
+                LucideIcon::PinOff
+            } else {
+                LucideIcon::Pin
+            })
+            .on_click({
+                let this = this.clone();
+                move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.toggle_pin(&pin, cx));
+                }
+            }),
+            MenuItem::new("tab.reveal", "Reveal in Finder")
+                .icon(LucideIcon::FolderOpen)
+                .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
+            MenuItem::new("tab.copy-path", "Copy Path")
+                .icon(LucideIcon::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                        copy.display().to_string(),
+                    ));
+                }),
+        ]
     }
 
     fn prompt_open(&mut self, cx: &mut Context<Self>) {
@@ -3183,27 +3299,41 @@ impl Workspace {
                     this.select_tab(index, cx);
                 }
             }));
+        let this = cx.entity().downgrade();
         for (index, tab) in self.tabs.iter().enumerate() {
             let id = tab.id;
+            let menu_for = this.clone();
             tabs = tabs.item(
-                Tab::new(("workspace.tab", id), id.to_string(), tab.title.clone()).trailing(
-                    Button::new(("workspace.tab.close", id))
-                        .variant(ButtonVariant::Ghost)
-                        .aria_label(format!("Close {}", tab.title))
-                        .child(
-                            lucide(LucideIcon::X)
-                                .size(px(12.))
-                                .text_color(theme.colors.muted_foreground),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(index) = this.tabs.iter().position(|t| t.id == id) {
-                                this.close_tab(index, cx);
-                            }
-                        })),
-                ),
+                Tab::new(("workspace.tab", id), id.to_string(), tab.title.clone())
+                    .on_secondary_click(move |_, _, cx| {
+                        let _ = menu_for.update(cx, |this, cx| {
+                            let Some(index) = this.tabs.iter().position(|t| t.id == id) else {
+                                return;
+                            };
+                            let items = this.tab_menu_items(index, cx);
+                            this.tab_menu
+                                .update(cx, |menu, cx| menu.set_items(items, cx));
+                        });
+                    })
+                    .trailing(
+                        Button::new(("workspace.tab.close", id))
+                            .variant(ButtonVariant::Ghost)
+                            .aria_label(format!("Close {}", tab.title))
+                            .child(
+                                lucide(LucideIcon::X)
+                                    .size(px(12.))
+                                    .text_color(theme.colors.muted_foreground),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(index) = this.tabs.iter().position(|t| t.id == id) {
+                                    this.close_tab(index, cx);
+                                }
+                            })),
+                    ),
             );
             let _ = index;
         }
+        let tabs = context_menu(&self.tab_menu, "Tab actions", tabs);
         div()
             .flex()
             .items_center()
