@@ -350,6 +350,10 @@ pub struct HostedView {
     availability: Availability,
     filter: StateFilter,
     involves: Involves,
+    /// Words the loaded items must match, from the search field.
+    query: String,
+    /// Built on first render, which has the window an input needs.
+    search: Option<Entity<InputState>>,
     items: Vec<Item>,
     next: Option<String>,
     loading: bool,
@@ -598,6 +602,8 @@ impl HostedView {
             availability: Availability::NoRemote,
             filter: StateFilter::Open,
             involves: Involves::Everyone,
+            query: String::new(),
+            search: None,
             items: Vec::new(),
             next: None,
             loading: false,
@@ -723,7 +729,15 @@ impl HostedView {
         self.items
             .iter()
             .filter(|item| self.involves_me(item, self.involves))
+            .filter(|item| matches_query(item, &self.query))
             .collect()
+    }
+
+    /// Shows only the loaded items that match `query`: see
+    /// [`matches_query`].
+    pub fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        query.trim().clone_into(&mut self.query);
+        cx.notify();
     }
 
     /// Shows everyone's items, only the account's own, or the pull requests
@@ -1360,6 +1374,27 @@ impl HostedView {
     #[must_use]
     pub fn composer(&self) -> Option<&Entity<TextareaState>> {
         self.composer.as_ref()
+    }
+
+    fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(search) = &self.search {
+            return search.clone();
+        }
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(match self.kind {
+                HostedKind::PullRequests => "Filter by title, #number, author:, label: or branch",
+                HostedKind::Issues => "Filter by title, #number, author: or label:",
+            })
+        });
+        cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = search.read(cx).value().to_string();
+                this.set_query(&text, cx);
+            }
+        })
+        .detach();
+        self.search = Some(search.clone());
+        search
     }
 
     fn ensure_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3741,6 +3776,7 @@ impl Render for HostedView {
         self.update_reviewers_menu(cx);
         self.update_assignees_menu(cx);
         self.ensure_composer(window, cx);
+        let search = self.ensure_search(window, cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let selected = FILTERS
@@ -3911,7 +3947,8 @@ impl Render for HostedView {
                     ),
             )
             .child(filter)
-            .child(involves);
+            .child(involves)
+            .child(Input::new(&search).aria_label("Filter"));
         let status = self.render_status(cx);
         let mut list = div()
             .id("hosted.list")
@@ -3931,6 +3968,7 @@ impl Render for HostedView {
                     .text_sm()
                     .text_color(c.muted_foreground)
                     .child(match (self.involves, self.kind) {
+                        _ if !self.query.is_empty() => "Nothing loaded matches the filter.",
                         (Involves::ReviewRequested, _) => "No one is waiting on your review here.",
                         (Involves::Assigned, _) => "None of these are assigned to you.",
                         (_, HostedKind::PullRequests) => "None of these are yours.",
@@ -3961,9 +3999,87 @@ impl Render for HostedView {
     }
 }
 
+/// Whether `item` matches every word of `query`, ignoring case: `#12`
+/// matches a number starting 12, `author:ada` and `label:bug` match those
+/// fields, and any other word matches the title, number, author, labels or
+/// branches.
+#[must_use]
+pub fn matches_query(item: &Item, query: &str) -> bool {
+    let has = |text: &str, word: &str| text.to_lowercase().contains(word);
+    query.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        if let Some(number) = word.strip_prefix('#') {
+            return item.number.to_string().starts_with(number);
+        }
+        if let Some(author) = word.strip_prefix("author:") {
+            return has(&item.author.username, author) || has(item.author.name(), author);
+        }
+        if let Some(label) = word.strip_prefix("label:") {
+            return item.labels.iter().any(|l| has(&l.name, label));
+        }
+        has(&item.title, &word)
+            || item.number.to_string() == word
+            || has(&item.author.username, &word)
+            || has(item.author.name(), &word)
+            || item.labels.iter().any(|l| has(&l.name, &word))
+            || item
+                .pull
+                .as_ref()
+                .is_some_and(|pull| has(&pull.head, &word) || has(&pull.base, &word))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_items_by_words_and_fields() {
+        let item = Item {
+            number: 142,
+            title: "Add the Sync bar".into(),
+            body: String::new(),
+            author: Person {
+                username: "grace".into(),
+                display_name: Some("Grace Hopper".into()),
+                avatar_url: None,
+            },
+            state: ItemState::Open,
+            labels: vec![Label {
+                name: "ui".into(),
+                color: None,
+            }],
+            assignees: Vec::new(),
+            comments: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            web_url: String::new(),
+            pull: Some(PullInfo {
+                head: "feature/sync".into(),
+                head_fork: None,
+                head_sha: None,
+                base: "main".into(),
+                reviewers: Vec::new(),
+            }),
+        };
+        for query in [
+            "",
+            "sync",
+            "SYNC bar",
+            "#14",
+            "142",
+            "author:grace",
+            "author:hopper",
+            "label:UI",
+            "feature/",
+            "hopper sync",
+        ] {
+            assert!(matches_query(&item, query), "{query:?} matches");
+        }
+        for query in ["#2", "14", "author:ada", "label:bug", "sync crash"] {
+            assert!(!matches_query(&item, query), "{query:?} doesn't match");
+        }
+    }
 
     #[test]
     fn numbers_diff_lines() {
