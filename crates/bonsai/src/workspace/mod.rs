@@ -52,6 +52,7 @@ use crate::{
     files::{FilesEvent, FilesView, Revision},
     history::{EditCommits, HistoryEvent, HistoryView},
     hosted::{HostedEnv, HostedEvent, HostedKind, HostedView},
+    inbox_view::{InboxEvent, InboxView},
     insights_view::{InsightsEvent, InsightsView},
     new_issue_sheet::{NewIssueEvent, NewIssueSheet},
     publish_sheet::{PublishEvent, PublishSheet},
@@ -97,6 +98,7 @@ pub enum Section {
     Issues,
     Runs,
     Releases,
+    Inbox,
 }
 
 /// A sheet a view asked the workspace to open.
@@ -140,6 +142,7 @@ struct RepositoryTab {
     issues: Option<(Entity<HostedView>, Subscription)>,
     runs: Option<Entity<RunsView>>,
     releases: Option<Entity<ReleasesView>>,
+    inbox: Option<(Entity<InboxView>, Subscription)>,
     _events: Subscription,
     _history_events: Subscription,
     _changes_events: Subscription,
@@ -725,6 +728,7 @@ impl Workspace {
                 issues: None,
                 runs: None,
                 releases: None,
+                inbox: None,
                 _changes_events: changes_events,
                 _history_events: history_events,
                 _refs_events: refs_events,
@@ -2559,7 +2563,11 @@ impl Workspace {
                 Section::Reflog => tab.reflog.update(cx, ReflogView::activate),
                 Section::Insights => tab.insights.update(cx, InsightsView::activate),
                 Section::Compare => tab.compare.update(cx, CompareView::activate),
-                Section::PullRequests | Section::Issues | Section::Runs | Section::Releases => {}
+                Section::PullRequests
+                | Section::Issues
+                | Section::Runs
+                | Section::Releases
+                | Section::Inbox => {}
             }
         }
         if section == Section::Runs
@@ -2571,6 +2579,11 @@ impl Workspace {
             && let Some(releases) = self.ensure_releases(cx)
         {
             releases.update(cx, ReleasesView::load);
+        }
+        if section == Section::Inbox
+            && let Some(inbox) = self.ensure_inbox(cx)
+        {
+            inbox.update(cx, InboxView::load);
         }
         if let Some(view) = self.ensure_hosted(cx) {
             view.update(cx, HostedView::activate);
@@ -2682,6 +2695,37 @@ impl Workspace {
         Some(releases)
     }
 
+    /// The active tab's Inbox, building it on first use.
+    fn ensure_inbox(&mut self, cx: &mut Context<Self>) -> Option<Entity<InboxView>> {
+        let active = self.active;
+        let tab = self.tabs.get(active)?;
+        if let Some((inbox, _)) = &tab.inbox {
+            return Some(inbox.clone());
+        }
+        let model = tab.model.clone();
+        let env = self.hosted_env();
+        let inbox = cx.new(|_| InboxView::new(model, env));
+        let events = cx.subscribe(&inbox, |this, _, event: &InboxEvent, cx| {
+            let (section, number) = match *event {
+                InboxEvent::OpenPull(number) => (Section::PullRequests, number),
+                InboxEvent::OpenIssue(number) => (Section::Issues, number),
+            };
+            this.show_hosted_item(section, number, cx);
+        });
+        self.tabs[active].inbox = Some((inbox.clone(), events));
+        Some(inbox)
+    }
+
+    /// The active tab's Inbox, if it is built.
+    #[must_use]
+    pub fn inbox_view(&self) -> Option<Entity<InboxView>> {
+        self.tabs
+            .get(self.active)?
+            .inbox
+            .as_ref()
+            .map(|(inbox, _)| inbox.clone())
+    }
+
     /// The active tab's Releases view, if it is built.
     #[must_use]
     pub fn releases_view(&self) -> Option<Entity<ReleasesView>> {
@@ -2696,7 +2740,12 @@ impl Workspace {
 
     /// Opens Pull Requests at the current branch's pull request.
     pub fn show_branch_pull(&mut self, number: u64, cx: &mut Context<Self>) {
-        self.set_section(Section::PullRequests, cx);
+        self.show_hosted_item(Section::PullRequests, number, cx);
+    }
+
+    /// Opens Pull Requests or Issues at `number`, reading its conversation.
+    pub fn show_hosted_item(&mut self, section: Section, number: u64, cx: &mut Context<Self>) {
+        self.set_section(section, cx);
         if let Some(view) = self.ensure_hosted(cx) {
             view.update(cx, |view, cx| {
                 view.select(number, cx);
@@ -2825,6 +2874,10 @@ impl Workspace {
 
     fn on_runs(&mut self, _: &commands::ShowRuns, _: &mut Window, cx: &mut Context<Self>) {
         self.set_section(Section::Runs, cx);
+    }
+
+    fn on_inbox(&mut self, _: &commands::ShowInbox, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_section(Section::Inbox, cx);
     }
 
     fn on_releases(&mut self, _: &commands::ShowReleases, _: &mut Window, cx: &mut Context<Self>) {
@@ -3204,6 +3257,18 @@ impl Workspace {
         if hosted {
             sidebar = sidebar
                 .child(
+                    SidebarItem::new("workspace.section.inbox", "Inbox")
+                        .icon(
+                            lucide(LucideIcon::Inbox)
+                                .size(px(16.))
+                                .text_color(c.sidebar_foreground),
+                        )
+                        .selected(self.section == Section::Inbox)
+                        .on_activate(cx.listener(|this, _, _, cx| {
+                            this.set_section(Section::Inbox, cx);
+                        })),
+                )
+                .child(
                     SidebarItem::new("workspace.section.pull-requests", "Pull Requests")
                         .icon(
                             lucide(LucideIcon::GitPullRequest)
@@ -3320,6 +3385,10 @@ impl Workspace {
                 Some(view) => view.into_any_element(),
                 None => div().into_any_element(),
             },
+            (Section::Inbox, Some(_), _) => match self.inbox_view() {
+                Some(view) => view.into_any_element(),
+                None => div().into_any_element(),
+            },
         };
         // The Changes view scrolls its own virtualized list.
         div()
@@ -3348,6 +3417,10 @@ impl Workspace {
                 },
                 None if self.section == Section::Releases => match self.releases_view() {
                     Some(releases) => this.child(ReleasesView::render_detail(&releases, cx)),
+                    None => this,
+                },
+                None if self.section == Section::Inbox => match self.inbox_view() {
+                    Some(inbox) => this.child(InboxView::render_detail(&inbox, cx)),
                     None => this,
                 },
                 None if self.section == Section::Files => match self.tabs.get(self.active) {
@@ -4075,6 +4148,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_issues))
             .on_action(cx.listener(Self::on_runs))
             .on_action(cx.listener(Self::on_releases))
+            .on_action(cx.listener(Self::on_inbox))
             .on_action(cx.listener(Self::on_accounts))
             .on_action(cx.listener(Self::on_settings))
             .on_action(cx.listener(Self::on_terminal))

@@ -414,6 +414,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "view.issues",
         "view.runs",
         "view.releases",
+        "view.inbox",
         "repository.refresh",
         "repository.commit",
         "repository.commit-push",
@@ -963,12 +964,13 @@ mod hosted {
     };
     use gpui_kit::TestAppContext;
 
-    use super::setup;
+    use super::{Section, setup};
     use crate::{
         accounts::{Accounts, Connected, SignInMethod, accounts_path},
         commands,
         create_pull_sheet::Phase as CreatePhase,
         hosted::{HostedEnv, HostedView, Involves},
+        inbox_view::InboxView,
         session::Session,
     };
 
@@ -1950,6 +1952,90 @@ mod hosted {
                 view.notice(),
                 Some("Deleted Engine 1.1. Tag v1.1.0 is still there.")
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reads_the_inbox_and_opens_a_pull_request(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let notifications = r#"[
+  {"id":"11","reason":"review_requested","updated_at":"2026-12-02T09:00:00Z",
+   "subject":{"title":"Add the sync bar","url":"https://api.github.com/repos/ada/engine/pulls/42","type":"PullRequest"}},
+  {"id":"12","reason":"mention","updated_at":"2026-12-01T09:00:00Z",
+   "subject":{"title":"Crash on open","url":"https://api.github.com/repos/ada/engine/issues/7","type":"Issue"}},
+  {"id":"13","reason":"subscribed","updated_at":"2026-11-30T09:00:00Z",
+   "subject":{"title":"v1.2","url":"https://api.github.com/repos/ada/engine/releases/9","type":"Release"}}
+]"#;
+        let client = Canned(vec![
+            ("/notifications/threads/", String::new()),
+            ("/notifications?per_page=50", notifications.to_owned()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowInbox);
+        cx.run_until_parked();
+        let inbox = workspace.read_with(cx, |w, _| w.inbox_view()).unwrap();
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.notifications().len(), 3);
+            assert_eq!(inbox.selected().unwrap().title, "Add the sync bar");
+        });
+        // Marking the middle one read moves on to the next.
+        inbox.update(cx, |inbox, cx| {
+            inbox.select("12", cx);
+            inbox.mark_read(vec!["12".to_owned()], cx);
+        });
+        cx.run_until_parked();
+        inbox.read_with(cx, |inbox, _| {
+            let ids: Vec<&str> = inbox
+                .notifications()
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect();
+            assert_eq!(ids, ["11", "13"]);
+            assert_eq!(inbox.selected().unwrap().id, "13");
+        });
+        inbox.update(cx, |inbox, cx| {
+            inbox.select("11", cx);
+            inbox.open(cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.section(), Section::PullRequests);
+        });
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.notifications().len(), 1);
+        });
+        inbox.update(cx, InboxView::mark_all_read);
+        cx.run_until_parked();
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.notifications(), []);
+            assert!(inbox.selected().is_none());
         });
     }
 

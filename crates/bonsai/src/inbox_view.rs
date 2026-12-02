@@ -1,0 +1,594 @@
+//! The Inbox view: the account's unread notifications for the hosted
+//! repository (to-dos on GitLab), with buttons to open each one in Bonsai
+//! or a browser and to mark it read.
+
+use bonsai_providers::{Notification, NotificationSubject};
+use gpui_icons::{LucideIcon, lucide};
+use gpui_kit::{
+    AnyElement, App, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled, Task,
+    Window, div, prelude::FluentBuilder as _, px,
+};
+
+use crate::{
+    hosted::{HostedEnv, read_session},
+    releases_view::when,
+    repository::RepositoryModel,
+    ui::{
+        button::{Button, ButtonSize, ButtonVariant},
+        theme::UiTheme,
+    },
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Status {
+    Loading,
+    Ready,
+    /// Why the inbox can't be shown here.
+    Unavailable(SharedString),
+    Failed(SharedString),
+}
+
+/// What the Inbox asks the workspace to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxEvent {
+    /// Show this pull request in Pull Requests.
+    OpenPull(u64),
+    /// Show this issue in Issues.
+    OpenIssue(u64),
+}
+
+pub struct InboxView {
+    model: Entity<RepositoryModel>,
+    env: HostedEnv,
+    notifications: Vec<Notification>,
+    status: Status,
+    /// The selected notification, by its id.
+    selected: Option<String>,
+    /// Ids being marked read.
+    marking: Vec<String>,
+    notice: Option<(bool, SharedString)>,
+    task: Option<Task<()>>,
+    mark_tasks: Vec<Task<()>>,
+}
+
+impl EventEmitter<InboxEvent> for InboxView {}
+
+impl InboxView {
+    #[must_use]
+    pub fn new(model: Entity<RepositoryModel>, env: HostedEnv) -> Self {
+        Self {
+            model,
+            env,
+            notifications: Vec::new(),
+            status: Status::Loading,
+            selected: None,
+            marking: Vec::new(),
+            notice: None,
+            task: None,
+            mark_tasks: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn notifications(&self) -> &[Notification] {
+        &self.notifications
+    }
+
+    #[must_use]
+    pub fn selected(&self) -> Option<&Notification> {
+        let id = self.selected.as_deref()?;
+        self.notifications.iter().find(|n| n.id == id)
+    }
+
+    #[must_use]
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_ref().map(|(_, text)| text.as_ref())
+    }
+
+    /// Reads the unread notifications.
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        let Some((full_name, api, provider)) =
+            read_session(self.model.read(cx).snapshot(), &self.env)
+        else {
+            self.status = Status::Unavailable(
+                "Connect an account for this repository's host in Accounts to see your notifications."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        };
+        if !provider.can_list_notifications() {
+            self.status = Status::Unavailable(
+                format!(
+                    "{} has no notifications Bonsai can read yet.",
+                    provider.kind().name()
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.notifications.is_empty() {
+            self.status = Status::Loading;
+        }
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = provider.notifications(&api, &full_name).await;
+            let _ = this.update(cx, |this, cx| {
+                this.task = None;
+                match result {
+                    Ok(notifications) => {
+                        this.notifications = notifications;
+                        this.status = Status::Ready;
+                        if this.selected().is_none() {
+                            this.selected = this.notifications.first().map(|n| n.id.clone());
+                        }
+                    }
+                    Err(error) => this.status = Status::Failed(error.to_string().into()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(id) {
+            return;
+        }
+        self.selected = Some(id.to_owned());
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Marks notifications read on the host and takes them off the list.
+    pub fn mark_read(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !self.marking.contains(id))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let Some((_, api, provider)) = read_session(self.model.read(cx).snapshot(), &self.env)
+        else {
+            return;
+        };
+        self.marking.extend(ids.iter().cloned());
+        self.notice = None;
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let mut done = Vec::new();
+            let mut failure = None;
+            for id in &ids {
+                match provider.mark_notification_read(&api, id).await {
+                    Ok(()) => done.push(id.clone()),
+                    Err(error) => {
+                        failure = Some(error.to_string());
+                        break;
+                    }
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.marking.retain(|id| !ids.contains(id));
+                this.finish_marking(&done, failure, cx);
+            });
+        });
+        self.mark_tasks.retain(|task| !task.is_ready());
+        self.mark_tasks.push(task);
+    }
+
+    fn finish_marking(&mut self, done: &[String], failure: Option<String>, cx: &mut Context<Self>) {
+        let index = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.notifications.iter().position(|n| n.id == id));
+        self.notifications.retain(|n| !done.contains(&n.id));
+        if self.selected().is_none() {
+            // The next one down, so reading the inbox moves forward.
+            self.selected = index
+                .and_then(|i| {
+                    self.notifications
+                        .get(i)
+                        .or_else(|| self.notifications.last())
+                })
+                .map(|n| n.id.clone());
+        }
+        self.notice = match failure {
+            Some(why) => Some((false, why.into())),
+            None if done.len() > 1 => Some((true, format!("Marked {} read.", done.len()).into())),
+            None => None,
+        };
+        cx.notify();
+    }
+
+    /// Marks every listed notification read.
+    pub fn mark_all_read(&mut self, cx: &mut Context<Self>) {
+        let ids = self.notifications.iter().map(|n| n.id.clone()).collect();
+        self.mark_read(ids, cx);
+    }
+
+    /// Shows the selected pull request or issue in Bonsai, and marks it
+    /// read.
+    pub fn open(&mut self, cx: &mut Context<Self>) {
+        let Some(notification) = self.selected() else {
+            return;
+        };
+        let event = match (notification.subject, notification.number) {
+            (NotificationSubject::PullRequest, Some(number)) => InboxEvent::OpenPull(number),
+            (NotificationSubject::Issue, Some(number)) => InboxEvent::OpenIssue(number),
+            _ => return,
+        };
+        let id = notification.id.clone();
+        self.mark_read(vec![id], cx);
+        cx.emit(event);
+    }
+
+    fn placeholder(icon: LucideIcon, title: &str, detail: &str, cx: &App) -> AnyElement {
+        let c = &UiTheme::read(cx).colors;
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .px(px(24.))
+            .py(px(48.))
+            .child(lucide(icon).size(px(22.)).text_color(c.muted_foreground))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child(title.to_owned()),
+            )
+            .child(
+                div()
+                    .max_w(px(320.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(c.muted_foreground)
+                    .child(detail.to_owned()),
+            )
+            .into_any_element()
+    }
+
+    /// The selected notification, with what can be done with it.
+    pub fn render_detail(view: &Entity<Self>, cx: &mut App) -> AnyElement {
+        let entity = view.clone();
+        view.update(cx, |this, cx| {
+            let theme = UiTheme::read(cx).clone();
+            let c = &theme.colors;
+            let notice = this.notice.clone();
+            let Some(notification) = this.selected().cloned() else {
+                let detail = notice.map_or_else(
+                    || "Pick a notification to see what it's about.".to_owned(),
+                    |(_, text)| text.to_string(),
+                );
+                return Self::placeholder(LucideIcon::Inbox, "Nothing selected", &detail, cx);
+            };
+            let marking = this.marking.contains(&notification.id);
+            let meta = |label: &'static str, value: String| {
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .text_sm()
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_shrink_0()
+                            .text_color(c.muted_foreground)
+                            .child(label),
+                    )
+                    .child(div().min_w_0().child(value))
+            };
+            let in_bonsai = match (notification.subject, notification.number) {
+                (NotificationSubject::PullRequest, Some(_)) => Some("Open Pull Request"),
+                (NotificationSubject::Issue, Some(_)) => Some("Open Issue"),
+                _ => None,
+            };
+            let open = entity.clone();
+            let read = entity.clone();
+            let id = notification.id.clone();
+            let actions = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .when_some(in_bonsai, |this, label| {
+                    this.child(
+                        Button::new("inbox.open")
+                            .size(ButtonSize::Sm)
+                            .label(label)
+                            .on_click(move |_, _, cx| open.update(cx, Self::open)),
+                    )
+                })
+                .when_some(notification.web_url.clone(), |this, url| {
+                    this.child(
+                        Button::new("inbox.browser")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .child(
+                                lucide(LucideIcon::ExternalLink)
+                                    .size(px(14.))
+                                    .text_color(c.foreground),
+                            )
+                            .label("Open in Browser")
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    )
+                })
+                .child(
+                    Button::new("inbox.read")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .child(
+                            lucide(LucideIcon::Check)
+                                .size(px(14.))
+                                .text_color(c.foreground),
+                        )
+                        .label(if marking {
+                            "Marking…"
+                        } else {
+                            "Mark as Read"
+                        })
+                        .disabled(marking)
+                        .on_click(move |_, _, cx| {
+                            let id = id.clone();
+                            read.update(cx, |this, cx| this.mark_read(vec![id], cx));
+                        }),
+                );
+            div()
+                .id("inbox.detail")
+                .size_full()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.))
+                        .p(px(20.))
+                        .max_w(px(760.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    lucide(subject_icon(notification.subject))
+                                        .size(px(18.))
+                                        .text_color(c.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_lg()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child(notification.title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(meta("About", subject_text(&notification)))
+                                .child(meta("Why", notification.reason.clone()))
+                                .child(meta("Updated", when(&notification.updated_at))),
+                        )
+                        .child(actions)
+                        .when_some(notice, |this, (ok, text)| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(if ok {
+                                        c.muted_foreground
+                                    } else {
+                                        c.destructive
+                                    })
+                                    .child(text),
+                            )
+                        }),
+                )
+                .into_any_element()
+        })
+    }
+}
+
+fn subject_icon(subject: NotificationSubject) -> LucideIcon {
+    match subject {
+        NotificationSubject::PullRequest => LucideIcon::GitPullRequest,
+        NotificationSubject::Issue => LucideIcon::CircleDot,
+        NotificationSubject::Release => LucideIcon::Package,
+        NotificationSubject::Commit => LucideIcon::GitCommitHorizontal,
+        NotificationSubject::Other => LucideIcon::Bell,
+    }
+}
+
+/// What a notification is about, such as `Pull request #42`.
+fn subject_text(notification: &Notification) -> String {
+    let kind = match notification.subject {
+        NotificationSubject::PullRequest => "Pull request",
+        NotificationSubject::Issue => "Issue",
+        NotificationSubject::Release => "Release",
+        NotificationSubject::Commit => "Commit",
+        NotificationSubject::Other => "Repository",
+    };
+    match notification.number {
+        Some(number) => format!("{kind} #{number}"),
+        None => kind.to_owned(),
+    }
+}
+
+impl Render for InboxView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let body = match &self.status {
+            Status::Loading if self.notifications.is_empty() => Self::placeholder(
+                LucideIcon::Inbox,
+                "Reading your inbox…",
+                "Unread notifications for this repository show here.",
+                cx,
+            ),
+            Status::Unavailable(why) => {
+                Self::placeholder(LucideIcon::Inbox, "No inbox here", why, cx)
+            }
+            Status::Failed(why) => Self::placeholder(
+                LucideIcon::TriangleAlert,
+                "Bonsai could not read your notifications",
+                why,
+                cx,
+            ),
+            _ if self.notifications.is_empty() => Self::placeholder(
+                LucideIcon::CheckCheck,
+                "All caught up",
+                "No unread notifications for this repository.",
+                cx,
+            ),
+            _ => {
+                let mut list = div()
+                    .id("inbox.list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .py(px(4.));
+                for (index, notification) in self.notifications.iter().enumerate() {
+                    let id = notification.id.clone();
+                    let is_selected = self.selected.as_deref() == Some(notification.id.as_str());
+                    let marking = self.marking.contains(&notification.id);
+                    list = list.child(
+                        div()
+                            .id(("inbox.row", index))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .mx(px(6.))
+                            .my(px(1.))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(marking, |this| this.opacity(0.5))
+                            .when(is_selected, |this| this.bg(c.accent))
+                            .hover(|s| s.bg(c.muted))
+                            .on_click(cx.listener(move |this, _, _, cx| this.select(&id, cx)))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(26.))
+                                    .rounded(px(999.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(c.muted)
+                                    .child(
+                                        lucide(subject_icon(notification.subject))
+                                            .size(px(14.))
+                                            .text_color(c.muted_foreground),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child(notification.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_xs()
+                                            .text_color(c.muted_foreground)
+                                            .child(format!(
+                                                "{} · {}",
+                                                subject_text(notification),
+                                                notification.reason
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child(when(&notification.updated_at)),
+                            ),
+                    );
+                }
+                list.into_any_element()
+            }
+        };
+        let count = self.notifications.len();
+        let can_mark = count > 0 && self.marking.is_empty();
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(44.))
+            .px(px(12.))
+            .border_b_1()
+            .border_color(c.border)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Inbox"),
+            )
+            .when(count > 0, |this| {
+                this.child(
+                    div()
+                        .px(px(6.))
+                        .rounded(px(999.))
+                        .bg(c.muted)
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(count.to_string()),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                Button::new("inbox.refresh")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .child(
+                        lucide(LucideIcon::RefreshCw)
+                            .size(px(14.))
+                            .text_color(c.foreground),
+                    )
+                    .disabled(self.task.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+            )
+            .child(
+                Button::new("inbox.read-all")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .child(
+                        lucide(LucideIcon::CheckCheck)
+                            .size(px(14.))
+                            .text_color(c.foreground),
+                    )
+                    .label("Mark All Read")
+                    .disabled(!can_mark)
+                    .on_click(cx.listener(|this, _, _, cx| this.mark_all_read(cx))),
+            );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}

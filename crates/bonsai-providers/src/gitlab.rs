@@ -8,10 +8,10 @@ use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
     ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
-    NewPullRequest, NewRelease, NewRepository, Page, Person, Provider, ProviderKind, PullRequest,
-    Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request, Response, Result,
-    StateFilter, Verdict, draft_title, form_encode, github::next_link, oauth::Tokens,
-    percent_encode,
+    NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
+    Provider, ProviderKind, PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery,
+    Request, Response, Result, StateFilter, Verdict, draft_title, form_encode, github::next_link,
+    oauth::Tokens, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1370,6 +1370,72 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_list_notifications(&self) -> bool {
+        true
+    }
+
+    fn notifications<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Notification>>> {
+        Box::pin(async move {
+            // To-dos can be filtered by a project's numeric id only, so they
+            // are filtered by path here.
+            let url = format!("{}/todos?state=pending&per_page=100", self.api);
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let todos: Vec<TodoBody> = self.parse(&response.body)?;
+            Ok(todos
+                .into_iter()
+                .filter(|todo| {
+                    todo.project
+                        .as_ref()
+                        .is_some_and(|project| project.path_with_namespace == full_name)
+                })
+                .take(50)
+                .map(|todo| {
+                    let subject = match todo.target_type.as_str() {
+                        "MergeRequest" => NotificationSubject::PullRequest,
+                        "Issue" => NotificationSubject::Issue,
+                        "Commit" => NotificationSubject::Commit,
+                        _ => NotificationSubject::Other,
+                    };
+                    let target = todo.target.unwrap_or_default();
+                    let number = match subject {
+                        NotificationSubject::PullRequest | NotificationSubject::Issue => target.iid,
+                        _ => None,
+                    };
+                    let title = target
+                        .title
+                        .filter(|title| !title.is_empty())
+                        .unwrap_or(todo.body);
+                    Notification {
+                        id: todo.id.to_string(),
+                        title,
+                        subject,
+                        number,
+                        reason: crate::types::reason_text(&todo.action_name),
+                        web_url: todo.target_url,
+                        updated_at: todo.updated_at,
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn mark_notification_read<'a>(
+        &'a self,
+        token: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/todos/{}/mark_as_done", self.api, percent_encode(id));
+            self.send(Request::post(url, Vec::new()), Some(token))
+                .await?;
+            Ok(())
+        })
+    }
+
     fn can_set_milestone(&self) -> bool {
         true
     }
@@ -1937,4 +2003,27 @@ impl Project {
             updated_at: self.last_activity_at,
         }
     }
+}
+#[derive(Deserialize)]
+struct TodoBody {
+    id: u64,
+    project: Option<TodoProject>,
+    action_name: String,
+    target_type: String,
+    target: Option<TodoTarget>,
+    target_url: Option<String>,
+    #[serde(default)]
+    body: String,
+    updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct TodoProject {
+    path_with_namespace: String,
+}
+
+#[derive(Deserialize, Default)]
+struct TodoTarget {
+    iid: Option<u64>,
+    title: Option<String>,
 }
