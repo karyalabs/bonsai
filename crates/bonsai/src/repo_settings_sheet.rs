@@ -46,6 +46,7 @@ pub struct RepoSettingsSheet {
     signing: SigningChoice,
     prune: Option<bool>,
     rerere: Option<bool>,
+    update_refs: Option<bool>,
     fsmonitor: Option<bool>,
     /// The installed Git LFS version, if any.
     lfs_version: Option<String>,
@@ -132,6 +133,7 @@ impl RepoSettingsSheet {
             |v: &str| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
         let prune = settings.prune.local.as_deref().map(is_true);
         let rerere = settings.rerere.local.as_deref().map(is_true);
+        let update_refs = settings.update_refs.local.as_deref().map(is_true);
         let fsmonitor = settings.fsmonitor.local.as_deref().map(is_true);
         let mut this = Self {
             model,
@@ -142,6 +144,7 @@ impl RepoSettingsSheet {
             signing,
             prune,
             rerere,
+            update_refs,
             fsmonitor,
             lfs_version,
             lfs_patterns,
@@ -346,6 +349,11 @@ impl RepoSettingsSheet {
         cx.notify();
     }
 
+    pub fn set_update_refs(&mut self, update_refs: Option<bool>, cx: &mut Context<Self>) {
+        self.update_refs = update_refs;
+        cx.notify();
+    }
+
     pub fn set_fsmonitor(&mut self, fsmonitor: Option<bool>, cx: &mut Context<Self>) {
         self.fsmonitor = fsmonitor;
         cx.notify();
@@ -383,6 +391,7 @@ impl RepoSettingsSheet {
             key: text(&self.key),
             prune: self.prune,
             rerere: self.rerere,
+            update_refs: self.update_refs,
             fsmonitor: self.fsmonitor,
         }
     }
@@ -668,6 +677,26 @@ impl Render for RepoSettingsSheet {
             }
             _ => "Each conflict is resolved by hand, even one you've resolved before.",
         };
+        let update_refs = choice(
+            "repo-settings.update-refs",
+            "Move stacked branches",
+            self.update_refs,
+            &[(None, "Global"), (Some(true), "On"), (Some(false), "Off")],
+            RepoSettingsSheet::set_update_refs,
+            cx,
+        );
+        let update_refs_caption = match self.update_refs.or_else(|| {
+            self.settings
+                .update_refs
+                .inherited
+                .as_deref()
+                .map(|v| v.eq_ignore_ascii_case("true"))
+        }) {
+            Some(true) => {
+                "Rebasing a branch also moves the branches stacked inside it, so a stack of pull requests stays in order."
+            }
+            _ => "Rebasing a branch leaves branches stacked inside it on the old commits.",
+        };
         let fsmonitor = choice(
             "repo-settings.fsmonitor",
             "Watch for file changes",
@@ -823,13 +852,22 @@ impl Render for RepoSettingsSheet {
             .child(SettingsSheet::section(
                 "Merging",
                 LucideIcon::GitMerge,
-                vec![SettingsSheet::row(
-                    "Remember conflict resolutions",
-                    rerere_caption,
-                    None,
-                    rerere,
-                    &theme,
-                )],
+                vec![
+                    SettingsSheet::row(
+                        "Remember conflict resolutions",
+                        rerere_caption,
+                        None,
+                        rerere,
+                        &theme,
+                    ),
+                    SettingsSheet::row(
+                        "Move stacked branches",
+                        update_refs_caption,
+                        None,
+                        update_refs,
+                        &theme,
+                    ),
+                ],
                 &theme,
             ))
             .child(SettingsSheet::section(
@@ -948,6 +986,7 @@ mod tests {
             sheet.set_signing(SigningChoice::Ssh, cx);
             sheet.set_prune(Some(true), cx);
             sheet.set_rerere(Some(true), cx);
+            sheet.set_update_refs(Some(true), cx);
             sheet.set_fsmonitor(Some(true), cx);
             sheet.set_hook("pre-commit".into(), false, cx);
             sheet.save(cx);
@@ -960,6 +999,7 @@ mod tests {
         assert_eq!(settings.signing(), SigningChoice::Ssh);
         assert_eq!(settings.prune.local.as_deref(), Some("true"));
         assert_eq!(settings.rerere.local.as_deref(), Some("true"));
+        assert_eq!(settings.update_refs.local.as_deref(), Some("true"));
         assert_eq!(settings.fsmonitor.local.as_deref(), Some("true"));
         assert!(!settings.hooks[0].enabled);
     }
