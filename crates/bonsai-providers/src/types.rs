@@ -173,6 +173,8 @@ pub struct PullRequest {
     pub head_sha: Option<String>,
     /// The branch it merges into.
     pub base: String,
+    /// Whether the host will merge it once its checks pass.
+    pub auto_merge: bool,
     pub labels: Vec<Label>,
     /// Usernames asked to review it who haven't yet, when the list reports
     /// them.
@@ -916,6 +918,29 @@ pub trait Provider: Send + Sync {
 
     /// Whether a pull request can be made a draft, or ready for review,
     /// from Bonsai.
+    /// Whether the host can merge a pull request on its own once its checks
+    /// pass.
+    fn can_auto_merge(&self) -> bool {
+        false
+    }
+
+    /// Has the host merge a pull request with `method` once its checks
+    /// pass, or, with `None`, stop waiting to.
+    fn set_auto_merge<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _method: Option<MergeMethod>,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} can't merge pull requests once their checks pass."
+            )))
+        })
+    }
+
     /// Whether the host can bring a pull request's branch up to date with
     /// its base.
     fn can_update_branch(&self) -> bool {

@@ -185,6 +185,8 @@ pub struct PullInfo {
     pub head_fork: Option<String>,
     pub head_sha: Option<String>,
     pub base: String,
+    /// Whether the host will merge it once its checks pass.
+    pub auto_merge: bool,
     /// Usernames asked to review it who haven't yet.
     pub reviewers: Vec<String>,
 }
@@ -226,6 +228,7 @@ impl From<PullRequest> for Item {
                 head_fork: p.head_fork,
                 head_sha: p.head_sha,
                 base: p.base,
+                auto_merge: p.auto_merge,
                 reviewers: p.reviewers,
             }),
         }
@@ -396,6 +399,8 @@ pub struct HostedView {
     merge_preview_task: Option<Task<()>>,
     /// The pull request whose branch the host is bringing up to date.
     updating_branch: Option<u64>,
+    /// The pull request whose auto-merge is being turned on or off.
+    setting_auto_merge: Option<u64>,
     /// Why the last merge, comment or close failed, by item.
     action_error: Option<(u64, SharedString)>,
     /// The new comment, created on first render.
@@ -647,6 +652,7 @@ impl HostedView {
             merge_preview: None,
             merge_preview_task: None,
             updating_branch: None,
+            setting_auto_merge: None,
             action_error: None,
             composer: None,
             posting: None,
@@ -2154,6 +2160,58 @@ impl HostedView {
         }));
     }
 
+    /// Whether the selected pull request's host can merge it once its
+    /// checks pass.
+    fn can_auto_merge(&self) -> bool {
+        self.session()
+            .is_ok_and(|(_, _, provider)| provider.can_auto_merge())
+    }
+
+    /// Has the host merge the selected pull request with the chosen method
+    /// once its checks pass, or stop waiting to.
+    pub fn set_auto_merge(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(number) = self.selected else {
+            return;
+        };
+        if self.setting_auto_merge.is_some() {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        let method = on.then_some(self.merge_method);
+        self.setting_auto_merge = Some(number);
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .set_auto_merge(&api, &target.full_name, number, method)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.setting_auto_merge = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(pull) = this
+                            .items
+                            .iter_mut()
+                            .find(|i| i.number == number)
+                            .and_then(|i| i.pull.as_mut())
+                        {
+                            pull.auto_merge = on;
+                        }
+                    }
+                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     /// Merges the selected pull request on the provider, with the chosen
     /// method, then reloads the list.
     pub fn merge(&mut self, cx: &mut Context<Self>) {
@@ -2854,7 +2912,17 @@ impl HostedView {
         let preview = this.merge_preview();
         let conflicts = preview.map_or(&[][..], |p| p.conflicts.as_slice());
         let behind = preview.map_or(0, |p| p.behind);
-        let (merge_note, merge_color): (SharedString, _) = if conflicts.is_empty() {
+        let auto_merge = item.pull.as_ref().is_some_and(|p| p.auto_merge);
+        let checks_pending = matches!(
+            this.checks(item.number),
+            Some(Checks::Loaded(checks))
+                if !checks.is_empty() && checks_summary(checks).0 != CheckState::Success
+        );
+        let can_auto_merge = this.can_auto_merge();
+        let setting_auto_merge = this.setting_auto_merge == Some(item.number);
+        let (merge_note, merge_color): (SharedString, _) = if auto_merge {
+            ("Merges on its own once its checks pass".into(), c.success)
+        } else if conflicts.is_empty() {
             match this.checks(item.number) {
                 Some(Checks::Loaded(checks)) if !checks.is_empty() => {
                     match checks_summary(checks).0 {
@@ -2972,6 +3040,24 @@ impl HostedView {
                         .disabled(merging)
                         .on_click(move |_, _, cx| on_merge.update(cx, Self::merge)),
                 )
+                // Checks still to pass: the host can merge it once they do.
+                .when(can_auto_merge && (auto_merge || checks_pending), |row| {
+                    let on_auto = view.clone();
+                    row.child(
+                        Button::new("hosted.auto-merge")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label(match (setting_auto_merge, auto_merge) {
+                                (true, _) => "Saving…",
+                                (false, true) => "Cancel Auto-Merge",
+                                (false, false) => "Merge When Checks Pass",
+                            })
+                            .disabled(setting_auto_merge)
+                            .on_click(move |_, _, cx| {
+                                on_auto.update(cx, |this, cx| this.set_auto_merge(!auto_merge, cx));
+                            }),
+                    )
+                })
         });
         let conversation = match this.conversation(item.number) {
             None | Some(Conversation::Loading) => div()
@@ -4307,6 +4393,7 @@ mod tests {
                 head_fork: None,
                 head_sha: None,
                 base: "main".into(),
+                auto_merge: false,
                 reviewers: Vec::new(),
             }),
         };

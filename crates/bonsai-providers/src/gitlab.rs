@@ -1170,6 +1170,36 @@ impl<C: HttpClient> Provider for GitLab<C> {
         true
     }
 
+    fn can_auto_merge(&self) -> bool {
+        true
+    }
+
+    fn set_auto_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        method: Option<MergeMethod>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let request = match method {
+                Some(method) => Request::put(
+                    format!("{url}/merge"),
+                    json!({
+                        "merge_when_pipeline_succeeds": true,
+                        "squash": method == MergeMethod::Squash,
+                    })
+                    .to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                None => Request::post(format!("{url}/cancel_merge_when_pipeline_succeeds"), ""),
+            };
+            self.send(request, Some(token)).await?;
+            Ok(())
+        })
+    }
+
     fn can_update_branch(&self) -> bool {
         true
     }
@@ -1569,6 +1599,8 @@ struct MergeRequest {
     draft: bool,
     #[serde(default)]
     work_in_progress: bool,
+    #[serde(default)]
+    merge_when_pipeline_succeeds: bool,
     source_branch: String,
     target_branch: String,
     sha: Option<String>,
@@ -1615,6 +1647,7 @@ impl MergeRequest {
                 _ => None,
             },
             base: self.target_branch,
+            auto_merge: self.merge_when_pipeline_succeeds,
             labels: labels(self.labels),
             reviewers: self.reviewers.into_iter().map(|r| r.username).collect(),
             assignees: self.assignees.into_iter().map(|a| a.username).collect(),

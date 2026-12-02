@@ -12,7 +12,7 @@ use recorded::{Recorded, json, with_header};
 
 const GITHUB_PULLS: &str = r#"[
   {"number":7,"title":"Add the sync bar","body":"Fetches in the background.","user":{"login":"grace","avatar_url":"https://avatars.example/grace"},
-   "state":"open","draft":false,"merged_at":null,"head":{"ref":"feature/sync","repo":{"full_name":"ada/engine"}},
+   "state":"open","draft":false,"merged_at":null,"auto_merge":{"merge_method":"squash"},"head":{"ref":"feature/sync","repo":{"full_name":"ada/engine"}},
    "base":{"ref":"main","repo":{"full_name":"ada/engine"}},"labels":[{"name":"ui","color":"a2eeef"}],
    "created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/pull/7"},
   {"number":6,"title":"Try a new layout","body":null,"user":{"login":"linus","avatar_url":null},
@@ -72,6 +72,8 @@ fn github_lists_pull_requests_and_issues() {
         ("feature/sync", "main")
     );
     assert_eq!(sync.head_fork, None);
+    assert!(sync.auto_merge);
+    assert!(!layout.auto_merge);
     assert_eq!(sync.labels[0].color.as_deref(), Some("a2eeef"));
     assert_eq!(layout.state, ItemState::Draft);
     assert_eq!(layout.head_fork.as_deref(), Some("linus/engine"));

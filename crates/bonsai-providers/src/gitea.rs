@@ -931,6 +931,42 @@ impl<C: HttpClient> Provider for Gitea<C> {
         true
     }
 
+    fn can_auto_merge(&self) -> bool {
+        true
+    }
+
+    fn set_auto_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        method: Option<MergeMethod>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/pulls/{number}/merge", self.repo_url(full_name)?);
+            match method {
+                Some(method) => {
+                    let how = match method {
+                        MergeMethod::Merge => "merge",
+                        MergeMethod::Squash => "squash",
+                        MergeMethod::Rebase => "rebase",
+                    };
+                    self.send_json(
+                        Request::post,
+                        token,
+                        url,
+                        &json!({ "Do": how, "merge_when_checks_succeed": true }),
+                    )
+                    .await?;
+                }
+                None => {
+                    self.send(Request::delete(url), Some(token)).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn can_update_branch(&self) -> bool {
         true
     }
@@ -1296,6 +1332,7 @@ impl Pull {
             head: self.head.name,
             head_sha: self.head.sha,
             base: self.base.name,
+            auto_merge: false,
             labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
             reviewers: self
                 .requested_reviewers
@@ -1350,6 +1387,7 @@ impl SearchedIssue {
                 head_fork: None,
                 head_sha: None,
                 base: String::new(),
+                auto_merge: false,
                 labels: issue.labels,
                 reviewers: Vec::new(),
                 assignees: issue.assignees,
