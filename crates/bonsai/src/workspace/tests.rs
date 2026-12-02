@@ -2995,3 +2995,22 @@ fn compares_the_branch_with_its_version_before_an_amend(cx: &mut TestAppContext)
         assert_eq!(super::tally(commits), "1 changed");
     });
 }
+
+#[test]
+fn recent_rows_describe_changes_and_sync() {
+    use bonsai_git::Summary;
+    let words = |changes, ahead_behind| {
+        super::recent_summary_text(&Summary {
+            branch: Some("main".into()),
+            changes,
+            ahead_behind,
+        })
+    };
+    assert_eq!(words(0, None), (None, None));
+    assert_eq!(words(1, Some((0, 0))), (Some("1 change".into()), None));
+    assert_eq!(
+        words(3, Some((1, 2))),
+        (Some("3 changes".into()), Some("↑1 ↓2".into()))
+    );
+    assert_eq!(words(0, Some((0, 4))), (None, Some("↓4".into())));
+}
