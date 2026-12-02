@@ -202,7 +202,7 @@ _Avoid_: PR (in UI text), merge request (except on GitLab)
 A key pair in `~/.ssh` that Git uses for remotes like
 `git@github.com:owner/repo`. Accounts > SSH Keys lists the public keys with
 their fingerprints, creates `id_ed25519` when there is none, adds a key to a
-signed-in GitHub, GitLab or Gitea account (Bitbucket's website otherwise),
+signed-in GitHub, GitLab, Gitea or Bitbucket account,
 and tests whether a host accepts one. Sign Commits makes a key the one Git
 signs every commit and tag with (global `gpg.format=ssh`); adding that key
 to an account then adds it for signing too, so the host shows its commits
