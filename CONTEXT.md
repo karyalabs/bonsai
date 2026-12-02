@@ -172,7 +172,8 @@ the local branches whose tips are among the current branch's own commits
 (those the main branch's upstream lacks). Rebasing the top branch can move
 the whole stack (Move stacked branches in Repository settings), and Force
 Push Stack then pushes every branch of it whose remote copy differs, in one
-atomic push with a lease on each.
+atomic push with a lease on each. New Pull Request on a stacked branch
+starts with the branch below it as the base.
 _Avoid_: Chain, train
 
 **Stale branch**:
