@@ -1602,6 +1602,54 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn absorbs_staged_fixes_into_the_commits_they_fix(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        std::fs::write(local.join("a.txt"), "a1\na2\na3\n").unwrap();
+        git(&local, &["add", "."]);
+        git(&local, &["commit", "-q", "-m", "Add a"]);
+        std::fs::write(local.join("a.txt"), "a1\nA2\na3\n").unwrap();
+        git(&local, &["commit", "-q", "-am", "Shout a2"]);
+        std::fs::write(local.join("a.txt"), "a1\nA2!\na3\n").unwrap();
+        git(&local, &["add", "."]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        let changes = workspace.read_with(cx, |w, _| w.tabs[w.active].changes.clone());
+        let composer = changes
+            .read_with(cx, |changes, _| changes.composer().cloned())
+            .expect("the commit box is shown");
+        composer.update(cx, crate::composer::CommitComposer::plan_absorb);
+        cx.run_until_parked();
+        composer.read_with(cx, |composer, _| {
+            let Some(Ok(plan)) = composer.absorb_plan() else {
+                panic!("a plan");
+            };
+            assert_eq!(plan.targets.len(), 1);
+            assert_eq!(plan.targets[0].summary, "Shout a2");
+        });
+        composer.update(cx, crate::composer::CommitComposer::absorb_now);
+        cx.run_until_parked();
+        assert!(composer.read_with(cx, |composer, _| composer.absorb_plan().is_none()));
+        let log = std::process::Command::new("git")
+            .args(["log", "--format=%s"])
+            .current_dir(&local)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout), "Shout a2\nAdd a\n");
+        let shown = std::process::Command::new("git")
+            .args(["show", "HEAD:a.txt"])
+            .current_dir(&local)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), "a1\nA2!\na3\n");
+    }
+
+    #[gpui_kit::test]
     fn filters_pull_requests_to_mine_and_to_review(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
