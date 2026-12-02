@@ -2501,6 +2501,51 @@ impl HostedView {
         });
     }
 
+    /// Starts work on the selected issue: switches to a branch named after
+    /// it, from the hosted remote's default branch, whose description says
+    /// the work closes the issue, so its pull request starts with that. A
+    /// branch for the issue that exists already is switched to.
+    pub fn start_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected().cloned() else {
+            return;
+        };
+        if item.pull.is_some() {
+            return;
+        }
+        let Availability::Ready(target) = &self.availability else {
+            return;
+        };
+        let Some(snapshot) = self.model.read(cx).snapshot() else {
+            return;
+        };
+        let name = issue_branch(item.number, &item.title);
+        let exists = snapshot.branches.iter().any(|b| b.name == name);
+        // The remote's default branch, as `origin/HEAD` points at it.
+        let default = format!("{}/HEAD", target.remote);
+        let description = format!("{}\n\nCloses #{}", item.title.trim(), item.number);
+        self.model.update(cx, |model, cx| {
+            model.run(
+                format!("Switch to {name}"),
+                move |repository| {
+                    if exists {
+                        return repository.checkout_branch(&name);
+                    }
+                    let git = repository.git();
+                    let known = git
+                        .run(
+                            &git.command(["rev-parse", "--verify", "--quiet", &default])
+                                .cwd(repository.root()),
+                        )
+                        .is_ok();
+                    let start = known.then_some(default.as_str());
+                    repository.create_branch(&name, start, true)?;
+                    repository.set_branch_description(&name, &description)
+                },
+                cx,
+            );
+        });
+    }
+
     /// Checks the selected pull request out in a worktree of its own, next
     /// to the repository's folder, and opens it in a tab, leaving the
     /// current branch and its changes alone. One already checked out in a
@@ -2804,6 +2849,7 @@ impl HostedView {
         let edit = view.clone();
         let check_out = view.clone();
         let in_worktree = view.clone();
+        let start_branch = view.clone();
         let toggle = view.clone();
         let can_change_state = this.can_change_state(&item);
         let changing_state = this.changing_state == Some(item.number);
@@ -3408,6 +3454,33 @@ impl HostedView {
                                         .disabled(!can_check_out)
                                         .on_click(move |_, _, cx| {
                                             in_worktree.update(cx, Self::check_out_in_worktree);
+                                        }),
+                                ),
+                        )
+                    })
+                    .when(item.pull.is_none() && item.state == ItemState::Open, |this| {
+                        this.child(
+                            div()
+                                .id("hosted.start-branch.tip")
+                                .tooltip(|_, cx| {
+                                    crate::ui::tooltip::text_tooltip(
+                                        "A branch for this issue, whose pull request closes it"
+                                            .into(),
+                                        cx,
+                                    )
+                                })
+                                .child(
+                                    Button::new("hosted.start-branch")
+                                        .variant(ButtonVariant::Default)
+                                        .size(ButtonSize::Sm)
+                                        .child(
+                                            lucide(LucideIcon::GitBranchPlus)
+                                                .size(px(14.))
+                                                .text_color(c.primary_foreground),
+                                        )
+                                        .label("Start Branch")
+                                        .on_click(move |_, _, cx| {
+                                            start_branch.update(cx, Self::start_branch);
                                         }),
                                 ),
                         )
@@ -4238,6 +4311,24 @@ fn branch_chip(name: String, cx: &App) -> impl IntoElement {
         .child(name)
 }
 
+/// A branch name for work on an issue, such as `42-crash-on-empty-repo`:
+/// its number, then its title's first few words in lowercase.
+fn issue_branch(number: u64, title: &str) -> String {
+    let mut name = number.to_string();
+    for word in title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(6)
+    {
+        if name.len() + word.len() > 48 {
+            break;
+        }
+        name.push('-');
+        name.push_str(&word.to_ascii_lowercase());
+    }
+    name
+}
+
 /// `folder`, or the first of `folder-2`, `folder-3`… that doesn't exist yet.
 fn free_folder(folder: &std::path::Path) -> PathBuf {
     if !folder.exists() {
@@ -4633,5 +4724,22 @@ mod tests {
             behind_note(3, "dev"),
             "This branch is 3 commits behind dev."
         );
+    }
+
+    #[test]
+    fn names_a_branch_after_an_issue() {
+        assert_eq!(
+            issue_branch(9, "Crash on empty repo"),
+            "9-crash-on-empty-repo"
+        );
+        assert_eq!(
+            issue_branch(42, "Can't open: \"Häagen\" folder!"),
+            "42-can-t-open-h-agen-folder"
+        );
+        assert_eq!(
+            issue_branch(7, "one two three four five six seven eight"),
+            "7-one-two-three-four-five-six"
+        );
+        assert_eq!(issue_branch(3, "???"), "3");
     }
 }
