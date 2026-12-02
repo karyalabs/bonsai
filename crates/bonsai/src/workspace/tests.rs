@@ -405,6 +405,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "view.changes",
         "view.history",
         "view.files",
+        "view.go-to-file",
         "view.compare",
         "view.reflog",
         "view.insights",
@@ -3013,4 +3014,54 @@ fn recent_rows_describe_changes_and_sync() {
         (Some("3 changes".into()), Some("↑1 ↓2".into()))
     );
     assert_eq!(words(0, Some((0, 4))), (None, Some("↓4".into())));
+}
+
+#[gpui_kit::test]
+fn go_to_file_opens_the_picked_file_in_files(cx: &mut TestAppContext) {
+    use crate::files::Content;
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path(), "engine");
+    std::fs::create_dir_all(path.join("src/ui")).unwrap();
+    std::fs::write(path.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(path.join("src/ui/app.rs"), "pub struct App;\n").unwrap();
+    let git = Git::locate(None).unwrap();
+    git.run(&git.command(["add", "--all"]).cwd(&path)).unwrap();
+    let session = Session {
+        tabs: vec![path.clone()],
+        ..Session::default()
+    };
+    let (workspace, cx) = setup(cx, session, None);
+    cx.dispatch_action(commands::GoToFile);
+    cx.run_until_parked();
+    let state = workspace.read_with(cx, |w, _| {
+        assert!(w.file_handle.is_open());
+        w.file_picker().unwrap().clone()
+    });
+    state.update_in(cx, |state, window, cx| {
+        state.set_query("ui/app", window, cx);
+    });
+    cx.run_until_parked();
+    let value = state.read_with(cx, |state, _| state.highlighted().unwrap().value.clone());
+    assert_eq!(value.as_ref(), "src/ui/app.rs");
+    state.update(cx, |_, cx| {
+        cx.emit(crate::ui::command::CommandEvent::Confirm(value));
+    });
+    cx.run_until_parked();
+    let files = workspace.read_with(cx, |w, _| {
+        assert!(w.file_picker().is_none());
+        assert_eq!(w.section(), Section::Files);
+        w.files_view().unwrap()
+    });
+    files.read_with(cx, |files, _| {
+        assert_eq!(
+            files.selected(),
+            Some(&std::path::PathBuf::from("src/ui/app.rs"))
+        );
+        match files.content() {
+            Some(Content::Text { lines, .. }) => {
+                assert_eq!(lines.as_slice(), ["pub struct App;"]);
+            }
+            _ => panic!("shows the text"),
+        }
+    });
 }
