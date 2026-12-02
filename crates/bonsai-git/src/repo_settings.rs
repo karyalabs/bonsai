@@ -1,5 +1,5 @@
 //! Settings that apply to one repository: its committer identity, commit
-//! signing, fetch pruning and hooks (CONTEXT.md: Repository settings).
+//! signing, fetch pruning, remembered conflict resolutions and hooks (CONTEXT.md: Repository settings).
 //!
 //! Each value is written to the repository's own config, overriding the
 //! global one; clearing it falls back to the global value again.
@@ -57,6 +57,9 @@ pub struct RepoSettings {
     pub key: ConfigValue,
     /// `fetch.prune`.
     pub prune: ConfigValue,
+    /// `rerere.enabled`: Git records how conflicts were resolved and
+    /// resolves the same conflict that way next time.
+    pub rerere: ConfigValue,
     /// Where Git looks for hooks.
     pub hooks_dir: PathBuf,
     pub hooks: Vec<Hook>,
@@ -92,6 +95,7 @@ pub struct RepoSettingsEdit {
     pub signing: SigningChoice,
     pub key: Option<String>,
     pub prune: Option<bool>,
+    pub rerere: Option<bool>,
 }
 
 fn is_true(value: &str) -> bool {
@@ -171,6 +175,7 @@ impl Repository {
             format: config_value(&list, "gpg.format"),
             key: config_value(&list, "user.signingkey"),
             prune: config_value(&list, "fetch.prune"),
+            rerere: config_value(&list, "rerere.enabled"),
             hooks: list_hooks(&hooks_dir),
             hooks_dir,
         })
@@ -200,6 +205,15 @@ impl Repository {
             "fetch.prune",
             edit.prune.map(|on| if on { "true" } else { "false" }),
         )?;
+        // A remembered resolution is also staged, so the file leaves the
+        // conflicted list instead of waiting to be marked resolved.
+        let (rerere, autoupdate) = match edit.rerere {
+            None => (None, None),
+            Some(true) => (Some("true"), Some("true")),
+            Some(false) => (Some("false"), None),
+        };
+        self.set_local_config("rerere.enabled", rerere)?;
+        self.set_local_config("rerere.autoUpdate", autoupdate)?;
         Ok(())
     }
 

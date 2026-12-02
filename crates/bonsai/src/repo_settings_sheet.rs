@@ -35,6 +35,7 @@ pub struct RepoSettingsSheet {
     key: Entity<InputState>,
     signing: SigningChoice,
     prune: Option<bool>,
+    rerere: Option<bool>,
     /// The installed Git LFS version, if any.
     lfs_version: Option<String>,
     /// Patterns stored with Git LFS.
@@ -115,11 +116,10 @@ impl RepoSettingsSheet {
         } else {
             sparse_choices.clone()
         };
-        let prune = settings
-            .prune
-            .local
-            .as_deref()
-            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
+        let is_true =
+            |v: &str| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
+        let prune = settings.prune.local.as_deref().map(is_true);
+        let rerere = settings.rerere.local.as_deref().map(is_true);
         Self {
             model,
             settings,
@@ -128,6 +128,7 @@ impl RepoSettingsSheet {
             key,
             signing,
             prune,
+            rerere,
             lfs_version,
             lfs_patterns,
             sparse,
@@ -281,6 +282,11 @@ impl RepoSettingsSheet {
         cx.notify();
     }
 
+    pub fn set_rerere(&mut self, rerere: Option<bool>, cx: &mut Context<Self>) {
+        self.rerere = rerere;
+        cx.notify();
+    }
+
     /// The edit the fields describe.
     #[must_use]
     pub fn edit(&self, cx: &gpui_kit::App) -> RepoSettingsEdit {
@@ -293,6 +299,7 @@ impl RepoSettingsSheet {
             signing: self.signing,
             key: text(&self.key),
             prune: self.prune,
+            rerere: self.rerere,
         }
     }
 
@@ -498,6 +505,26 @@ impl Render for RepoSettingsSheet {
             Some(true) => "Fetching removes remote branches deleted on the server.",
             _ => "Remote branches deleted on the server stay until you remove them.",
         };
+        let rerere = choice(
+            "repo-settings.rerere",
+            "Remember conflict resolutions",
+            self.rerere,
+            &[(None, "Global"), (Some(true), "On"), (Some(false), "Off")],
+            RepoSettingsSheet::set_rerere,
+            cx,
+        );
+        let rerere_caption = match self.rerere.or_else(|| {
+            self.settings
+                .rerere
+                .inherited
+                .as_deref()
+                .map(|v| v.eq_ignore_ascii_case("true"))
+        }) {
+            Some(true) => {
+                "A conflict you've resolved before is resolved the same way when it comes back, such as after a rebase."
+            }
+            _ => "Each conflict is resolved by hand, even one you've resolved before.",
+        };
         let signs = match self.signing {
             SigningChoice::Inherit => self.settings.inherits_signing(),
             SigningChoice::Off => false,
@@ -620,6 +647,18 @@ impl Render for RepoSettingsSheet {
                 &theme,
             ))
             .child(SettingsSheet::section(
+                "Merging",
+                LucideIcon::GitMerge,
+                vec![SettingsSheet::row(
+                    "Remember conflict resolutions",
+                    rerere_caption,
+                    None,
+                    rerere,
+                    &theme,
+                )],
+                &theme,
+            ))
+            .child(SettingsSheet::section(
                 "Git LFS",
                 LucideIcon::HardDrive,
                 lfs_rows,
@@ -705,6 +744,7 @@ mod tests {
         sheet.update(cx, |sheet, cx| {
             sheet.set_signing(SigningChoice::Ssh, cx);
             sheet.set_prune(Some(true), cx);
+            sheet.set_rerere(Some(true), cx);
             sheet.set_hook("pre-commit".into(), false, cx);
             sheet.save(cx);
         });
@@ -715,6 +755,7 @@ mod tests {
         assert_eq!(settings.email.local, None);
         assert_eq!(settings.signing(), SigningChoice::Ssh);
         assert_eq!(settings.prune.local.as_deref(), Some("true"));
+        assert_eq!(settings.rerere.local.as_deref(), Some("true"));
         assert!(!settings.hooks[0].enabled);
     }
 

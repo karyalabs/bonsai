@@ -57,8 +57,10 @@ _Avoid_: Revert (a new commit that reverses another)
 
 **Repository settings**:
 Values written to one repository's own config that override the global ones:
-the committer name and email, whether and how commits are signed, and
-whether fetching prunes deleted remote branches. Clearing one falls back to
+the committer name and email, whether and how commits are signed, whether
+fetching prunes deleted remote branches, and whether Git remembers how
+conflicts were resolved (rerere) to resolve and stage the same conflict that
+way when it comes back. Clearing one falls back to
 the global value. Hooks are listed there too, and turned off by removing
 their executable bit.
 _Avoid_: Preferences (that's Settings, for the whole app)
