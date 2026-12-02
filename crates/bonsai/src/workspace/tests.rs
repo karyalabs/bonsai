@@ -3186,6 +3186,41 @@ mod hosted {
                     .all(|c| c.resolved)
             );
         });
+        // A line comment can wait to go out with the review.
+        view.update(cx, |view, cx| {
+            view.set_line_target(
+                Some(bonsai_providers::LineTarget {
+                    path: "src/sync.rs".into(),
+                    old_path: None,
+                    old_line: None,
+                    new_line: Some(3),
+                }),
+                cx,
+            );
+        });
+        line_composer.update_in(cx, |input, window, cx| {
+            input.set_value("Name this", window, cx);
+        });
+        view.update_in(cx, HostedView::add_to_review);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.drafts(7).len(), 1);
+            assert_eq!(view.drafts(7)[0].body, "Name this");
+        });
+        let before = client.sent.lock().unwrap().len();
+        view.update_in(cx, |view, window, cx| view.submit_review(None, window, cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.drafts(7).is_empty()));
+        let sent = client.sent.lock().unwrap().clone();
+        let reviews: Vec<_> = sent[before..]
+            .iter()
+            .filter(|(url, _)| url.contains("/pulls/7/"))
+            .collect();
+        assert_eq!(reviews.len(), 1, "one request sends the review");
+        assert!(reviews[0].0.ends_with("/pulls/7/reviews"));
+        let review = &reviews[0].1;
+        assert_eq!(review["event"], "COMMENT");
+        assert_eq!(review["comments"][0]["line"], 3);
+        assert_eq!(review["comments"][0]["body"], "Name this");
         view.update(cx, |view, cx| view.show_files(false, cx));
         let composer = view
             .read_with(cx, |view, _| view.composer().cloned())
@@ -3231,7 +3266,10 @@ mod hosted {
             composer.read_with(cx, |input, _| input.value().to_string()),
             ""
         );
-        assert_eq!(client.sent.lock().unwrap()[5].1["body"], "Looks good");
+        assert_eq!(
+            client.sent.lock().unwrap().last().unwrap().1["body"],
+            "Looks good"
+        );
 
         view.update_in(cx, |view, window, cx| {
             view.review(bonsai_providers::Verdict::Approve, window, cx);
@@ -3240,7 +3278,10 @@ mod hosted {
         view.read_with(cx, |view, _| {
             assert_eq!(view.reviewed(7), Some(bonsai_providers::Verdict::Approve));
         });
-        assert_eq!(client.sent.lock().unwrap()[6].1["event"], "APPROVE");
+        assert_eq!(
+            client.sent.lock().unwrap().last().unwrap().1["event"],
+            "APPROVE"
+        );
 
         view.update(cx, HostedView::toggle_open);
         cx.run_until_parked();
@@ -3253,8 +3294,8 @@ mod hosted {
             assert_eq!(view.selected().unwrap().state, ItemState::Open);
         });
         let sent = client.sent.lock().unwrap();
-        assert_eq!(sent[7].1["state"], "closed");
-        assert_eq!(sent[8].1["state"], "open");
+        assert_eq!(sent[sent.len() - 2].1["state"], "closed");
+        assert_eq!(sent[sent.len() - 1].1["state"], "open");
     }
 
     #[gpui_kit::test]

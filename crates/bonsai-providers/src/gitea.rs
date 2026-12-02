@@ -5,13 +5,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
-    HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
-    Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
-    NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
-    PullCommit, PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request,
-    Response, Result, StateFilter, Verdict, count_lines, draft_title, github::next_link,
-    percent_encode,
+    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, DraftComment, Error,
+    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
+    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
+    NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
+    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, RemoteRepository,
+    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, count_lines, draft_title,
+    github::next_link, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -609,6 +609,50 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 token,
                 format!("{}/pulls/{number}/reviews", self.repo_url(full_name)?),
                 &json!({ "event": event, "body": body }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn submit_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        head_sha: &'a str,
+        verdict: Option<Verdict>,
+        body: &'a str,
+        comments: &'a [DraftComment],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let event = match verdict {
+                Some(Verdict::Approve) => "APPROVED",
+                Some(Verdict::RequestChanges) => "REQUEST_CHANGES",
+                None => "COMMENT",
+            };
+            let comments: Vec<serde_json::Value> = comments
+                .iter()
+                .map(|comment| {
+                    let target = &comment.target;
+                    json!({
+                        "path": target.path,
+                        "body": comment.body,
+                        "new_position": target.new_line.unwrap_or(0),
+                        "old_position": if target.new_line.is_some() { 0 } else { target.old_line.unwrap_or(0) },
+                    })
+                })
+                .collect();
+            self.send_json(
+                Request::post,
+                token,
+                format!("{}/pulls/{number}/reviews", self.repo_url(full_name)?),
+                &json!({
+                    "event": event,
+                    "body": body,
+                    "commit_id": head_sha,
+                    "comments": comments,
+                }),
             )
             .await?;
             Ok(())
