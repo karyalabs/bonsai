@@ -1436,6 +1436,27 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_fork(&self) -> bool {
+        true
+    }
+
+    fn fork<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteRepository>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    Request::post(format!("{}/fork", self.project_url(full_name)), "{}")
+                        .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            Ok(self.parse::<Project>(&response.body)?.into_remote())
+        })
+    }
+
     fn can_set_milestone(&self) -> bool {
         true
     }

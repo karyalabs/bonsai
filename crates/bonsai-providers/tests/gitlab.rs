@@ -203,3 +203,17 @@ fn signs_in_with_pkce_and_refreshes() {
         ))
     );
 }
+
+#[test]
+fn forks_into_the_account() {
+    let client = Recorded::new(vec![(
+        Method::Post,
+        "https://gitlab.com/api/v4/projects/grace%2Fengine/fork",
+        json(201, &project("ada/engine", "public", true)),
+    )]);
+    let gitlab = GitLab::new(&client);
+    assert!(gitlab.can_fork());
+    let fork = block_on(gitlab.fork("t", "grace/engine")).unwrap();
+    assert_eq!(fork.full_name, "ada/engine");
+    assert!(client.finished());
+}

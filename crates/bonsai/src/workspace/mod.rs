@@ -2170,6 +2170,22 @@ impl Workspace {
         cx.notify();
     }
 
+    fn on_fork(&mut self, _: &commands::ForkRepository, _: &mut Window, cx: &mut Context<Self>) {
+        self.fork_repository(cx);
+    }
+
+    /// Forks the active repository on its host, from Pull Requests, where
+    /// the fork's progress and remote show.
+    pub fn fork_repository(&mut self, cx: &mut Context<Self>) {
+        if self.welcome || self.tabs.is_empty() {
+            return;
+        }
+        self.set_section(Section::PullRequests, cx);
+        if let Some(view) = self.ensure_hosted(cx) {
+            view.update(cx, HostedView::fork);
+        }
+    }
+
     fn on_new_issue(
         &mut self,
         _: &commands::NewIssue,
@@ -4153,6 +4169,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_publish))
             .on_action(cx.listener(Self::on_create_pull_request))
             .on_action(cx.listener(Self::on_new_issue))
+            .on_action(cx.listener(Self::on_fork))
             .on_action(cx.listener(Self::on_switch_branch))
             .on_action(cx.listener(Self::on_go_to_file))
             .on_action(cx.listener(Self::on_new_branch))

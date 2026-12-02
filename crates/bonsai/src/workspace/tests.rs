@@ -437,6 +437,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.publish",
         "repository.create-pull-request",
         "repository.new-issue",
+        "repository.fork",
         "repository.stash",
         "repository.switch-branch",
         "repository.new-branch",
@@ -2357,6 +2358,62 @@ mod hosted {
         view.update(cx, |view, cx| view.set_milestone(None, cx));
         cx.run_until_parked();
         assert_eq!(current(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn forks_the_repository_and_adds_it_as_a_remote(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/grace/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Canned(vec![
+            ("/pulls?", "[]".to_owned()),
+            (
+                "/repos/grace/engine/forks",
+                r#"{"id":9,"name":"engine","full_name":"ada/engine","owner":{"login":"ada"},"private":false,"description":"","fork":true,"archived":false,"default_branch":"main","clone_url":"https://github.com/ada/engine.git","ssh_url":"git@github.com:ada/engine.git","html_url":"https://github.com/ada/engine","updated_at":"2026-11-10T09:00:00Z"}"#.to_owned(),
+            ),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        assert!(view.read_with(cx, HostedView::can_fork));
+        cx.dispatch_action(commands::ForkRepository);
+        cx.run_until_parked();
+        assert_eq!(
+            git(&local, &["remote", "get-url", "ada"]),
+            "https://github.com/ada/engine.git"
+        );
+        view.read_with(cx, |view, cx| {
+            let (ok, text) = view.fork_notice().unwrap();
+            assert!(ok, "{text}");
+            assert!(text.contains("ada/engine"));
+            assert!(!view.can_fork(cx), "a remote points at the fork now");
+        });
     }
 
     #[gpui_kit::test]

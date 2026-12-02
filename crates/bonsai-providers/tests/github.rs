@@ -291,3 +291,21 @@ fn enterprise_hosts_use_their_own_api() {
     assert_eq!(account.host, "github.example.com");
     assert_eq!(account.api_url, "https://github.example.com/api/v3");
 }
+
+#[test]
+fn forks_into_the_account() {
+    let client = Recorded::new(vec![(
+        Method::Post,
+        "https://api.github.com/repos/grace/engine/forks",
+        json(202, &repo("ada/engine", false)),
+    )]);
+    let github = GitHub::new(&client);
+    assert!(github.can_fork());
+    let fork = block_on(github.fork("t", "grace/engine")).unwrap();
+    assert_eq!(fork.full_name, "ada/engine");
+    assert_eq!(
+        fork.clone_ssh.as_deref(),
+        Some("git@github.com:ada/engine.git")
+    );
+    assert!(client.finished());
+}
