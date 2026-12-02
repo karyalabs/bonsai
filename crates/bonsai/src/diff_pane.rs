@@ -642,10 +642,20 @@ impl DiffPane {
     }
 
     /// The commit's first release and the branches that contain it.
-    fn render_reach(&self, theme: &UiTheme) -> Option<gpui_kit::Div> {
+    fn render_reach(&self, theme: &UiTheme, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
         let reach = self.reach()?;
         let c = &theme.colors;
         let (release, branches) = reach_text(reach);
+        // The commit the first release's tag points at, to show in History.
+        let release_commit = reach.first_tag.as_ref().and_then(|tag| {
+            self.model
+                .read(cx)
+                .snapshot()?
+                .tags
+                .iter()
+                .find(|t| &t.name == tag)
+                .map(|t| t.target.clone())
+        });
         let item = |icon: LucideIcon, text: String, color: gpui_kit::Rgba| {
             div()
                 .flex()
@@ -672,16 +682,26 @@ impl DiffPane {
                 .text_color(c.muted_foreground)
                 .when_some(release, |this, (text, released)| {
                     this.child(
-                        item(
-                            LucideIcon::Tag,
-                            text,
-                            if released {
-                                c.foreground
-                            } else {
-                                c.muted_foreground
-                            },
-                        )
-                        .flex_none(),
+                        div()
+                            .id("diff.commit.release")
+                            .flex_none()
+                            .child(item(
+                                LucideIcon::Tag,
+                                text,
+                                if released {
+                                    c.foreground
+                                } else {
+                                    c.muted_foreground
+                                },
+                            ))
+                            .when_some(release_commit, |this, oid| {
+                                this.cursor_pointer()
+                                    .hover(gpui_kit::Styled::underline)
+                                    .tooltip(|_, cx| text_tooltip("Show in History".into(), cx))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(DiffPaneEvent::ShowInHistory(oid.clone()));
+                                    }))
+                            }),
                     )
                 })
                 .child(
@@ -1120,6 +1140,7 @@ impl DiffPane {
                 .child(text)
         };
         let checks = self.render_checks(&details.oid, theme, cx);
+        let reach = self.render_reach(theme, cx);
         let can_add_note = details.notes.is_none()
             && self
                 .note_editor
@@ -1385,7 +1406,17 @@ impl DiffPane {
                         1 => "Parent".to_owned(),
                         _ => "Parents".to_owned(),
                     })
-                    .children(details.parents.iter().map(|p| pill(short(p))))
+                    .children(details.parents.iter().enumerate().map(|(i, parent)| {
+                        let oid = parent.clone();
+                        pill(short(parent))
+                            .id(("diff.commit.parent", i))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(c.accent))
+                            .tooltip(|_, cx| text_tooltip("Show in History".into(), cx))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(DiffPaneEvent::ShowInHistory(oid.clone()));
+                            }))
+                    }))
                     .when_some(signature, |this, signature| {
                         this.child(
                             div()
@@ -1406,7 +1437,7 @@ impl DiffPane {
                         this.child(div().flex_1()).child(add_note)
                     }),
             )
-            .children(self.render_reach(theme))
+            .children(reach)
             .children(checks)
             .when(files.len() > 1, |this| {
                 this.child(
