@@ -1,8 +1,10 @@
 //! The main window: repository tabs, the sidebar, the list and detail panes,
 //! and the command palette.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 mod branch_picker;
 mod branch_versions;
@@ -14,7 +16,7 @@ mod remove_ignored;
 mod restore_deleted;
 pub(crate) mod title_bar;
 
-use bonsai_git::{DiffTarget, Git, Oid, Repository, Snapshot};
+use bonsai_git::{DiffTarget, Git, Oid, Repository, Snapshot, Summary};
 pub use branch_picker::{BranchChoice, branch_items, parse_choice};
 pub use branch_versions::{BranchVersionsDialog, BranchVersionsEvent, tally};
 pub use clean_up::{CleanUpDialog, CleanUpEvent};
@@ -73,7 +75,7 @@ use crate::{
         resizable::{PaneLimits, Resizable},
         sidebar::{Sidebar, SidebarItem, sidebar_badge},
         tabs::{Tab, Tabs},
-        theme::{ThemeMode, UiTheme},
+        theme::{ThemeMode, UiColors, UiTheme},
         toast::{Notice, ToastPlacement, ToastState},
     },
     updater::{Status as UpdateStatus, Updater, UpdaterEvent},
@@ -199,6 +201,10 @@ pub struct Workspace {
     /// The Welcome screen's remote repositories, built on first show and
     /// again after the accounts change.
     remote_browser: Option<(Entity<RemoteBrowser>, Subscription)>,
+    /// Each recent repository's branch and changes, for the Welcome screen.
+    recent_summaries: HashMap<PathBuf, Summary>,
+    recent_summaries_task: Option<Task<()>>,
+    recent_summaries_at: Option<Instant>,
     /// A path to open Purge from History for on the next render.
     purge_requested: Option<PathBuf>,
     /// A tag a release was asked for, opened on the next render.
@@ -296,6 +302,9 @@ impl Workspace {
             new_issue_handle: DialogHandle::new(false),
             new_issue: None,
             remote_browser: None,
+            recent_summaries: HashMap::new(),
+            recent_summaries_task: None,
+            recent_summaries_at: None,
             purge_requested: None,
             release_requested: None,
             release_handle: DialogHandle::new(false),
@@ -1944,6 +1953,44 @@ impl Workspace {
         })
     }
 
+    /// Reads each recent repository's branch and changes in the
+    /// background for the Welcome screen, at most every
+    /// [`RECENT_SUMMARY_AGE`].
+    fn load_recent_summaries(&mut self, cx: &mut Context<Self>) {
+        if self.recent_summaries_task.is_some()
+            || self
+                .recent_summaries_at
+                .is_some_and(|at| at.elapsed() < RECENT_SUMMARY_AGE)
+        {
+            return;
+        }
+        let Ok(git) = self.git.clone() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = self
+            .session
+            .recents
+            .iter()
+            .filter(|path| path.exists())
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.recent_summaries_task = Some(cx.spawn(async move |this, cx| {
+            let summaries = cx
+                .background_executor()
+                .spawn(async move { recent_summaries(&git, paths) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.recent_summaries = summaries;
+                this.recent_summaries_at = Some(Instant::now());
+                this.recent_summaries_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
     /// Builds the Welcome screen's remote browser with the Keychain and the
     /// system's HTTP.
     fn ensure_remote_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3473,6 +3520,10 @@ impl Workspace {
                                     }),
                             ),
                     )
+                    .when_some(
+                        self.recent_summaries.get(path).filter(|_| !missing),
+                        |this, summary| this.child(recent_summary(summary, c)),
+                    )
                     .child(
                         Button::new(("welcome.recent.remove", index))
                             .variant(ButtonVariant::Ghost)
@@ -3911,6 +3962,9 @@ impl Render for Workspace {
                 .map(|tab| tab.bisect.clone())
                 .filter(|bar| bar.read(cx).state().is_some())
         });
+        if model.is_none() {
+            self.load_recent_summaries(cx);
+        }
         let body = match model {
             None => self.render_welcome(cx).into_any_element(),
             Some(model) => {
@@ -4080,4 +4134,94 @@ pub(crate) fn bonsai_mark(mode: ThemeMode) -> Arc<Image> {
         ThemeMode::Dark => DARK.clone(),
         ThemeMode::Light => LIGHT.clone(),
     }
+}
+
+/// How long the Welcome screen keeps recent repositories' summaries before
+/// reading them again.
+const RECENT_SUMMARY_AGE: Duration = Duration::from_secs(30);
+
+/// Reads the summaries of `paths` side by side, leaving out any Git can't
+/// read.
+fn recent_summaries(git: &Git, paths: Vec<PathBuf>) -> HashMap<PathBuf, Summary> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .into_iter()
+            .map(|path| {
+                scope.spawn(move || {
+                    let summary = Repository::open(git, &path)
+                        .and_then(|repository| repository.summary())
+                        .ok()?;
+                    Some((path, summary))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect()
+    })
+}
+
+/// The words a recent repository's row shows for its changes and sync
+/// state, such as `3 changes` and `↑1 ↓2`.
+#[must_use]
+fn recent_summary_text(summary: &Summary) -> (Option<String>, Option<String>) {
+    let changes = match summary.changes {
+        0 => None,
+        1 => Some("1 change".to_owned()),
+        n => Some(format!("{n} changes")),
+    };
+    let sync = summary.ahead_behind.and_then(|(ahead, behind)| {
+        let mut parts = Vec::new();
+        if ahead > 0 {
+            parts.push(format!("↑{ahead}"));
+        }
+        if behind > 0 {
+            parts.push(format!("↓{behind}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    });
+    (changes, sync)
+}
+
+/// A recent repository's branch, changes and sync state, at the end of its
+/// Welcome row.
+fn recent_summary(summary: &Summary, c: &UiColors) -> impl IntoElement {
+    let (changes, sync) = recent_summary_text(summary);
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .text_xs()
+        .text_color(c.muted_foreground)
+        .when_some(changes, |this, changes| {
+            this.child(div().text_color(c.warning).child(changes))
+        })
+        .when_some(sync, |this, sync| this.child(div().child(sync)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .max_w(px(160.))
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(c.muted)
+                .child(
+                    lucide(LucideIcon::GitBranch)
+                        .size(px(11.))
+                        .flex_none()
+                        .text_color(c.muted_foreground),
+                )
+                .child(
+                    div().truncate().child(
+                        summary
+                            .branch
+                            .clone()
+                            .unwrap_or_else(|| "Detached".to_owned()),
+                    ),
+                ),
+        )
 }

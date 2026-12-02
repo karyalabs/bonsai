@@ -194,7 +194,50 @@ pub enum InProgress {
     Bisect,
 }
 
+/// A quick look at a repository, cheaper than a [`Snapshot`]: enough to
+/// list it among recent repositories.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// `None` when HEAD is detached.
+    pub branch: Option<String>,
+    /// Changed, added or untracked files (an untracked folder counts once).
+    pub changes: usize,
+    /// Commits ahead of and behind the upstream, when there is one.
+    pub ahead_behind: Option<(u32, u32)>,
+}
+
 impl Repository {
+    /// Reads a [`Summary`] with one `git status`, without listing every
+    /// untracked file.
+    ///
+    /// # Errors
+    /// When Git can't read the repository's status.
+    pub fn summary(&self) -> Result<Summary> {
+        let git = self.git();
+        let output = git.run(
+            &git.command([
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--branch",
+                "--untracked-files=normal",
+                "--ignore-submodules=dirty",
+            ])
+            .cwd(self.root()),
+        )?;
+        let status = status::parse(&output.stdout)?;
+        Ok(Summary {
+            branch: status.head,
+            changes: status
+                .changes
+                .iter()
+                .filter(|c| c.kind != ChangeKind::Ignored)
+                .count(),
+            ahead_behind: status.ahead_behind,
+        })
+    }
+
     /// Reads a [`Snapshot`]. Status, refs, remotes and stashes are read in
     /// parallel.
     pub fn snapshot(&self) -> Result<Snapshot> {

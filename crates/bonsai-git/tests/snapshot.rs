@@ -263,3 +263,30 @@ fn non_utf8_paths_survive() {
     let snapshot = repository.snapshot().unwrap();
     assert_eq!(snapshot.changes[0].path, Path::new(name));
 }
+
+#[test]
+fn a_summary_counts_changes_and_reads_the_branch() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    commit(root, "a.txt", "1", "First");
+    let upstream = tempfile::tempdir().unwrap();
+    sh(upstream.path(), &["init", "-q", "--bare"]);
+    sh(
+        root,
+        &["remote", "add", "origin", upstream.path().to_str().unwrap()],
+    );
+    sh(root, &["push", "-q", "-u", "origin", "main"]);
+    commit(root, "b.txt", "2", "Second");
+    write(root, "a.txt", "changed");
+    write(root, "new/one.txt", "x");
+    write(root, "new/two.txt", "y");
+
+    let summary = repository.summary().unwrap();
+    assert_eq!(summary.branch.as_deref(), Some("main"));
+    // The untracked folder counts once.
+    assert_eq!(summary.changes, 2);
+    assert_eq!(summary.ahead_behind, Some((1, 0)));
+
+    sh(root, &["checkout", "-q", "--detach"]);
+    assert_eq!(repository.summary().unwrap().branch, None);
+}

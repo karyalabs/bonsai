@@ -99,7 +99,7 @@ pub use runner::{
 pub use scaffold::{IgnoreTemplate, License, NewRepository, is_empty_or_missing};
 pub use snapshot::{
     Branch, Change, ChangeKind, ConflictKind, EntryStatus, Head, InProgress, Oid, Remote,
-    RemoteBranch, Snapshot, Stash, Tag, Tracking,
+    RemoteBranch, Snapshot, Stash, Summary, Tag, Tracking,
 };
 pub use sparse::{SparseCheckout, parse_sparse_list};
 pub use stash::{StashContents, StashOptions, stash_diff};
