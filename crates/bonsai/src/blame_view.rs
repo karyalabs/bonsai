@@ -7,10 +7,11 @@ use std::{
 };
 
 use bonsai_git::{Blame, BlameCommit, LineRange, Oid};
+use bonsai_providers::WebRepository;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    AppContext as _, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
     UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
@@ -29,6 +30,15 @@ use crate::{
 const ROW: f32 = 20.;
 /// The annotation column: avatar, author, date and summary.
 const ANNOTATION: f32 = 280.;
+
+/// Which link button a run's annotation shows.
+#[derive(Clone, Copy)]
+struct Links {
+    /// The repository has a site to link to.
+    web: bool,
+    /// This run's link was just copied.
+    copied: bool,
+}
 
 pub enum BlameEvent {
     /// Show this commit in History.
@@ -61,6 +71,10 @@ pub struct BlameView {
     trail: Vec<(PathBuf, Option<Oid>)>,
     /// Counts loads, so a slow one can't replace a newer one.
     generation: u64,
+    /// The repository's site, read each frame, for links to lines.
+    web: Option<WebRepository>,
+    /// The run whose link was just copied, by its first line.
+    copied: Option<usize>,
 }
 
 impl EventEmitter<BlameEvent> for BlameView {}
@@ -83,6 +97,8 @@ impl BlameView {
             close_label: "Show Diff",
             trail: Vec::new(),
             generation: 0,
+            web: None,
+            copied: None,
         };
         view.load(cx);
         view
@@ -143,6 +159,20 @@ impl BlameView {
             // Short, as it shows in History's search field.
             revision: Some(commit.oid.as_str().chars().take(12).collect()),
         })
+    }
+
+    /// A link to the run starting at line `index` on the repository's
+    /// site, in the file as the commit that last changed it has it.
+    #[must_use]
+    pub fn run_link(&self, index: usize) -> Option<String> {
+        let web = self.web.as_ref()?;
+        let range = self.run_lines(index)?;
+        let oid = &self.blame.commits[self.blame.lines[index].commit].oid;
+        Some(web.file_lines(
+            oid.as_str(),
+            &range.path.to_string_lossy(),
+            Some((range.start, range.end)),
+        ))
     }
 
     /// Blames the file as it was just before commit `index` (into the
@@ -353,6 +383,9 @@ impl BlameView {
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                         let next = over.then_some(commit_index);
                         if *over || this.hovered == Some(commit_index) {
+                            if this.hovered != next {
+                                this.copied = None;
+                            }
                             this.hovered = next;
                             cx.notify();
                         }
@@ -376,6 +409,10 @@ impl BlameView {
                                     commit,
                                     commit_index,
                                     index,
+                                    Links {
+                                        web: self.web.is_some(),
+                                        copied: self.copied == Some(index),
+                                    },
                                     dark,
                                     &theme,
                                     cx,
@@ -415,6 +452,7 @@ impl BlameView {
         commit: &BlameCommit,
         index: usize,
         line: usize,
+        links: Links,
         dark: bool,
         theme: &UiTheme,
         cx: &mut Context<Self>,
@@ -509,6 +547,41 @@ impl BlameView {
                             .text_color(c.muted_foreground),
                     ),
             )
+            .when(links.web, |this| {
+                let (icon, tip) = if links.copied {
+                    (LucideIcon::Check, "Link copied")
+                } else {
+                    (
+                        LucideIcon::Link,
+                        "Copy a link to these lines on the repository's site",
+                    )
+                };
+                this.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "blame.link.{}.{line}",
+                            commit.oid.as_str()
+                        )))
+                        .flex_none()
+                        .p(px(2.))
+                        .rounded(px(4.))
+                        .hover(|style| style.bg(c.muted))
+                        .tooltip(move |_, cx| text_tooltip(tip.into(), cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(url) = this.run_link(line) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url));
+                                this.copied = Some(line);
+                                cx.notify();
+                            }
+                        }))
+                        .child(lucide(icon).size(px(12.)).text_color(if links.copied {
+                            c.success
+                        } else {
+                            c.muted_foreground
+                        })),
+                )
+            })
             .when(commit.previous.is_some(), |this| {
                 this.child(
                     div()
@@ -572,6 +645,11 @@ pub(crate) fn short_ago(text: &str) -> String {
 
 impl Render for BlameView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.web = self
+            .model
+            .read(cx)
+            .snapshot()
+            .and_then(|s| crate::web::repository_web(s, cx));
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let header = self.render_header(&theme, cx);
@@ -669,6 +747,18 @@ mod view_tests {
                 Some(&view.blame().commit_of(1).unwrap().oid.as_str()[..12])
             );
             view.blame().lines[1].commit
+        });
+
+        view.update(cx, |view, _| {
+            assert_eq!(view.run_link(1), None, "no site to link to");
+            view.web = WebRepository::from_remote("git@github.com:ada/notes.git", None);
+            let oid = view.blame().commit_of(1).unwrap().oid.clone();
+            assert_eq!(
+                view.run_link(1),
+                Some(format!(
+                    "https://github.com/ada/notes/blob/{oid}/notes.txt#L2"
+                ))
+            );
         });
 
         view.update(cx, |view, cx| view.blame_before(shout, cx));
