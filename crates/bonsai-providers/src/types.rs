@@ -341,6 +341,9 @@ pub struct Check {
     pub state: CheckState,
     /// Where its details are.
     pub url: Option<String>,
+    /// The job's id in its CI run, for reading its log; `None` for a
+    /// status that isn't a job Bonsai can read.
+    pub job: Option<String>,
 }
 
 /// What an SSH key added to an account is for.
@@ -805,6 +808,22 @@ pub trait Provider: Send + Sync {
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} CI runs can't be read from Bonsai."
+            )))
+        })
+    }
+
+    /// The log of one job in a CI run, as the CI service prints it.
+    fn ci_job_log<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _run: u64,
+        _job: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} CI logs can't be read from Bonsai."
             )))
         })
     }

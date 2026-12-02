@@ -978,8 +978,29 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                         step.uuid
                     )),
                     name: step.name.unwrap_or_else(|| "Step".to_owned()),
+                    job: Some(step.uuid),
                 })
                 .collect())
+        })
+    }
+
+    fn ci_job_log<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+        job: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let pipeline = self.pipeline(token, full_name, run).await?;
+            let url = format!(
+                "{}/pipelines/{}/steps/{}/log",
+                repo_url(full_name)?,
+                percent_encode(&pipeline.uuid),
+                percent_encode(job)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            Ok(String::from_utf8_lossy(&response.body).into_owned())
         })
     }
 
@@ -1043,6 +1064,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 .values
                 .into_iter()
                 .map(|status| Check {
+                    job: None,
                     state: match status.state.as_str() {
                         "SUCCESSFUL" => CheckState::Success,
                         "FAILED" => CheckState::Failure,
