@@ -412,6 +412,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "view.pull-requests",
         "view.issues",
         "view.runs",
+        "view.releases",
         "repository.refresh",
         "repository.commit",
         "repository.commit-push",
@@ -1476,6 +1477,72 @@ mod hosted {
         view.read_with(cx, |view, _| {
             assert_eq!(view.jobs().unwrap()[0].name, "publish");
             assert!(view.notice().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn lists_releases_and_deletes_one(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let releases = r#"[
+  {"id":71,"tag_name":"v1.2.0","name":"Engine 1.2","body":"Faster","draft":false,"prerelease":false,
+   "published_at":"2026-12-01T10:00:00Z","author":{"login":"ada"},
+   "html_url":"https://github.com/ada/engine/releases/tag/v1.2.0","assets":[]},
+  {"id":70,"tag_name":"v1.1.0","name":"Engine 1.1","body":"","draft":false,"prerelease":true,
+   "published_at":"2026-11-20T10:00:00Z","author":null,
+   "html_url":"https://github.com/ada/engine/releases/tag/v1.1.0","assets":[]}
+]"#;
+        let client = Canned(vec![
+            ("/releases/70", String::new()),
+            ("/releases?per_page=30", releases.to_owned()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowReleases);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.releases_view()).unwrap();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.releases().len(), 2);
+            assert_eq!(view.selected().unwrap().name, "Engine 1.2");
+        });
+        view.update(cx, |view, cx| {
+            view.select("v1.1.0", cx);
+            view.confirm_delete(true, cx);
+            view.delete(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.releases().len(), 1);
+            assert_eq!(view.selected().unwrap().tag, "v1.2.0");
+            assert_eq!(
+                view.notice(),
+                Some("Deleted Engine 1.1. Tag v1.1.0 is still there.")
+            );
         });
     }
 

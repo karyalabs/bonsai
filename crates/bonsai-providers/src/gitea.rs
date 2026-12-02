@@ -8,8 +8,9 @@ use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
     HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
     MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
-    ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, StateFilter, Verdict, count_lines, draft_title, github::next_link, percent_encode,
+    ProviderKind, PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request,
+    Response, Result, StateFilter, Verdict, count_lines, draft_title, github::next_link,
+    percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -506,14 +507,35 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 )
                 .await?;
             let release: ReleaseBody = self.parse(&response.body)?;
-            Ok(Release {
-                name: release
-                    .name
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| release.tag_name.clone()),
-                tag: release.tag_name,
-                web_url: release.html_url,
-            })
+            Ok(release.into())
+        })
+    }
+
+    fn releases<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Release>>> {
+        Box::pin(async move {
+            let url = format!("{}/releases?limit=30", self.repo_url(full_name)?);
+            let releases: Vec<ReleaseBody> = self.get(token, url).await?;
+            Ok(releases.into_iter().map(Release::from).collect())
+        })
+    }
+
+    fn delete_release<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        release: &'a Release,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let id = release
+                .id
+                .ok_or_else(|| Error::Rejected("This release has no id to delete it by.".into()))?;
+            let url = format!("{}/releases/{id}", self.repo_url(full_name)?);
+            self.send(Request::delete(url), Some(token)).await?;
+            Ok(())
         })
     }
 
@@ -1064,9 +1086,69 @@ struct CommitStatus {
 
 #[derive(Deserialize)]
 struct ReleaseBody {
+    #[serde(default)]
+    id: Option<u64>,
     tag_name: String,
     name: Option<String>,
     html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    author: Option<ReleaseAuthor>,
+    #[serde(default)]
+    assets: Vec<ReleaseAssetBody>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseAuthor {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct ReleaseAssetBody {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    download_count: Option<u64>,
+}
+
+impl From<ReleaseBody> for Release {
+    fn from(release: ReleaseBody) -> Self {
+        Self {
+            id: release.id,
+            name: release
+                .name
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| release.tag_name.clone()),
+            tag: release.tag_name,
+            web_url: release.html_url,
+            body: release.body.unwrap_or_default(),
+            draft: release.draft,
+            prerelease: release.prerelease,
+            published_at: release.published_at.or(release.created_at),
+            author: release.author.map(|author| author.login),
+            assets: release
+                .assets
+                .into_iter()
+                .map(|asset| ReleaseAsset {
+                    name: asset.name,
+                    url: asset.browser_download_url,
+                    size: asset.size,
+                    downloads: asset.download_count,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
