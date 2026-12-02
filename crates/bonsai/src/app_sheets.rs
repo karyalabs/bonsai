@@ -615,6 +615,9 @@ fn shortcuts(close: Close, cx: &mut App) -> gpui_kit::AnyElement {
                 .max_h(px(460.))
                 .overflow_y_scroll()
                 .flex()
+                // Columns as tall as their shortcuts, not the list, so the
+                // list scrolls to the last ones.
+                .items_start()
                 .gap(px(28.))
                 .child(column(left))
                 .child(column(right)),
