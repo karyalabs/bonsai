@@ -32,6 +32,7 @@ use crate::{
         sidebar::{SidebarItem, sidebar_group_label},
         textarea::{Textarea, TextareaState},
         theme::UiTheme,
+        toggle_group::{ToggleGroup, ToggleGroupItem},
     },
 };
 
@@ -115,6 +116,58 @@ pub enum RefDialog {
     RemoveSubmodule {
         path: PathBuf,
     },
+    /// A branch was dropped onto the current branch, or the current branch
+    /// onto another: bring `revision` into the current branch.
+    Integrate {
+        revision: String,
+    },
+}
+
+/// How a dropped branch comes into the current one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IntegrateMode {
+    #[default]
+    Merge,
+    SquashMerge,
+    Rebase,
+}
+
+const INTEGRATE_MODES: [(IntegrateMode, &str); 3] = [
+    (IntegrateMode::Merge, "Merge"),
+    (IntegrateMode::SquashMerge, "Squash"),
+    (IntegrateMode::Rebase, "Rebase"),
+];
+
+/// A branch being dragged in the sidebar, by the revision it names, such as
+/// `main` or `origin/main`. It draws itself under the pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraggedBranch {
+    pub revision: String,
+}
+
+impl Render for DraggedBranch {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = &UiTheme::read(cx).colors;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(c.border)
+            .bg(c.popover)
+            .text_sm()
+            .text_color(c.popover_foreground)
+            .shadow_md()
+            .child(
+                lucide(LucideIcon::GitBranch)
+                    .size(px(14.))
+                    .text_color(c.popover_foreground),
+            )
+            .child(self.revision.clone())
+    }
 }
 
 /// What the panel asks its owner to do.
@@ -192,6 +245,8 @@ pub struct RefsPanel {
     open_after: Arc<Mutex<Option<PathBuf>>>,
     inputs: Option<Inputs>,
     checkout_new: bool,
+    /// How the Integrate dialog brings a dropped branch in.
+    integrate_mode: IntegrateMode,
     /// How Stash Changes stashes.
     stash_options: bonsai_git::StashOptions,
     /// The files Stash Changes stashes; all changes when empty.
@@ -231,6 +286,7 @@ impl RefsPanel {
             open_after: Arc::new(Mutex::new(None)),
             inputs: None,
             checkout_new: true,
+            integrate_mode: IntegrateMode::Merge,
             stash_options: bonsai_git::StashOptions {
                 include_untracked: true,
                 keep_staged: false,
@@ -263,6 +319,35 @@ impl RefsPanel {
         self.stash_paths.clear();
         self.dialog = Some(dialog);
         self.open_requested = true;
+        cx.notify();
+    }
+
+    /// A branch was dropped onto another in the sidebar. When either is
+    /// the current branch, asks how to bring the other into it; anything
+    /// else is ignored.
+    pub fn drop_branch(&mut self, dragged: &str, target: &str, cx: &mut Context<Self>) {
+        if let Some(revision) = self.integrate_target(dragged, target, cx) {
+            self.integrate_mode = IntegrateMode::Merge;
+            self.show(RefDialog::Integrate { revision }, cx);
+        }
+    }
+
+    /// The branch a drop of `dragged` onto `target` brings into the current
+    /// branch, if the drop means anything.
+    fn integrate_target(&self, dragged: &str, target: &str, cx: &gpui_kit::App) -> Option<String> {
+        let current = self.current_branch(cx)?;
+        let other = if target == current {
+            dragged
+        } else if dragged == current {
+            target
+        } else {
+            return None;
+        };
+        (other != current).then(|| other.to_owned())
+    }
+
+    pub fn set_integrate_mode(&mut self, mode: IntegrateMode, cx: &mut Context<Self>) {
+        self.integrate_mode = mode;
         cx.notify();
     }
 
@@ -988,6 +1073,11 @@ impl RefsPanel {
                 cx,
             ),
             RefDialog::ResetHard { target } => self.reset(target, ResetMode::Hard, cx),
+            RefDialog::Integrate { revision } => match self.integrate_mode {
+                IntegrateMode::Merge => self.merge(revision, cx),
+                IntegrateMode::SquashMerge => self.squash_merge(revision, cx),
+                IntegrateMode::Rebase => self.rebase(revision, cx),
+            },
             RefDialog::AddRemote => {
                 let url = self.url_value(cx);
                 self.run(
@@ -1811,6 +1901,30 @@ impl RefsPanel {
                 "Remove",
                 true,
             ),
+            RefDialog::Integrate { revision } => match self.integrate_mode {
+                IntegrateMode::Merge => (
+                    format!("Merge {revision} into {current}?"),
+                    format!("{current} gets {revision}'s commits, joined by a merge commit."),
+                    "Merge",
+                    false,
+                ),
+                IntegrateMode::SquashMerge => (
+                    format!("Squash merge {revision} into {current}?"),
+                    format!(
+                        "Everything {revision} changes is staged on {current} as one change, ready to commit."
+                    ),
+                    "Squash Merge",
+                    false,
+                ),
+                IntegrateMode::Rebase => (
+                    format!("Rebase {current} onto {revision}?"),
+                    format!(
+                        "{current}'s own commits are replayed on top of {revision}, as new commits. You can undo this with ⌘Z."
+                    ),
+                    "Rebase",
+                    false,
+                ),
+            },
             RefDialog::RemoveWorktree { path, dirty: true } => (
                 format!("{} has changes", path.file_name().unwrap_or_default().to_string_lossy()),
                 "It has uncommitted changes or untracked files. Removing it anyway deletes them for good."
@@ -2072,6 +2186,36 @@ impl RefsPanel {
                         .text_color(c.muted_foreground)
                         .children(paths),
                 )
+            })
+            .when(matches!(open, RefDialog::Integrate { .. }), |this| {
+                let selected = INTEGRATE_MODES
+                    .iter()
+                    .position(|(m, _)| *m == self.integrate_mode)
+                    .map(|i| SharedString::from(i.to_string()));
+                let mut group = ToggleGroup::new("refs.dialog.integrate")
+                    .aria_label("How to bring it in")
+                    .segmented(true)
+                    .value(selected);
+                for (i, (_, label)) in INTEGRATE_MODES.iter().enumerate() {
+                    group = group.item(
+                        ToggleGroupItem::new(
+                            SharedString::from(format!("refs.dialog.integrate.{i}")),
+                            i.to_string(),
+                        )
+                        .aria_label(*label)
+                        .child(div().text_xs().child(*label)),
+                    );
+                }
+                let view = cx.entity().downgrade();
+                this.child(div().flex().child(group.on_change(move |next, _, cx| {
+                    if let Some((mode, _)) = next
+                        .first()
+                        .and_then(|i| i.parse::<usize>().ok())
+                        .and_then(|i| INTEGRATE_MODES.get(i))
+                    {
+                        let _ = view.update(cx, |view, cx| view.set_integrate_mode(*mode, cx));
+                    }
+                })))
             })
             .child(
                 Confirm::new(
@@ -2516,6 +2660,7 @@ impl Render for RefsPanel {
                     ),
             );
             let shown = !self.collapsed_sections.contains("branches");
+            let current = self.current_branch(cx);
             for branch in snapshot.branches.iter().filter(|_| shown) {
                 let mut item = SidebarItem::new(
                     SharedString::from(format!("branch:{}", branch.name)),
@@ -2624,9 +2769,42 @@ impl Render for RefsPanel {
                 let description = snapshot.descriptions.get(&branch.name).cloned();
                 let branch = branch.clone();
                 let snap = snapshot.clone();
+                // Dropping a branch here, or this one elsewhere, merges or
+                // rebases when one of the two is the current branch.
+                let accepts = {
+                    let name = branch.name.clone();
+                    let is_head = branch.is_head;
+                    let current = current.clone();
+                    move |dragged: &DraggedBranch| {
+                        dragged.revision != name
+                            && (is_head || current.as_deref() == Some(dragged.revision.as_str()))
+                    }
+                };
+                let drop_target = branch.name.clone();
+                let drop_view = this.clone();
+                let accent = c.sidebar_accent;
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("branch-row:{}", branch.name)))
+                        .rounded(px(6.))
+                        .on_drag(
+                            DraggedBranch {
+                                revision: branch.name.clone(),
+                            },
+                            |dragged, _, _, cx| cx.new(|_| dragged.clone()),
+                        )
+                        .drag_over::<DraggedBranch>(move |style, dragged, _, _| {
+                            if accepts(dragged) {
+                                style.bg(accent)
+                            } else {
+                                style
+                            }
+                        })
+                        .on_drop(move |dragged: &DraggedBranch, _, cx| {
+                            let _ = drop_view.update(cx, |view, cx| {
+                                view.drop_branch(&dragged.revision, &drop_target, cx);
+                            });
+                        })
                         .child(item)
                         .when_some(description, |row, text| {
                             row.tooltip(move |_, cx| {
@@ -2722,7 +2900,17 @@ impl Render for RefsPanel {
                     let (r, b) = (remote.to_owned(), branch.name.clone());
                     list = list.child(
                         div()
+                            .id(SharedString::from(format!(
+                                "remote-branch-row:{remote}/{}",
+                                branch.name
+                            )))
                             .pl(px(16.))
+                            .on_drag(
+                                DraggedBranch {
+                                    revision: format!("{remote}/{}", branch.name),
+                                },
+                                |dragged, _, _, cx| cx.new(|_| dragged.clone()),
+                            )
                             .child(
                                 SidebarItem::new(
                                     SharedString::from(format!(
@@ -2985,6 +3173,68 @@ mod tests {
         panel.update_in(cx, RefsPanel::confirm);
         cx.run_until_parked();
         assert_eq!(head(&model, cx), "fresh");
+    }
+
+    #[gpui_kit::test]
+    fn dropping_a_branch_merges_or_rebases_it(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["switch", "-qc", "feature"]);
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "feature"]);
+        git(root, &["switch", "-qc", "other", "main"]);
+        git(root, &["switch", "-q", "main"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        // Neither branch is the current one: nothing to do.
+        panel.update(cx, |panel, cx| panel.drop_branch("feature", "other", cx));
+        panel.read_with(cx, |panel, _| assert_eq!(panel.dialog(), None));
+
+        // The current branch dropped onto another brings that one in, the
+        // same as dropping it onto the current branch.
+        panel.update(cx, |panel, cx| panel.drop_branch("main", "feature", cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(
+                panel.dialog(),
+                Some(&RefDialog::Integrate {
+                    revision: "feature".into()
+                })
+            );
+        });
+        panel.update(cx, |panel, cx| {
+            panel.set_integrate_mode(IntegrateMode::Rebase, cx);
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        // main had nothing of its own, so it now sits on feature.
+        assert!(root.join("b.txt").exists());
+        assert_eq!(head(&model, cx), "main");
+
+        panel.update(cx, |panel, cx| panel.drop_branch("other", "main", cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.integrate_mode, IntegrateMode::Merge);
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        model.read_with(cx, |model, _| {
+            assert_eq!(model.snapshot().unwrap().changes.len(), 0);
+        });
     }
 
     #[gpui_kit::test]
