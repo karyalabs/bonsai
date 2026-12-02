@@ -2528,7 +2528,7 @@ fn expand_home(path: &str) -> PathBuf {
 }
 
 /// `../orchard-feature-login` for branch `feature/login` of `.../orchard`.
-fn default_worktree_folder(main: &Path, branch: &str) -> PathBuf {
+pub(crate) fn default_worktree_folder(main: &Path, branch: &str) -> PathBuf {
     let name = main.file_name().unwrap_or_default().to_string_lossy();
     let branch = branch.replace(['/', '\\'], "-");
     let folder = if branch.is_empty() {

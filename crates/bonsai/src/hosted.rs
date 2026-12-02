@@ -6,11 +6,11 @@
 use std::{
     fmt::Write as _,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
-use bonsai_git::{MergePreview, Snapshot};
+use bonsai_git::{MergePreview, NewWorktree, Snapshot};
 use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
     ChangedFile, Check, CheckState, Comment, FileChange, HttpClient, Issue, ItemEdit, ItemKind,
@@ -27,7 +27,7 @@ use gpui_kit::{
 use crate::{
     accounts::{Accounts, Connected, provider},
     activity_panel::ago,
-    repository::RepositoryModel,
+    repository::{RepositoryEvent, RepositoryModel},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
@@ -69,6 +69,9 @@ pub enum HostedEvent {
     ManageAccounts,
     CreatePullRequest,
     CreateIssue,
+    /// Open this folder (a worktree a pull request was checked out in) in
+    /// a tab.
+    OpenRepository(PathBuf),
 }
 
 /// A merged pull request's branch still on the remote.
@@ -401,6 +404,10 @@ pub struct HostedView {
     updating_branch: Option<u64>,
     /// The pull request whose auto-merge is being turned on or off.
     setting_auto_merge: Option<u64>,
+    /// A worktree to open once the operation checking a pull request out
+    /// in it succeeds.
+    open_after: Arc<Mutex<Option<(SharedString, PathBuf)>>>,
+    _model_events: gpui_kit::Subscription,
     /// Why the last merge, comment or close failed, by item.
     action_error: Option<(u64, SharedString)>,
     /// The new comment, created on first render.
@@ -618,7 +625,32 @@ impl HostedView {
     ) -> Self {
         let reviewers_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let assignees_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
+        let open_after: Arc<Mutex<Option<(SharedString, PathBuf)>>> = Arc::default();
+        let model_events = cx.subscribe(&model, {
+            let open_after = open_after.clone();
+            move |this: &mut Self, _, event: &RepositoryEvent, cx| {
+                let RepositoryEvent::OperationFinished { name, error, .. } = event else {
+                    // A tab opened straight onto this view reads the remotes
+                    // once the repository's first snapshot is in.
+                    if matches!(event, RepositoryEvent::SnapshotChanged) && this.started {
+                        this.activate(cx);
+                    }
+                    return;
+                };
+                let Ok(mut slot) = open_after.lock() else {
+                    return;
+                };
+                if slot.as_ref().is_some_and(|(waiting, _)| waiting == name)
+                    && let Some((_, path)) = slot.take()
+                    && error.is_none()
+                {
+                    cx.emit(HostedEvent::OpenRepository(path));
+                }
+            }
+        });
         Self {
+            open_after,
+            _model_events: model_events,
             kind,
             env,
             model,
@@ -2469,6 +2501,101 @@ impl HostedView {
         });
     }
 
+    /// Checks the selected pull request out in a worktree of its own, next
+    /// to the repository's folder, and opens it in a tab, leaving the
+    /// current branch and its changes alone. One already checked out in a
+    /// worktree just opens.
+    pub fn check_out_in_worktree(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected().cloned() else {
+            return;
+        };
+        let (Some(pull), Availability::Ready(target)) = (item.pull.clone(), &self.availability)
+        else {
+            return;
+        };
+        if !self.can_check_out(&item) {
+            return;
+        }
+        let number = item.number;
+        let remote = target.remote.clone();
+        let local = if pull.head_fork.is_none() {
+            pull.head.clone()
+        } else {
+            format!("pr-{number}")
+        };
+        let source = if pull.head_fork.is_none() {
+            format!("refs/heads/{}", pull.head)
+        } else {
+            let provider = provider(
+                target.connected.account.kind,
+                &target.connected.account.host,
+                self.env.client.clone(),
+            );
+            let Some(source) = provider.pull_request_ref(number) else {
+                return;
+            };
+            format!("refs/{source}")
+        };
+        let model = self.model.read(cx);
+        let root = model.repository().root().to_path_buf();
+        let Some(snapshot) = model.snapshot() else {
+            return;
+        };
+        if let Some(worktree) = snapshot
+            .worktrees
+            .iter()
+            .find(|w| w.branch.as_deref() == Some(local.as_str()))
+        {
+            if worktree.main {
+                // It is this folder's own branch already.
+                return;
+            }
+            cx.emit(HostedEvent::OpenRepository(worktree.path.clone()));
+            return;
+        }
+        let exists = snapshot.branches.iter().any(|b| b.name == local);
+        let main = snapshot
+            .worktrees
+            .iter()
+            .find(|w| w.main)
+            .map_or(root, |w| w.path.clone());
+        let folder = free_folder(&crate::refs::default_worktree_folder(&main, &local));
+        let name = SharedString::from(format!("Check out #{number} in a worktree"));
+        if let Ok(mut slot) = self.open_after.lock() {
+            *slot = Some((name.clone(), folder.clone()));
+        }
+        let fork = pull.head_fork.is_some();
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                name.to_string(),
+                move |repository, progress, cancel| {
+                    let what = if fork || exists {
+                        // A fork's head comes in as its own branch; a
+                        // branch here already is used as it is.
+                        if fork {
+                            repository.fetch_to_branch(
+                                &remote,
+                                &source,
+                                &local,
+                                Some(progress),
+                                Some(cancel),
+                            )?;
+                        }
+                        NewWorktree::Branch(local.clone())
+                    } else {
+                        repository.fetch(Some(&remote), false, Some(progress), Some(cancel))?;
+                        NewWorktree::NewBranch {
+                            name: local.clone(),
+                            start: Some(format!("{remote}/{local}")),
+                        }
+                    };
+                    repository.add_worktree(&folder, &what)
+                },
+                cx,
+            );
+        });
+    }
+
     fn render_row(&self, item: &Item, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
@@ -2676,6 +2803,7 @@ impl HostedView {
         let editing = editor.is_some();
         let edit = view.clone();
         let check_out = view.clone();
+        let in_worktree = view.clone();
         let toggle = view.clone();
         let can_change_state = this.can_change_state(&item);
         let changing_state = this.changing_state == Some(item.number);
@@ -3256,6 +3384,32 @@ impl HostedView {
                                 .on_click(move |_, _, cx| {
                                     check_out.update(cx, Self::check_out);
                                 }),
+                        )
+                        .child(
+                            div()
+                                .id("hosted.worktree.tip")
+                                .tooltip(|_, cx| {
+                                    crate::ui::tooltip::text_tooltip(
+                                        "Check it out in a folder of its own, leaving this one as it is"
+                                            .into(),
+                                        cx,
+                                    )
+                                })
+                                .child(
+                                    Button::new("hosted.worktree")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm)
+                                        .child(
+                                            lucide(LucideIcon::FolderGit2)
+                                                .size(px(14.))
+                                                .text_color(c.foreground),
+                                        )
+                                        .label("Open in Worktree")
+                                        .disabled(!can_check_out)
+                                        .on_click(move |_, _, cx| {
+                                            in_worktree.update(cx, Self::check_out_in_worktree);
+                                        }),
+                                ),
                         )
                     })
                     .child(
@@ -4082,6 +4236,18 @@ fn branch_chip(name: String, cx: &App) -> impl IntoElement {
         .bg(c.muted)
         .text_color(c.foreground)
         .child(name)
+}
+
+/// `folder`, or the first of `folder-2`, `folder-3`… that doesn't exist yet.
+fn free_folder(folder: &std::path::Path) -> PathBuf {
+    if !folder.exists() {
+        return folder.to_path_buf();
+    }
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    (2..1000)
+        .map(|n| folder.with_file_name(format!("{name}-{n}")))
+        .find(|candidate| !candidate.exists())
+        .unwrap_or_else(|| folder.to_path_buf())
 }
 
 /// Why a pull request can't merge cleanly: the files that conflict with

@@ -207,6 +207,31 @@ impl Repository {
     }
 
     /// Fetches `source` (such as `refs/pull/7/head`) from a remote into the
+    /// local branch `local`, creating it or fast-forwarding it, without
+    /// switching to it. A branch that has moved on from the fetched commit
+    /// is left alone, and Git says why.
+    ///
+    /// # Errors
+    /// When the fetch fails or would not fast-forward `local`.
+    pub fn fetch_to_branch(
+        &self,
+        remote: &str,
+        source: &str,
+        local: &str,
+        progress: Option<Progress>,
+        cancel: Option<CancelToken>,
+    ) -> Result<()> {
+        let args = vec![
+            OsString::from("fetch"),
+            "--progress".into(),
+            "--".into(),
+            remote.into(),
+            format!("{source}:refs/heads/{local}").into(),
+        ];
+        self.network(args, progress, cancel)
+    }
+
+    /// Fetches `source` (such as `refs/pull/7/head`) from a remote into the
     /// local branch `local`, then switches to it. When `local` is already
     /// checked out, it fast-forwards instead. A local branch that has moved
     /// on from the fetched commit is left alone, and Git says why.
