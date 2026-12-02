@@ -445,3 +445,45 @@ fn a_file_history_follows_renames() {
     // A deleted file's history still reads.
     assert_eq!(summaries("old.rs"), ["Rename", "Start"]);
 }
+
+#[test]
+fn shows_the_names_in_the_mailmap() {
+    let dir = tempfile::tempdir().unwrap();
+    let repository = Repository::init(&git(), dir.path(), Some("main")).unwrap();
+    run(
+        dir.path(),
+        &[
+            "-c",
+            "user.name=ada",
+            "-c",
+            "user.email=ada@old.example",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "early",
+        ],
+    );
+    std::fs::write(
+        dir.path().join(".mailmap"),
+        "Ada Lovelace <ada@example.com> ada <ada@old.example>\n",
+    )
+    .unwrap();
+    run(dir.path(), &["add", ".mailmap"]);
+    run(dir.path(), &["commit", "-qm", "Add a mailmap"]);
+    let log = repository.log(&LogScope::Head, 0, 10).unwrap();
+    let early = log.iter().find(|c| c.summary == "early").unwrap();
+    assert_eq!(early.author_name, "Ada Lovelace");
+    assert_eq!(early.author_email, "ada@example.com");
+    let details = repository.commit_details(&early.oid).unwrap();
+    assert_eq!(details.author_name, "Ada Lovelace");
+    assert_eq!(details.committer_email, "ada@example.com");
+    let filter = LogFilter {
+        author: Some("Lovelace".to_owned()),
+        ..LogFilter::default()
+    };
+    let found = repository
+        .log_filtered(&LogScope::Head, &filter, 0, 10)
+        .unwrap();
+    let found: Vec<&str> = found.iter().map(|c| c.summary.as_str()).collect();
+    assert_eq!(found, ["early"], "the old identity matches its mapped name");
+}
