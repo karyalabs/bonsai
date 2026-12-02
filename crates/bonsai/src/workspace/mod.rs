@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 mod branch_picker;
+mod branch_versions;
 mod clean_up;
 mod clone;
 mod new_repo;
@@ -15,6 +16,7 @@ pub(crate) mod title_bar;
 
 use bonsai_git::{DiffTarget, Git, Oid, Repository, Snapshot};
 pub use branch_picker::{BranchChoice, branch_items, parse_choice};
+pub use branch_versions::{BranchVersionsDialog, BranchVersionsEvent, tally};
 pub use clean_up::{CleanUpDialog, CleanUpEvent};
 pub use clone::{CloneDialog, CloneEvent};
 use gpui_icons::{LucideIcon, lucide};
@@ -181,6 +183,8 @@ pub struct Workspace {
     remove_ignored: Option<(Entity<RemoveIgnoredDialog>, Subscription)>,
     restore_deleted_handle: DialogHandle,
     restore_deleted: Option<(Entity<RestoreDeletedDialog>, Subscription)>,
+    branch_versions_handle: DialogHandle,
+    branch_versions: Option<(Entity<BranchVersionsDialog>, Subscription)>,
     optimize_handle: DialogHandle,
     optimize: Option<(Entity<OptimizeDialog>, Subscription)>,
     repo_settings: Option<(Entity<RepoSettingsSheet>, Subscription)>,
@@ -278,6 +282,8 @@ impl Workspace {
             remove_ignored: None,
             restore_deleted_handle: DialogHandle::new(false),
             restore_deleted: None,
+            branch_versions_handle: DialogHandle::new(false),
+            branch_versions: None,
             optimize_handle: DialogHandle::new(false),
             optimize: None,
             repo_settings: None,
@@ -1416,6 +1422,76 @@ impl Workspace {
         .on_cancel(move |_, _, cx| {
             let _ = this.update(cx, |workspace, cx| {
                 workspace.restore_deleted = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Opens Compare Branch Versions for the current branch.
+    pub fn show_branch_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| BranchVersionsDialog::new(model, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &BranchVersionsEvent, window, cx| match event {
+                BranchVersionsEvent::Done => {
+                    this.branch_versions_handle.close(window, cx);
+                    this.branch_versions = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.branch_versions = Some((dialog, events));
+        self.branch_versions_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn branch_versions_dialog(&self) -> Option<&Entity<BranchVersionsDialog>> {
+        self.branch_versions.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_branch_versions(
+        &mut self,
+        _: &commands::CompareBranchVersions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_branch_versions(window, cx);
+    }
+
+    fn render_branch_versions(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup(
+            "workspace.branch-versions.popup",
+            "Compare Branch Versions",
+            cx,
+        )
+        .max_w(px(640.))
+        .when_some(
+            self.branch_versions
+                .as_ref()
+                .map(|(dialog, _)| dialog.clone()),
+            gpui_kit::ParentElement::child,
+        );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.branch-versions",
+            &self.branch_versions_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.branch_versions = None;
                 cx.notify();
             });
             true
@@ -3914,6 +3990,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_clean_up))
             .on_action(cx.listener(Self::on_remove_ignored))
             .on_action(cx.listener(Self::on_restore_deleted))
+            .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_redo))
@@ -3974,6 +4051,7 @@ impl Render for Workspace {
             .child(self.render_clean_up(window, cx))
             .child(self.render_remove_ignored(window, cx))
             .child(self.render_restore_deleted(window, cx))
+            .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))
             .child(self.render_publish(window, cx))
             .child(self.render_create_pull(window, cx))

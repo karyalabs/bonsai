@@ -28,6 +28,7 @@ mod maintenance;
 mod patch;
 mod path;
 mod purge;
+mod range_diff;
 mod rebase;
 mod redact;
 mod reflog;
@@ -83,6 +84,7 @@ pub use purge::{
     HistoryScan, PurgeBlocker, PurgeReport, PurgeScan, PurgeStep, PurgeTarget, RefChange,
     ScanFinding, ScanOptions, ScanReason, credentials_in, format_bytes, sensitive_name,
 };
+pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
 pub use rebase::{RebaseAction, RebaseStep, autosquash, rebase_todo};
 pub use reflog::{ReflogAction, ReflogEntry};
 pub use release::ReleaseDraft;
