@@ -92,6 +92,15 @@ top of the repository). Left-out folders are still in every commit and
 come back with Check Out Everything.
 _Avoid_: Partial clone (that skips downloading objects), shallow clone
 
+**Skipped file**:
+A tracked file whose local edits Git leaves out of Changes and every
+commit, such as a settings file changed for one machine (Git's
+skip-worktree flag). Skip Changes in a file's menu in Changes sets it; the
+bar under the list counts skipped files and tracks one or all again. Not
+available in a sparse checkout, which uses the same flag.
+_Avoid_: Ignored (that's for untracked files), assume-unchanged (a speed
+hint Git may overwrite)
+
 **Ignored files**:
 Files and folders in the working tree that `.gitignore` keeps out of Git,
 such as build output, caches and dependencies. Remove Ignored Files lists
