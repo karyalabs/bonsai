@@ -395,6 +395,15 @@ const FILTERS: [(StateFilter, &str); 3] = [
     (StateFilter::All, "All"),
 ];
 
+/// Forking the repository into the account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ForkState {
+    Idle,
+    Forking,
+    /// Whether it worked, and the fork and its remote or why it failed.
+    Done(bool, SharedString),
+}
+
 pub struct HostedView {
     kind: HostedKind,
     env: HostedEnv,
@@ -462,6 +471,7 @@ pub struct HostedView {
     posting: Option<u64>,
     /// The item being closed or reopened.
     changing_state: Option<u64>,
+    fork: ForkState,
     /// The pull request whose review is being sent.
     reviewing: Option<u64>,
     /// Reviews sent from here, by pull request.
@@ -845,6 +855,7 @@ impl HostedView {
             composer: None,
             posting: None,
             changing_state: None,
+            fork: ForkState::Idle,
             reviewing: None,
             reviewed: std::collections::HashMap::new(),
             editing: None,
@@ -2406,6 +2417,115 @@ impl HostedView {
                     if t.connected.account.kind == ProviderKind::Bitbucket))
             }
         }
+    }
+
+    /// Whether the repository can be forked into the signed-in account: it
+    /// isn't the account's own and no remote points at its fork yet.
+    #[must_use]
+    pub fn can_fork(&self, cx: &App) -> bool {
+        let Ok((target, _, provider)) = self.session() else {
+            return false;
+        };
+        if !provider.can_fork() {
+            return false;
+        }
+        let me = &target.connected.account.username;
+        let Some((owner, name)) = target.full_name.rsplit_once('/') else {
+            return false;
+        };
+        if owner.eq_ignore_ascii_case(me) {
+            return false;
+        }
+        let mine = format!("{me}/{name}");
+        !self.model.read(cx).snapshot().is_some_and(|snapshot| {
+            snapshot.remotes.iter().any(|remote| {
+                remote
+                    .fetch_url
+                    .as_deref()
+                    .and_then(hosted_repository)
+                    .is_some_and(|(host, full_name)| {
+                        host.eq_ignore_ascii_case(&target.host)
+                            && full_name.eq_ignore_ascii_case(&mine)
+                    })
+            })
+        })
+    }
+
+    /// What the last fork did, if one ran: whether it worked, and a note.
+    #[must_use]
+    pub fn fork_notice(&self) -> Option<(bool, &SharedString)> {
+        match &self.fork {
+            ForkState::Done(ok, text) => Some((*ok, text)),
+            _ => None,
+        }
+    }
+
+    /// Forks the repository into the signed-in account and adds the fork
+    /// as a remote named after the account, over the same protocol as the
+    /// repository's remote.
+    pub fn fork(&mut self, cx: &mut Context<Self>) {
+        if self.fork == ForkState::Forking || !self.can_fork(cx) {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.fork = ForkState::Done(false, error);
+                cx.notify();
+                return;
+            }
+        };
+        let snapshot = self.model.read(cx).snapshot();
+        let ssh = snapshot
+            .and_then(|s| s.remotes.iter().find(|r| r.name == target.remote))
+            .and_then(|r| r.fetch_url.as_deref())
+            .is_some_and(|url| url.starts_with("git@") || url.starts_with("ssh://"));
+        let me = target.connected.account.username.clone();
+        let taken = |name: &str| snapshot.is_some_and(|s| s.remotes.iter().any(|r| r.name == name));
+        let remote = [me.as_str(), "fork"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain((2..100).map(|n| format!("fork-{n}")))
+            .find(|name| !taken(name))
+            .unwrap_or_else(|| "fork".to_owned());
+        self.fork = ForkState::Forking;
+        cx.notify();
+        let model = self.model.clone();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider.fork(&api, &target.full_name).await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(fork) => {
+                        let url = if ssh {
+                            fork.clone_ssh.clone().unwrap_or(fork.clone_https.clone())
+                        } else {
+                            fork.clone_https.clone()
+                        };
+                        let name = remote.clone();
+                        model.update(cx, |model, cx| {
+                            model.run(
+                                format!("Add remote {name}"),
+                                move |repository| repository.add_remote(&name, &url),
+                                cx,
+                            );
+                        });
+                        this.fork = ForkState::Done(
+                            true,
+                            format!(
+                                "Forked to {}. It's the remote {remote}: push a branch there to open a pull request from it.",
+                                fork.full_name
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(error) => {
+                        this.fork =
+                            ForkState::Done(false, format!("Couldn't fork: {error}").into());
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Whether the selected issue can be closed as not planned.
@@ -5880,6 +6000,12 @@ impl Render for HostedView {
             }
         });
         let ready = matches!(self.availability, Availability::Ready(_));
+        let can_fork = self.kind == HostedKind::PullRequests && self.can_fork(cx);
+        let forking = self.fork == ForkState::Forking;
+        let fork_notice = self
+            .fork_notice()
+            .map(|(ok, text)| (ok, text.clone()))
+            .filter(|_| self.kind == HostedKind::PullRequests);
         let title = match &self.availability {
             Availability::Ready(target) => target.full_name.clone(),
             _ => String::new(),
@@ -5908,6 +6034,21 @@ impl Render for HostedView {
                     )
                     .when(self.loading, |this| {
                         this.child(Spinner::new("hosted.loading"))
+                    })
+                    .when(can_fork, |this| {
+                        this.child(
+                            Button::new("hosted.fork")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .child(
+                                    lucide(LucideIcon::GitFork)
+                                        .size(px(14.))
+                                        .text_color(c.foreground),
+                                )
+                                .label(if forking { "Forking…" } else { "Fork" })
+                                .disabled(forking)
+                                .on_click(cx.listener(|this, _, _, cx| this.fork(cx))),
+                        )
                     })
                     .when(ready, |this| {
                         let kind = self.kind;
@@ -5952,6 +6093,18 @@ impl Render for HostedView {
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     ),
             )
+            .when_some(fork_notice, |this, (ok, text)| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(if ok {
+                            c.muted_foreground
+                        } else {
+                            c.destructive
+                        })
+                        .child(text),
+                )
+            })
             .child(filter)
             .child(involves)
             .child(Input::new(&search).aria_label("Filter"));

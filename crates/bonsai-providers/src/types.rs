@@ -1190,6 +1190,23 @@ pub trait Provider: Send + Sync {
         })
     }
 
+    /// Whether a repository can be forked into the account from Bonsai:
+    /// GitHub, GitLab and Gitea can.
+    fn can_fork(&self) -> bool {
+        false
+    }
+
+    /// Forks a repository into the signed-in account. Some hosts finish
+    /// copying it a moment after answering.
+    fn fork<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteRepository>> {
+        let name = self.kind().name();
+        Box::pin(async move { Err(Error::Rejected(format!("Bonsai can't fork on {name} yet."))) })
+    }
+
     /// Whether pull requests and issues can be put in a milestone from
     /// Bonsai.
     fn can_set_milestone(&self) -> bool {

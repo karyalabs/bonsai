@@ -382,3 +382,18 @@ fn explains_refusals() {
         ))
     );
 }
+
+#[test]
+fn forks_into_the_account() {
+    let client = Recorded::new(vec![(
+        Method::Post,
+        "https://codeberg.org/api/v1/repos/grace/engine/forks",
+        json(202, &repo("engine")),
+    )]);
+    let gitea = Gitea::new(&client, "codeberg.org");
+    assert!(gitea.can_fork());
+    let fork = block_on(gitea.fork("t", "grace/engine")).unwrap();
+    assert_eq!(fork.full_name, "ada/engine");
+    assert_eq!(fork.clone_https, "https://codeberg.org/ada/engine.git");
+    assert!(client.finished());
+}

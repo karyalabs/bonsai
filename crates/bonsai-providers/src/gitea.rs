@@ -1148,6 +1148,28 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn can_fork(&self) -> bool {
+        true
+    }
+
+    fn fork<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteRepository>> {
+        Box::pin(async move {
+            let response = self
+                .send_json(
+                    Request::post,
+                    token,
+                    format!("{}/forks", self.repo_url(full_name)?),
+                    &json!({}),
+                )
+                .await?;
+            Ok(self.parse::<Repo>(&response.body)?.into_remote())
+        })
+    }
+
     fn can_set_milestone(&self) -> bool {
         true
     }
