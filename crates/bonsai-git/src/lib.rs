@@ -19,6 +19,7 @@ mod error;
 mod external_tool;
 mod files;
 mod guard;
+mod identities;
 mod ignored;
 mod insights;
 mod integrate;
@@ -68,6 +69,7 @@ pub use error::{Error, Result};
 pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
 pub use files::{GrepHit, GrepResults};
 pub use guard::{CommitWarning, LARGE_FILE, added_lines};
+pub use identities::{FolderIdentity, folder_pattern};
 pub use ignored::{IgnoredEntry, parse_ignored};
 pub use insights::{
     CHURN_LIMIT, ChurnCommit, Insights, InsightsAuthor, InsightsCommit, civil_from_days,

@@ -1,10 +1,13 @@
 //! The Settings sheet. Every change applies and saves at once.
 
-use bonsai_git::{EXTERNAL_TOOLS, ExternalTool, Git};
+use std::path::PathBuf;
+
+use bonsai_git::{EXTERNAL_TOOLS, ExternalTool, FolderIdentity, Git, folder_pattern};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
+    PathPromptOptions, Render, SharedString, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -35,6 +38,10 @@ pub struct SettingsSheet {
     /// The Git the path field finds, or why it finds none.
     detected: Result<SharedString, SharedString>,
     error: Option<SharedString>,
+    /// Folder identities, and the Git, folder and home they are read with.
+    identities: Identities,
+    identity_name: Entity<InputState>,
+    identity_email: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -63,7 +70,7 @@ impl SettingsSheet {
             })
         };
         let git_path = field(
-            current.git_path.map(|p| p.display().to_string()),
+            current.git_path.as_ref().map(|p| p.display().to_string()),
             "git on PATH",
             window,
             cx,
@@ -75,6 +82,8 @@ impl SettingsSheet {
             cx,
         );
         let terminal = field(current.terminal, "Terminal", window, cx);
+        let identity_name = field(None, "Name", window, cx);
+        let identity_email = field(None, "Email", window, cx);
         let subscriptions = vec![
             cx.subscribe(&git_path, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -101,6 +110,8 @@ impl SettingsSheet {
                     this.save(cx, |s| s.terminal = Some(value).filter(|v| !v.is_empty()));
                 }
             }),
+            cx.observe(&identity_name, |_, _, cx| cx.notify()),
+            cx.observe(&identity_email, |_, _, cx| cx.notify()),
         ];
         let detected = detect(git_path.read(cx).value().trim());
         let merge_tool = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(220.)));
@@ -111,6 +122,13 @@ impl SettingsSheet {
             merge_tool,
             detected,
             error: None,
+            identities: Identities::new(
+                Git::locate(current.git_path.as_deref()).ok(),
+                crate::session::data_dir().join("identities"),
+                std::env::var_os("HOME").map(PathBuf::from),
+            ),
+            identity_name,
+            identity_email,
             _subscriptions: subscriptions,
         };
         sheet.rebuild_merge_tools(cx);
@@ -151,6 +169,189 @@ impl SettingsSheet {
     pub fn save(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
         self.error = settings::update(cx, change).err().map(SharedString::from);
         cx.notify();
+    }
+
+    /// Reads and writes folder identities with `git`, keeping their files
+    /// in `dir` (tests point these at a temporary home).
+    pub fn set_identities_git(
+        &mut self,
+        git: Git,
+        dir: PathBuf,
+        home: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.identities = Identities::new(Some(git), dir, home);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn identities(&self) -> &[FolderIdentity] {
+        &self.identities.list
+    }
+
+    /// Picks the folder a new identity is for.
+    fn choose_identity_folder(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.identities.folder = paths.into_iter().next();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The folder a new identity is for.
+    pub fn set_identity_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.identities.folder = Some(folder);
+        cx.notify();
+    }
+
+    /// Adds the identity the form describes, or changes the folder's.
+    pub fn add_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.identity_name.read(cx).value().trim().to_owned();
+        let email = self.identity_email.read(cx).value().trim().to_owned();
+        if self.identities.add(&name, &email) {
+            self.identity_name
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.identity_email
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn remove_identity(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.identities.remove(index);
+        cx.notify();
+    }
+
+    /// The Identities section: each folder's identity, then a form to add
+    /// one.
+    fn render_identities(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let c = &theme.colors;
+        let identities = &self.identities;
+        let mut rows: Vec<gpui_kit::Div> = identities
+            .list
+            .iter()
+            .enumerate()
+            .map(|(index, identity)| {
+                Self::row(
+                    identity.folder.clone(),
+                    identity_line(identity),
+                    None,
+                    Button::new(("settings.identity.remove", index))
+                        .label("Remove")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .aria_label(format!("Remove the identity for {}", identity.folder))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_identity(index, cx);
+                        })),
+                    theme,
+                )
+            })
+            .collect();
+        let name = self.identity_name.read(cx).value().trim().to_owned();
+        let email = self.identity_email.read(cx).value().trim().to_owned();
+        let ready = identities.folder.is_some() && !name.is_empty() && email.contains('@');
+        let folder = identities.folder.as_ref().map_or_else(
+            || "Choose a folder…".to_owned(),
+            |folder| folder_pattern(&folder.display().to_string(), identities.home.as_deref()),
+        );
+        let caption = match &identities.error {
+            Some(error) => (error.clone(), Some(c.destructive)),
+            None if identities.git.is_none() => (
+                "Bonsai can't find Git to set identities with.".into(),
+                Some(c.destructive),
+            ),
+            None => (
+                SharedString::from(
+                    "Commits in every repository inside the folder use this name and email, unless a repository sets its own.",
+                ),
+                None,
+            ),
+        };
+        rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .child("Add an identity for a folder"),
+                        )
+                        .child(
+                            Button::new("settings.identity.folder")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .aria_label("Folder")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            lucide(LucideIcon::FolderOpen)
+                                                .size(px(12.))
+                                                .text_color(c.foreground),
+                                        )
+                                        .child(folder),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.choose_identity_folder(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.identity_name).aria_label("Name")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.identity_email).aria_label("Email")),
+                        )
+                        .child(
+                            Button::new("settings.identity.add")
+                                .label("Add")
+                                .size(ButtonSize::Sm)
+                                .disabled(!ready)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_identity(window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(caption.1.unwrap_or(c.muted_foreground))
+                        .child(caption.0),
+                ),
+        );
+        Self::section("Identities", LucideIcon::UserRound, rows, theme)
     }
 
     #[must_use]
@@ -433,6 +634,7 @@ impl Render for SettingsSheet {
                 ],
                 &theme,
             ))
+            .child(self.render_identities(&theme, cx))
             .child(Self::section(
                 "Updates",
                 LucideIcon::CircleArrowDown,
@@ -490,6 +692,81 @@ impl Render for SettingsSheet {
     }
 }
 
+/// Folder identities and what reads and writes them.
+struct Identities {
+    git: Option<Git>,
+    dir: PathBuf,
+    home: Option<PathBuf>,
+    list: Vec<FolderIdentity>,
+    /// The folder the add form is for.
+    folder: Option<PathBuf>,
+    error: Option<SharedString>,
+}
+
+impl Identities {
+    fn new(git: Option<Git>, dir: PathBuf, home: Option<PathBuf>) -> Self {
+        let mut identities = Self {
+            git,
+            dir,
+            home,
+            list: Vec::new(),
+            folder: None,
+            error: None,
+        };
+        identities.reload();
+        identities
+    }
+
+    fn reload(&mut self) {
+        let Some(git) = &self.git else { return };
+        match git.folder_identities(self.home.as_deref()) {
+            Ok(list) => self.list = list,
+            Err(error) => self.error = Some(error.to_string().into()),
+        }
+    }
+
+    /// Adds an identity for the chosen folder; whether it did.
+    fn add(&mut self, name: &str, email: &str) -> bool {
+        let (Some(git), Some(folder)) = (&self.git, &self.folder) else {
+            return false;
+        };
+        let result = git.set_folder_identity(
+            &folder.display().to_string(),
+            name,
+            email,
+            &self.dir,
+            self.home.as_deref(),
+        );
+        self.error = result.as_ref().err().map(|e| e.to_string().into());
+        let added = result.is_ok();
+        if added {
+            self.folder = None;
+        }
+        self.reload();
+        added
+    }
+
+    fn remove(&mut self, index: usize) {
+        let (Some(git), Some(identity)) = (&self.git, self.list.get(index)) else {
+            return;
+        };
+        self.error = git
+            .remove_folder_identity(identity, &self.dir)
+            .err()
+            .map(|e| e.to_string().into());
+        self.reload();
+    }
+}
+
+/// `Name <email>`, or whichever half a folder identity sets.
+fn identity_line(identity: &FolderIdentity) -> String {
+    match (&identity.name, &identity.email) {
+        (Some(name), Some(email)) => format!("{name} <{email}>"),
+        (Some(one), None) | (None, Some(one)) => one.clone(),
+        (None, None) => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::TestAppContext;
@@ -530,5 +807,49 @@ mod tests {
         sheet.read_with(cx, |sheet, _| assert!(sheet.detected().is_err()));
         // set_value emits no Change; typing does. A missing Git is not saved.
         assert_eq!(Settings::load(&path).git_path, None);
+    }
+
+    #[gpui_kit::test]
+    fn adds_and_removes_a_folder_identity(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let global = home.join(".gitconfig");
+        std::fs::write(&global, "").unwrap();
+        cx.update(|cx| settings::install(Settings::default(), None, cx));
+        let (sheet, cx) = cx.add_window_view(SettingsSheet::new);
+        let git = Git::locate(None)
+            .unwrap()
+            .with_env("GIT_CONFIG_GLOBAL", &global)
+            .with_env("HOME", &home);
+        sheet.update(cx, |sheet, cx| {
+            sheet.set_identities_git(git, home.join("identities"), Some(home.clone()), cx);
+            sheet.set_identity_folder(home.join("work"), cx);
+        });
+        let (name, email) = sheet.read_with(cx, |sheet, _| {
+            (sheet.identity_name.clone(), sheet.identity_email.clone())
+        });
+        name.update_in(cx, |input, window, cx| input.set_value("Ada", window, cx));
+        email.update_in(cx, |input, window, cx| {
+            input.set_value("ada@work.example", window, cx);
+        });
+        sheet.update_in(cx, SettingsSheet::add_identity);
+        sheet.read_with(cx, |sheet, cx| {
+            let identities = sheet.identities();
+            assert_eq!(identities.len(), 1);
+            assert_eq!(identities[0].folder, "~/work/");
+            assert_eq!(identity_line(&identities[0]), "Ada <ada@work.example>");
+            assert_eq!(sheet.identity_name.read(cx).value(), "");
+        });
+        assert!(
+            std::fs::read_to_string(&global)
+                .unwrap()
+                .contains("gitdir:~/work/")
+        );
+
+        sheet.update(cx, |sheet, cx| sheet.remove_identity(0, cx));
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(sheet.identities(), [] as [FolderIdentity; 0]);
+        });
     }
 }
