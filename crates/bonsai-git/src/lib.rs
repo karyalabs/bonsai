@@ -10,6 +10,7 @@ mod bisect;
 mod blame;
 mod branch;
 mod clone;
+mod codeowners;
 mod commit;
 mod compare;
 mod conflict;
@@ -59,6 +60,7 @@ pub use blame::{
 };
 pub use branch::{CheckoutBlocker, StaleBranch, StaleReason, is_valid_ref_name};
 pub use clone::{CloneOptions, CloneProgress, clone_name};
+pub use codeowners::{CODEOWNERS_PATHS, CodeOwners};
 pub use commit::{CommitOptions, Signing};
 pub use compare::Comparison;
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};

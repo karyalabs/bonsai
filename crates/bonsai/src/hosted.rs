@@ -10,7 +10,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use bonsai_git::{MergePreview, NewWorktree, Snapshot};
+use bonsai_git::{CodeOwners, MergePreview, NewWorktree, Snapshot};
 use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
     ChangedFile, Check, CheckState, Comment, DraftComment, EventKind, FileChange, HttpClient,
@@ -718,6 +718,9 @@ pub struct HostedView {
     /// `updated_at` when they were read so a newer item reads them again.
     /// `None` while loading; a host that fails to give them gives none.
     events: std::collections::HashMap<u64, (String, Option<Vec<TimelineEvent>>)>,
+    /// The work tree's `CODEOWNERS` rules, read when a pull request's files
+    /// are loaded.
+    code_owners: Option<CodeOwners>,
     /// Each pull request's CI checks, by number, loaded with its comments.
     checks: std::collections::HashMap<u64, Checks>,
     /// Reads the selected pull request's checks again while some run.
@@ -1180,6 +1183,7 @@ impl HostedView {
             started: false,
             conversations: std::collections::HashMap::new(),
             events: std::collections::HashMap::new(),
+            code_owners: None,
             checks: std::collections::HashMap::new(),
             checks_poll: None,
             rerunning: None,
@@ -1551,6 +1555,7 @@ impl HostedView {
         if item.pull.is_none() || self.files.contains_key(&number) {
             return;
         }
+        self.code_owners = self.model.read(cx).repository().code_owners();
         let (target, api, provider) = match self.session() {
             Ok(session) => session,
             Err(error) => {
@@ -1758,6 +1763,13 @@ impl HostedView {
                 cx.notify();
             });
         }));
+    }
+
+    /// Who `CODEOWNERS` says owns `path`, joined for showing.
+    #[must_use]
+    pub fn file_owners(&self, path: &str) -> Option<String> {
+        let owners = self.code_owners.as_ref()?.owners(path);
+        (!owners.is_empty()).then(|| owners.join(" "))
     }
 
     /// The selected item's events besides comments, once read.
@@ -6352,9 +6364,35 @@ impl HostedView {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .font_family(theme.fonts.mono.clone())
                         .child(shown_path),
                 )
+                .when_some(this.file_owners(&file.path), |header, owners| {
+                    header.child(
+                        div()
+                            .id(("hosted.file-owners", i))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .max_w(px(180.))
+                            .overflow_hidden()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::ShieldCheck)
+                                    .size(px(12.))
+                                    .flex_shrink_0()
+                                    .text_color(c.muted_foreground),
+                            )
+                            .child(div().truncate().child(owners.clone()))
+                            .tooltip(move |_, cx| {
+                                crate::ui::tooltip::text_tooltip(
+                                    format!("Code owners: {owners}").into(),
+                                    cx,
+                                )
+                            }),
+                    )
+                })
                 .child(
                     div()
                         .text_color(c.success)
