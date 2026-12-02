@@ -136,6 +136,14 @@ type menu (the repository's own types first) that sets or swaps the prefix,
 keeping any scope.
 _Avoid_: Tag (a Git ref), label, category
 
+**Commit guard**:
+A look through what a commit is about to add, run when Commit is pressed:
+files whose names usually hold secrets (such as `.env`), added lines that
+look like a credential (the same patterns as the history scan), and files
+of 50 MB or more. If it finds any, the composer lists them with Commit
+Anyway and Cancel instead of committing.
+_Avoid_: Pre-commit hook (Git's own, which runs after this), linter
+
 **Amend**:
 Folding the staged changes into a commit, keeping its message. For the last
 commit that is `git commit --amend`; for an earlier one on the current branch
