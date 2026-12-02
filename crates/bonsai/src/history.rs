@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bonsai_git::{
@@ -14,7 +14,8 @@ use bonsai_git::{
     ResetMode, Snapshot,
 };
 use bonsai_graph::{Commit, Layout, Row};
-use gpui_icons::LucideIcon;
+use bonsai_providers::CheckState;
+use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, ElementId, Entity, EventEmitter, IntoElement,
     ParentElement as _, Render, SharedString, Styled, Subscription, Task, Window, div,
@@ -25,6 +26,7 @@ use crate::{
     activity_panel::ago,
     avatar::avatar,
     blame_view::short_ago,
+    hosted::{HostedEnv, check_icon, read_session},
     refs::{Checkout, RefDialog, RefsPanel},
     repository::{RepositoryEvent, RepositoryModel},
     ui::{
@@ -470,6 +472,28 @@ pub struct HistoryView {
     scope_menu: Entity<MenuState>,
     tasks: Vec<Task<()>>,
     subscriptions: Vec<Subscription>,
+    /// Accounts and HTTP, for the CI marks on commits.
+    hosted: Option<HostedEnv>,
+    /// How CI went on recently run commits, by full SHA.
+    ci: Rc<HashMap<String, CheckState>>,
+    ci_read_at: Option<Instant>,
+    ci_task: Option<Task<()>>,
+}
+
+/// How long CI marks stand before they are read again.
+const CI_STALE: Duration = Duration::from_secs(60);
+
+/// One state for several CI runs on a commit: a failure wins, then a run
+/// still going, then a pass.
+#[must_use]
+pub fn combine_checks(a: CheckState, b: CheckState) -> CheckState {
+    let rank = |state| match state {
+        CheckState::Failure => 3,
+        CheckState::Pending => 2,
+        CheckState::Success => 1,
+        CheckState::Skipped => 0,
+    };
+    if rank(b) > rank(a) { b } else { a }
 }
 
 /// `git format-patch`'s file name for a commit, such as
@@ -596,6 +620,14 @@ impl HistoryView {
                     RepositoryEvent::OperationFinished {
                         name, error: None, ..
                     } if name.as_ref() == FETCH_FULL_HISTORY => this.reload(cx),
+                    RepositoryEvent::OperationFinished {
+                        name, error: None, ..
+                    } if ["Push", "Fetch", "Pull", "Publish", "Force push"]
+                        .iter()
+                        .any(|verb| name.starts_with(verb)) =>
+                    {
+                        this.read_ci(true, cx);
+                    }
                     RepositoryEvent::OperationFinished { .. } => {}
                 }
             }),
@@ -625,7 +657,66 @@ impl HistoryView {
             scope_menu,
             tasks: Vec::new(),
             subscriptions,
+            hosted: None,
+            ci: Rc::new(HashMap::new()),
+            ci_read_at: None,
+            ci_task: None,
         }
+    }
+
+    /// Accounts and HTTP for CI marks, from now on.
+    pub fn set_hosted_env(&mut self, env: HostedEnv, cx: &mut Context<Self>) {
+        self.hosted = Some(env);
+        self.ci_read_at = None;
+        self.read_ci(true, cx);
+    }
+
+    /// How CI went on `oid`, when it ran among the repository's latest runs.
+    #[must_use]
+    pub fn ci_state(&self, oid: &Oid) -> Option<CheckState> {
+        self.ci.get(oid.as_str()).copied()
+    }
+
+    /// Reads the latest CI runs for the marks on commits: when `force` is
+    /// set, or when the last read is a minute old.
+    fn read_ci(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.started {
+            return;
+        }
+        let fresh = self.ci_read_at.is_some_and(|at| at.elapsed() < CI_STALE);
+        if !force && (fresh || self.ci_task.is_some()) {
+            return;
+        }
+        let Some(env) = self.hosted.clone() else {
+            return;
+        };
+        // Also stands when there is no account, so that isn't looked up
+        // again on every visit.
+        self.ci_read_at = Some(Instant::now());
+        let Some((full_name, api, provider)) = read_session(self.model.read(cx).snapshot(), &env)
+        else {
+            return;
+        };
+        if !provider.can_list_runs() {
+            return;
+        }
+        self.ci_task = Some(cx.spawn(async move |this, cx| {
+            let runs = provider.ci_runs(&api, &full_name, None).await;
+            let _ = this.update(cx, |this, cx| {
+                this.ci_task = None;
+                let Ok(runs) = runs else {
+                    return;
+                };
+                let mut ci: HashMap<String, CheckState> = HashMap::new();
+                for run in runs {
+                    ci.entry(run.sha)
+                        .and_modify(|state| *state = combine_checks(*state, run.state))
+                        .or_insert(run.state);
+                }
+                this.ci = Rc::new(ci);
+                cx.notify();
+            });
+        }));
     }
 
     #[must_use]
@@ -671,7 +762,13 @@ impl HistoryView {
         if !self.started {
             self.started = true;
             self.reload(cx);
+            self.read_ci(true, cx);
         }
+    }
+
+    /// Reads CI marks again when they are a minute old.
+    pub fn refresh_ci(&mut self, cx: &mut Context<Self>) {
+        self.read_ci(false, cx);
     }
 
     fn refresh_if_refs_moved(&mut self, cx: &mut Context<Self>) {
@@ -1578,6 +1675,8 @@ impl HistoryView {
     fn render_row(
         commit: Option<&CommitInfo>,
         labels: &[GraphLabel],
+        // How CI went on the commit, and whether any commit has CI.
+        ci: (Option<CheckState>, bool),
         theme: &UiTheme,
     ) -> gpui_kit::AnyElement {
         let Some(commit) = commit else {
@@ -1628,6 +1727,26 @@ impl HistoryView {
                     .truncate()
                     .child(commit.summary.clone()),
             )
+            // A slot for every row once any commit has CI, so columns line up.
+            .when(ci.1, |this| {
+                let state = ci.0;
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(14.))
+                        .flex()
+                        .items_center()
+                        .when_some(state, |this, state| {
+                            let color = match state {
+                                CheckState::Success => c.success,
+                                CheckState::Failure => c.destructive,
+                                CheckState::Pending => c.warning,
+                                CheckState::Skipped => c.muted_foreground,
+                            };
+                            this.child(lucide(check_icon(state)).size(px(13.)).text_color(color))
+                        }),
+                )
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -1688,6 +1807,7 @@ impl Render for HistoryView {
         let c = &theme.colors;
         let commits = self.commits.clone();
         let labels: Rc<HashMap<Oid, Vec<GraphLabel>>> = Rc::new(self.labels.clone());
+        let ci = self.ci.clone();
         let row_theme = theme.clone();
         let view = cx.entity().downgrade();
         let len = commits.len();
@@ -1707,7 +1827,8 @@ impl Render for HistoryView {
                 let refs = commit
                     .and_then(|c| labels.get(&c.oid))
                     .map_or(&[][..], Vec::as_slice);
-                Self::render_row(commit, refs, &row_theme)
+                let state = commit.and_then(|c| ci.get(c.oid.as_str()).copied());
+                Self::render_row(commit, refs, (state, !ci.is_empty()), &row_theme)
             },
         )
         .empty(
@@ -1875,6 +1996,15 @@ impl Render for HistoryView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_run_outweighs_the_others_on_a_commit() {
+        use CheckState::{Failure, Pending, Skipped, Success};
+        assert_eq!(combine_checks(Success, Failure), Failure);
+        assert_eq!(combine_checks(Failure, Pending), Failure);
+        assert_eq!(combine_checks(Success, Pending), Pending);
+        assert_eq!(combine_checks(Skipped, Success), Success);
+    }
 
     fn commit(oid: &str, parents: &[&str]) -> CommitInfo {
         CommitInfo {

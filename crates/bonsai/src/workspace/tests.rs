@@ -1547,6 +1547,67 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn marks_commits_in_history_with_their_ci(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        let first = git(&local, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Next"]);
+        let second = git(&local, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let run = |id: u64, sha: &str, status: &str, conclusion: &str| {
+            format!(
+                r#"{{"id":{id},"name":"CI","head_branch":"main","head_sha":"{sha}","event":"push","status":"{status}","conclusion":{conclusion},"created_at":"2026-12-01T09:00:00Z","html_url":"https://github.com/ada/engine/actions/runs/{id}"}}"#
+            )
+        };
+        let runs = format!(
+            r#"{{"workflow_runs":[{},{},{}]}}"#,
+            run(3, &second, "in_progress", "null"),
+            run(2, &first, "completed", r#""success""#),
+            run(1, &first, "completed", r#""failure""#),
+        );
+        let client = Canned(vec![("/actions/runs?per_page=30", runs)]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowHistory);
+        cx.run_until_parked();
+        let history = workspace.read_with(cx, |w, _| w.history_view()).unwrap();
+        history.read_with(cx, |history, _| {
+            assert_eq!(
+                history.ci_state(&bonsai_git::Oid::new(first.clone())),
+                Some(bonsai_providers::CheckState::Failure)
+            );
+            assert_eq!(
+                history.ci_state(&bonsai_git::Oid::new(second.clone())),
+                Some(bonsai_providers::CheckState::Pending)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn assigns_issues_and_filters_to_mine(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

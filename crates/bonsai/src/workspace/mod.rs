@@ -470,7 +470,11 @@ impl Workspace {
                 },
             );
             let activity = cx.new(|cx| ActivityPanel::new(model.clone(), cx));
-            let history = cx.new(|cx| HistoryView::new(model.clone(), refs.clone(), cx));
+            let history = cx.new(|cx| {
+                let mut history = HistoryView::new(model.clone(), refs.clone(), cx);
+                history.set_hosted_env(self.hosted_env(), cx);
+                history
+            });
             let diff_target = diff.downgrade();
             let history_model = model.clone();
             let history_events =
@@ -2252,7 +2256,10 @@ impl Workspace {
                 runs.update(cx, |runs, _| runs.deactivate());
             }
             match section {
-                Section::History => tab.history.update(cx, HistoryView::emit_selection),
+                Section::History => tab.history.update(cx, |history, cx| {
+                    history.emit_selection(cx);
+                    history.refresh_ci(cx);
+                }),
                 Section::Changes | Section::Activity => {
                     tab.changes.update(cx, ChangesView::refocus);
                 }
@@ -2288,6 +2295,8 @@ impl Workspace {
                 .update(cx, |pull, cx| pull.set_hosted_env(env.clone(), cx));
             tab.changes
                 .update(cx, |changes, cx| changes.set_hosted_env(env.clone(), cx));
+            tab.history
+                .update(cx, |history, cx| history.set_hosted_env(env.clone(), cx));
         }
         self.hosted_env = Some(env);
     }
