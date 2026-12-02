@@ -245,8 +245,10 @@ pub enum ItemKind {
 }
 
 /// One comment in a pull request's or issue's conversation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Comment {
+    /// What the host calls it by, to edit or delete it; empty when unknown.
+    pub id: String,
     pub author: Person,
     /// Markdown.
     pub body: String,
@@ -942,6 +944,49 @@ pub trait Provider: Send + Sync {
         })
     }
 
+    /// Whether conversation comments can be edited and deleted from
+    /// Bonsai.
+    fn can_edit_comments(&self) -> bool {
+        false
+    }
+
+    /// Replaces the Markdown of the conversation comment with `id`
+    /// ([`Comment::id`]) on a pull request or issue.
+    fn edit_comment<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _kind: ItemKind,
+        _number: u64,
+        _id: &'a str,
+        _body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} comments can't be edited from Bonsai."
+            )))
+        })
+    }
+
+    /// Deletes the conversation comment with `id` on a pull request or
+    /// issue.
+    fn delete_comment<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _kind: ItemKind,
+        _number: u64,
+        _id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} comments can't be deleted from Bonsai."
+            )))
+        })
+    }
+
     /// Whether pull requests and issues can be put in a milestone from
     /// Bonsai.
     fn can_set_milestone(&self) -> bool {
@@ -1083,4 +1128,14 @@ pub trait Provider: Send + Sync {
     /// The ref a pull request's head can be fetched from, for one from a
     /// fork, such as `pull/7/head`. `None` when the provider has none.
     fn pull_request_ref(&self, number: u64) -> Option<String>;
+}
+
+/// A comment's id as [`Comment::id`] holds it: empty for 0, which a host
+/// never uses.
+pub(crate) fn comment_id(id: u64) -> String {
+    if id == 0 {
+        String::new()
+    } else {
+        id.to_string()
+    }
 }

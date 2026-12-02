@@ -453,6 +453,12 @@ pub struct HostedView {
     milestone_menu_for: Option<(u64, Option<u64>)>,
     /// The item whose milestone is being changed.
     setting_milestone: Option<u64>,
+    /// The conversation comment being edited: its item, id and editor.
+    comment_edit: Option<(u64, String, Entity<TextareaState>)>,
+    /// The conversation comment waiting for its deletion to be confirmed.
+    confirm_delete_comment: Option<(u64, String)>,
+    /// The comment whose edit or deletion is being sent.
+    saving_comment: Option<String>,
     /// The pull request being made a draft, or ready for review.
     drafting: Option<u64>,
     tasks: Vec<Task<()>>,
@@ -740,6 +746,9 @@ impl HostedView {
             milestone_menu,
             milestone_menu_for: None,
             setting_milestone: None,
+            comment_edit: None,
+            confirm_delete_comment: None,
+            saving_comment: None,
             drafting: None,
             tasks: Vec::new(),
         }
@@ -1339,6 +1348,169 @@ impl HostedView {
                     Err(error) => {
                         this.action_error =
                             Some((number, format!("Couldn't change assignees: {error}").into()));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Whether `comment` is this account's own and can be edited and
+    /// deleted from here.
+    #[must_use]
+    pub fn can_edit_comment(&self, comment: &Comment) -> bool {
+        !comment.id.is_empty()
+            && self
+                .me()
+                .is_some_and(|me| comment.author.username.eq_ignore_ascii_case(me))
+            && self
+                .session()
+                .is_ok_and(|(_, _, provider)| provider.can_edit_comments())
+    }
+
+    /// The comment being edited, and its editor.
+    #[must_use]
+    pub fn comment_edit(&self) -> Option<(&str, &Entity<TextareaState>)> {
+        self.comment_edit
+            .as_ref()
+            .map(|(_, id, editor)| (id.as_str(), editor))
+    }
+
+    /// Opens the conversation comment with `id` on the selected item for
+    /// editing.
+    pub fn edit_comment(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(number) = self.selected else {
+            return;
+        };
+        let Some(Conversation::Loaded(comments)) = self.conversations.get(&number) else {
+            return;
+        };
+        let Some(comment) = comments.iter().find(|c| c.id == id) else {
+            return;
+        };
+        let body = comment.body.clone();
+        let editor = cx.new(|cx| {
+            let mut input = TextareaState::new(window, cx).rows(4);
+            input.set_value(body, window, cx);
+            input
+        });
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        editor.update(cx, |input, cx| input.focus(window, cx));
+        self.comment_edit = Some((number, id.to_owned(), editor));
+        self.confirm_delete_comment = None;
+        cx.notify();
+    }
+
+    pub fn cancel_comment_edit(&mut self, cx: &mut Context<Self>) {
+        self.comment_edit = None;
+        cx.notify();
+    }
+
+    /// Saves the edited comment's new text.
+    pub fn save_comment_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((number, id, editor)) = self.comment_edit.clone() else {
+            return;
+        };
+        let body = editor.read(cx).value().trim().to_owned();
+        if body.is_empty() || self.saving_comment.is_some() {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        let kind = self.item_kind();
+        self.saving_comment = Some(id.clone());
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .edit_comment(&api, &target.full_name, kind, number, &id, &body)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving_comment = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(Conversation::Loaded(comments)) =
+                            this.conversations.get_mut(&number)
+                            && let Some(comment) = comments.iter_mut().find(|c| c.id == id)
+                        {
+                            comment.body = body;
+                        }
+                        this.comment_edit = None;
+                    }
+                    Err(error) => {
+                        this.action_error =
+                            Some((number, format!("Couldn't save the comment: {error}").into()));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Asks to confirm deleting the comment with `id`, or stops asking with
+    /// `None`.
+    pub fn confirm_delete_comment(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
+        self.confirm_delete_comment = id.zip(self.selected).map(|(id, n)| (n, id.to_owned()));
+        cx.notify();
+    }
+
+    /// The comment waiting for its deletion to be confirmed.
+    #[must_use]
+    pub fn confirming_delete_comment(&self) -> Option<&str> {
+        self.confirm_delete_comment
+            .as_ref()
+            .map(|(_, id)| id.as_str())
+    }
+
+    /// Deletes the comment whose deletion was confirmed.
+    pub fn delete_comment(&mut self, cx: &mut Context<Self>) {
+        let Some((number, id)) = self.confirm_delete_comment.clone() else {
+            return;
+        };
+        if self.saving_comment.is_some() {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        let kind = self.item_kind();
+        self.saving_comment = Some(id.clone());
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .delete_comment(&api, &target.full_name, kind, number, &id)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving_comment = None;
+                this.confirm_delete_comment = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(Conversation::Loaded(comments)) =
+                            this.conversations.get_mut(&number)
+                        {
+                            comments.retain(|c| c.id != id);
+                        }
+                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                            item.comments = item.comments.map(|n| n.saturating_sub(1));
+                        }
+                    }
+                    Err(error) => {
+                        this.action_error = Some((
+                            number,
+                            format!("Couldn't delete the comment: {error}").into(),
+                        ));
                     }
                 }
                 cx.notify();
@@ -3509,37 +3681,14 @@ impl HostedView {
             Some(Conversation::Loaded(comments)) => {
                 let mut list = div().flex().flex_col().gap(px(10.));
                 for (i, comment) in comments.iter().enumerate() {
-                    list = list.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .p(px(12.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(c.border)
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(6.))
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .child(comment.author.name().to_owned()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(c.muted_foreground)
-                                            .child(when(&comment.created_at)),
-                                    ),
-                            )
-                            .child(markdown(
-                                SharedString::from(format!("hosted.comment.{}.{i}", item.number)),
-                                comment.body.clone(),
-                                cx,
-                            )),
-                    );
+                    list = list.child(Self::render_comment(
+                        view,
+                        this,
+                        item.number,
+                        i,
+                        comment,
+                        cx,
+                    ));
                 }
                 list.into_any_element()
             }
@@ -3899,6 +4048,166 @@ impl HostedView {
             );
         }
         Some(row.into_any_element())
+    }
+
+    /// One comment in an item's conversation, with Edit and Delete on the
+    /// account's own.
+    fn render_comment(
+        view: &Entity<Self>,
+        this: &Self,
+        number: u64,
+        index: usize,
+        comment: &Comment,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let editing = this
+            .comment_edit
+            .as_ref()
+            .filter(|(n, id, _)| *n == number && *id == comment.id)
+            .map(|(_, _, editor)| editor.clone());
+        let saving = this.saving_comment.as_deref() == Some(comment.id.as_str());
+        let confirming = this.confirming_delete_comment() == Some(comment.id.as_str());
+        let own = editing.is_none() && !confirming && this.can_edit_comment(comment);
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_xs()
+            .child(
+                div()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child(comment.author.name().to_owned()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(c.muted_foreground)
+                    .child(when(&comment.created_at)),
+            );
+        if own {
+            let on_edit = view.clone();
+            let on_delete = view.clone();
+            let edit_id = comment.id.clone();
+            let delete_id = comment.id.clone();
+            header = header
+                .child(
+                    Button::new(("hosted.comment.edit", index))
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::IconSm)
+                        .aria_label("Edit comment")
+                        .child(
+                            lucide(LucideIcon::Pencil)
+                                .size(px(13.))
+                                .text_color(c.muted_foreground),
+                        )
+                        .on_click(move |_, window, cx| {
+                            on_edit.update(cx, |this, cx| this.edit_comment(&edit_id, window, cx));
+                        }),
+                )
+                .child(
+                    Button::new(("hosted.comment.delete", index))
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::IconSm)
+                        .aria_label("Delete comment")
+                        .child(
+                            lucide(LucideIcon::Trash2)
+                                .size(px(13.))
+                                .text_color(c.muted_foreground),
+                        )
+                        .on_click(move |_, _, cx| {
+                            on_delete.update(cx, |this, cx| {
+                                this.confirm_delete_comment(Some(&delete_id), cx);
+                            });
+                        }),
+                );
+        }
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if confirming { c.destructive } else { c.border })
+            .child(header);
+        if let Some(editor) = editing {
+            let on_save = view.clone();
+            let on_cancel = view.clone();
+            let empty = editor.read(cx).value().trim().is_empty();
+            card = card
+                .child(Textarea::new(&editor).aria_label("Edit comment"))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("hosted.comment.cancel")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .label("Cancel")
+                                .disabled(saving)
+                                .on_click(move |_, _, cx| {
+                                    on_cancel.update(cx, Self::cancel_comment_edit);
+                                }),
+                        )
+                        .child(
+                            Button::new("hosted.comment.save")
+                                .size(ButtonSize::Sm)
+                                .label(if saving { "Saving…" } else { "Save" })
+                                .disabled(saving || empty)
+                                .on_click(move |_, _, cx| {
+                                    on_save.update(cx, Self::save_comment_edit);
+                                }),
+                        ),
+                );
+        } else {
+            card = card.child(markdown(
+                SharedString::from(format!("hosted.comment.{number}.{index}")),
+                comment.body.clone(),
+                cx,
+            ));
+        }
+        if confirming {
+            let on_delete = view.clone();
+            let on_keep = view.clone();
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .pt(px(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .child("Delete this comment? This can't be undone."),
+                    )
+                    .child(
+                        Button::new("hosted.comment.keep")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label("Keep")
+                            .disabled(saving)
+                            .on_click(move |_, _, cx| {
+                                on_keep
+                                    .update(cx, |this, cx| this.confirm_delete_comment(None, cx));
+                            }),
+                    )
+                    .child(
+                        Button::new("hosted.comment.delete-confirm")
+                            .variant(ButtonVariant::Destructive)
+                            .size(ButtonSize::Sm)
+                            .label(if saving { "Deleting…" } else { "Delete" })
+                            .disabled(saving)
+                            .on_click(move |_, _, cx| on_delete.update(cx, Self::delete_comment)),
+                    ),
+            );
+        }
+        card.into_any_element()
     }
 
     /// The milestone an item is in, and a menu to change it.
@@ -5235,6 +5544,7 @@ mod tests {
             old_line: None,
             start_line,
             comment: Comment {
+                id: String::new(),
                 author: Person::default(),
                 body: body.into(),
                 created_at: String::new(),

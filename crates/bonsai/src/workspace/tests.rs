@@ -1997,6 +1997,88 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn edits_and_deletes_own_comments(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Canned(vec![
+            ("/issues/comments/", "{}".to_owned()),
+            (
+                "/issues/4/comments",
+                r#"[{"id":901,"user":{"login":"ada","type":"User"},"body":"Mine","created_at":"2026-11-12T09:00:00Z"},{"id":902,"user":{"login":"linus","type":"User"},"body":"Theirs","created_at":"2026-11-12T10:00:00Z"}]"#.to_owned(),
+            ),
+            (
+                "/repos/ada/engine/issues?",
+                r#"[{"number":4,"title":"Crash","body":null,"user":{"login":"linus"},"state":"open","labels":[],"comments":2,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/issues/4"}]"#.to_owned(),
+            ),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowIssues);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(4, cx));
+        cx.run_until_parked();
+        let comments = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| match view.conversation(4) {
+                Some(crate::hosted::Conversation::Loaded(comments)) => comments
+                    .iter()
+                    .map(|c| (c.body.clone(), view.can_edit_comment(c)))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+        };
+        assert_eq!(
+            comments(cx),
+            [("Mine".to_owned(), true), ("Theirs".to_owned(), false)]
+        );
+        view.update_in(cx, |view, window, cx| view.edit_comment("901", window, cx));
+        let editor = view.read_with(cx, |view, _| view.comment_edit().unwrap().1.clone());
+        assert_eq!(editor.read_with(cx, |e, _| e.value().to_string()), "Mine");
+        editor.update_in(cx, |e, window, cx| e.set_value("Edited", window, cx));
+        view.update(cx, crate::hosted::HostedView::save_comment_edit);
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.comment_edit().is_none()));
+        assert_eq!(comments(cx)[0].0, "Edited");
+        view.update(cx, |view, cx| view.confirm_delete_comment(Some("901"), cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .confirming_delete_comment()
+                .map(str::to_owned)),
+            Some("901".to_owned())
+        );
+        view.update(cx, crate::hosted::HostedView::delete_comment);
+        cx.run_until_parked();
+        assert_eq!(comments(cx), [("Theirs".to_owned(), false)]);
+        let count = view.read_with(cx, |view, _| view.selected().unwrap().comments);
+        assert_eq!(count, Some(1));
+    }
+
+    #[gpui_kit::test]
     fn puts_issues_in_milestones(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

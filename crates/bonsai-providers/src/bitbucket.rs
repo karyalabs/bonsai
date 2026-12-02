@@ -1105,6 +1105,54 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
+    fn can_edit_comments(&self) -> bool {
+        true
+    }
+
+    fn edit_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/{}/{number}/comments/{id}",
+                repo_url(full_name)?,
+                item_path(kind)
+            );
+            self.send(
+                Request::put(url, json!({ "content": { "raw": body } }).to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn delete_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/{}/{number}/comments/{id}",
+                repo_url(full_name)?,
+                item_path(kind)
+            );
+            self.send(Request::delete(url), Some(token)).await?;
+            Ok(())
+        })
+    }
+
     fn set_open<'a>(
         &'a self,
         token: &'a str,
@@ -1388,6 +1436,7 @@ struct Inline {
 impl CommentBody {
     fn into_comment(self) -> Comment {
         Comment {
+            id: crate::types::comment_id(self.id),
             author: self.user.map(Participant::into_person).unwrap_or_default(),
             body: self.content.and_then(|c| c.raw).unwrap_or_default(),
             created_at: self.created_on,
