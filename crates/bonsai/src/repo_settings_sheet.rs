@@ -2,7 +2,7 @@
 //! signing, fetch pruning, Git LFS, sparse checkout and hooks (CONTEXT.md:
 //! Repository settings).
 
-use bonsai_git::{RepoSettings, RepoSettingsEdit, SigningChoice, SparseCheckout};
+use bonsai_git::{LfsLock, RepoSettings, RepoSettingsEdit, SigningChoice, SparseCheckout};
 use gpui_icons::LucideIcon;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
@@ -27,6 +27,16 @@ pub enum RepoSettingsEvent {
     Dismissed,
 }
 
+/// Files locked on the LFS server, read when the sheet opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LfsLocks {
+    /// Nothing is stored with LFS, so there's nothing to lock.
+    Unused,
+    Loading,
+    Ready(Vec<LfsLock>),
+    Failed(SharedString),
+}
+
 pub struct RepoSettingsSheet {
     model: Entity<RepositoryModel>,
     settings: RepoSettings,
@@ -40,6 +50,7 @@ pub struct RepoSettingsSheet {
     lfs_version: Option<String>,
     /// Patterns stored with Git LFS.
     lfs_patterns: Vec<String>,
+    lfs_locks: LfsLocks,
     /// The working tree's sparse checkout, as last applied.
     sparse: SparseCheckout,
     /// The folders a sparse checkout can choose: the top-level ones, then
@@ -120,7 +131,7 @@ impl RepoSettingsSheet {
             |v: &str| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
         let prune = settings.prune.local.as_deref().map(is_true);
         let rerere = settings.rerere.local.as_deref().map(is_true);
-        Self {
+        let mut this = Self {
             model,
             settings,
             name,
@@ -135,7 +146,52 @@ impl RepoSettingsSheet {
             sparse_choices,
             sparse_chosen,
             error,
+            lfs_locks: LfsLocks::Unused,
+        };
+        this.load_locks(cx);
+        this
+    }
+
+    /// Reads the LFS server's locks in the background.
+    fn load_locks(&mut self, cx: &mut Context<Self>) {
+        if self.lfs_version.is_none() || self.lfs_patterns.is_empty() {
+            return;
         }
+        self.lfs_locks = LfsLocks::Loading;
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move { repository.lfs_locks() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.lfs_locks = match result {
+                    Ok(locks) => LfsLocks::Ready(locks),
+                    Err(error) => LfsLocks::Failed(error.to_string().into()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[must_use]
+    pub fn lfs_locks(&self) -> &LfsLocks {
+        &self.lfs_locks
+    }
+
+    /// Releases `lock` on the LFS server; `force` breaks someone else's.
+    pub fn unlock(&mut self, lock: LfsLock, force: bool, cx: &mut Context<Self>) {
+        if let LfsLocks::Ready(locks) = &mut self.lfs_locks {
+            locks.retain(|l| l.id != lock.id);
+        }
+        let name = format!("Unlock {}", lock.path);
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                name,
+                move |repository, _, _| repository.lfs_unlock(&lock, force),
+                cx,
+            );
+        });
+        cx.notify();
     }
 
     #[must_use]
@@ -414,6 +470,65 @@ impl RepoSettingsSheet {
         rows
     }
 
+    fn lock_rows(&self, theme: &UiTheme, cx: &mut Context<Self>) -> Vec<gpui_kit::Div> {
+        let c = &theme.colors;
+        let note = |text: String| {
+            div()
+                .px(px(14.))
+                .py(px(10.))
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child(text)
+        };
+        let mut rows = Vec::new();
+        match &self.lfs_locks {
+            LfsLocks::Unused => {}
+            LfsLocks::Loading => rows.push(note("Reading locked files…".to_owned())),
+            LfsLocks::Failed(error) => {
+                rows.push(note(format!("Couldn't read locked files: {error}")));
+            }
+            LfsLocks::Ready(locks) if locks.is_empty() => rows.push(note(
+                "No files are locked. In Files, a file's menu locks it so only you can push changes to it."
+                    .to_owned(),
+            )),
+            LfsLocks::Ready(locks) => {
+                for (index, lock) in locks.iter().enumerate() {
+                    let caption = match (lock.owner.is_empty(), crate::releases_view::when(&lock.locked_at)) {
+                        (true, when) => format!("Locked {when}"),
+                        (false, when) => format!("Locked by {} {when}", lock.owner),
+                    };
+                    let (plain, forced) = (lock.clone(), lock.clone());
+                    rows.push(SettingsSheet::row(
+                        lock.path.clone(),
+                        caption,
+                        None,
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .child(
+                                Button::new(("repo-settings.lfs.force-unlock", index))
+                                    .label("Force")
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_click(cx.listener(move |sheet, _, _, cx| {
+                                        sheet.unlock(forced.clone(), true, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("repo-settings.lfs.unlock", index))
+                                    .label("Unlock")
+                                    .variant(ButtonVariant::Outline)
+                                    .on_click(cx.listener(move |sheet, _, _, cx| {
+                                        sheet.unlock(plain.clone(), false, cx);
+                                    })),
+                            ),
+                        theme,
+                    ));
+                }
+            }
+        }
+        rows
+    }
+
     fn signing_caption(&self) -> String {
         match self.signing {
             SigningChoice::Inherit if self.settings.inherits_signing() => {
@@ -554,6 +669,7 @@ impl Render for RepoSettingsSheet {
             ));
         }
         let lfs_rows = self.lfs_rows(&theme, cx);
+        let lock_rows = self.lock_rows(&theme, cx);
         let sparse_rows = self.sparse_rows(&theme, cx);
         let hooks_dir = self.settings.hooks_dir.display().to_string();
         let hook_rows: Vec<gpui_kit::Div> = if self.settings.hooks.is_empty() {
@@ -664,6 +780,14 @@ impl Render for RepoSettingsSheet {
                 lfs_rows,
                 &theme,
             ))
+            .when(!lock_rows.is_empty(), |sheet| {
+                sheet.child(SettingsSheet::section(
+                    "Locked Files",
+                    LucideIcon::Lock,
+                    lock_rows,
+                    &theme,
+                ))
+            })
             .child(SettingsSheet::section(
                 "Sparse Checkout",
                 LucideIcon::FolderTree,
@@ -807,5 +931,43 @@ mod tests {
         cx.run_until_parked();
         assert!(!repository.sparse_checkout().unwrap().enabled);
         assert!(root.join("docs/guide.md").exists());
+    }
+
+    #[gpui_kit::test]
+    fn reads_lfs_locks_only_when_files_are_stored_with_lfs(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None)
+            .unwrap()
+            .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .with_env("GIT_CONFIG_NOSYSTEM", "1");
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        if repository.lfs_version().is_none() {
+            eprintln!("Git LFS isn't installed; skipping");
+            return;
+        }
+        let model = cx.new(|cx| RepositoryModel::new(repository.clone(), false, cx));
+        let (sheet, cx) =
+            cx.add_window_view(|window, cx| RepoSettingsSheet::new(model.clone(), window, cx));
+        cx.run_until_parked();
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(sheet.lfs_locks(), &LfsLocks::Unused);
+        });
+
+        repository.lfs_track("*.psd").unwrap();
+        // Nothing listens on port 9, so reading the locks fails quickly.
+        repository
+            .set_local_config("lfs.url", Some("http://127.0.0.1:9/"))
+            .unwrap();
+        let (sheet, cx) =
+            cx.add_window_view(|window, cx| RepoSettingsSheet::new(model.clone(), window, cx));
+        cx.run_until_parked();
+        sheet.read_with(cx, |sheet, _| {
+            assert!(
+                matches!(sheet.lfs_locks(), LfsLocks::Failed(_)),
+                "{:?}",
+                sheet.lfs_locks()
+            );
+        });
     }
 }

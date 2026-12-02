@@ -68,7 +68,10 @@ pub use insights::{
     days_from_civil,
 };
 pub use integrate::{Integration, MergeMode, OperationAction, ResetMode, Side};
-pub use lfs::{LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_patch, parse_lfs_pointer};
+pub use lfs::{
+    LfsLock, LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_locks, parse_lfs_patch,
+    parse_lfs_pointer,
+};
 pub use log::{
     CommitDetails, CommitInfo, LineRange, LogFilter, LogReader, LogScope, SignatureStatus,
 };

@@ -475,7 +475,8 @@ fn badges(release: &Release, latest: bool, cx: &App) -> Vec<AnyElement> {
     badges
 }
 
-fn when(text: &str) -> String {
+/// How long ago an RFC 3339 time was, or its date when it can't be read.
+pub(crate) fn when(text: &str) -> String {
     parse_time(text).map_or_else(|| text.get(..10).unwrap_or(text).to_owned(), ago)
 }
 

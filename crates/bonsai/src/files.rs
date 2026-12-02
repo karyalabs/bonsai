@@ -800,6 +800,24 @@ impl FilesView {
                         }
                     }),
             );
+            let repository = self.model.read(cx).repository();
+            if repository
+                .lfs_tracked()
+                .is_ok_and(|patterns| !patterns.is_empty())
+            {
+                let lock = path.clone();
+                items.push(
+                    MenuItem::new("files.lfs-lock", "Lock with Git LFS")
+                        .icon(LucideIcon::Lock)
+                        .on_click({
+                            let this = this.clone();
+                            move |_, _, cx| {
+                                let path = lock.clone();
+                                let _ = this.update(cx, |view, cx| view.lock_with_lfs(path, cx));
+                            }
+                        }),
+                );
+            }
             items.push(
                 MenuItem::new("files.reveal", "Reveal in Finder")
                     .icon(LucideIcon::FolderOpen)
@@ -868,6 +886,16 @@ impl FilesView {
                 .on_click(emit(&this, FilesEvent::Purge, &path)),
         );
         items
+    }
+
+    /// Locks `path` on the LFS server, so others can't push changes to it
+    /// until it's unlocked in Repository Settings.
+    pub fn lock_with_lfs(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = path.to_string_lossy().into_owned();
+        let name = format!("Lock {path}");
+        self.model.update(cx, |model, cx| {
+            model.run_network(name, move |repository, _, _| repository.lfs_lock(&path), cx);
+        });
     }
 
     /// Removes `path` from the index and adds it to `.gitignore`, keeping
