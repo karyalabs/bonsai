@@ -102,6 +102,14 @@ first, each file once) and writes the chosen ones back as they were just
 before that commit, as new changes to commit.
 _Avoid_: Lost file, undelete
 
+**Partial clone**:
+A clone with every commit but only the checked-out files' contents
+(`--filter=blob:none`); Git downloads older versions of a file when
+something reads them, such as a diff or blame. Chosen in Clone with
+Download file contents as needed. Servers that don't support it send
+everything.
+_Avoid_: Shallow clone (that skips commits), sparse checkout
+
 **New repository**:
 A repository started on this Mac from File > New Repository: a folder, a
 first branch, and optional starting files (a `.gitignore` for the project's

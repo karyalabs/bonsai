@@ -2323,7 +2323,7 @@ mod tests {
             }
             let options = bonsai_git::CloneOptions {
                 shallow: true,
-                submodules: false,
+                ..Default::default()
             };
             let repository = Repository::clone_with(
                 &git,

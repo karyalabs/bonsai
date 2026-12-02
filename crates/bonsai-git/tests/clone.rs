@@ -115,7 +115,7 @@ fn a_shallow_clone_keeps_every_branch_and_fills_in_history_later() {
     let destination = dir.path().join("clone");
     let options = CloneOptions {
         shallow: true,
-        submodules: false,
+        ..CloneOptions::default()
     };
 
     let repository = Repository::clone_with(
@@ -149,4 +149,53 @@ fn a_shallow_clone_keeps_every_branch_and_fills_in_history_later() {
     repository.fetch_full_history().unwrap();
     assert!(!repository.is_shallow().unwrap());
     assert_eq!(count(&repository), 20);
+}
+
+#[test]
+fn a_partial_clone_downloads_file_contents_as_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source(dir.path());
+    run(&source, &["config", "uploadpack.allowFilter", "true"]);
+    let destination = dir.path().join("clone");
+    let options = CloneOptions {
+        files_on_demand: true,
+        ..CloneOptions::default()
+    };
+    let repository = Repository::clone_with(
+        &git(),
+        &format!("file://{}", source.display()),
+        &destination,
+        options,
+        |_| {},
+        None,
+    )
+    .unwrap();
+    assert!(repository.is_partial().unwrap());
+    assert!(!repository.is_shallow().unwrap());
+    // Every commit is there; an old file's contents arrive when read.
+    let output = git()
+        .run(
+            &git()
+                .command(["log", "-p", "--format=%H"])
+                .cwd(repository.root()),
+        )
+        .unwrap();
+    assert!(
+        output
+            .stdout_lossy()
+            .lines()
+            .filter(|l| l.len() == 40)
+            .count()
+            >= 20
+    );
+
+    let full = Repository::clone_from(
+        &git(),
+        &format!("file://{}", source.display()),
+        &dir.path().join("full"),
+        |_| {},
+        None,
+    )
+    .unwrap();
+    assert!(!full.is_partial().unwrap());
 }
