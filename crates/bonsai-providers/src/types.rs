@@ -239,6 +239,9 @@ pub struct LineComment {
     pub line: Option<u32>,
     /// The line in the old file, for a removed line.
     pub old_line: Option<u32>,
+    /// The first new-file line of a comment on several lines, which end at
+    /// `line`.
+    pub start_line: Option<u32>,
     pub comment: Comment,
     /// The thread it is in: its first comment's id (a discussion's on
     /// GitLab). Replies share it.

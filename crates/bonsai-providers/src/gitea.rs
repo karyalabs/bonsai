@@ -1159,6 +1159,7 @@ impl ReviewComment {
     fn into_line_comment(self) -> LineComment {
         let line = (self.position > 0).then_some(self.position);
         LineComment {
+            start_line: None,
             path: self.path,
             old_line: line
                 .is_none()

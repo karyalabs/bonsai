@@ -855,6 +855,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                         path: c.path,
                         line: if left { None } else { c.line },
                         old_line: if left { c.line } else { None },
+                        start_line: if left { None } else { c.start_line },
                         thread: thread.to_string(),
                         resolved: resolved.contains(&thread),
                         comment: CommentBody {
@@ -907,6 +908,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 path: c.path,
                 line: if left { None } else { c.line },
                 old_line: if left { c.line } else { None },
+                start_line: None,
                 thread: c.in_reply_to_id.unwrap_or(c.id).to_string(),
                 resolved: false,
                 comment: CommentBody {
@@ -1723,6 +1725,9 @@ struct ReviewComment {
     path: String,
     /// `None` when the line is no longer in the diff.
     line: Option<u32>,
+    /// The first line of a comment on several lines.
+    #[serde(default)]
+    start_line: Option<u32>,
     side: Option<String>,
     user: Option<CommentUser>,
     body: Option<String>,

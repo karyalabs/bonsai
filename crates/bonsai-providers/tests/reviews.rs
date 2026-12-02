@@ -622,7 +622,7 @@ fn reads_line_comments_on_each_provider() {
             "https://api.github.com/repos/ada/engine/pulls/7/comments?per_page=100",
             json(
                 200,
-                r#"[{"id":104,"path":"src/a.rs","line":12,"side":"RIGHT","user":{"login":"grace"},"body":"Rename?","created_at":"2026-11-12T09:00:00Z"},
+                r#"[{"id":104,"path":"src/a.rs","line":12,"start_line":10,"side":"RIGHT","user":{"login":"grace"},"body":"Rename?","created_at":"2026-11-12T09:00:00Z"},
                 {"id":105,"path":"src/a.rs","line":4,"side":"LEFT","user":{"login":"ada"},"body":"Why remove?","created_at":"2026-11-12T09:00:00Z"},
                 {"id":106,"path":"src/b.rs","line":null,"side":"RIGHT","user":{"login":"ada"},"body":"Outdated","created_at":"2026-11-12T09:00:00Z"}]"#,
             ),
@@ -639,6 +639,8 @@ fn reads_line_comments_on_each_provider() {
     let comments =
         block_on(GitHub::new(&github_client).line_comments("t", "ada/engine", 7)).unwrap();
     assert_eq!((comments[0].line, comments[0].old_line), (Some(12), None));
+    assert_eq!(comments[0].start_line, Some(10));
+    assert_eq!(comments[1].start_line, None);
     assert_eq!((comments[1].line, comments[1].old_line), (None, Some(4)));
     assert_eq!((comments[2].line, comments[2].old_line), (None, None));
 
