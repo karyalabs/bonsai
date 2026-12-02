@@ -1808,6 +1808,9 @@ mod hosted {
         let local = root.join("engine");
         Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
         git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        // CI runs on pushes only, so it can't be started by hand.
+        std::fs::create_dir_all(local.join(".github/workflows")).unwrap();
+        std::fs::write(local.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
         git(
             &local,
             &[
@@ -1845,6 +1848,13 @@ mod hosted {
                     .to_owned(),
             ),
             ("/actions/runs?per_page=30", runs.to_owned()),
+            (
+                "/actions/workflows?per_page=100",
+                r#"{"workflows":[{"id":11,"name":"CI","path":".github/workflows/ci.yml","state":"active"},
+  {"id":13,"name":"Release","path":".github/workflows/release.yml","state":"active"}]}"#
+                    .to_owned(),
+            ),
+            ("/actions/workflows/13/dispatches", String::new()),
         ]);
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
@@ -1898,7 +1908,15 @@ mod hosted {
         view.read_with(cx, |view, _| {
             assert_eq!(view.jobs().unwrap()[0].name, "publish");
             assert!(view.notice().is_none());
+            let names: Vec<_> = view.workflows().iter().map(|w| w.name.as_str()).collect();
+            assert_eq!(names, ["Release"]);
         });
+        view.update(cx, |view, cx| view.start("13", "Release", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.notice().map(str::to_owned)),
+            Some("Started Release on main. It shows here once the host queues it.".to_owned())
+        );
     }
 
     #[gpui_kit::test]

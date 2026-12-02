@@ -12,7 +12,7 @@ use crate::{
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset,
     RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent,
-    Verdict, form_encode, percent_encode,
+    Verdict, Workflow, form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1384,6 +1384,58 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    fn can_start_runs(&self) -> bool {
+        true
+    }
+
+    fn workflows<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Workflow>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/workflows?per_page=100",
+                self.repo_url(full_name)?
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let list: WorkflowList = self.parse(&response.body)?;
+            Ok(list
+                .workflows
+                .into_iter()
+                .filter(|w| w.state == "active")
+                .map(|w| Workflow {
+                    id: w.id.to_string(),
+                    name: w.name,
+                    path: w.path,
+                })
+                .collect())
+        })
+    }
+
+    fn start_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        workflow: &'a str,
+        branch: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/workflows/{}/dispatches",
+                self.repo_url(full_name)?,
+                percent_encode(workflow)
+            );
+            self.send(
+                Request::post(url, json!({ "ref": branch }).to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn cancel_ci_run<'a>(
         &'a self,
         token: &'a str,
@@ -2677,4 +2729,17 @@ impl IssueEvent {
             kind,
         })
     }
+}
+
+#[derive(Deserialize)]
+struct WorkflowList {
+    workflows: Vec<WorkflowBody>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowBody {
+    id: u64,
+    name: String,
+    path: String,
+    state: String,
 }

@@ -1,11 +1,13 @@
 //! The CI Runs view: the repository's latest GitHub Actions workflow runs,
-//! GitLab pipelines or Bitbucket Pipelines, with each run's jobs, and buttons to run one again or
-//! stop it. Read again every 20 seconds while a run is going.
+//! GitLab pipelines or Bitbucket Pipelines, with each run's jobs, buttons to
+//! run one again or stop it, and a Run menu that starts a workflow or
+//! pipeline on the current branch. Read again every 20 seconds while a run is
+//! going.
 
 use std::time::Duration;
 
 use bonsai_git::Head;
-use bonsai_providers::{Check, CheckState, CiRun, ProviderKind};
+use bonsai_providers::{Check, CheckState, CiRun, ProviderKind, Workflow};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -18,7 +20,8 @@ use crate::{
     hosted::{HostedEnv, check_color, check_icon, parse_time, read_session},
     repository::RepositoryModel,
     ui::{
-        button::{Button, ButtonSize, ButtonVariant},
+        button::{Button, ButtonSize, ButtonVariant, style_button},
+        menu::{Menu, MenuItem, MenuState},
         switch::Switch,
         theme::UiTheme,
     },
@@ -59,6 +62,13 @@ pub struct RunsView {
     /// read.
     log: Option<(u64, String, Option<LogResult>)>,
     log_task: Option<Task<()>>,
+    /// The workflows that can be started by hand, once read, and the menu
+    /// that lists them.
+    workflows: Option<Vec<Workflow>>,
+    workflows_menu: Option<Entity<MenuState>>,
+    workflows_task: Option<Task<()>>,
+    /// Reads the runs a moment after one is started, so it shows.
+    started_task: Option<Task<()>>,
 }
 
 /// A job log once read, or why it couldn't be.
@@ -176,6 +186,10 @@ impl RunsView {
             poll: None,
             log: None,
             log_task: None,
+            workflows: None,
+            workflows_menu: None,
+            workflows_task: None,
+            started_task: None,
         }
     }
 
@@ -265,6 +279,9 @@ impl RunsView {
             cx.notify();
             return;
         }
+        if self.workflows.is_none() && self.workflows_task.is_none() && provider.can_start_runs() {
+            self.load_workflows(cx);
+        }
         let branch = if self.only_branch {
             self.branch(cx)
         } else {
@@ -285,6 +302,118 @@ impl RunsView {
                         this.schedule_poll(cx);
                     }
                     Err(error) => this.status = Status::Failed(error.to_string().into()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The workflows that can be started by hand, once read.
+    #[must_use]
+    pub fn workflows(&self) -> &[Workflow] {
+        self.workflows.as_deref().unwrap_or_default()
+    }
+
+    /// Reads which workflows can be started by hand. A workflow whose file
+    /// is in the work tree is offered only when it allows that.
+    fn load_workflows(&mut self, cx: &mut Context<Self>) {
+        let Some((full_name, api, provider)) =
+            read_session(self.model.read(cx).snapshot(), &self.env)
+        else {
+            return;
+        };
+        let root = self
+            .model
+            .read(cx)
+            .repository()
+            .work_dir()
+            .map(std::path::Path::to_path_buf);
+        let github = provider.kind() == ProviderKind::GitHub;
+        self.workflows_task = Some(cx.spawn(async move |this, cx| {
+            let result = provider.workflows(&api, &full_name).await;
+            let _ = this.update(cx, |this, cx| {
+                this.workflows_task = None;
+                let workflows: Vec<Workflow> = result
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|w| {
+                        !github
+                            || root.as_ref().is_none_or(|root| {
+                                std::fs::read_to_string(root.join(&w.path))
+                                    .map_or(true, |text| text.contains("workflow_dispatch"))
+                            })
+                    })
+                    .collect();
+                let weak = cx.entity().downgrade();
+                let items: Vec<MenuItem> =
+                    std::iter::once(MenuItem::label("runs.start.heading", "Run on This Branch"))
+                        .chain(workflows.iter().enumerate().map(|(index, workflow)| {
+                            let weak = weak.clone();
+                            let id = workflow.id.clone();
+                            let name = workflow.name.clone();
+                            MenuItem::new(("runs.start", index), workflow.name.clone())
+                                .description(workflow.path.clone())
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |this, cx| this.start(&id, &name, cx));
+                                })
+                        }))
+                        .collect();
+                this.workflows_menu = Some(gpui_kit::AppContext::new(cx, |cx| {
+                    MenuState::new(items, cx).width(px(280.))
+                }));
+                this.workflows = Some(workflows);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Starts a workflow on the current branch.
+    pub fn start(&mut self, workflow: &str, name: &str, cx: &mut Context<Self>) {
+        let Some(branch) = self.branch(cx) else {
+            self.notice = Some((false, "Check out a branch to run CI on it.".into()));
+            cx.notify();
+            return;
+        };
+        let Some((full_name, api, provider)) =
+            read_session(self.model.read(cx).snapshot(), &self.env)
+        else {
+            return;
+        };
+        let workflow = workflow.to_owned();
+        let name = name.to_owned();
+        self.acting = true;
+        self.notice = None;
+        cx.notify();
+        self.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = provider
+                .start_run(&api, &full_name, &workflow, &branch)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.acting = false;
+                this.action_task = None;
+                match result {
+                    Ok(()) => {
+                        this.notice = Some((
+                            true,
+                            format!(
+                                "Started {name} on {branch}. It shows here once the host queues it."
+                            )
+                            .into(),
+                        ));
+                        this.load(cx);
+                        // Hosts queue a run a moment after they accept it.
+                        this.started_task = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(4)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.started_task = None;
+                                this.load(cx);
+                            });
+                        }));
+                    }
+                    Err(error) => {
+                        this.notice =
+                            Some((false, format!("Couldn't start {name}: {error}").into()));
+                    }
                 }
                 cx.notify();
             });
@@ -1003,6 +1132,40 @@ impl Render for RunsView {
                     .gap(px(8.))
                     .text_xs()
                     .text_color(c.muted_foreground)
+                    .when_some(
+                        self.workflows_menu
+                            .clone()
+                            .filter(|_| !self.workflows().is_empty()),
+                        |row, menu| {
+                            let style = theme.clone();
+                            let acting = self.acting;
+                            row.child(
+                                Menu::new(&menu, "Run workflow")
+                                    .trigger_style_with(move |button| {
+                                        style_button(
+                                            button,
+                                            acting,
+                                            ButtonVariant::Outline,
+                                            ButtonSize::Xs,
+                                            &style,
+                                        )
+                                    })
+                                    .trigger(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                lucide(LucideIcon::Play)
+                                                    .size(px(12.))
+                                                    .text_color(c.foreground),
+                                            )
+                                            .child("Run"),
+                                    ),
+                            )
+                            .child(div().w(px(4.)))
+                        },
+                    )
                     .child("Only This Branch")
                     .child(
                         Switch::new("runs.only-branch")
