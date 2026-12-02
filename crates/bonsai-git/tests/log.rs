@@ -335,6 +335,12 @@ fn reads_a_commits_details() {
     );
     assert_eq!(details.signature, SignatureStatus::Unsigned);
     assert_eq!(details.notes, None);
+    let reference = repository.commit_reference(&head.oid).unwrap();
+    assert!(
+        reference.starts_with(&format!("{} (Summary line, ", &head.oid.as_str()[..7])),
+        "{reference}"
+    );
+    assert!(reference.ends_with(')'), "{reference}");
 }
 
 #[test]

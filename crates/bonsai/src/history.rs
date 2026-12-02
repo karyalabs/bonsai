@@ -1323,6 +1323,26 @@ impl HistoryView {
     }
 
     /// Copies the commit as an email-style patch.
+    /// Copies what Git reads for `oid`: its whole message, or its
+    /// reference (`abc1234 (Summary, 2026-12-01)`).
+    fn copy_from_git(&mut self, oid: Oid, what: CopyFromGit, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let text = cx.background_spawn(async move {
+            match what {
+                CopyFromGit::Message => repository
+                    .commit_details(&oid)
+                    .map(|details| details.message.trim_end().to_owned()),
+                CopyFromGit::Reference => repository.commit_reference(&oid),
+            }
+        });
+        cx.spawn(async move |_, cx| {
+            if let Ok(text) = text.await {
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+            }
+        })
+        .detach();
+    }
+
     pub fn copy_patch(&mut self, oid: Oid, cx: &mut Context<Self>) {
         let repository = self.model.read(cx).repository().clone();
         let patch = cx.background_spawn(async move { repository.format_patch(oid.as_str()) });
@@ -1553,6 +1573,12 @@ impl HistoryView {
                     let hash = hash.clone();
                     move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()))
                 }),
+            MenuItem::submenu(
+                "history.copy-more",
+                "Copy",
+                copy_items(&commit, web.as_ref(), &this),
+            )
+            .icon(LucideIcon::ClipboardList),
             MenuItem::new("history.copy-patch", "Copy as Patch")
                 .icon(LucideIcon::ClipboardCopy)
                 .on_click(with_this(&this, {
@@ -2079,6 +2105,71 @@ impl Render for HistoryView {
     }
 }
 
+/// What [`HistoryView::copy_from_git`] asks Git for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyFromGit {
+    Message,
+    Reference,
+}
+
+/// The text the Copy submenu puts on the clipboard straight from the row,
+/// as (id, label, text).
+fn copy_texts(
+    commit: &CommitInfo,
+    web: Option<&bonsai_providers::WebRepository>,
+) -> Vec<(&'static str, &'static str, String)> {
+    let mut texts = vec![
+        (
+            "history.copy.short",
+            "Short Hash",
+            commit.oid.short().to_owned(),
+        ),
+        ("history.copy.summary", "Summary", commit.summary.clone()),
+        (
+            "history.copy.author",
+            "Author",
+            format!("{} <{}>", commit.author_name, commit.author_email),
+        ),
+    ];
+    if let Some(web) = web {
+        texts.push(("history.copy.link", "Link", web.commit(commit.oid.as_str())));
+    }
+    texts
+}
+
+/// The Copy submenu of a commit's menu.
+fn copy_items(
+    commit: &CommitInfo,
+    web: Option<&bonsai_providers::WebRepository>,
+    this: &gpui_kit::WeakEntity<HistoryView>,
+) -> Vec<MenuItem> {
+    let mut items: Vec<MenuItem> = copy_texts(commit, web)
+        .into_iter()
+        .map(|(id, label, text)| {
+            MenuItem::new(id, label)
+                .description(text.clone())
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                })
+        })
+        .collect();
+    for (id, label, what) in [
+        ("history.copy.message", "Full Message", CopyFromGit::Message),
+        (
+            "history.copy.reference",
+            "Reference",
+            CopyFromGit::Reference,
+        ),
+    ] {
+        let this = this.clone();
+        let oid = commit.oid.clone();
+        items.push(MenuItem::new(id, label).on_click(move |_, _, cx| {
+            let _ = this.update(cx, |view, cx| view.copy_from_git(oid.clone(), what, cx));
+        }));
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2101,6 +2192,32 @@ mod tests {
             author_time: 0,
             summary: oid.into(),
         }
+    }
+
+    #[test]
+    fn copy_offers_the_short_hash_summary_author_and_link() {
+        let mut row = commit("0123456789abcdef0123456789abcdef01234567", &[]);
+        row.summary = "Fix the gate".into();
+        let texts = |web| {
+            copy_texts(&row, web)
+                .into_iter()
+                .map(|(_, label, text)| (label, text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts(None),
+            [
+                ("Short Hash", "0123456".to_owned()),
+                ("Summary", "Fix the gate".to_owned()),
+                ("Author", "Ada Lovelace <ada@example.com>".to_owned()),
+            ]
+        );
+        let web = bonsai_providers::WebRepository::from_remote("git@github.com:acme/app.git", None)
+            .unwrap();
+        assert_eq!(
+            texts(Some(&web)).last().unwrap().1,
+            "https://github.com/acme/app/commit/0123456789abcdef0123456789abcdef01234567"
+        );
     }
 
     #[test]

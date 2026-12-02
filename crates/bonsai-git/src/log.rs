@@ -369,6 +369,25 @@ impl LogReader {
 }
 
 impl Repository {
+    /// How Git cites a commit in prose: `abc1234 (Fix the thing,
+    /// 2026-12-01)`, its `reference` format.
+    pub fn commit_reference(&self, oid: &Oid) -> Result<String> {
+        let output = self.git().run(
+            &self
+                .git()
+                .command([
+                    "show",
+                    "-s",
+                    "--no-color",
+                    "--format=reference",
+                    oid.as_str(),
+                    "--",
+                ])
+                .cwd(self.root()),
+        )?;
+        Ok(output.stdout_lossy().trim_end().to_owned())
+    }
+
     /// The full details of one commit.
     pub fn commit_details(&self, oid: &Oid) -> Result<CommitDetails> {
         let format =
