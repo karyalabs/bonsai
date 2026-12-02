@@ -76,6 +76,58 @@ pub enum HostedEvent {
     OpenRepository(PathBuf),
     /// Select this commit, which is in the local repository, in History.
     ShowCommit(String),
+    /// Show this issue of the same repository in Issues.
+    ShowIssue(u64),
+}
+
+/// The issues of `full_name` that a pull request's description says it
+/// closes, in the order it names them: `Closes #12`, `fixes owner/repo#3`,
+/// or `Resolves https://host/owner/repo/issues/4`, as GitHub, GitLab and
+/// Gitea read them.
+#[must_use]
+pub fn closing_issues(body: &str, full_name: &str) -> Vec<u64> {
+    const KEYWORDS: [&str; 9] = [
+        "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+    ];
+    let words: Vec<&str> = body
+        .split(|ch: char| ch.is_whitespace() || ch == ',')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut found = Vec::new();
+    for pair in words.windows(2) {
+        let keyword = pair[0]
+            .trim_end_matches(':')
+            .trim_start_matches(['(', '[', '*', '_'])
+            .to_ascii_lowercase();
+        if !KEYWORDS.contains(&keyword.as_str()) {
+            continue;
+        }
+        let reference = pair[1].trim_end_matches(['.', ')', ']', ';', '!', '*', '_']);
+        let number = if let Some(n) = reference.strip_prefix('#') {
+            n.parse::<u64>().ok()
+        } else if let Some((repo, n)) = reference.split_once('#') {
+            repo.eq_ignore_ascii_case(full_name)
+                .then(|| n.parse::<u64>().ok())
+                .flatten()
+        } else if let Some((before, n)) = reference
+            .split_once("/-/issues/")
+            .or_else(|| reference.split_once("/issues/"))
+        {
+            before
+                .to_ascii_lowercase()
+                .ends_with(&format!("/{}", full_name.to_ascii_lowercase()))
+                .then(|| n.trim_end_matches('/').parse::<u64>().ok())
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(number) = number
+            && !found.contains(&number)
+        {
+            found.push(number);
+        }
+    }
+    found
 }
 
 /// A merged pull request's branch still on the remote.
@@ -563,6 +615,8 @@ pub struct HostedView {
     items: Vec<Item>,
     next: Option<String>,
     loading: bool,
+    /// An item asked for by number that the list didn't hold yet.
+    seeking: Option<u64>,
     error: Option<SharedString>,
     selected: Option<u64>,
     /// Ignores results from a request that has since been replaced.
@@ -1021,6 +1075,7 @@ impl HostedView {
             items: Vec::new(),
             next: None,
             loading: false,
+            seeking: None,
             error: None,
             selected: None,
             generation: 0,
@@ -1184,6 +1239,12 @@ impl HostedView {
         cx.notify();
     }
 
+    /// Which states the list shows.
+    #[must_use]
+    pub fn filter(&self) -> StateFilter {
+        self.filter
+    }
+
     pub fn set_filter(&mut self, filter: StateFilter, cx: &mut Context<Self>) {
         if self.filter != filter {
             self.filter = filter;
@@ -1203,9 +1264,29 @@ impl HostedView {
         }
     }
 
+    /// Selects item `number`. One the list doesn't hold, such as a closed
+    /// issue under Open, has the list show every state to find it.
     pub fn select(&mut self, number: u64, cx: &mut Context<Self>) {
         self.selected = Some(number);
+        let listed = self.items.iter().any(|item| item.number == number);
+        self.seeking = (!listed).then_some(number);
+        if !listed && !self.loading {
+            self.seek(cx);
+        }
         cx.notify();
+    }
+
+    /// Widens the list to every state when the item being looked for
+    /// isn't in it.
+    fn seek(&mut self, cx: &mut Context<Self>) {
+        let Some(number) = self.seeking else {
+            return;
+        };
+        if self.items.iter().any(|item| item.number == number) || self.filter == StateFilter::All {
+            self.seeking = None;
+        } else {
+            self.set_filter(StateFilter::All, cx);
+        }
     }
 
     /// The selected item's comments, if they have been asked for.
@@ -3689,6 +3770,7 @@ impl HostedView {
                         if this.selected.is_none() {
                             this.selected = this.items.first().map(|item| item.number);
                         }
+                        this.seek(cx);
                     }
                     Err(bonsai_providers::Error::NotFound) if kind == HostedKind::Issues => {
                         this.error = Some("This repository has no issue tracker.".into());
@@ -4208,6 +4290,7 @@ impl HostedView {
         let reviewers_row = Self::render_reviewers(this, &item, cx);
         let assignees_row = Self::render_assignees(this, &item, cx);
         let milestone_row = Self::render_milestone(this, &item, cx);
+        let closes_row = Self::render_closes(view, this, &item, cx);
         let color = item_color(&item, cx);
         let web = item.web_url.clone();
         let mut meta = format!(
@@ -4840,6 +4923,7 @@ impl HostedView {
             })
             .children(assignees_row)
             .children(milestone_row)
+            .children(closes_row)
             .children(reviewers_row)
             .child(
                 div()
@@ -5386,6 +5470,55 @@ impl HostedView {
                 .children(picker)
                 .into_any_element(),
         )
+    }
+
+    /// The issues a pull request's description says it closes, each a
+    /// button that shows it in Issues.
+    fn render_closes(
+        view: &Entity<Self>,
+        this: &Self,
+        item: &Item,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        item.pull.as_ref()?;
+        let full_name = this.target()?.full_name.clone();
+        let issues = closing_issues(&item.body, &full_name);
+        if issues.is_empty() {
+            return None;
+        }
+        let theme = UiTheme::read(cx);
+        let c = &theme.colors;
+        let closes = if item.state == ItemState::Merged {
+            "Closed"
+        } else {
+            "Closes"
+        };
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .text_xs()
+            .child(div().text_color(c.muted_foreground).child(closes));
+        for number in issues {
+            let open = view.clone();
+            row = row.child(
+                Button::new(("hosted.closes", number))
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Xs)
+                    .child(
+                        lucide(LucideIcon::CircleDot)
+                            .size(px(12.))
+                            .text_color(c.success),
+                    )
+                    .label(format!("#{number}"))
+                    .aria_label(format!("Show issue {number}"))
+                    .on_click(move |_, _, cx| {
+                        open.update(cx, |_, cx| cx.emit(HostedEvent::ShowIssue(number)));
+                    }),
+            );
+        }
+        Some(row.into_any_element())
     }
 
     /// The milestone an item is in, and a menu to change it.
@@ -7006,6 +7139,20 @@ pub fn matches_query(item: &Item, query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_issues_a_description_closes() {
+        let body = "Adds the bar.\n\nFixes #12, closes ada/engine#15 and resolves \
+                    https://github.com/ada/engine/issues/7.\n\
+                    Fixes: #12\nCloses grace/other#3\nSee #40, fixed-width #41\n\
+                    Resolves https://gitlab.com/ada/engine/-/issues/9";
+        assert_eq!(closing_issues(body, "ada/engine"), vec![12, 15, 7, 9]);
+        assert_eq!(closing_issues("**Closes #5**", "ada/engine"), vec![5]);
+        assert_eq!(
+            closing_issues("Closes nothing", "ada/engine"),
+            Vec::<u64>::new()
+        );
+    }
 
     #[test]
     fn filters_items_by_words_and_fields() {
