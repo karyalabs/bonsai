@@ -1305,6 +1305,28 @@ pub trait Provider: Send + Sync {
         full_name: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Label>>>;
 
+    /// Whether a label can be added to the repository from Bonsai: GitHub,
+    /// GitLab and Gitea can.
+    fn can_create_labels(&self) -> bool {
+        false
+    }
+
+    /// Adds a label to the repository. `color` is six hex digits.
+    fn create_label<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _name: &'a str,
+        _color: &'a str,
+    ) -> BoxFuture<'a, Result<Label>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "Bonsai can't add labels on {name}."
+            )))
+        })
+    }
+
     /// The ref a pull request's head can be fetched from, for one from a
     /// fork, such as `pull/7/head`. `None` when the provider has none.
     fn pull_request_ref(&self, number: u64) -> Option<String>;
