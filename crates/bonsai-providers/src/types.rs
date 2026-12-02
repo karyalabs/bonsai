@@ -740,6 +740,28 @@ pub trait Provider: Send + Sync {
         })
     }
 
+    /// Whether an SSH public key can be added to the account from Bonsai:
+    /// GitHub, GitLab and Gitea can.
+    fn can_add_ssh_key(&self) -> bool {
+        false
+    }
+
+    /// Adds `key` (a whole public key line) to the signed-in account under
+    /// `title`, so Git over SSH can use it.
+    fn add_ssh_key<'a>(
+        &'a self,
+        _token: &'a str,
+        _title: &'a str,
+        _key: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} can't add SSH keys from Bonsai yet."
+            )))
+        })
+    }
+
     /// Whether the repository's CI runs can be listed, run again and
     /// cancelled from Bonsai: GitHub Actions and GitLab pipelines can.
     fn can_list_runs(&self) -> bool {

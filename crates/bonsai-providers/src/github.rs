@@ -1088,6 +1088,38 @@ impl<C: HttpClient> Provider for GitHub<C> {
         true
     }
 
+    fn can_add_ssh_key(&self) -> bool {
+        true
+    }
+
+    fn add_ssh_key<'a>(
+        &'a self,
+        token: &'a str,
+        title: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::post(
+                    format!("{}/user/keys", self.api),
+                    json!({ "title": title, "key": key }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await
+            .map_err(|error| match error {
+                // A token without the write:public_key scope gets 404.
+                Error::NotFound => Error::Rejected(
+                    "This sign-in can't add SSH keys: its token needs the write:public_key scope."
+                        .to_owned(),
+                ),
+                error => error,
+            })?;
+            Ok(())
+        })
+    }
+
     fn involved_pull_requests<'a>(
         &'a self,
         token: &'a str,

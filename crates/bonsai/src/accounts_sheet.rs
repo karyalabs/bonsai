@@ -2,7 +2,7 @@
 //! with a token (or GitHub's device flow when Bonsai has a client ID), and
 //! signing out.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use bonsai_keychain::{Secret, TokenKey};
 use bonsai_providers::{DeviceCode, DevicePoll, Error, GitHub, HttpClient, ProviderKind};
@@ -15,6 +15,7 @@ use gpui_kit::{
 use crate::{
     accounts::{Accounts, Connected, SignInMethod, default_host, provider},
     existing_sign_in::{Finder, Found},
+    ssh_keys::{self, SshKey},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         dialog::{dialog_description, dialog_footer, dialog_title},
@@ -54,6 +55,16 @@ pub enum Phase {
     Add,
     Device(DeviceCode),
     Working(SharedString),
+    /// The SSH keys on this Mac.
+    Keys,
+}
+
+/// Where adding one key to one account got to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyUpload {
+    Adding,
+    Added,
+    Failed(SharedString),
 }
 
 pub enum AccountsEvent {
@@ -76,6 +87,14 @@ pub struct AccountsSheet {
     /// What the finder found for `kind` on the host typed in.
     found: Option<Found>,
     lookup: Option<Task<()>>,
+    /// `~/.ssh`, or another folder in tests.
+    ssh_dir: Option<PathBuf>,
+    keys: Vec<SshKey>,
+    generating: bool,
+    /// By key fingerprint and account.
+    uploads: HashMap<(String, TokenKey), KeyUpload>,
+    /// By host: `None` while checking.
+    connections: HashMap<String, Option<Result<SharedString, SharedString>>>,
     tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -119,11 +138,136 @@ impl AccountsSheet {
             finder: default_finder(),
             found: None,
             lookup: None,
+            ssh_dir: ssh_keys::ssh_dir(),
+            keys: Vec::new(),
+            generating: false,
+            uploads: HashMap::new(),
+            connections: HashMap::new(),
             tasks: Vec::new(),
             _subscriptions: subscriptions,
         };
+        this.load_keys();
         this.check_all(cx);
         this
+    }
+
+    /// Reads the keys from another folder than `~/.ssh`.
+    pub fn set_ssh_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.ssh_dir = Some(dir);
+        self.load_keys();
+        cx.notify();
+    }
+
+    fn load_keys(&mut self) {
+        self.keys = self
+            .ssh_dir
+            .as_deref()
+            .map(ssh_keys::list_keys)
+            .unwrap_or_default();
+    }
+
+    #[must_use]
+    pub fn keys(&self) -> &[SshKey] {
+        &self.keys
+    }
+
+    #[must_use]
+    pub fn upload(&self, fingerprint: &str, account: &TokenKey) -> Option<&KeyUpload> {
+        self.uploads.get(&(fingerprint.to_owned(), account.clone()))
+    }
+
+    pub fn show_keys(&mut self, cx: &mut Context<Self>) {
+        self.load_keys();
+        self.error = None;
+        self.phase = Phase::Keys;
+        cx.notify();
+    }
+
+    /// Whether a new key can be made: SSH's default key file is free.
+    #[must_use]
+    pub fn can_generate_key(&self) -> bool {
+        self.ssh_dir.as_ref().is_some_and(|dir| {
+            !dir.join(ssh_keys::DEFAULT_KEY).exists()
+                && !self.keys.iter().any(|k| k.name == ssh_keys::DEFAULT_KEY)
+        })
+    }
+
+    /// Makes `~/.ssh/id_ed25519`.
+    pub fn generate_key(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.ssh_dir.clone() else {
+            return;
+        };
+        if self.generating {
+            return;
+        }
+        self.generating = true;
+        self.error = None;
+        cx.notify();
+        let task =
+            cx.background_spawn(
+                async move { ssh_keys::generate_key(&dir, &ssh_keys::key_comment()) },
+            );
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.generating = false;
+                if let Err(error) = result {
+                    this.error = Some(error.into());
+                }
+                this.load_keys();
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Adds a key to an account on its provider.
+    pub fn add_key(&mut self, key: &SshKey, connected: &Connected, cx: &mut Context<Self>) {
+        let id = (key.fingerprint.clone(), connected.key());
+        let Some(token) = self.accounts.token(connected) else {
+            self.uploads.insert(
+                id,
+                KeyUpload::Failed("Sign in to this account again.".into()),
+            );
+            cx.notify();
+            return;
+        };
+        let provider = provider(
+            connected.account.kind,
+            &connected.account.host,
+            self.client.clone(),
+        );
+        let api = connected.api_token(&token);
+        let title = format!("Bonsai on {}", ssh_keys::machine_name());
+        let public = key.public.clone();
+        self.uploads.insert(id.clone(), KeyUpload::Adding);
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider.add_ssh_key(&api, &title, &public).await;
+            let _ = this.update(cx, |this, cx| {
+                let upload = match result {
+                    Ok(()) => KeyUpload::Added,
+                    Err(error) => KeyUpload::Failed(error.to_string().into()),
+                };
+                this.uploads.insert(id, upload);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Checks whether `host` accepts one of the keys over SSH.
+    pub fn test_connection(&mut self, host: String, cx: &mut Context<Self>) {
+        self.connections.insert(host.clone(), None);
+        cx.notify();
+        let probe = host.clone();
+        let task = cx.background_spawn(async move { ssh_keys::test_connection(&probe) });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.connections
+                    .insert(host, Some(result.map(Into::into).map_err(Into::into)));
+                cx.notify();
+            });
+        }));
     }
 
     /// Replaces how the sheet looks for an existing sign-in.
@@ -441,9 +585,9 @@ impl AccountsSheet {
         match self.kind {
             ProviderKind::GitHub => (
                 format!(
-                    "https://{host}/settings/tokens/new?scopes=repo,read:org&description=Bonsai"
+                    "https://{host}/settings/tokens/new?scopes=repo,read:org,write:public_key&description=Bonsai"
                 ),
-                "The page opens with the scopes Bonsai needs, repo and read:org, already ticked.",
+                "The page opens with the scopes Bonsai needs, repo, read:org and write:public_key, already ticked.",
             ),
             ProviderKind::GitLab => (
                 format!(
@@ -482,6 +626,7 @@ impl AccountsSheet {
                 "Browse, clone and publish repositories with your accounts. Git uses an account's token for HTTPS remotes on its host.",
             ))
             .child(cards)
+            .child(self.render_keys_row(&theme, cx))
             .child(
                 div()
                     .flex()
@@ -730,6 +875,357 @@ impl AccountsSheet {
                     .label("Sign Out")
                     .on_click(cx.listener(move |this, _, _, cx| this.sign_out(&key, cx))),
             )
+    }
+
+    /// The SSH Keys entry under the providers: how many keys this Mac has.
+    fn render_keys_row(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let c = &theme.colors;
+        let caption = match self.keys.len() {
+            0 => "None on this Mac yet. Remotes like git@github.com need one.".to_owned(),
+            1 => "1 key on this Mac".to_owned(),
+            n => format!("{n} keys on this Mac"),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .p(px(12.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(c.border)
+            .child(
+                div()
+                    .size(px(32.))
+                    .flex_none()
+                    .rounded(px(8.))
+                    .bg(c.muted)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        lucide(LucideIcon::KeyRound)
+                            .size(px(16.))
+                            .text_color(c.foreground),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .child("SSH Keys"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child(caption),
+                    ),
+            )
+            .child(
+                Button::new("accounts.ssh-keys")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .label("Manage")
+                    .on_click(cx.listener(|this, _, _, cx| this.show_keys(cx))),
+            )
+    }
+
+    fn render_keys(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let accounts: Vec<Connected> = self.accounts.list().to_vec();
+        let mut list = div().flex().flex_col().gap(px(10.));
+        if self.keys.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(16.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(c.border)
+                    .text_sm()
+                    .text_color(c.muted_foreground)
+                    .child(if self.generating {
+                        "Creating a key…"
+                    } else {
+                        "There are no SSH keys in ~/.ssh. Create one, then add it to your accounts."
+                    }),
+            );
+        }
+        for (k, key) in self.keys.iter().enumerate() {
+            let public = key.public.clone();
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(c.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(12.))
+                        .child(
+                            lucide(LucideIcon::KeyRound)
+                                .size(px(14.))
+                                .flex_none()
+                                .text_color(c.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_baseline()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .child(key.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c.muted_foreground)
+                                                .truncate()
+                                                .child(if key.comment.is_empty() {
+                                                    key.kind.clone()
+                                                } else {
+                                                    format!("{} · {}", key.kind, key.comment)
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(theme.fonts.mono.clone())
+                                        .text_color(c.muted_foreground)
+                                        .truncate()
+                                        .child(key.fingerprint.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new(("accounts.key.copy", k))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Copy")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        public.clone(),
+                                    ));
+                                }),
+                        ),
+                );
+            for (a, connected) in accounts.iter().enumerate() {
+                card = card.child(self.render_key_account(k, a, key, connected, &theme, cx));
+            }
+            list = list.child(card);
+        }
+        let mut hosts: Vec<String> = accounts
+            .iter()
+            .filter(|connected| connected.account.kind != ProviderKind::Bitbucket)
+            .map(|connected| connected.account.host.clone())
+            .collect();
+        if accounts
+            .iter()
+            .any(|connected| connected.account.kind == ProviderKind::Bitbucket)
+        {
+            hosts.push("bitbucket.org".to_owned());
+        }
+        hosts.dedup();
+        if hosts.is_empty() {
+            hosts.push("github.com".to_owned());
+        }
+        let mut checks = div()
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(c.border);
+        for (h, host) in hosts.into_iter().enumerate() {
+            let (text, color) = match self.connections.get(&host) {
+                None => ("Not checked".to_owned(), c.muted_foreground),
+                Some(None) => ("Connecting…".to_owned(), c.muted_foreground),
+                Some(Some(Ok(greeting))) => (greeting.to_string(), c.success),
+                Some(Some(Err(error))) => (error.to_string(), c.destructive),
+            };
+            let probe = host.clone();
+            checks = checks.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .when(h > 0, |row| row.border_t_1().border_color(c.border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().child(format!("git@{host}")))
+                            .child(div().text_xs().text_color(color).truncate().child(text)),
+                    )
+                    .child(
+                        Button::new(("accounts.key.test", h))
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label("Test")
+                            .disabled(matches!(self.connections.get(&host), Some(None)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.test_connection(probe.clone(), cx);
+                            })),
+                    ),
+            );
+        }
+        let section = |title: &'static str, icon: LucideIcon| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(c.muted_foreground)
+                .child(lucide(icon).size(px(12.)).text_color(c.muted_foreground))
+                .child(title.to_uppercase())
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(dialog_title("accounts.keys.title", cx).child("SSH Keys"))
+            .child(dialog_description("accounts.keys.description", cx).child(
+                "Git uses an SSH key for remotes like git@github.com:owner/repo. Add a key to your account once and every SSH remote on that host can use it.",
+            ))
+            .child(section("On this Mac", LucideIcon::Laptop))
+            .child(list)
+            .child(section("Check Connection", LucideIcon::Plug))
+            .child(checks)
+            .when_some(self.error.clone(), |this, error| {
+                this.child(div().text_xs().text_color(c.destructive).child(error))
+            })
+            .child(
+                dialog_footer(cx)
+                    .when(self.can_generate_key(), |footer| {
+                        footer.child(
+                            Button::new("accounts.key.create")
+                                .variant(ButtonVariant::Outline)
+                                .label(if self.generating {
+                                    "Creating…"
+                                } else {
+                                    "Create Key"
+                                })
+                                .disabled(self.generating)
+                                .on_click(cx.listener(|this, _, _, cx| this.generate_key(cx))),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("accounts.keys.back")
+                            .variant(ButtonVariant::Outline)
+                            .label("Back")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.phase = Phase::List;
+                                this.error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("accounts.keys.done")
+                            .label("Done")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(AccountsEvent::Dismissed))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// One account under a key: add the key to it, or where that got to.
+    fn render_key_account(
+        &self,
+        k: usize,
+        a: usize,
+        key: &SshKey,
+        connected: &Connected,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let c = &theme.colors;
+        let account = &connected.account;
+        let upload = self.upload(&key.fingerprint, &connected.key()).cloned();
+        let can_add = provider(account.kind, &account.host, self.client.clone()).can_add_ssh_key();
+        let page = ssh_keys::keys_page(account.kind, &account.host);
+        let (note, color) = match &upload {
+            Some(KeyUpload::Adding) => ("Adding…".to_owned(), c.muted_foreground),
+            Some(KeyUpload::Added) => ("Added".to_owned(), c.success),
+            Some(KeyUpload::Failed(error)) => (error.to_string(), c.destructive),
+            None if can_add => (String::new(), c.muted_foreground),
+            None => (
+                format!("Add it on {}'s website.", account.kind.name()),
+                c.muted_foreground,
+            ),
+        };
+        let key = key.clone();
+        let target = connected.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(c.border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_xs().child(format!(
+                        "{} · @{}",
+                        account.kind.name(),
+                        account.username
+                    )))
+                    .when(!note.is_empty(), |this| {
+                        this.child(div().text_xs().text_color(color).child(note))
+                    }),
+            )
+            .when(
+                !can_add || matches!(upload, Some(KeyUpload::Failed(_))),
+                |this| {
+                    this.child(
+                        Button::new(("accounts.key.page", k * 100 + a))
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .label("Open Website")
+                            .on_click(move |_, _, cx| cx.open_url(&page)),
+                    )
+                },
+            )
+            .when(can_add && upload != Some(KeyUpload::Added), |this| {
+                this.child(
+                    Button::new(("accounts.key.add", k * 100 + a))
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .label("Add to Account")
+                        .disabled(upload == Some(KeyUpload::Adding))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.add_key(&key, &target, cx);
+                        })),
+                )
+            })
     }
 
     fn render_add(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -1032,6 +1528,7 @@ impl Render for AccountsSheet {
             Phase::List => self.render_list(cx),
             Phase::Add => self.render_add(cx),
             Phase::Device(code) => self.render_device(&code, cx),
+            Phase::Keys => self.render_keys(cx),
             Phase::Working(message) => div()
                 .flex()
                 .flex_col()
@@ -1134,6 +1631,57 @@ mod tests {
         sheet.update(cx, |sheet, cx| sheet.sign_out(&key, cx));
         assert_eq!(store.get(&key).unwrap(), None);
         sheet.read_with(cx, |sheet, _| assert_eq!(sheet.accounts(), []));
+    }
+
+    #[gpui_kit::test]
+    fn lists_ssh_keys_and_adds_one_to_an_account(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(
+            ssh.join("work.pub"),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f ada@example.com\n",
+        )
+        .unwrap();
+        std::fs::write(ssh.join("known_hosts"), "").unwrap();
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let fake = Arc::new(FakeGitHub(Mutex::new(Vec::new())));
+        let client: Arc<dyn HttpClient> = fake.clone();
+        let accounts = Accounts::load(accounts_path(dir.path()), store.clone());
+        let (sheet, cx) = cx
+            .add_window_view(|window, cx| AccountsSheet::new(accounts, client.clone(), window, cx));
+        sheet.update_in(cx, |sheet, window, cx| {
+            sheet.set_ssh_dir(ssh.clone(), cx);
+            sheet.show_add(ProviderKind::GitHub, window, cx);
+            sheet.set_token(Secret::new("good"), cx);
+            sheet.sign_in(cx);
+        });
+        cx.run_until_parked();
+
+        sheet.update(cx, AccountsSheet::show_keys);
+        let (key, connected) = sheet.read_with(cx, |sheet, _| {
+            assert_eq!(sheet.phase(), &Phase::Keys);
+            let names: Vec<&str> = sheet.keys().iter().map(|k| k.name.as_str()).collect();
+            assert_eq!(names, ["work"]);
+            assert!(sheet.can_generate_key());
+            (sheet.keys()[0].clone(), sheet.accounts()[0].clone())
+        });
+        sheet.update(cx, |sheet, cx| sheet.add_key(&key, &connected, cx));
+        cx.run_until_parked();
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(
+                sheet.upload(&key.fingerprint, &connected.key()),
+                Some(&KeyUpload::Added)
+            );
+        });
+        assert!(
+            fake.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|url| url == "https://api.github.com/user/keys")
+        );
     }
 
     #[gpui_kit::test]
