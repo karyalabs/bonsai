@@ -179,6 +179,8 @@ pub struct FilesView {
     scroll: UniformListScrollHandle,
     generation: u64,
     list_generation: u64,
+    /// A file to show once the list has loaded.
+    pending_reveal: Option<PathBuf>,
     _events: Subscription,
 }
 
@@ -429,6 +431,7 @@ impl FilesView {
             scroll: UniformListScrollHandle::new(),
             generation: 0,
             list_generation: 0,
+            pending_reveal: None,
             _events: events,
         }
     }
@@ -491,6 +494,9 @@ impl FilesView {
                         this.paths = Arc::new(paths);
                         this.status = ListStatus::Ready;
                         this.sync(cx);
+                        if let Some(path) = this.pending_reveal.take() {
+                            this.reveal(&path, cx);
+                        }
                         if this.search_contents {
                             this.run_search(cx);
                         }
@@ -670,6 +676,16 @@ impl FilesView {
     }
 
     /// Selects `path` in the tree, opening its folders, and shows it.
+    /// Shows `path` as it is in the work tree, once the list has loaded.
+    pub fn show_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.set_revision(None, cx);
+        if self.status == ListStatus::Ready {
+            self.reveal(path, cx);
+        } else {
+            self.pending_reveal = Some(path.to_path_buf());
+        }
+    }
+
     pub fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
         let id: SharedString = path.to_string_lossy().into_owned().into();
         self.tree.reveal(&id);

@@ -10,6 +10,7 @@ mod branch_picker;
 mod branch_versions;
 mod clean_up;
 mod clone;
+mod file_picker;
 mod new_repo;
 mod optimize;
 mod remove_ignored;
@@ -21,6 +22,7 @@ pub use branch_picker::{BranchChoice, branch_items, parse_choice};
 pub use branch_versions::{BranchVersionsDialog, BranchVersionsEvent, tally};
 pub use clean_up::{CleanUpDialog, CleanUpEvent};
 pub use clone::{CloneDialog, CloneEvent};
+pub use file_picker::file_items;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat,
@@ -228,6 +230,8 @@ pub struct Workspace {
     repo_menu: Entity<MenuState>,
     repo_menu_key: title_bar::RepoMenuKey,
     branch_handle: DialogHandle,
+    file_handle: DialogHandle,
+    file_picker: Option<(Entity<CommandState>, Subscription)>,
     branch_picker: Option<(Entity<CommandState>, Subscription)>,
     watch: bool,
     focus: FocusHandle,
@@ -326,6 +330,8 @@ impl Workspace {
             repo_menu: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(300.))),
             repo_menu_key: title_bar::RepoMenuKey::default(),
             branch_handle: DialogHandle::new(false),
+            file_handle: DialogHandle::new(false),
+            file_picker: None,
             branch_picker: None,
             watch,
             focus,
@@ -4071,6 +4077,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_create_pull_request))
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_switch_branch))
+            .on_action(cx.listener(Self::on_go_to_file))
             .on_action(cx.listener(Self::on_new_branch))
             .on_action(cx.listener(Self::on_about))
             .on_action(cx.listener(Self::on_check_updates))
@@ -4112,6 +4119,7 @@ impl Render for Workspace {
             .child(self.render_new_issue(window, cx))
             .child(self.render_release(window, cx))
             .child(self.render_branch_picker(window, cx))
+            .child(self.render_file_picker(window, cx))
             .child(self.render_app_sheet(window, cx))
             .child(self.toasts.clone())
     }
