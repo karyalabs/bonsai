@@ -24,6 +24,32 @@ pub struct StashContents {
     pub untracked: Vec<PathBuf>,
 }
 
+/// The `On main: ` (or `WIP on main: `) that starts a stash message Git
+/// wrote, as `On main: `; empty when there is none.
+#[must_use]
+pub fn stash_prefix(message: &str) -> String {
+    for lead in ["WIP on ", "On "] {
+        if let Some(rest) = message.strip_prefix(lead)
+            && let Some((branch, _)) = rest.split_once(": ")
+            && !branch.contains(' ')
+        {
+            return format!("On {branch}: ");
+        }
+    }
+    String::new()
+}
+
+/// A stash message without [`stash_prefix`]: what the person wrote, or
+/// the commit Git noted for a stash saved without a message.
+#[must_use]
+pub fn stash_title(message: &str) -> &str {
+    let prefix = stash_prefix(message);
+    if prefix.is_empty() {
+        return message;
+    }
+    message.split_once(": ").map_or(message, |(_, rest)| rest)
+}
+
 fn nul_paths(bytes: &[u8]) -> Vec<PathBuf> {
     bytes
         .split(|&b| b == 0)
@@ -143,6 +169,29 @@ impl Repository {
         Ok(())
     }
 
+    /// Gives a stash a new message. Git can't edit one in place, so the
+    /// stash is stored again under the new message, moving to the top of
+    /// the list, before the old entry is dropped. The `On branch:` prefix
+    /// Git wrote stays.
+    pub fn stash_rename(
+        &self,
+        index: usize,
+        oid: &Oid,
+        current: &str,
+        message: &str,
+    ) -> Result<()> {
+        self.stash_ref(index, oid)?;
+        let message = format!("{}{}", stash_prefix(current), message.trim());
+        self.git().run(
+            &self
+                .git()
+                .command(["stash", "store", "-m", &message, oid.as_str()])
+                .cwd(self.root()),
+        )?;
+        // Storing put it at the top, so the old entry moved down one.
+        self.stash_drop(index + 1, oid)
+    }
+
     pub fn stash_drop(&self, index: usize, oid: &Oid) -> Result<()> {
         let name = self.stash_ref(index, oid)?;
         self.git().run(
@@ -193,5 +242,21 @@ pub fn stash_diff(oid: &Oid) -> DiffTarget {
     DiffTarget::Range {
         from: Oid::new(format!("{oid}^1")),
         to: oid.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_the_branch_git_wrote_from_the_message() {
+        assert_eq!(stash_prefix("On main: tidy up"), "On main: ");
+        assert_eq!(stash_prefix("WIP on fix/age: 1a2b3c Fix"), "On fix/age: ");
+        assert_eq!(stash_prefix("renamed by hand"), "");
+        assert_eq!(stash_prefix("Note: two words: here"), "");
+        assert_eq!(stash_title("On main: tidy up"), "tidy up");
+        assert_eq!(stash_title("WIP on main: 1a2b3c Fix"), "1a2b3c Fix");
+        assert_eq!(stash_title("plain"), "plain");
     }
 }

@@ -96,6 +96,12 @@ pub enum RefDialog {
         oid: Oid,
         message: String,
     },
+    /// A new message for a stash.
+    RenameStash {
+        index: usize,
+        oid: Oid,
+        message: String,
+    },
     /// A new branch where a stash was made, with the stash applied.
     StashBranch {
         index: usize,
@@ -619,6 +625,14 @@ impl RefsPanel {
                     message: stash.message.clone(),
                 },
             )),
+            item("refs.stash.rename", "Rename…", LucideIcon::PenLine).on_click(show(
+                &this,
+                RefDialog::RenameStash {
+                    index: stash.index,
+                    oid: stash.oid.clone(),
+                    message: stash.message.clone(),
+                },
+            )),
             MenuItem::separator(),
             item("refs.stash.drop", "Drop…", LucideIcon::Trash2).on_click(show(
                 &this,
@@ -813,6 +827,10 @@ impl RefsPanel {
             Some(RefDialog::RenameBranch { name } | RefDialog::RenameRemote { name }) => {
                 let new = self.name_value(cx);
                 is_valid_ref_name(&new) && new != *name
+            }
+            Some(RefDialog::RenameStash { message, .. }) => {
+                let new = self.stash_message_value(cx);
+                !new.is_empty() && new != bonsai_git::stash_title(message)
             }
             Some(RefDialog::AddWorktree { .. }) => self.worktree_problem(cx).is_none(),
             Some(RefDialog::AddSubmodule) => self.submodule_problem(cx).is_none(),
@@ -1063,6 +1081,18 @@ impl RefsPanel {
                     cx,
                 );
             }
+            RefDialog::RenameStash {
+                index,
+                oid,
+                message,
+            } => {
+                let new = self.stash_message_value(cx);
+                self.run(
+                    format!("Rename stash {message}"),
+                    move |repository| repository.stash_rename(index, &oid, &message, &new),
+                    cx,
+                );
+            }
             RefDialog::DropStash {
                 index,
                 oid,
@@ -1162,6 +1192,14 @@ impl RefsPanel {
         }
     }
 
+    /// The stash message field, trimmed.
+    fn stash_message_value(&self, cx: &gpui_kit::App) -> String {
+        self.inputs
+            .as_ref()
+            .map(|i| i.stash_message.read(cx).value().trim().to_owned())
+            .unwrap_or_default()
+    }
+
     /// Prepares the inputs when a dialog opens.
     fn prepare_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(inputs) = &self.inputs else {
@@ -1227,11 +1265,19 @@ impl RefsPanel {
                 window.refresh();
             });
         }
-        if matches!(self.dialog, Some(RefDialog::StashChanges)) {
+        if let Some(RefDialog::StashChanges | RefDialog::RenameStash { .. }) = &self.dialog {
+            let current = match &self.dialog {
+                Some(RefDialog::RenameStash { message, .. }) => {
+                    bonsai_git::stash_title(message).to_owned()
+                }
+                _ => String::new(),
+            };
             let stash = inputs.stash_message.clone();
-            stash.update(cx, |input, cx| {
-                input.set_value(String::new(), window, cx);
-                input.focus(window, cx);
+            stash.update(cx, |input, cx| input.set_value(current, window, cx));
+            // The field takes focus once it is on screen.
+            window.on_next_frame(move |window, cx| {
+                stash.update(cx, |input, cx| input.focus(window, cx));
+                window.refresh();
             });
         }
     }
@@ -1918,6 +1964,13 @@ impl RefsPanel {
                 "Stash",
                 false,
             ),
+            RefDialog::RenameStash { .. } => (
+                "Rename Stash".to_owned(),
+                "Git can't edit a stash's message in place, so the renamed stash moves to the top of the list. Its changes stay the same."
+                    .to_owned(),
+                "Rename",
+                false,
+            ),
             RefDialog::DropStash { message, .. } => (
                 "Drop this stash?".to_owned(),
                 format!("\u{201c}{message}\u{201d} is deleted. Its changes can't be applied afterwards."),
@@ -2012,11 +2065,17 @@ impl RefsPanel {
             .as_ref()
             .map(|i| i.url.clone())
             .filter(|_| with_url);
+        let stashing = matches!(open, RefDialog::StashChanges);
         let stash_input = self
             .inputs
             .as_ref()
             .map(|i| i.stash_message.clone())
-            .filter(|_| matches!(open, RefDialog::StashChanges));
+            .filter(|_| {
+                matches!(
+                    open,
+                    RefDialog::StashChanges | RefDialog::RenameStash { .. }
+                )
+            });
         let submodule = matches!(open, RefDialog::AddSubmodule).then(|| {
             (
                 self.inputs.as_ref().map(|i| i.folder.clone()),
@@ -2112,46 +2171,52 @@ impl RefsPanel {
                         .flex_col()
                         .gap(px(8.))
                         .child(Input::new(&stash).aria_label("Stash message"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .text_sm()
-                                .child(
-                                    Checkbox::new("refs.dialog.untracked")
-                                        .checked(self.stash_options.include_untracked)
-                                        .aria_label("Include untracked files")
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.stash_options.include_untracked = *checked;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child("Include untracked files"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .text_sm()
-                                .child(
-                                    Checkbox::new("refs.dialog.keep-staged")
-                                        .checked(self.stash_options.keep_staged)
-                                        .aria_label("Keep staged changes")
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.stash_options.keep_staged = *checked;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child("Keep staged changes")
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(UiTheme::read(cx).colors.muted_foreground)
-                                        .child("to try them on their own"),
-                                ),
-                        ),
+                        .when(stashing, |this| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_sm()
+                                    .child(
+                                        Checkbox::new("refs.dialog.untracked")
+                                            .checked(self.stash_options.include_untracked)
+                                            .aria_label("Include untracked files")
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    this.stash_options.include_untracked = *checked;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .child("Include untracked files"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_sm()
+                                    .child(
+                                        Checkbox::new("refs.dialog.keep-staged")
+                                            .checked(self.stash_options.keep_staged)
+                                            .aria_label("Keep staged changes")
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    this.stash_options.keep_staged = *checked;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .child("Keep staged changes")
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(UiTheme::read(cx).colors.muted_foreground)
+                                            .child("to try them on their own"),
+                                    ),
+                            )
+                        }),
                 )
             })
             .when_some(url_input, |this, url| {
@@ -3477,7 +3542,7 @@ mod tests {
         let again = stashes(cx)[0].clone();
         panel.update(cx, |panel, cx| {
             let items = panel.stash_menu(&again, cx);
-            assert_eq!(items.len(), 6);
+            assert_eq!(items.len(), 7);
             panel.show(
                 RefDialog::DropStash {
                     index: again.index,

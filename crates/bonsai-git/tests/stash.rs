@@ -182,3 +182,29 @@ fn keeps_staged_changes_in_place_when_asked() {
         [PathBuf::from("a.txt"), PathBuf::from("b.txt")]
     );
 }
+
+#[test]
+fn renaming_a_stash_keeps_its_changes_and_branch_prefix() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    repository.stash_save("one", false).unwrap();
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    repository.stash_save("two", false).unwrap();
+    let one = repository.snapshot().unwrap().stashes[1].clone();
+    assert_eq!(one.message, "On main: one");
+
+    repository
+        .stash_rename(one.index, &one.oid, &one.message, " first try ")
+        .unwrap();
+    let stashes = repository.snapshot().unwrap().stashes;
+    let messages: Vec<&str> = stashes.iter().map(|s| s.message.as_str()).collect();
+    assert_eq!(messages, ["On main: first try", "On main: two"]);
+    assert_eq!(stashes[0].oid, one.oid);
+    // A list that moved on is refused rather than renaming the wrong one.
+    assert!(
+        repository
+            .stash_rename(1, &one.oid, &one.message, "again")
+            .is_err()
+    );
+}

@@ -114,7 +114,7 @@ pub use snapshot::{
     RemoteBranch, Snapshot, Stash, Summary, Tag, Tracking,
 };
 pub use sparse::{SparseCheckout, parse_sparse_list};
-pub use stash::{StashContents, StashOptions, stash_diff};
+pub use stash::{StashContents, StashOptions, stash_diff, stash_prefix, stash_title};
 pub use submodules::{
     Submodule, SubmoduleCommit, SubmoduleMove, SubmoduleState, parse_submodule_patch,
     parse_submodule_status,
