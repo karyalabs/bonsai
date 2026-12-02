@@ -156,6 +156,15 @@ interactive rebase, which rewrites the commits after it. Undoing it leaves
 the changes staged again.
 _Avoid_: Fixup (Git's word for the mechanism)
 
+**Branch version**:
+What the current branch held before a rebase, amend or reset moved it (from
+its reflog), or its upstream once the two have diverged, as after a
+force-push. Compare Branch Versions pairs each commit with its counterpart
+(`git range-diff`, counted from where each version left the main branch) and
+marks it the same, changed, new or dropped; a changed one shows how its
+patch changed.
+_Avoid_: Range diff, interdiff (Git's mechanisms)
+
 **Stale branch**:
 A local branch Clean Up Branches offers to delete: one merged into the main
 branch (`main`, `master`, `trunk` or `develop`), or one whose upstream was

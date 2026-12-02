@@ -426,6 +426,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.clean-up-branches",
         "repository.remove-ignored",
         "repository.restore-deleted",
+        "repository.branch-versions",
         "repository.optimize",
         "repository.apply-patch",
         "edit.redo",
@@ -2941,5 +2942,56 @@ fn open_recent_and_clear_recents(cx: &mut TestAppContext) {
     cx.dispatch_action(commands::ClearRecents);
     workspace.read_with(cx, |w, _| {
         assert_eq!(w.session().recents, Vec::<std::path::PathBuf>::new());
+    });
+}
+
+#[gpui_kit::test]
+fn compares_the_branch_with_its_version_before_an_amend(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    let run = |args: &[&str]| {
+        let mut full = vec![
+            "-c",
+            "user.name=Ada Lovelace",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        full.extend(args);
+        git.run(&git.command(full).cwd(&root)).unwrap();
+    };
+    std::fs::write(root.join("mill.txt"), "grind\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "Start the mill"]);
+    std::fs::write(root.join("mill.txt"), "grind\nsift\n").unwrap();
+    run(&["commit", "-q", "-a", "-m", "Sift the flour"]);
+    std::fs::write(root.join("mill.txt"), "grind\nsift finely\n").unwrap();
+    run(&["commit", "-q", "-a", "--amend", "--no-edit"]);
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::CompareBranchVersions);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.branch_versions_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.versions().len(), 1);
+        assert_eq!(dialog.versions()[0].label, "Before amending");
+        let commits = dialog.commits();
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        assert_eq!(commits[0].change, bonsai_git::VersionChange::Changed);
+        assert_eq!(commits[0].summary, "Sift the flour");
+        assert!(
+            commits[0].interdiff.contains("++sift finely"),
+            "{}",
+            commits[0].interdiff
+        );
+        assert_eq!(super::tally(commits), "1 changed");
     });
 }
