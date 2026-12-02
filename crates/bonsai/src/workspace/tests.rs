@@ -2552,6 +2552,28 @@ mod hosted {
             assert_eq!(selected.number, 51);
             assert_eq!(issues.filter(), bonsai_providers::StateFilter::All);
         });
+        // A `#7` in a comment opens in the list that holds it.
+        issues.update(cx, |_, cx| {
+            cx.emit(crate::hosted::HostedEvent::ShowReference {
+                number: 7,
+                pull: false,
+            });
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.section(), Section::PullRequests);
+        });
+        view.update(cx, |_, cx| {
+            cx.emit(crate::hosted::HostedEvent::ShowReference {
+                number: 48,
+                pull: false,
+            });
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| assert_eq!(w.section(), Section::Issues));
+        issues.read_with(cx, |issues, _| {
+            assert_eq!(issues.selected().map(|i| i.number), Some(48));
+        });
     }
 
     #[gpui_kit::test]

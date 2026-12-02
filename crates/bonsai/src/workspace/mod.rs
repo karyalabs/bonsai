@@ -2671,7 +2671,7 @@ impl Workspace {
         }
         let env = self.hosted_env();
         let view = cx.new(|cx| HostedView::new(kind, model, env, cx));
-        let events = cx.subscribe(&view, |this, _, event: &HostedEvent, cx| match event {
+        let events = cx.subscribe(&view, |this, source, event: &HostedEvent, cx| match event {
             HostedEvent::ManageAccounts => {
                 this.sheet_request = Some(SheetRequest::Accounts);
                 cx.notify();
@@ -2689,6 +2689,9 @@ impl Workspace {
                     this.message = Some(error);
                 }
                 cx.notify();
+            }
+            HostedEvent::ShowReference { number, pull } => {
+                this.show_reference(&source, *number, *pull, cx);
             }
             HostedEvent::ShowIssue(number) => {
                 this.show_hosted_item(Section::Issues, *number, cx);
@@ -2763,6 +2766,35 @@ impl Workspace {
     }
 
     /// Opens Pull Requests or Issues at `number`, reading its conversation.
+    /// Opens `#number`, named in a comment shown by `source`: in the list
+    /// that holds it, in Issues on hosts that number merge requests apart,
+    /// or else on the host.
+    fn show_reference(
+        &mut self,
+        source: &Entity<HostedView>,
+        number: u64,
+        pull: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let lists = |view: &Option<(Entity<HostedView>, Subscription)>| {
+            view.as_ref()
+                .is_some_and(|(view, _)| view.read(cx).lists(number))
+        };
+        let (in_pulls, in_issues) = (lists(&tab.pulls), lists(&tab.issues));
+        let gitlab =
+            source.read(cx).provider_kind() == Some(bonsai_providers::ProviderKind::GitLab);
+        if pull || in_pulls {
+            self.show_hosted_item(Section::PullRequests, number, cx);
+        } else if in_issues || gitlab {
+            self.show_hosted_item(Section::Issues, number, cx);
+        } else if let Some(url) = source.read(cx).reference_url(number) {
+            cx.open_url(&url);
+        }
+    }
+
     pub fn show_hosted_item(&mut self, section: Section, number: u64, cx: &mut Context<Self>) {
         self.set_section(section, cx);
         if let Some(view) = self.ensure_hosted(cx) {

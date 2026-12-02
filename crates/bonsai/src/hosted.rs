@@ -78,6 +78,96 @@ pub enum HostedEvent {
     ShowCommit(String),
     /// Show this issue of the same repository in Issues.
     ShowIssue(u64),
+    /// Show `#number` from a comment: in whichever list holds it, or on
+    /// the host. `pull` is set when the reference names a merge request
+    /// (GitLab's `!number`).
+    ShowReference {
+        number: u64,
+        pull: bool,
+    },
+}
+
+/// The pull request or issue a link to `home`'s pages names: its number,
+/// and whether the link says it is a pull request.
+#[must_use]
+pub fn reference_in(url: &str, home: &str) -> Option<(u64, bool)> {
+    let rest = url.strip_prefix(home)?.strip_prefix('/')?;
+    let rest = rest.strip_prefix("-/").unwrap_or(rest);
+    let (page, number) = rest.split_once('/')?;
+    let number = number.split(['#', '?', '/']).next()?.parse::<u64>().ok()?;
+    match page {
+        "issues" => Some((number, false)),
+        "pull" | "pulls" | "merge_requests" | "pull-requests" => Some((number, true)),
+        _ => None,
+    }
+}
+
+/// `body` with its `#12` references (and GitLab's `!12`) made into links
+/// to their pages under `home`, the repository's page, outside code.
+#[must_use]
+pub fn link_references(body: &str, home: &str, gitlab: bool) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut fenced = false;
+    for (i, line) in body.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            out.push_str(line);
+            continue;
+        }
+        if fenced || line.starts_with("    ") || line.starts_with('\t') {
+            out.push_str(line);
+            continue;
+        }
+        // Odd pieces between backticks are inline code.
+        for (k, piece) in line.split('`').enumerate() {
+            if k > 0 {
+                out.push('`');
+            }
+            if k % 2 == 1 {
+                out.push_str(piece);
+            } else {
+                link_piece(piece, home, gitlab, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn link_piece(text: &str, home: &str, gitlab: bool, out: &mut String) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let sign = chars[i];
+        let starts = sign == '#' || (gitlab && sign == '!');
+        let before_ok = i == 0 || chars[i - 1].is_whitespace() || "([,;:".contains(chars[i - 1]);
+        if starts && before_ok {
+            let mut end = i + 1;
+            while end < chars.len() && chars[end].is_ascii_digit() {
+                end += 1;
+            }
+            let after_ok =
+                end == chars.len() || !(chars[end].is_alphanumeric() || chars[end] == '_');
+            // `[#12](…)` is already a link.
+            let in_link = i > 0 && chars[i - 1] == '[';
+            if end > i + 1 && after_ok && !in_link {
+                let digits: String = chars[i + 1..end].iter().collect();
+                let page = match (sign, gitlab) {
+                    ('!', _) => "-/merge_requests",
+                    (_, true) => "-/issues",
+                    _ => "issues",
+                };
+                let _ = write!(out, "[{sign}{digits}]({home}/{page}/{digits})");
+                i = end;
+                continue;
+            }
+        }
+        out.push(sign);
+        i += 1;
+    }
 }
 
 /// The issues of `full_name` that a pull request's description says it
@@ -1243,6 +1333,63 @@ impl HostedView {
     pub fn set_involves(&mut self, involves: Involves, cx: &mut Context<Self>) {
         self.involves = involves;
         cx.notify();
+    }
+
+    /// Whether the list holds item `number`.
+    #[must_use]
+    pub fn lists(&self, number: u64) -> bool {
+        self.items.iter().any(|item| item.number == number)
+    }
+
+    /// The repository's page on its host, such as
+    /// `https://github.com/ada/engine`.
+    #[must_use]
+    pub fn home(&self) -> Option<String> {
+        let Availability::Ready(target) = &self.availability else {
+            return None;
+        };
+        Some(format!("https://{}/{}", target.host, target.full_name))
+    }
+
+    /// The host's page for `#number` of the repository shown, as an issue:
+    /// GitHub and Gitea send a pull request's number on to the pull
+    /// request.
+    #[must_use]
+    pub fn reference_url(&self, number: u64) -> Option<String> {
+        let home = self.home()?;
+        Some(match self.provider_kind() {
+            Some(ProviderKind::GitLab) => format!("{home}/-/issues/{number}"),
+            _ => format!("{home}/issues/{number}"),
+        })
+    }
+
+    /// The provider of the repository shown, once it is ready.
+    #[must_use]
+    pub fn provider_kind(&self) -> Option<ProviderKind> {
+        match &self.availability {
+            Availability::Ready(target) => Some(target.connected.account.kind),
+            _ => None,
+        }
+    }
+
+    /// Markdown from the host, with its `#12` references, and links to
+    /// the repository's pull requests and issues, opening in Bonsai.
+    fn rich_text(view: &Entity<Self>, id: SharedString, body: &str, cx: &App) -> AnyElement {
+        let this = view.read(cx);
+        let Some(home) = this.home() else {
+            return markdown(id, body.to_owned(), cx).into_any_element();
+        };
+        let gitlab = this.provider_kind() == Some(ProviderKind::GitLab);
+        let open = view.clone();
+        let text = link_references(body, &home, gitlab);
+        markdown(id, text, cx)
+            .on_link_click(move |url, _, _, cx| match reference_in(url, &home) {
+                Some((number, pull)) => open.update(cx, |_, cx| {
+                    cx.emit(HostedEvent::ShowReference { number, pull });
+                }),
+                None => cx.open_url(url),
+            })
+            .into_any_element()
     }
 
     /// Which states the list shows.
@@ -4386,7 +4533,12 @@ impl HostedView {
                 .child("No description.")
                 .into_any_element()
         } else {
-            markdown(("hosted.body", item.number), item.body.clone(), cx).into_any_element()
+            Self::rich_text(
+                view,
+                SharedString::from(format!("hosted.body.{}", item.number)),
+                &item.body,
+                cx,
+            )
         };
         let editor = this
             .editing
@@ -5297,9 +5449,10 @@ impl HostedView {
         if let Some(editor) = &state.editing {
             card = card.child(Self::comment_editor(view, editor, state.saving, cx));
         } else {
-            card = card.child(markdown(
+            card = card.child(Self::rich_text(
+                view,
                 SharedString::from(format!("hosted.comment.{number}.{index}")),
-                comment.body.clone(),
+                &comment.body,
                 cx,
             ));
         }
@@ -7208,6 +7361,56 @@ pub fn matches_query(item: &Item, query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_references_outside_code() {
+        let home = "https://github.com/ada/engine";
+        assert_eq!(
+            link_references("Fixes #12, see (#3).", home, false),
+            "Fixes [#12](https://github.com/ada/engine/issues/12), see \
+             ([#3](https://github.com/ada/engine/issues/3))."
+        );
+        assert_eq!(
+            link_references("`#12` and\n```\n#13\n```\n#14", home, false),
+            "`#12` and\n```\n#13\n```\n[#14](https://github.com/ada/engine/issues/14)"
+        );
+        assert_eq!(
+            link_references("a#1 #2b [#3](x) # 4 #", home, false),
+            "a#1 #2b [#3](x) # 4 #"
+        );
+        let lab = "https://gitlab.com/ada/engine";
+        assert_eq!(
+            link_references("Needs !7 and #2!", lab, true),
+            "Needs [!7](https://gitlab.com/ada/engine/-/merge_requests/7) and \
+             [#2](https://gitlab.com/ada/engine/-/issues/2)!"
+        );
+        assert_eq!(link_references("Needs !7", home, false), "Needs !7");
+    }
+
+    #[test]
+    fn reads_references_from_links() {
+        let home = "https://github.com/ada/engine";
+        assert_eq!(
+            reference_in(&format!("{home}/issues/12"), home),
+            Some((12, false))
+        );
+        assert_eq!(
+            reference_in(&format!("{home}/pull/7#discussion"), home),
+            Some((7, true))
+        );
+        assert_eq!(
+            reference_in(
+                "https://gitlab.com/ada/engine/-/merge_requests/3",
+                "https://gitlab.com/ada/engine"
+            ),
+            Some((3, true))
+        );
+        assert_eq!(
+            reference_in("https://github.com/ada/other/issues/1", home),
+            None
+        );
+        assert_eq!(reference_in(&format!("{home}/blob/main/a.rs"), home), None);
+    }
 
     #[test]
     fn finds_the_issues_a_description_closes() {
