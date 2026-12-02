@@ -368,6 +368,79 @@ impl Repository {
         self.network(args, progress, cancel)
     }
 
+    /// Force pushes several branches to one remote in a single atomic push,
+    /// each with its own lease, so either every branch of a stack moves or
+    /// none does.
+    pub fn push_branches(
+        &self,
+        requests: &[PushRequest],
+        progress: Option<Progress>,
+        cancel: Option<CancelToken>,
+    ) -> Result<()> {
+        let Some(first) = requests.first() else {
+            return Ok(());
+        };
+        if requests.iter().any(|r| r.remote != first.remote) {
+            return Err(Error::Refused(
+                "These branches go to different remotes, so they can't be pushed together."
+                    .to_owned(),
+            ));
+        }
+        let mut args: Vec<OsString> = vec!["push".into(), "--progress".into(), "--atomic".into()];
+        for request in requests {
+            if request.force {
+                let target = request.remote_branch.as_deref().unwrap_or(&request.branch);
+                args.push(format!("--force-with-lease=refs/heads/{target}").into());
+            }
+        }
+        args.push("--".into());
+        args.push(first.remote.clone().into());
+        for request in requests {
+            let target = request.remote_branch.as_deref().unwrap_or(&request.branch);
+            args.push(format!("refs/heads/{}:refs/heads/{target}", request.branch).into());
+        }
+        self.network(args, progress, cancel)
+    }
+
+    /// The local branches stacked under `branch`: those whose tips are
+    /// among its commits that `onto` (such as `origin/main`) lacks, lowest
+    /// first, then `branch` itself.
+    ///
+    /// # Errors
+    /// When Git can't list the branches.
+    pub fn branch_stack(&self, branch: &str, onto: &str) -> Result<Vec<String>> {
+        let output = self.git().run(
+            &self
+                .git()
+                .command([
+                    "for-each-ref",
+                    "--format=%(refname:short)",
+                    &format!("--merged=refs/heads/{branch}"),
+                    &format!("--no-merged={onto}"),
+                    "refs/heads/",
+                ])
+                .cwd(self.root()),
+        )?;
+        let mut stack: Vec<(usize, String)> = Vec::new();
+        for name in output.stdout_lossy().lines().filter(|l| !l.is_empty()) {
+            let count = self.git().run(
+                &self
+                    .git()
+                    .command([
+                        "rev-list",
+                        "--count",
+                        &format!("{onto}..refs/heads/{name}"),
+                        "--",
+                    ])
+                    .cwd(self.root()),
+            )?;
+            let count = count.stdout_lossy().trim().parse().unwrap_or(0);
+            stack.push((count, name.to_owned()));
+        }
+        stack.sort();
+        Ok(stack.into_iter().map(|(_, name)| name).collect())
+    }
+
     /// Force pushes branches whose history a purge rewrote: each remote
     /// branch moves from `old` (its value before the rewrite) to `new`, and
     /// only if the server still has `old`. One atomic push per call.

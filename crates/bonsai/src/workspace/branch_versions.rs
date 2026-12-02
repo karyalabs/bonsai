@@ -17,6 +17,7 @@ use gpui_kit::{
 use crate::{
     activity_panel::ago,
     repository::RepositoryModel,
+    sync_bar::main_base,
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         dialog::{dialog_description, dialog_footer, dialog_title},
@@ -50,23 +51,6 @@ pub struct BranchVersionsDialog {
 }
 
 impl EventEmitter<BranchVersionsEvent> for BranchVersionsDialog {}
-
-/// The branch versions are counted from: the main branch's upstream, else
-/// the main branch, unless `branch` is the main branch.
-fn onto(snapshot: &bonsai_git::Snapshot, branch: &str) -> Option<String> {
-    let main = ["main", "master", "trunk", "develop"]
-        .into_iter()
-        .find_map(|name| snapshot.branches.iter().find(|b| b.name == name))?;
-    if main.name == branch {
-        return None;
-    }
-    Some(
-        main.upstream
-            .as_ref()
-            .filter(|u| !u.gone)
-            .map_or_else(|| main.name.clone(), |u| u.name.clone()),
-    )
-}
 
 /// `2 changed · 1 new · 1 dropped · 3 the same`.
 #[must_use]
@@ -107,7 +91,7 @@ impl BranchVersionsDialog {
                     .and_then(|b| b.upstream.as_ref())
                     .filter(|u| !u.gone)
                     .map(|u| u.name.clone());
-                Some((name.clone(), upstream, onto(snapshot, name)))
+                Some((name.clone(), upstream, main_base(snapshot, name)))
             })
             .map_or((None, None, None), |(b, u, o)| (Some(b), u, o));
         let mut this = Self {

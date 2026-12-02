@@ -166,6 +166,15 @@ marks it the same, changed, new or dropped; a changed one shows how its
 patch changed.
 _Avoid_: Range diff, interdiff (Git's mechanisms)
 
+**Stack**:
+Branches built one on another, each a pull request into the one below:
+the local branches whose tips are among the current branch's own commits
+(those the main branch's upstream lacks). Rebasing the top branch can move
+the whole stack (Move stacked branches in Repository settings), and Force
+Push Stack then pushes every branch of it whose remote copy differs, in one
+atomic push with a lease on each.
+_Avoid_: Chain, train
+
 **Stale branch**:
 A local branch Clean Up Branches offers to delete: one merged into the main
 branch (`main`, `master`, `trunk` or `develop`), or one whose upstream was
