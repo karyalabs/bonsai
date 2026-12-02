@@ -34,6 +34,7 @@ pub mod release_sheet;
 pub mod remote_browser;
 pub mod repo_settings_sheet;
 pub mod repository;
+pub mod runs_view;
 pub mod session;
 pub mod settings;
 pub mod settings_sheet;

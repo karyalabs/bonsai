@@ -6,11 +6,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
-    HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
-    MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
-    ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, StateFilter, Verdict, form_encode, percent_encode,
+    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
+    FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment,
+    LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person,
+    Provider, ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request,
+    Response, Result, StateFilter, Verdict, form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -944,15 +944,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 .check_runs
                 .into_iter()
                 .map(|run| Check {
-                    state: match (run.status.as_str(), run.conclusion.as_deref()) {
-                        ("completed", Some("success")) => CheckState::Success,
-                        (
-                            "completed",
-                            Some("failure" | "timed_out" | "action_required" | "startup_failure"),
-                        ) => CheckState::Failure,
-                        ("completed", _) => CheckState::Skipped,
-                        _ => CheckState::Pending,
-                    },
+                    state: run_state(&run.status, run.conclusion.as_deref()),
                     name: run.name,
                     url: run.html_url,
                 })
@@ -999,6 +991,101 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 .await?;
             }
             Ok(ids.len())
+        })
+    }
+
+    fn can_list_runs(&self) -> bool {
+        true
+    }
+
+    fn ci_runs<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        branch: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<CiRun>>> {
+        Box::pin(async move {
+            let mut url = format!("{}/actions/runs?per_page=30", self.repo_url(full_name)?);
+            if let Some(branch) = branch {
+                url = format!("{url}&branch={}", percent_encode(branch));
+            }
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let runs: WorkflowRuns = self.parse(&response.body)?;
+            Ok(runs
+                .workflow_runs
+                .into_iter()
+                .map(|run| CiRun {
+                    id: run.id,
+                    state: run_state(&run.status, run.conclusion.as_deref()),
+                    title: run
+                        .display_title
+                        .unwrap_or_else(|| run.name.clone().unwrap_or_default()),
+                    name: run.name.unwrap_or_else(|| "Workflow".into()),
+                    branch: run.head_branch.unwrap_or_default(),
+                    sha: run.head_sha,
+                    event: run.event,
+                    created_at: run.created_at,
+                    url: run.html_url,
+                    actor: run.actor.map(|actor| actor.login),
+                })
+                .collect())
+        })
+    }
+
+    fn ci_run_jobs<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+    ) -> BoxFuture<'a, Result<Vec<Check>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/runs/{id}/jobs?per_page=100",
+                self.repo_url(full_name)?
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let jobs: WorkflowJobs = self.parse(&response.body)?;
+            Ok(jobs
+                .jobs
+                .into_iter()
+                .map(|job| Check {
+                    state: run_state(&job.status, job.conclusion.as_deref()),
+                    name: job.name,
+                    url: job.html_url,
+                })
+                .collect())
+        })
+    }
+
+    fn rerun_ci_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+        failed_only: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let action = if failed_only {
+                "rerun-failed-jobs"
+            } else {
+                "rerun"
+            };
+            let url = format!("{}/actions/runs/{id}/{action}", self.repo_url(full_name)?);
+            self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
+        })
+    }
+
+    fn cancel_ci_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/actions/runs/{id}/cancel", self.repo_url(full_name)?);
+            self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
         })
     }
 
@@ -1425,6 +1512,54 @@ fn actions_run_id(run: &CheckRun) -> Option<u64> {
             let (_, rest) = url.split_once("/actions/runs/")?;
             rest.split(['/', '?', '#']).next()?.parse().ok()
         })
+}
+
+/// How far a check run, workflow run or job has got, from its status and
+/// conclusion.
+fn run_state(status: &str, conclusion: Option<&str>) -> CheckState {
+    match (status, conclusion) {
+        ("completed", Some("success")) => CheckState::Success,
+        ("completed", Some("failure" | "timed_out" | "action_required" | "startup_failure")) => {
+            CheckState::Failure
+        }
+        ("completed", _) => CheckState::Skipped,
+        _ => CheckState::Pending,
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkflowRuns {
+    workflow_runs: Vec<WorkflowRun>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowRun {
+    id: u64,
+    name: Option<String>,
+    #[serde(default)]
+    display_title: Option<String>,
+    head_branch: Option<String>,
+    head_sha: String,
+    event: String,
+    status: String,
+    conclusion: Option<String>,
+    created_at: String,
+    html_url: String,
+    #[serde(default)]
+    actor: Option<Login>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowJobs {
+    jobs: Vec<WorkflowJob>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowJob {
+    name: String,
+    status: String,
+    conclusion: Option<String>,
+    html_url: Option<String>,
 }
 
 /// Whether a finished check run counts as failed.

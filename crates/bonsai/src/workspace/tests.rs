@@ -411,6 +411,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "view.activity",
         "view.pull-requests",
         "view.issues",
+        "view.runs",
         "repository.refresh",
         "repository.commit",
         "repository.commit-push",
@@ -1395,6 +1396,87 @@ mod hosted {
         view.update(cx, |view, cx| view.set_draft(true, cx));
         cx.run_until_parked();
         assert_eq!(state(cx), ItemState::Draft);
+    }
+
+    #[gpui_kit::test]
+    fn shows_ci_runs_and_reruns_a_failed_one(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let runs = r#"{"workflow_runs":[
+  {"id":10,"name":"CI","display_title":"Fix the build","head_branch":"main","head_sha":"def456",
+   "event":"push","status":"completed","conclusion":"failure","created_at":"2026-12-01T09:00:00Z",
+   "html_url":"https://github.com/ada/engine/actions/runs/10","actor":{"login":"grace"}},
+  {"id":9,"name":"Release","display_title":"Release 1.0","head_branch":"main","head_sha":"abc123",
+   "event":"workflow_dispatch","status":"completed","conclusion":"success","created_at":"2026-11-30T09:00:00Z",
+   "html_url":"https://github.com/ada/engine/actions/runs/9","actor":null}
+]}"#;
+        let client = Canned(vec![
+            ("/actions/runs/10/rerun-failed-jobs", "{}".to_owned()),
+            (
+                "/actions/runs/10/jobs",
+                r#"{"jobs":[{"name":"core","status":"completed","conclusion":"success","html_url":null},
+  {"name":"macos","status":"completed","conclusion":"failure","html_url":null}]}"#
+                    .to_owned(),
+            ),
+            (
+                "/actions/runs/9/jobs",
+                r#"{"jobs":[{"name":"publish","status":"completed","conclusion":"success","html_url":null}]}"#
+                    .to_owned(),
+            ),
+            ("/actions/runs?per_page=30", runs.to_owned()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowRuns);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.runs().len(), 2);
+            assert_eq!(view.selected().unwrap().title, "Fix the build");
+            let jobs: Vec<_> = view
+                .jobs()
+                .unwrap()
+                .iter()
+                .map(|j| j.name.as_str())
+                .collect();
+            assert_eq!(jobs, ["core", "macos"]);
+        });
+        view.update(cx, |view, cx| view.rerun(true, cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| {
+            view.notice().unwrap().starts_with("Started again")
+        }));
+        view.update(cx, |view, cx| view.select(9, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.jobs().unwrap()[0].name, "publish");
+            assert!(view.notice().is_none());
+        });
     }
 
     #[gpui_kit::test]

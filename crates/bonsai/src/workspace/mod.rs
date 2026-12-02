@@ -53,6 +53,7 @@ use crate::{
     remote_browser::{RemoteBrowser, RemoteBrowserEvent},
     repo_settings_sheet::{RepoSettingsEvent, RepoSettingsSheet},
     repository::{RepositoryEvent, RepositoryModel, UndoNote},
+    runs_view::RunsView,
     session::Session,
     settings_sheet::{SettingsEvent, SettingsSheet},
     sync_bar::SyncBar,
@@ -83,6 +84,7 @@ pub enum Section {
     Activity,
     PullRequests,
     Issues,
+    Runs,
 }
 
 /// A sheet a view asked the workspace to open.
@@ -124,6 +126,7 @@ struct RepositoryTab {
     /// Built the first time their section opens.
     pulls: Option<(Entity<HostedView>, Subscription)>,
     issues: Option<(Entity<HostedView>, Subscription)>,
+    runs: Option<Entity<RunsView>>,
     _events: Subscription,
     _history_events: Subscription,
     _changes_events: Subscription,
@@ -680,6 +683,7 @@ impl Workspace {
                 conflict,
                 pulls: None,
                 issues: None,
+                runs: None,
                 _changes_events: changes_events,
                 _history_events: history_events,
                 _refs_events: refs_events,
@@ -2238,6 +2242,11 @@ impl Workspace {
             if previous == Section::Insights {
                 tab.insights.update(cx, |insights, _| insights.deactivate());
             }
+            if previous == Section::Runs
+                && let Some(runs) = &tab.runs
+            {
+                runs.update(cx, |runs, _| runs.deactivate());
+            }
             match section {
                 Section::History => tab.history.update(cx, HistoryView::emit_selection),
                 Section::Changes | Section::Activity => {
@@ -2247,8 +2256,13 @@ impl Workspace {
                 Section::Reflog => tab.reflog.update(cx, ReflogView::activate),
                 Section::Insights => tab.insights.update(cx, InsightsView::activate),
                 Section::Compare => tab.compare.update(cx, CompareView::activate),
-                Section::PullRequests | Section::Issues => {}
+                Section::PullRequests | Section::Issues | Section::Runs => {}
             }
+        }
+        if section == Section::Runs
+            && let Some(runs) = self.ensure_runs(cx)
+        {
+            runs.update(cx, RunsView::activate);
         }
         if let Some(view) = self.ensure_hosted(cx) {
             view.update(cx, HostedView::activate);
@@ -2322,6 +2336,26 @@ impl Workspace {
         };
         *slot = Some((view.clone(), events));
         Some(view)
+    }
+
+    /// The active tab's CI Runs view, building it on first use.
+    fn ensure_runs(&mut self, cx: &mut Context<Self>) -> Option<Entity<RunsView>> {
+        let active = self.active;
+        let tab = self.tabs.get(active)?;
+        if let Some(runs) = &tab.runs {
+            return Some(runs.clone());
+        }
+        let model = tab.model.clone();
+        let env = self.hosted_env();
+        let runs = cx.new(|_| RunsView::new(model, env));
+        self.tabs[active].runs = Some(runs.clone());
+        Some(runs)
+    }
+
+    /// The active tab's CI Runs view, if it is built.
+    #[must_use]
+    pub fn runs_view(&self) -> Option<Entity<RunsView>> {
+        self.tabs.get(self.active)?.runs.clone()
     }
 
     /// Opens Pull Requests at the current branch's pull request.
@@ -2451,6 +2485,10 @@ impl Workspace {
 
     fn on_issues(&mut self, _: &commands::ShowIssues, _: &mut Window, cx: &mut Context<Self>) {
         self.set_section(Section::Issues, cx);
+    }
+
+    fn on_runs(&mut self, _: &commands::ShowRuns, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_section(Section::Runs, cx);
     }
 
     /// Opens the activity log at the command behind the error banner.
@@ -2848,6 +2886,18 @@ impl Workspace {
                         .on_activate(cx.listener(|this, _, _, cx| {
                             this.set_section(Section::Issues, cx);
                         })),
+                )
+                .child(
+                    SidebarItem::new("workspace.section.runs", "CI Runs")
+                        .icon(
+                            lucide(LucideIcon::Workflow)
+                                .size(px(16.))
+                                .text_color(c.sidebar_foreground),
+                        )
+                        .selected(self.section == Section::Runs)
+                        .on_activate(cx.listener(|this, _, _, cx| {
+                            this.set_section(Section::Runs, cx);
+                        })),
                 );
         }
         if let Some(tab) = self.tabs.get(self.active) {
@@ -2910,6 +2960,10 @@ impl Workspace {
                 Some(view) => view.into_any_element(),
                 None => div().into_any_element(),
             },
+            (Section::Runs, Some(_), _) => match self.runs_view() {
+                Some(view) => view.into_any_element(),
+                None => div().into_any_element(),
+            },
         };
         // The Changes view scrolls its own virtualized list.
         div()
@@ -2930,6 +2984,10 @@ impl Workspace {
                 Some(view) => this.child(HostedView::render_detail(&view, cx)),
                 None if self.section == Section::Insights => match self.tabs.get(self.active) {
                     Some(tab) => this.child(InsightsView::render_detail(&tab.insights, cx)),
+                    None => this,
+                },
+                None if self.section == Section::Runs => match self.runs_view() {
+                    Some(runs) => this.child(RunsView::render_detail(&runs, cx)),
                     None => this,
                 },
                 None if self.section == Section::Files => match self.tabs.get(self.active) {
@@ -3645,6 +3703,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_activity))
             .on_action(cx.listener(Self::on_pull_requests))
             .on_action(cx.listener(Self::on_issues))
+            .on_action(cx.listener(Self::on_runs))
             .on_action(cx.listener(Self::on_accounts))
             .on_action(cx.listener(Self::on_settings))
             .on_action(cx.listener(Self::on_terminal))

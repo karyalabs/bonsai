@@ -341,6 +341,26 @@ pub struct Check {
     pub url: Option<String>,
 }
 
+/// One CI run on the repository: a GitHub Actions workflow run or a GitLab
+/// pipeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CiRun {
+    pub id: u64,
+    /// The workflow's name, or `Pipeline` on GitLab.
+    pub name: String,
+    /// What it ran for: the commit's first line, or the pipeline's ref.
+    pub title: String,
+    pub branch: String,
+    pub sha: String,
+    /// What started it, such as `push` or `pull_request`.
+    pub event: String,
+    pub state: CheckState,
+    /// RFC 3339.
+    pub created_at: String,
+    pub url: String,
+    pub actor: Option<String>,
+}
+
 /// How a pull request is merged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MergeMethod {
@@ -631,6 +651,73 @@ pub trait Provider: Send + Sync {
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} checks can't be run again from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether the repository's CI runs can be listed, run again and
+    /// cancelled from Bonsai: GitHub Actions and GitLab pipelines can.
+    fn can_list_runs(&self) -> bool {
+        false
+    }
+
+    /// The latest CI runs, newest first, on one branch or all of them.
+    fn ci_runs<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _branch: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<CiRun>>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} CI runs can't be listed from Bonsai."
+            )))
+        })
+    }
+
+    /// The jobs in one CI run.
+    fn ci_run_jobs<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _id: u64,
+    ) -> BoxFuture<'a, Result<Vec<Check>>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} CI runs can't be read from Bonsai."
+            )))
+        })
+    }
+
+    /// Starts a finished CI run again: only its failed jobs, or all of them.
+    fn rerun_ci_run<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _id: u64,
+        _failed_only: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} CI runs can't be run again from Bonsai."
+            )))
+        })
+    }
+
+    /// Stops a queued or running CI run.
+    fn cancel_ci_run<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _id: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} CI runs can't be cancelled from Bonsai."
             )))
         })
     }
