@@ -93,6 +93,8 @@ fn image_format(path: &std::path::Path) -> Option<ImageFormat> {
 /// as that commit left them.
 const REVERT_CONFLICT: &str =
     "These lines have changed since that commit, so they can't be reverted on their own.";
+const APPLY_CONFLICT: &str =
+    "Your files differ around these lines, so they can't be applied on their own.";
 
 /// The one file `target` shows, when it shows one.
 fn single_path(target: &DiffTarget) -> Option<PathBuf> {
@@ -895,9 +897,10 @@ impl DiffPane {
             Some(DiffTarget::Staged(_)) => {
                 vec![DiffAction::new("unstage", "Unstage Lines").icon(LucideIcon::Minus)]
             }
-            Some(DiffTarget::Commit(_)) => {
-                vec![DiffAction::new("revert", "Revert Lines").icon(LucideIcon::Undo2)]
-            }
+            Some(DiffTarget::Commit(_)) => vec![
+                DiffAction::new("apply", "Apply Lines").icon(LucideIcon::Cherry),
+                DiffAction::new("revert", "Revert Lines").icon(LucideIcon::Undo2),
+            ],
             _ => Vec::new(),
         };
         if self.target.is_some() {
@@ -961,6 +964,7 @@ impl DiffPane {
             "stage" => ApplyMode::Stage,
             "unstage" => ApplyMode::Unstage,
             "discard" | "revert" => ApplyMode::Discard,
+            "apply" => ApplyMode::Apply,
             _ => return,
         };
         let Some(partial) = self.partial(range, mode) else {
@@ -969,8 +973,8 @@ impl DiffPane {
             return;
         };
         self.error = None;
-        if intent.action.as_ref() == "revert" {
-            self.revert(partial, PathBuf::from(range.path().as_ref()), cx);
+        if matches!(intent.action.as_ref(), "revert" | "apply") {
+            self.revert(partial, mode, PathBuf::from(range.path().as_ref()), cx);
             return;
         }
         if mode == ApplyMode::Discard {
@@ -1001,6 +1005,7 @@ impl DiffPane {
             ApplyMode::Stage => "Stage lines",
             ApplyMode::Unstage => "Unstage lines",
             ApplyMode::Discard => "Discard lines",
+            ApplyMode::Apply => "Apply lines",
         };
         // Discarding lines rewrites the file; save it so undo can restore it.
         let backup = match (&self.target, mode) {
@@ -1022,23 +1027,29 @@ impl DiffPane {
     }
 
     /// Takes a commit's selected changes back out of the work tree, as a
-    /// revert of just those lines would. The file is saved first, so ⌘Z
-    /// puts it back.
-    fn revert(&mut self, partial: String, path: PathBuf, cx: &mut Context<Self>) {
+    /// revert of just those lines would, or with [`ApplyMode::Apply`] brings
+    /// them in, as a cherry-pick of them would. The file is saved first, so
+    /// ⌘Z puts it back.
+    fn revert(&mut self, partial: String, mode: ApplyMode, path: PathBuf, cx: &mut Context<Self>) {
         let hints = UndoHints {
             backup: vec![path],
             reset: None,
         };
+        let (name, conflict) = if mode == ApplyMode::Apply {
+            ("Apply lines", APPLY_CONFLICT)
+        } else {
+            ("Revert lines", REVERT_CONFLICT)
+        };
         self.model.update(cx, |model, cx| {
             model.run_with(
-                "Revert lines",
+                name,
                 hints,
                 move |repository| {
                     repository
-                        .apply_patch(&partial, ApplyMode::Discard)
+                        .apply_patch(&partial, mode)
                         .map_err(|error| match error {
                             bonsai_git::Error::Failed { .. } => {
-                                bonsai_git::Error::Refused(REVERT_CONFLICT.into())
+                                bonsai_git::Error::Refused(conflict.into())
                             }
                             other => other,
                         })
@@ -2810,7 +2821,7 @@ mod tests {
             range: Some(DiffLineRange::new("f.txt", DiffSide::Modified, line, line)),
         };
         pane.update_in(cx, |pane, window, cx| {
-            assert_eq!(pane.line_actions().len(), 2, "Revert Lines and Find");
+            assert_eq!(pane.line_actions().len(), 3, "Apply, Revert Lines and Find");
             assert!(pane.hunk_action().is_some());
             pane.act(&intent(4), window, cx);
         });
@@ -2841,6 +2852,63 @@ mod tests {
         pane.update_in(cx, |pane, window, cx| pane.act(&intent(4), window, cx));
         cx.run_until_parked();
         assert_eq!(error.borrow().as_deref(), Some(REVERT_CONFLICT));
+    }
+
+    #[gpui_kit::test]
+    fn applies_chosen_lines_of_another_branchs_commit(cx: &mut TestAppContext) {
+        use crate::ui::diff::DiffIntent;
+        use gpui_kit::component::diff::{DiffLineRange, DiffSide};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            git.run(&git.command(args.iter().copied()).cwd(dir.path()))
+                .unwrap()
+                .stdout_lossy()
+        };
+        run(&["config", "user.name", "Ada"]);
+        run(&["config", "user.email", "ada@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "a\nb\nc\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        run(&["switch", "-qc", "feature"]);
+        std::fs::write(&file, "a\nX\nb\nY\nc\n").unwrap();
+        run(&["commit", "-qam", "add X and Y"]);
+        let added = Oid::new(run(&["rev-parse", "HEAD"]).trim());
+        run(&["switch", "-q", "main"]);
+        std::fs::write(&file, "a\nb\nc\nd\n").unwrap();
+        run(&["commit", "-qam", "add d"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (pane, cx) = cx.add_window_view(|_, cx| DiffPane::new(model.clone(), cx));
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            pane.show(Some(DiffTarget::Commit(added)), "add X and Y".into(), cx);
+        });
+        cx.run_until_parked();
+        pane.update_in(cx, |pane, window, cx| {
+            let intent = DiffIntent {
+                action: "apply".into(),
+                path: "f.txt".into(),
+                range: Some(DiffLineRange::new("f.txt", DiffSide::Modified, 4, 4)),
+            };
+            pane.act(&intent, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "a\nb\nY\nc\nd\n",
+            "only Y comes over, onto main's own d"
+        );
+        assert_eq!(
+            run(&["show", ":f.txt"]),
+            "a\nb\nc\nd\n",
+            "the index is untouched"
+        );
     }
 
     #[gpui_kit::test]

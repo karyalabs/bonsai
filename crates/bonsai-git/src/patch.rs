@@ -39,12 +39,16 @@ pub enum ApplyMode {
     /// Reverts the selected changes in the work tree (from an unstaged diff).
     /// The index is left alone.
     Discard,
+    /// Brings the selected changes into the work tree (from a commit's
+    /// diff), as a cherry-pick of just those lines would. The index is left
+    /// alone.
+    Apply,
 }
 
 impl ApplyMode {
     /// Whether the patch is applied in reverse.
     fn reverse(self) -> bool {
-        !matches!(self, Self::Stage)
+        !matches!(self, Self::Stage | Self::Apply)
     }
 }
 
@@ -370,6 +374,7 @@ impl Repository {
             ApplyMode::Stage => args.push("--cached"),
             ApplyMode::Unstage => args.extend(["--cached", "--reverse"]),
             ApplyMode::Discard => args.push("--reverse"),
+            ApplyMode::Apply => {}
         }
         args.push("-");
         let git = self.git();
