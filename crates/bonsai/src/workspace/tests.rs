@@ -82,7 +82,10 @@ fn a_tabs_menu_moves_and_closes_tabs(cx: &mut TestAppContext) {
         assert_eq!(workspace.tab_titles(), ["gamma"]);
         assert_eq!(workspace.active_index(), 0);
     });
-    assert_eq!(Session::load(&session_path).tabs, [paths[2].clone()]);
+    // Compare names: macOS saves temp paths through /private.
+    let saved = Session::load(&session_path).tabs;
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].ends_with("gamma"), "{saved:?}");
 }
 
 #[gpui_kit::test]
