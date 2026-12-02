@@ -2048,6 +2048,7 @@ mod tests {
             worktrees: Vec::new(),
             submodules: Vec::new(),
             operation: None,
+            descriptions: std::collections::BTreeMap::new(),
         };
         let refs = |list: &[&str]| LogScope::Refs(list.iter().map(|r| (*r).to_owned()).collect());
         assert_eq!(HistoryScope::All.log_scope(Some(&snapshot)), LogScope::All);

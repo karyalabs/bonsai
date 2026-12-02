@@ -826,6 +826,7 @@ mod tests {
             worktrees: Vec::new(),
             submodules: Vec::new(),
             operation: None,
+            descriptions: std::collections::BTreeMap::new(),
         }
     }
 

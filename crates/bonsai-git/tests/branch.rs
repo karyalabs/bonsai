@@ -234,3 +234,50 @@ fn finds_merged_branches_and_ones_whose_upstream_is_gone() {
         ]
     );
 }
+
+#[test]
+fn branch_descriptions_show_in_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = Git::locate(None).unwrap();
+    let repository = Repository::init(&git, root, Some("main")).unwrap();
+    let run = |args: &[&str]| {
+        let mut all = vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        all.extend_from_slice(args);
+        git.run(&git.command(all).cwd(root)).unwrap();
+    };
+    run(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    run(&["branch", "feature/login"]);
+
+    repository
+        .set_branch_description("feature/login", "Sign in with GitHub\n\nBehind a flag.\n")
+        .unwrap();
+    let snapshot = repository.snapshot().unwrap();
+    assert_eq!(
+        snapshot
+            .descriptions
+            .get("feature/login")
+            .map(String::as_str),
+        Some("Sign in with GitHub\n\nBehind a flag.")
+    );
+    assert_eq!(snapshot.remotes, []);
+
+    repository
+        .set_branch_description("feature/login", "  ")
+        .unwrap();
+    // Removing a description that's already gone is fine too.
+    repository
+        .set_branch_description("feature/login", "")
+        .unwrap();
+    assert_eq!(
+        repository.snapshot().unwrap().descriptions,
+        std::collections::BTreeMap::new()
+    );
+}

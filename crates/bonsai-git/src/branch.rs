@@ -131,6 +131,33 @@ impl Repository {
         self.run_args(["branch", "-m", "--", old, new])
     }
 
+    /// Sets what `name` is for (`branch.<name>.description`), or removes
+    /// the description when `text` is empty.
+    ///
+    /// # Errors
+    /// When Git can't write the repository's config.
+    pub fn set_branch_description(&self, name: &str, text: &str) -> Result<()> {
+        let key = format!("branch.{name}.description");
+        let text = text.trim();
+        if !text.is_empty() {
+            return self.run_args(["config", &key, text]);
+        }
+        let output = self.git().run_unchecked(
+            &self
+                .git()
+                .command(["config", "--unset", &key])
+                .cwd(self.root()),
+        )?;
+        // 5: there was no description.
+        if output.status.success() || output.status.code() == Some(5) {
+            Ok(())
+        } else {
+            Err(Error::Failed {
+                record: Box::new(output.record),
+            })
+        }
+    }
+
     /// Deletes a local branch. Without `force`, Git refuses a branch whose
     /// commits are not merged; check [`Error::is_not_fully_merged`].
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<()> {

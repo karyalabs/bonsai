@@ -226,6 +226,15 @@ impl CreatePullSheet {
             _subscriptions: subscriptions,
         };
         this.set_templates(found, window, cx);
+        // Without a template, the branch's description starts the body.
+        if this.templates.is_empty()
+            && let (Some(snapshot), Some(head)) = (&snapshot, &this.head)
+            && let Some(description) = snapshot.descriptions.get(head)
+        {
+            this.body.update(cx, |input, cx| {
+                input.set_value(description.clone(), window, cx);
+            });
+        }
         this.find_stack(window, cx);
         this
     }

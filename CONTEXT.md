@@ -128,6 +128,12 @@ commit, from the Files view (`git grep`). A query in lowercase matches any
 case; one with a capital letter matches exactly. Binary files are skipped.
 _Avoid_: Find in files, filter (Files' filter matches names)
 
+**Branch description**:
+What a local branch is for, in Git's own `branch.<name>.description`
+(the one `git branch --edit-description` writes). It shows when you point
+at the branch in the sidebar and in Switch Branch, and starts a new pull
+request's description when the repository has no template.
+
 **Folder identity**:
 A name and email Git uses for every repository inside a folder, such as
 work email under `~/work/`. Bonsai keeps it in its own config file and

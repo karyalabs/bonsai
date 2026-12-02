@@ -45,6 +45,10 @@ pub enum RefDialog {
     RenameBranch {
         name: String,
     },
+    /// What a branch is for (`branch.<name>.description`).
+    DescribeBranch {
+        name: String,
+    },
     /// `unmerged` once Git refused a plain delete.
     DeleteBranch {
         name: String,
@@ -917,6 +921,18 @@ impl RefsPanel {
                 move |repository| repository.stash_branch(&value, index, &oid),
                 cx,
             ),
+            RefDialog::DescribeBranch { name } => {
+                let text = self
+                    .inputs
+                    .as_ref()
+                    .map(|i| i.message.read(cx).value().trim().to_owned())
+                    .unwrap_or_default();
+                self.run(
+                    format!("Describe branch {name}"),
+                    move |repository| repository.set_branch_description(&name, &text),
+                    cx,
+                );
+            }
             RefDialog::RenameBranch { name } => self.run(
                 format!("Rename branch {name} to {value}"),
                 move |repository| repository.rename_branch(&name, &value),
@@ -1094,7 +1110,33 @@ impl RefsPanel {
                 input.focus(window, cx);
             }
         });
-        message.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        let description = match &self.dialog {
+            Some(RefDialog::DescribeBranch { name }) => self
+                .snapshot(cx)
+                .and_then(|snapshot| snapshot.descriptions.get(name).cloned()),
+            _ => None,
+        };
+        let focus_message =
+            description.is_some() || matches!(self.dialog, Some(RefDialog::DescribeBranch { .. }));
+        message.update(cx, |input, cx| {
+            input.set_value(description.unwrap_or_default(), window, cx);
+            input.set_placeholder(
+                if focus_message {
+                    "What this branch is for"
+                } else {
+                    "Message (optional; makes an annotated tag)"
+                },
+                window,
+                cx,
+            );
+        });
+        if focus_message {
+            // The text area takes focus once it is on screen.
+            window.on_next_frame(move |window, cx| {
+                message.update(cx, |input, cx| input.focus(window, cx));
+                window.refresh();
+            });
+        }
         if matches!(self.dialog, Some(RefDialog::StashChanges)) {
             let stash = inputs.stash_message.clone();
             stash.update(cx, |input, cx| {
@@ -1222,6 +1264,21 @@ impl RefsPanel {
             MenuItem::new("refs.rename", "Rename…")
                 .icon(LucideIcon::Pencil)
                 .on_click(show(&this, RefDialog::RenameBranch { name: name.clone() })),
+        );
+        items.push(
+            MenuItem::new(
+                "refs.describe",
+                if snapshot.descriptions.contains_key(&name) {
+                    "Edit Description…"
+                } else {
+                    "Add Description…"
+                },
+            )
+            .icon(LucideIcon::NotebookPen)
+            .on_click(show(
+                &this,
+                RefDialog::DescribeBranch { name: name.clone() },
+            )),
         );
         items.push(
             MenuItem::new("refs.delete", "Delete…")
@@ -1593,6 +1650,13 @@ impl RefsPanel {
                 "Create Branch",
                 false,
             ),
+            RefDialog::DescribeBranch { name } => (
+                format!("Describe {name}"),
+                "What the branch is for. It shows when you point at the branch, and starts the description of its pull request."
+                    .to_owned(),
+                "Save",
+                false,
+            ),
             RefDialog::RenameBranch { name } => (
                 format!("Rename {name}"),
                 "The upstream and settings move with the branch.".to_owned(),
@@ -1865,6 +1929,15 @@ impl RefsPanel {
                         }),
                 )
             })
+            .when_some(
+                self.inputs
+                    .as_ref()
+                    .map(|i| i.message.clone())
+                    .filter(|_| matches!(open, RefDialog::DescribeBranch { .. })),
+                |this, message| {
+                    this.child(Textarea::new(&message).aria_label("Branch description"))
+                },
+            )
             .when_some(stash_input, |this, stash| {
                 this.child(
                     div()
@@ -2548,15 +2621,26 @@ impl Render for RefsPanel {
                         view.checkout(target.clone(), cx);
                     }));
                 }
+                let description = snapshot.descriptions.get(&branch.name).cloned();
                 let branch = branch.clone();
                 let snap = snapshot.clone();
-                list = list.child(div().child(item).on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, _, _, cx| {
-                        let items = this.local_menu(&branch, &snap, cx);
-                        this.set_menu(items, cx);
-                    }),
-                ));
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("branch-row:{}", branch.name)))
+                        .child(item)
+                        .when_some(description, |row, text| {
+                            row.tooltip(move |_, cx| {
+                                crate::ui::tooltip::text_tooltip(text.clone().into(), cx)
+                            })
+                        })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, _, cx| {
+                                let items = this.local_menu(&branch, &snap, cx);
+                                this.set_menu(items, cx);
+                            }),
+                        ),
+                );
             }
 
             list = list.child(self.render_worktrees(snapshot, cx));
@@ -2901,6 +2985,63 @@ mod tests {
         panel.update_in(cx, RefsPanel::confirm);
         cx.run_until_parked();
         assert_eq!(head(&model, cx), "fresh");
+    }
+
+    #[gpui_kit::test]
+    fn describes_a_branch_and_edits_its_description(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=A",
+                "-c",
+                "user.email=a@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+        let describe = |text: &str, cx: &mut gpui_kit::VisualTestContext| {
+            panel.update(cx, |panel, cx| {
+                panel.show(
+                    RefDialog::DescribeBranch {
+                        name: "main".into(),
+                    },
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            let message = panel.read_with(cx, |panel, _| {
+                panel.inputs.as_ref().unwrap().message.clone()
+            });
+            let shown = message.read_with(cx, |input, _| input.value().to_string());
+            message.update_in(cx, |input, window, cx| input.set_value(text, window, cx));
+            panel.update_in(cx, RefsPanel::confirm);
+            cx.run_until_parked();
+            shown
+        };
+        let description = |cx: &mut gpui_kit::VisualTestContext| {
+            model.read_with(cx, |model, _| {
+                model.snapshot().unwrap().descriptions.get("main").cloned()
+            })
+        };
+
+        assert_eq!(describe("Release line", cx), "");
+        assert_eq!(description(cx).as_deref(), Some("Release line"));
+        // Editing starts from the description, and clearing it removes it.
+        assert_eq!(describe("", cx), "Release line");
+        assert_eq!(description(cx), None);
     }
 
     #[gpui_kit::test]
