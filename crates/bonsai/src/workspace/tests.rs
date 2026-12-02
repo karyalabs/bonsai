@@ -2023,6 +2023,11 @@ mod hosted {
                     "/pulls/7/update-branch",
                     r#"{"message":"Updating pull request branch."}"#.into(),
                 ),
+                (
+                    Method::Post,
+                    "/graphql",
+                    r#"{"data":{"repository":{"pullRequest":{"id":"PR_7"}},"enablePullRequestAutoMerge":{}}}"#.into(),
+                ),
             ],
             sent: std::sync::Mutex::new(Vec::new()),
         });
@@ -2063,6 +2068,25 @@ mod hosted {
                 .any(|(url, _)| url.ends_with("/pulls/7/update-branch")),
             "{sent:?}"
         );
+
+        // The host merges it once its checks pass.
+        view.update(cx, |view, cx| {
+            view.set_merge_method(bonsai_providers::MergeMethod::Rebase, cx);
+            view.set_auto_merge(true, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.selected().unwrap().pull.as_ref().unwrap().auto_merge);
+        });
+        let sent = client.sent.lock().unwrap().clone();
+        let (_, enable) = sent.last().unwrap();
+        assert!(
+            enable["query"]
+                .as_str()
+                .unwrap()
+                .contains("enablePullRequestAutoMerge")
+        );
+        assert_eq!(enable["variables"]["method"], "REBASE");
     }
 
     #[gpui_kit::test]

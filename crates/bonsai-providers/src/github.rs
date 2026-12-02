@@ -1323,6 +1323,53 @@ impl<C: HttpClient> Provider for GitHub<C> {
         true
     }
 
+    fn can_auto_merge(&self) -> bool {
+        true
+    }
+
+    fn set_auto_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        method: Option<MergeMethod>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Only GraphQL turns auto-merge on or off.
+            let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
+            let found: serde_json::Value = self
+                .graphql(
+                    token,
+                    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }",
+                    json!({ "owner": owner, "name": name, "number": number }),
+                )
+                .await?;
+            let id = found["repository"]["pullRequest"]["id"]
+                .as_str()
+                .ok_or(Error::NotFound)?
+                .to_owned();
+            let (query, variables) = match method {
+                Some(method) => (
+                    "mutation($id: ID!, $method: PullRequestMergeMethod!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method}) { clientMutationId } }",
+                    json!({
+                        "id": id,
+                        "method": match method {
+                            MergeMethod::Merge => "MERGE",
+                            MergeMethod::Squash => "SQUASH",
+                            MergeMethod::Rebase => "REBASE",
+                        },
+                    }),
+                ),
+                None => (
+                    "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }",
+                    json!({ "id": id }),
+                ),
+            };
+            let _: serde_json::Value = self.graphql(token, query, variables).await?;
+            Ok(())
+        })
+    }
+
     fn can_update_branch(&self) -> bool {
         true
     }
@@ -1803,6 +1850,9 @@ struct Pull {
     #[serde(default)]
     draft: bool,
     merged_at: Option<String>,
+    /// Set when the pull request will merge once its checks pass.
+    #[serde(default)]
+    auto_merge: Option<serde_json::Value>,
     head: PullRef,
     base: PullRef,
     #[serde(default)]
@@ -1839,6 +1889,7 @@ impl Pull {
             head: self.head.name,
             head_sha: self.head.sha,
             base: self.base.name,
+            auto_merge: self.auto_merge.is_some(),
             labels: self.labels.into_iter().map(LabelBody::into_label).collect(),
             reviewers: self
                 .requested_reviewers
@@ -1937,6 +1988,7 @@ impl SearchedPull {
                 head_fork: None,
                 head_sha: None,
                 base: String::new(),
+                auto_merge: false,
                 labels: issue.labels,
                 reviewers: Vec::new(),
                 assignees: issue.assignees,

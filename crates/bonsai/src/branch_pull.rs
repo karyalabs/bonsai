@@ -218,6 +218,7 @@ mod tests {
             head_fork: fork.map(Into::into),
             head_sha: None,
             base: "main".into(),
+            auto_merge: false,
             labels: Vec::new(),
             reviewers: Vec::new(),
             assignees: Vec::new(),

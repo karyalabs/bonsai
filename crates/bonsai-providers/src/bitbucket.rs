@@ -1331,6 +1331,7 @@ impl Pull {
                 .map(|r| r.full_name)
                 .filter(|r| !r.eq_ignore_ascii_case(full_name)),
             base: self.destination.branch.name,
+            auto_merge: false,
             labels: Vec::new(),
             assignees: Vec::new(),
             reviewers: self
