@@ -3341,6 +3341,30 @@ mod hosted {
                     .all(|c| c.resolved)
             );
         });
+        // A suggested change starts from the line as it is.
+        view.update(cx, |view, cx| {
+            view.set_line_target(
+                Some(bonsai_providers::LineTarget {
+                    path: "src/sync.rs".into(),
+                    old_path: None,
+                    old_line: None,
+                    new_line: Some(2),
+                }),
+                cx,
+            );
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.target_line_text()),
+            Some("more".to_owned())
+        );
+        line_composer.update_in(cx, |input, window, cx| {
+            input.set_value("Shorter?", window, cx);
+        });
+        view.update_in(cx, HostedView::insert_suggestion);
+        assert_eq!(
+            line_composer.read_with(cx, |input, _| input.value().to_string()),
+            "Shorter?\n\n```suggestion\nmore\n```"
+        );
         // A line comment can wait to go out with the review.
         view.update(cx, |view, cx| {
             view.set_line_target(
