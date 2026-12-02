@@ -9,6 +9,7 @@ mod clean_up;
 mod clone;
 mod new_repo;
 mod optimize;
+mod remove_ignored;
 pub(crate) mod title_bar;
 
 use bonsai_git::{DiffTarget, Git, Oid, Repository, Snapshot};
@@ -24,6 +25,7 @@ use gpui_kit::{
 };
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
 pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
+pub use remove_ignored::{RemoveIgnoredDialog, RemoveIgnoredEvent};
 pub use title_bar::BranchSummary;
 
 use crate::{
@@ -173,6 +175,8 @@ pub struct Workspace {
     repo_settings_handle: DialogHandle,
     clean_up_handle: DialogHandle,
     clean_up: Option<(Entity<CleanUpDialog>, Subscription)>,
+    remove_ignored_handle: DialogHandle,
+    remove_ignored: Option<(Entity<RemoveIgnoredDialog>, Subscription)>,
     optimize_handle: DialogHandle,
     optimize: Option<(Entity<OptimizeDialog>, Subscription)>,
     repo_settings: Option<(Entity<RepoSettingsSheet>, Subscription)>,
@@ -266,6 +270,8 @@ impl Workspace {
             repo_settings_handle: DialogHandle::new(false),
             clean_up_handle: DialogHandle::new(false),
             clean_up: None,
+            remove_ignored_handle: DialogHandle::new(false),
+            remove_ignored: None,
             optimize_handle: DialogHandle::new(false),
             optimize: None,
             repo_settings: None,
@@ -1268,6 +1274,72 @@ impl Workspace {
         .on_cancel(move |_, _, cx| {
             let _ = this.update(cx, |workspace, cx| {
                 workspace.clean_up = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Opens Remove Ignored Files for the active repository.
+    pub fn show_remove_ignored(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| RemoveIgnoredDialog::new(model, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &RemoveIgnoredEvent, window, cx| match event {
+                RemoveIgnoredEvent::Done => {
+                    this.remove_ignored_handle.close(window, cx);
+                    this.remove_ignored = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.remove_ignored = Some((dialog, events));
+        self.remove_ignored_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn remove_ignored_dialog(&self) -> Option<&Entity<RemoveIgnoredDialog>> {
+        self.remove_ignored.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_remove_ignored(
+        &mut self,
+        _: &commands::RemoveIgnoredFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_remove_ignored(window, cx);
+    }
+
+    fn render_remove_ignored(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.remove-ignored.popup", "Remove Ignored Files", cx)
+            .max_w(px(520.))
+            .when_some(
+                self.remove_ignored
+                    .as_ref()
+                    .map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.remove-ignored",
+            &self.remove_ignored_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.remove_ignored = None;
                 cx.notify();
             });
             true
@@ -3749,6 +3821,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_repo_settings))
             .on_action(cx.listener(Self::on_clean_up))
+            .on_action(cx.listener(Self::on_remove_ignored))
             .on_action(cx.listener(Self::on_optimize))
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_redo))
@@ -3807,6 +3880,7 @@ impl Render for Workspace {
             .child(self.render_settings(window, cx))
             .child(self.render_repo_settings(window, cx))
             .child(self.render_clean_up(window, cx))
+            .child(self.render_remove_ignored(window, cx))
             .child(self.render_optimize(window, cx))
             .child(self.render_publish(window, cx))
             .child(self.render_create_pull(window, cx))

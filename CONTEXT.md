@@ -77,6 +77,14 @@ top of the repository). Left-out folders are still in every commit and
 come back with Check Out Everything.
 _Avoid_: Partial clone (that skips downloading objects), shallow clone
 
+**Ignored files**:
+Files and folders in the working tree that `.gitignore` keeps out of Git,
+such as build output, caches and dependencies. Remove Ignored Files lists
+them largest first; a folder holding only ignored files is one entry.
+Folders start ticked, single files (often settings or secrets such as
+`.env`) don't. Removing them deletes them from disk and can't be undone.
+_Avoid_: Clean (Git's command, which also removes untracked files), junk
+
 **New repository**:
 A repository started on this Mac from File > New Repository: a folder, a
 first branch, and optional starting files (a `.gitignore` for the project's

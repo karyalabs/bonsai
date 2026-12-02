@@ -424,6 +424,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "edit.undo",
         "repository.settings",
         "repository.clean-up-branches",
+        "repository.remove-ignored",
         "repository.optimize",
         "repository.apply-patch",
         "edit.redo",
@@ -717,6 +718,40 @@ fn cleans_up_merged_branches_in_one_undoable_step(cx: &mut TestAppContext) {
         .unwrap()
         .stdout_lossy();
     assert_eq!(branches, "done\nmain\n");
+}
+
+#[gpui_kit::test]
+fn removes_ignored_folders_and_keeps_ignored_files_unless_chosen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    std::fs::write(root.join(".gitignore"), "target/\n.env\n").unwrap();
+    std::fs::create_dir(root.join("target")).unwrap();
+    std::fs::write(root.join("target/mill"), vec![0u8; 2048]).unwrap();
+    std::fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::RemoveIgnoredFiles);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.remove_ignored_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        let paths: Vec<&str> = dialog.entries().iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["target/", ".env"]);
+        assert_eq!(dialog.selected().iter().collect::<Vec<_>>(), ["target/"]);
+        assert_eq!(dialog.selected_bytes(), 2048);
+    });
+    dialog.update(cx, super::remove_ignored::RemoveIgnoredDialog::remove);
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, _| {
+        assert!(workspace.remove_ignored_dialog().is_none());
+    });
+    assert!(!root.join("target").exists());
+    assert!(root.join(".env").exists());
 }
 
 #[gpui_kit::test]
