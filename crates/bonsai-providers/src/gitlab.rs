@@ -618,7 +618,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         thread,
                         resolved: note.resolved,
                         comment: Comment {
-                            id: String::new(),
+                            id: crate::types::comment_id(note.id),
                             author: note.author.map(User::into_person).unwrap_or_default(),
                             body: note.body,
                             created_at: note.created_at,
@@ -690,7 +690,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 thread,
                 resolved: false,
                 comment: Comment {
-                    id: String::new(),
+                    id: crate::types::comment_id(note.id),
                     author: note.author.map(User::into_person).unwrap_or_default(),
                     body: note.body,
                     created_at: note.created_at,
@@ -1291,6 +1291,32 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_edit_line_comments(&self) -> bool {
+        true
+    }
+
+    // A line comment is one of the pull request's comments.
+    fn edit_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.edit_comment(token, full_name, ItemKind::PullRequest, number, id, body)
+    }
+
+    fn delete_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.delete_comment(token, full_name, ItemKind::PullRequest, number, id)
+    }
+
     fn can_edit_comments(&self) -> bool {
         true
     }
@@ -1610,6 +1636,8 @@ struct Discussion {
 
 #[derive(Deserialize)]
 struct PositionedNote {
+    #[serde(default)]
+    id: u64,
     body: String,
     author: Option<User>,
     #[serde(default)]

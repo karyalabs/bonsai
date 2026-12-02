@@ -1000,6 +1000,46 @@ pub trait Provider: Send + Sync {
         })
     }
 
+    /// Whether review comments on a pull request's lines can be edited and
+    /// deleted from Bonsai.
+    fn can_edit_line_comments(&self) -> bool {
+        false
+    }
+
+    /// Replaces the Markdown of the line comment with `id` on pull request
+    /// `number`.
+    fn edit_line_comment<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _id: &'a str,
+        _body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} line comments can't be edited from Bonsai."
+            )))
+        })
+    }
+
+    /// Deletes the line comment with `id` on pull request `number`.
+    fn delete_line_comment<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} line comments can't be deleted from Bonsai."
+            )))
+        })
+    }
+
     /// Whether conversation comments can be edited and deleted from
     /// Bonsai.
     fn can_edit_comments(&self) -> bool {

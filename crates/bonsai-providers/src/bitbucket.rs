@@ -1105,6 +1105,32 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
+    fn can_edit_line_comments(&self) -> bool {
+        true
+    }
+
+    // A line comment is one of the pull request's comments.
+    fn edit_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.edit_comment(token, full_name, ItemKind::PullRequest, number, id, body)
+    }
+
+    fn delete_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.delete_comment(token, full_name, ItemKind::PullRequest, number, id)
+    }
+
     fn can_edit_comments(&self) -> bool {
         true
     }
