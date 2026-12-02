@@ -1773,6 +1773,19 @@ mod hosted {
         // Grace opened it, so she can't review it.
         assert!(view.read_with(cx, |view, _| view.can_request_reviewers()));
         assert_eq!(choices(cx), ["linus", "ada"]);
+        // The comment box offers people after `@` and items after `#`.
+        view.read_with(cx, |view, _| {
+            let values = |trigger, query| {
+                view.suggestions(trigger, query)
+                    .into_iter()
+                    .map(|s| s.value.to_string())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(values('@', ""), ["@grace", "@ada", "@linus"]);
+            assert_eq!(values('@', "LI"), ["@linus"]);
+            assert_eq!(values('#', ""), ["#1"]);
+            assert_eq!(values('#', "nothing"), Vec::<String>::new());
+        });
         assert_eq!(
             view.read_with(cx, |view, _| view.owners_of(view.selected().unwrap())),
             ["linus"]

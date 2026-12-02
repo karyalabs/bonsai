@@ -32,6 +32,7 @@ use crate::{
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         checkbox::Checkbox,
+        composer::{Composer, ComposerEvent, ComposerState, ComposerSuggestion},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         input::{Input, InputEvent, InputState},
         markdown::markdown,
@@ -767,6 +768,8 @@ pub struct HostedView {
     action_error: Option<(u64, SharedString)>,
     /// The new comment, created on first render.
     composer: Option<Entity<TextareaState>>,
+    /// The box around it that offers people for `@` and items for `#`.
+    comment_box: Option<Entity<ComposerState>>,
     /// The item whose comment the composer holds, and the unsent comments
     /// of the others, so a draft stays with the item it was written for.
     composer_for: Option<u64>,
@@ -1208,6 +1211,7 @@ impl HostedView {
             setting_auto_merge: None,
             action_error: None,
             composer: None,
+            comment_box: None,
             composer_for: None,
             unsent: std::collections::HashMap::new(),
             posting: None,
@@ -2712,13 +2716,26 @@ impl HostedView {
 
     fn ensure_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.composer.is_none() {
-            let composer = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(3)
-                    .placeholder("Leave a comment (Markdown)")
+            let comment_box = cx.new(|cx| {
+                let mut state = ComposerState::new(12, window, cx);
+                state.set_placeholder("Leave a comment (Markdown)", window, cx);
+                state.set_triggers(['@', '#'], cx);
+                state.set_submit_on_enter(false);
+                state
             });
+            cx.subscribe(&comment_box, |this, comment_box, event, cx| match event {
+                ComposerEvent::Autocomplete { trigger, query } => {
+                    let suggestions = this.suggestions(*trigger, query);
+                    comment_box.update(cx, |state, cx| state.set_suggestions(suggestions, cx));
+                }
+                ComposerEvent::Change => cx.notify(),
+                _ => {}
+            })
+            .detach();
+            let composer = comment_box.read(cx).input().clone();
             cx.observe(&composer, |_, _, cx| cx.notify()).detach();
             self.composer = Some(composer);
+            self.comment_box = Some(comment_box);
         }
         if self.line_composer.is_none() {
             let composer = cx.new(|cx| {
@@ -2728,6 +2745,92 @@ impl HostedView {
             });
             cx.observe(&composer, |_, _, cx| cx.notify()).detach();
             self.line_composer = Some(composer);
+        }
+    }
+
+    /// What the comment box offers after `@` (people) or `#` (pull
+    /// requests and issues in the list), best matches first.
+    #[must_use]
+    pub fn suggestions(&self, trigger: char, query: &str) -> Vec<ComposerSuggestion> {
+        const SHOWN: usize = 8;
+        let query = query.to_lowercase();
+        match trigger {
+            '@' => {
+                let mut people: Vec<(String, Option<String>)> = Vec::new();
+                let mut add = |username: &str, name: Option<&str>| {
+                    if !username.is_empty()
+                        && !people.iter().any(|(u, _)| u.eq_ignore_ascii_case(username))
+                    {
+                        people.push((username.to_owned(), name.map(str::to_owned)));
+                    }
+                };
+                // People in this conversation first, then anyone who can be
+                // asked to review or be assigned, then other authors.
+                if let Some(item) = self.selected() {
+                    add(&item.author.username, item.author.display_name.as_deref());
+                    if let Some(Conversation::Loaded(comments)) =
+                        self.conversations.get(&item.number)
+                    {
+                        for comment in comments {
+                            add(
+                                &comment.author.username,
+                                comment.author.display_name.as_deref(),
+                            );
+                        }
+                    }
+                }
+                if let Some(Candidates::Loaded(candidates)) = &self.candidates {
+                    for person in candidates {
+                        add(&person.username, person.display_name.as_deref());
+                    }
+                }
+                for item in &self.items {
+                    add(&item.author.username, item.author.display_name.as_deref());
+                }
+                let mut matches: Vec<(bool, ComposerSuggestion)> = people
+                    .into_iter()
+                    .filter_map(|(username, name)| {
+                        let login = username.to_lowercase();
+                        let full = name.as_deref().unwrap_or_default().to_lowercase();
+                        let starts = login.starts_with(&query) || full.starts_with(&query);
+                        (starts || login.contains(&query) || full.contains(&query)).then(|| {
+                            let suggestion = ComposerSuggestion::new(
+                                format!("@{username}"),
+                                name.clone().unwrap_or_else(|| username.clone()),
+                            );
+                            let suggestion = if name.is_some() {
+                                suggestion.description(format!("@{username}"))
+                            } else {
+                                suggestion
+                            };
+                            (starts, suggestion.icon(LucideIcon::AtSign))
+                        })
+                    })
+                    .collect();
+                // Prefix matches first, keeping the order above otherwise.
+                matches.sort_by_key(|(starts, _)| !starts);
+                matches.into_iter().map(|(_, s)| s).take(SHOWN).collect()
+            }
+            '#' => self
+                .items
+                .iter()
+                .filter(|item| {
+                    query.is_empty()
+                        || item.number.to_string().starts_with(&query)
+                        || item.title.to_lowercase().contains(&query)
+                })
+                .take(SHOWN)
+                .map(|item| {
+                    ComposerSuggestion::new(format!("#{}", item.number), item.title.clone())
+                        .description(format!("#{}", item.number))
+                        .icon(if item.pull.is_some() {
+                            LucideIcon::GitPullRequest
+                        } else {
+                            LucideIcon::CircleDot
+                        })
+                })
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -4856,7 +4959,12 @@ impl HostedView {
                             }),
                     )
                 })
-                .child(Textarea::new(&composer).aria_label("New comment"))
+                .when_some(this.comment_box.clone(), |this, comment_box| {
+                    this.child(Composer::new(&comment_box).min_h(px(76.)))
+                })
+                .when(this.comment_box.is_none(), |this| {
+                    this.child(Textarea::new(&composer).aria_label("New comment"))
+                })
                 .child(buttons)
         });
         let can_rerun = this.can_rerun_checks();
