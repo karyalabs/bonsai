@@ -37,7 +37,7 @@ impl Repository {
                     "--name-only",
                     "--no-renames",
                     "-z",
-                    "--format=%x1e%H%x1f%an%x1f%at%x1f%s",
+                    "--format=%x1e%H%x1f%aN%x1f%at%x1f%s",
                     "HEAD",
                     "--",
                 ])
@@ -69,7 +69,7 @@ impl Repository {
     }
 }
 
-/// Reads `git log --name-only -z --format=%x1e%H%x1f%an%x1f%at%x1f%s`.
+/// Reads `git log --name-only -z --format=%x1e%H%x1f%aN%x1f%at%x1f%s`.
 #[must_use]
 pub fn parse_deleted(text: &str) -> Vec<DeletedFile> {
     let mut files = Vec::new();

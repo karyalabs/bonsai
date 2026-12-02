@@ -117,7 +117,7 @@ pub struct CommitInfo {
 }
 
 const FIELD: char = '\u{1f}';
-const FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s";
+const FORMAT: &str = "--format=%H%x1f%P%x1f%aN%x1f%aE%x1f%at%x1f%s";
 
 fn parse(record: &str) -> Result<CommitInfo> {
     let mut fields = record.splitn(6, FIELD);
@@ -232,6 +232,8 @@ impl Repository {
             args.push(format!("--grep={message}"));
         }
         if let Some(author) = &filter.author {
+            // Match the names the mailmap gives, which the list shows.
+            args.push("--use-mailmap".to_owned());
             args.push(format!("--author={author}"));
         }
         if let Some(code) = &filter.code {
@@ -330,7 +332,7 @@ impl Repository {
     /// The full details of one commit.
     pub fn commit_details(&self, oid: &Oid) -> Result<CommitDetails> {
         let format =
-            "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%G?%x1f%N%x1f%B";
+            "--format=%H%x1f%P%x1f%aN%x1f%aE%x1f%at%x1f%cN%x1f%cE%x1f%ct%x1f%G?%x1f%N%x1f%B";
         let output = self.git().run(
             &self
                 .git()

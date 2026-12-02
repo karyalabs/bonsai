@@ -201,7 +201,7 @@ impl Repository {
                 .run(
                     &self
                         .git()
-                        .command(["log", "--max-count=200", "--format=%H%x00%s%x00%an", &range])
+                        .command(["log", "--max-count=200", "--format=%H%x00%s%x00%aN", &range])
                         .cwd(&folder),
                 )
                 .ok()?;
