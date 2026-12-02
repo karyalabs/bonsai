@@ -606,6 +606,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 .filter_map(|(thread, note)| {
                     let position = note.position?;
                     Some(LineComment {
+                        start_line: None,
                         path: position.new_path.or(position.old_path)?,
                         line: position.new_line,
                         old_line: position
@@ -675,6 +676,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     message: "a discussion without notes".to_owned(),
                 })?;
             Ok(LineComment {
+                start_line: None,
                 path: target.path.clone(),
                 line: target.new_line,
                 old_line: target

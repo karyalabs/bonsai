@@ -2546,6 +2546,66 @@ impl HostedView {
         });
     }
 
+    /// Whether the selected pull request's branch is the one checked out
+    /// here, so its suggested changes can be applied to the files.
+    fn on_pull_branch(&self, cx: &App) -> bool {
+        let Some(item) = self.selected() else {
+            return false;
+        };
+        let Some(pull) = &item.pull else {
+            return false;
+        };
+        let local = if pull.head_fork.is_none() {
+            pull.head.clone()
+        } else {
+            format!("pr-{}", item.number)
+        };
+        self.model.read(cx).snapshot().is_some_and(
+            |s| matches!(&s.head, bonsai_git::Head::Branch { name, .. } if *name == local),
+        )
+    }
+
+    /// Writes a reviewer's suggested change into the file, checking first
+    /// that its lines still read as they did on the reviewed commit.
+    pub fn apply_suggestion(&mut self, change: SuggestedChange, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let reviewed = item.pull.as_ref().and_then(|p| p.head_sha.clone());
+        self.model.update(cx, |model, cx| {
+            model.run(
+                format!("Apply suggestion to {}", change.path),
+                move |repository| {
+                    // The reviewed commit, or HEAD when it hasn't been
+                    // fetched: the lines are checked against it either way.
+                    let git = repository.git();
+                    let revision = reviewed
+                        .filter(|sha| {
+                            git.run(
+                                &git.command([
+                                    "rev-parse",
+                                    "--verify",
+                                    "--quiet",
+                                    &format!("{sha}^{{commit}}"),
+                                ])
+                                .cwd(repository.root()),
+                            )
+                            .is_ok()
+                        })
+                        .unwrap_or_else(|| "HEAD".to_owned());
+                    repository.apply_suggestion(
+                        &revision,
+                        &change.path,
+                        change.start,
+                        change.end,
+                        &change.text,
+                    )
+                },
+                cx,
+            );
+        });
+    }
+
     /// Checks the selected pull request out in a worktree of its own, next
     /// to the repository's folder, and opens it in a tab, leaving the
     /// current branch and its changes alone. One already checked out in a
@@ -4126,6 +4186,14 @@ impl HostedView {
                 let resolve = view.clone();
                 let id = thread.to_owned();
                 let resolve_id = thread.to_owned();
+                // The latest suggested change in the thread, when the pull
+                // request's branch is the one checked out here.
+                let apply = in_thread
+                    .iter()
+                    .rev()
+                    .find_map(|c| suggested_change(c))
+                    .filter(|_| this.on_pull_branch(cx));
+                let apply_view = view.clone();
                 out.push(
                     div()
                         .flex()
@@ -4161,6 +4229,22 @@ impl HostedView {
                                     });
                                 }),
                         )
+                        .when_some(apply, |row, change| {
+                            row.child(
+                                Button::new(SharedString::from(format!(
+                                    "hosted.apply-suggestion.{thread}"
+                                )))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Apply Suggestion")
+                                .on_click(move |_, _, cx| {
+                                    let change = change.clone();
+                                    apply_view.update(cx, |this, cx| {
+                                        this.apply_suggestion(change, cx);
+                                    });
+                                }),
+                            )
+                        })
                         .into_any_element(),
                 );
             }
@@ -4285,8 +4369,76 @@ fn line_comment_card(comment: &LineComment, theme: &UiTheme) -> impl IntoElement
                             .child(format!("{} · {line}", when(&comment.comment.created_at))),
                     ),
             )
-            .child(div().text_sm().child(comment.comment.body.clone())),
+            .map(|card| match split_suggestion(&comment.comment.body) {
+                None => card.child(div().text_sm().child(comment.comment.body.clone())),
+                Some((before, code, after)) => card
+                    .when(!before.is_empty(), |card| {
+                        card.child(div().text_sm().child(before))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(c.border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .bg(c.muted)
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child("Suggested change"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(6.))
+                                    .bg(gpui_kit::Hsla::from(c.success).opacity(0.12))
+                                    .font_family(theme.fonts.mono.clone())
+                                    .text_sm()
+                                    .whitespace_nowrap()
+                                    .flex()
+                                    .flex_col()
+                                    .children(code.lines().map(|l| {
+                                        div().child(if l.is_empty() {
+                                            " ".to_owned()
+                                        } else {
+                                            l.to_owned()
+                                        })
+                                    }))
+                                    .when(code.is_empty(), |box_| {
+                                        box_.text_color(c.muted_foreground)
+                                            .child("Remove these lines")
+                                    }),
+                            ),
+                    )
+                    .when(!after.is_empty(), |card| {
+                        card.child(div().text_sm().child(after))
+                    }),
+            }),
     )
+}
+
+/// A comment's text around its ```` ```suggestion ```` block, and the
+/// suggested code: `None` when it has none.
+fn split_suggestion(body: &str) -> Option<(String, String, String)> {
+    let lines: Vec<&str> = body.lines().collect();
+    let open = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("```suggestion"))?;
+    let close = open
+        + 1
+        + lines[open + 1..]
+            .iter()
+            .position(|l| l.trim_start().starts_with("```"))?;
+    Some((
+        lines[..open].join("\n").trim().to_owned(),
+        lines[open + 1..close].join("\n"),
+        lines[close + 1..].join("\n").trim().to_owned(),
+    ))
 }
 
 fn state_color(state: ItemState, cx: &App) -> gpui_kit::Hsla {
@@ -4309,6 +4461,62 @@ fn branch_chip(name: String, cx: &App) -> impl IntoElement {
         .bg(c.muted)
         .text_color(c.foreground)
         .child(name)
+}
+
+/// A change a reviewer suggested in a line comment: lines `start` to `end`
+/// of `path` become `text`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuggestedChange {
+    pub path: String,
+    pub start: u32,
+    pub end: u32,
+    pub text: String,
+}
+
+/// The change a line comment suggests, from its ```` ```suggestion ````
+/// block. GitHub marks the lines with the comment's range; GitLab's
+/// ```` ```suggestion:-1+2 ```` reaches lines above and below the
+/// comment's.
+fn suggested_change(comment: &LineComment) -> Option<SuggestedChange> {
+    let line = comment.line?;
+    let mut lines = comment.comment.body.lines();
+    let fence = lines.find(|l| l.trim_start().starts_with("```suggestion"))?;
+    let spec = fence.trim().trim_start_matches("```suggestion");
+    let (above, below) = match spec.strip_prefix(':') {
+        Some(range) => {
+            let range = range.trim().strip_prefix('-')?;
+            let (above, below) = range.split_once('+')?;
+            (above.parse::<u32>().ok()?, below.parse::<u32>().ok()?)
+        }
+        None if spec.trim().is_empty() => (0, 0),
+        None => return None,
+    };
+    let mut text = Vec::new();
+    let mut closed = false;
+    for l in lines {
+        if l.trim_start().starts_with("```") {
+            closed = true;
+            break;
+        }
+        text.push(l);
+    }
+    if !closed {
+        return None;
+    }
+    let start = comment
+        .start_line
+        .unwrap_or(line)
+        .min(line)
+        .checked_sub(above)?;
+    if start == 0 {
+        return None;
+    }
+    Some(SuggestedChange {
+        path: comment.path.clone(),
+        start,
+        end: line + below,
+        text: text.join("\n"),
+    })
 }
 
 /// A branch name for work on an issue, such as `42-crash-on-empty-repo`:
@@ -4741,5 +4949,52 @@ mod tests {
             "7-one-two-three-four-five-six"
         );
         assert_eq!(issue_branch(3, "???"), "3");
+    }
+
+    fn line_comment(body: &str, line: u32, start_line: Option<u32>) -> LineComment {
+        LineComment {
+            path: "src/lib.rs".into(),
+            line: Some(line),
+            old_line: None,
+            start_line,
+            comment: Comment {
+                author: Person::default(),
+                body: body.into(),
+                created_at: String::new(),
+            },
+            thread: "1".into(),
+            resolved: false,
+        }
+    }
+
+    #[test]
+    fn reads_suggested_changes() {
+        let github = line_comment(
+            "Shorter:\n```suggestion\nlet a = 1;\nlet b = 2;\n```\nThanks",
+            12,
+            Some(10),
+        );
+        assert_eq!(
+            suggested_change(&github),
+            Some(SuggestedChange {
+                path: "src/lib.rs".into(),
+                start: 10,
+                end: 12,
+                text: "let a = 1;\nlet b = 2;".into(),
+            })
+        );
+        let gitlab = line_comment("```suggestion:-1+2\nx\n```", 5, None);
+        let change = suggested_change(&gitlab).unwrap();
+        assert_eq!((change.start, change.end), (4, 7));
+        // Deleting the line.
+        let delete = line_comment("```suggestion\n```", 3, None);
+        assert_eq!(suggested_change(&delete).unwrap().text, "");
+        for body in [
+            "No code here",
+            "```suggestion\nnever closed",
+            "```rust\nx\n```",
+        ] {
+            assert_eq!(suggested_change(&line_comment(body, 3, None)), None);
+        }
     }
 }

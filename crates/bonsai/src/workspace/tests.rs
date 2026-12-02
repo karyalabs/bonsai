@@ -1016,6 +1016,82 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn applies_a_reviewers_suggestion(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        std::fs::write(local.join("sync.rs"), "fn a() {}\nlet x = 1;\nlet y = 2;\n").unwrap();
+        git(&local, &["add", "--all"]);
+        git(&local, &["commit", "-q", "-m", "Start"]);
+        git(&local, &["switch", "-q", "-c", "feature/sync"]);
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Arc::new(Routes {
+            routes: vec![
+                (
+                    Method::Get,
+                    "/pulls?",
+                    format!("[{}]", pull(7, "feature/sync", "ada/engine", false)),
+                ),
+                (Method::Get, "/issues/7/comments", "[]".into()),
+            ],
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client,
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        let change = |start, end, text: &str| crate::hosted::SuggestedChange {
+            path: "sync.rs".into(),
+            start,
+            end,
+            text: text.into(),
+        };
+        view.update(cx, |view, cx| {
+            view.select(7, cx);
+            view.apply_suggestion(change(2, 3, "let xy = (1, 2);"), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(local.join("sync.rs")).unwrap(),
+            "fn a() {}\nlet xy = (1, 2);\n"
+        );
+
+        // Lines that changed since the review are left alone.
+        view.update(cx, |view, cx| {
+            view.apply_suggestion(change(2, 2, "nope"), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(local.join("sync.rs")).unwrap(),
+            "fn a() {}\nlet xy = (1, 2);\n"
+        );
+    }
+
+    #[gpui_kit::test]
     fn checks_pull_requests_out_in_worktrees(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

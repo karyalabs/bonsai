@@ -45,6 +45,7 @@ mod snapshot;
 mod sparse;
 mod stash;
 mod submodules;
+mod suggestion;
 mod sync;
 mod undo;
 mod version;

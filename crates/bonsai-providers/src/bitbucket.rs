@@ -740,6 +740,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                     let thread = root(c.id);
                     let place = places.get(&thread)?.clone();
                     Some(LineComment {
+                        start_line: None,
                         path: place.path,
                         line: place.line,
                         old_line: place.old_line,
@@ -805,6 +806,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 .await?;
             let comment: CommentBody = parse(&response.body)?;
             Ok(LineComment {
+                start_line: None,
                 path: target.path.clone(),
                 line: target.new_line,
                 old_line: target
