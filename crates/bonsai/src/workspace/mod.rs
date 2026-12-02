@@ -2690,6 +2690,13 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            HostedEvent::ShowCommit(sha) => {
+                if let Some(history) = this.tabs.get(this.active).map(|tab| tab.history.clone()) {
+                    let oid = Oid::new(sha.clone());
+                    history.update(cx, |history, cx| history.reveal(&oid, cx));
+                    this.set_section(Section::History, cx);
+                }
+            }
         });
         view.update(cx, HostedView::activate);
         let tab = &mut self.tabs[active];

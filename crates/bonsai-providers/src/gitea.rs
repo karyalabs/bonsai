@@ -9,8 +9,9 @@ use crate::{
     HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
     Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
     NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
-    PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, StateFilter, Verdict, count_lines, draft_title, github::next_link, percent_encode,
+    PullCommit, PullRequest, Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request,
+    Response, Result, StateFilter, Verdict, count_lines, draft_title, github::next_link,
+    percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -768,6 +769,23 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn pull_commits<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/pulls/{number}/commits?limit=50",
+                self.repo_url(full_name)?
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let commits: Vec<HostCommit> = self.parse(&response.body)?;
+            Ok(commits.into_iter().map(HostCommit::into_commit).collect())
+        })
+    }
+
     fn checks<'a>(
         &'a self,
         token: &'a str,
@@ -1392,6 +1410,50 @@ impl ReviewComment {
                 created_at: self.created_at,
             }
             .into_comment(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct HostCommit {
+    sha: String,
+    html_url: Option<String>,
+    commit: HostCommitDetail,
+    author: Option<HostCommitUser>,
+}
+
+#[derive(Deserialize)]
+struct HostCommitDetail {
+    message: String,
+    author: Option<HostCommitAuthor>,
+}
+
+#[derive(Deserialize)]
+struct HostCommitAuthor {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    date: String,
+}
+
+#[derive(Deserialize)]
+struct HostCommitUser {
+    login: String,
+}
+
+impl HostCommit {
+    fn into_commit(self) -> PullCommit {
+        let (name, date) = self
+            .commit
+            .author
+            .map(|a| (a.name, a.date))
+            .unwrap_or_default();
+        PullCommit {
+            title: crate::commit_title(&self.commit.message),
+            author: self.author.map_or(name, |user| user.login),
+            created_at: date,
+            web_url: self.html_url,
+            sha: self.sha,
         }
     }
 }

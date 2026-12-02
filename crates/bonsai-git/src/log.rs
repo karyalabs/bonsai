@@ -185,6 +185,20 @@ impl Repository {
         Ok(LogReader { stream })
     }
 
+    /// Whether the repository has the commit `sha`.
+    #[must_use]
+    pub fn has_commit(&self, sha: &str) -> bool {
+        let spec = format!("{sha}^{{commit}}");
+        self.git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["cat-file", "-e", spec.as_str()])
+                    .cwd(self.root()),
+            )
+            .is_ok_and(|output| output.status.success())
+    }
+
     /// Whether `path` names a file, in the work tree or at HEAD (a deleted
     /// file's history is still a file's).
     fn is_file(&self, path: &std::path::Path) -> bool {
