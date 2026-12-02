@@ -74,3 +74,45 @@ fn blames_each_line_on_the_commit_that_last_changed_it() {
         "it added the file"
     );
 }
+
+#[test]
+fn looks_past_the_commits_in_git_blame_ignore_revs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("app.py"), "x=1\ny=2\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start");
+    std::fs::write(root.join("app.py"), "x = 1\ny = 2\n").unwrap();
+    commit(&root, "Grace", "grace@example.com", "Format everything");
+    let g = git();
+    let format = g
+        .run(&g.command(["rev-parse", "HEAD"]).cwd(&root))
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_owned();
+
+    let blame = repository.blame(Path::new("app.py"), None).unwrap();
+    assert_eq!(blame.ignored_revs, 0);
+    assert_eq!(blame.commit_of(0).unwrap().summary, "Format everything");
+
+    std::fs::write(
+        root.join(bonsai_git::IGNORE_REVS_FILE),
+        format!("# Formatting\n{format} # black\n"),
+    )
+    .unwrap();
+    let blame = repository.blame(Path::new("app.py"), None).unwrap();
+    assert_eq!(blame.ignored_revs, 1);
+    assert_eq!(blame.commit_of(0).unwrap().summary, "Start");
+    assert_eq!(blame.commit_of(1).unwrap().author_name, "Ada");
+}
+
+#[test]
+fn counts_the_commits_an_ignore_file_lists() {
+    assert_eq!(
+        bonsai_git::count_ignored_revs(
+            "# a comment\n\nabc1234\nnot-a-hash\n0123456789abcdef0123456789abcdef01234567 # fmt\n"
+        ),
+        2
+    );
+}

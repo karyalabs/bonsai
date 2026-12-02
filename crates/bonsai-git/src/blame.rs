@@ -48,6 +48,21 @@ pub struct BlameLine {
 pub struct Blame {
     pub commits: Vec<BlameCommit>,
     pub lines: Vec<BlameLine>,
+    /// How many commits the repository asks blame to look past, such as
+    /// formatting changes listed in `.git-blame-ignore-revs`.
+    pub ignored_revs: usize,
+}
+
+/// The file GitHub and GitLab read commits to skip in blame from.
+pub const IGNORE_REVS_FILE: &str = ".git-blame-ignore-revs";
+
+/// How many commit ids an ignore-revs file lists, skipping comments.
+#[must_use]
+pub fn count_ignored_revs(text: &str) -> usize {
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .filter(|line| line.len() >= 7 && line.chars().all(|c| c.is_ascii_hexdigit()))
+        .count()
 }
 
 impl Blame {
@@ -161,12 +176,41 @@ impl Repository {
     /// When Git fails, for example because `rev` has no such file.
     pub fn blame(&self, path: &Path, rev: Option<&str>) -> Result<Blame> {
         let mut args = vec!["blame".to_owned(), "--porcelain".to_owned()];
+        // Git reads `blame.ignoreRevsFile` itself; the conventional file
+        // GitHub and GitLab honour is used when that isn't set.
+        let configured = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["config", "--path", "--get", "blame.ignoreRevsFile"])
+                    .cwd(self.root()),
+            )
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout_lossy().trim().to_owned())
+            .filter(|path| !path.is_empty());
+        let ignore_file = if let Some(path) = &configured {
+            Some(self.root().join(path))
+        } else {
+            let conventional = self.root().join(IGNORE_REVS_FILE);
+            conventional.is_file().then(|| {
+                args.push("--ignore-revs-file".to_owned());
+                args.push(IGNORE_REVS_FILE.to_owned());
+                conventional
+            })
+        };
+        let ignored_revs = ignore_file
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map_or(0, |text| count_ignored_revs(&text));
         if let Some(rev) = rev {
             args.push(rev.to_owned());
         }
         args.push("--".to_owned());
         args.push(path.to_string_lossy().into_owned());
         let output = self.git().run(&self.git().command(args).cwd(self.root()))?;
-        parse_porcelain(&output.stdout_lossy()).map_err(crate::Error::Parse)
+        let mut blame = parse_porcelain(&output.stdout_lossy()).map_err(crate::Error::Parse)?;
+        blame.ignored_revs = ignored_revs;
+        Ok(blame)
     }
 }
