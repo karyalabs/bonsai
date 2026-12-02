@@ -128,6 +128,13 @@ commit, from the Files view (`git grep`). A query in lowercase matches any
 case; one with a capital letter matches exactly. Binary files are skipped.
 _Avoid_: Find in files, filter (Files' filter matches names)
 
+**Folder identity**:
+A name and email Git uses for every repository inside a folder, such as
+work email under `~/work/`. Bonsai keeps it in its own config file and
+includes it from the global config with `includeIf "gitdir:~/work/"`, so
+Git and every other tool see it too. A repository's own identity
+(Repository settings) still wins. Set in Settings > Identities.
+
 **Co-author**:
 Someone else credited on a commit with a `Co-authored-by: Name <email>`
 trailer at the end of its message, which GitHub and GitLab show beside the
