@@ -139,8 +139,13 @@ impl Workspace {
         if key == self.repo_menu_key {
             return;
         }
-        if key.recents != self.repo_menu_key.recents && self.watch {
-            commands::set_recents(&key.recents, cx);
+        if (key.recents != self.repo_menu_key.recents || key.pinned != self.repo_menu_key.pinned)
+            && self.watch
+        {
+            // Pinned repositories lead File > Open Recent and the Dock menu.
+            let mut recents = key.pinned.clone();
+            recents.extend(self.session.unpinned_recents().cloned());
+            commands::set_recents(&recents, cx);
         }
         let this = cx.entity().downgrade();
         let mut items = Vec::new();
