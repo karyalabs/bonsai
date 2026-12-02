@@ -668,6 +668,10 @@ pub struct HostedView {
     action_error: Option<(u64, SharedString)>,
     /// The new comment, created on first render.
     composer: Option<Entity<TextareaState>>,
+    /// The item whose comment the composer holds, and the unsent comments
+    /// of the others, so a draft stays with the item it was written for.
+    composer_for: Option<u64>,
+    unsent: std::collections::HashMap<u64, String>,
     /// The item whose comment is being sent.
     posting: Option<u64>,
     /// The item being closed or reopened.
@@ -1102,6 +1106,8 @@ impl HostedView {
             setting_auto_merge: None,
             action_error: None,
             composer: None,
+            composer_for: None,
+            unsent: std::collections::HashMap::new(),
             posting: None,
             changing_state: None,
             fork: ForkState::Idle,
@@ -2461,6 +2467,50 @@ impl HostedView {
         }
     }
 
+    /// Puts the selected item's unsent comment in the composer, keeping
+    /// the one it held for the item it was written for.
+    fn swap_unsent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_for == self.selected {
+            return;
+        }
+        let Some(composer) = self.composer.clone() else {
+            return;
+        };
+        let text = composer.read(cx).value().to_string();
+        if let Some(previous) = self.composer_for {
+            if text.trim().is_empty() {
+                self.unsent.remove(&previous);
+            } else {
+                self.unsent.insert(previous, text);
+            }
+        }
+        let next = self
+            .selected
+            .and_then(|number| self.unsent.remove(&number))
+            .unwrap_or_default();
+        composer.update(cx, |input, cx| input.set_value(next, window, cx));
+        self.composer_for = self.selected;
+    }
+
+    /// Empties the comment just sent on item `number`: the composer, or
+    /// the item's unsent comment if another item was picked meanwhile.
+    fn clear_sent(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_for == Some(number) {
+            if let Some(composer) = self.composer.clone() {
+                composer.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        } else {
+            self.unsent.remove(&number);
+        }
+    }
+
+    /// Whether item `number` has a comment written but not sent, other than
+    /// the one being written now.
+    #[must_use]
+    pub fn has_unsent(&self, number: u64) -> bool {
+        self.unsent.contains_key(&number)
+    }
+
     /// The new line comment's editor.
     #[must_use]
     pub fn line_composer(&self) -> Option<&Entity<TextareaState>> {
@@ -2683,7 +2733,7 @@ impl HostedView {
                         if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
                             item.comments = item.comments.map(|n| n + 1);
                         }
-                        composer.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.clear_sent(number, window, cx);
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
                 }
@@ -2826,7 +2876,7 @@ impl HostedView {
                         if !body.is_empty() {
                             // The review's message joins the conversation.
                             this.conversations.remove(&number);
-                            composer.update(cx, |input, cx| input.set_value("", window, cx));
+                            this.clear_sent(number, window, cx);
                         }
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
@@ -4122,6 +4172,7 @@ impl HostedView {
         let selected = self.selected == Some(item.number);
         let number = item.number;
         let color = item_color(item, cx);
+        let unsent = self.has_unsent(number);
         let mut meta = format!(
             "#{} · {} · {}",
             item.number,
@@ -4182,6 +4233,23 @@ impl HostedView {
                         )
                     }),
             )
+            .when(unsent, |this| {
+                this.child(
+                    div()
+                        .pt(px(2.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(
+                            lucide(LucideIcon::PencilLine)
+                                .size(px(13.))
+                                .text_color(c.muted_foreground),
+                        )
+                        .child("Draft"),
+                )
+            })
     }
 
     fn render_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -6840,6 +6908,7 @@ impl Render for HostedView {
         self.update_assignees_menu(cx);
         self.update_milestone_menu(cx);
         self.ensure_composer(window, cx);
+        self.swap_unsent(window, cx);
         let search = self.ensure_search(window, cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
