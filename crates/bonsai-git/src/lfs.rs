@@ -5,6 +5,51 @@ use std::path::Path;
 
 use crate::{Error, Repository, Result};
 
+/// A file locked on the LFS server, so others can't push changes to it
+/// until it's unlocked (CONTEXT.md: LFS lock).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LfsLock {
+    pub id: String,
+    pub path: String,
+    /// Who holds the lock, as the server names them.
+    pub owner: String,
+    /// RFC 3339, such as `2026-12-01T10:00:00Z`.
+    pub locked_at: String,
+}
+
+#[derive(serde::Deserialize)]
+struct LockJson {
+    id: String,
+    path: String,
+    #[serde(default)]
+    owner: Option<OwnerJson>,
+    #[serde(default)]
+    locked_at: String,
+}
+
+#[derive(serde::Deserialize)]
+struct OwnerJson {
+    name: String,
+}
+
+/// Reads `git lfs locks --json` (or `lock --json`) output, sorted by path.
+pub fn parse_lfs_locks(json: &str) -> Result<Vec<LfsLock>> {
+    let locks: Vec<LockJson> = serde_json::from_str(json.trim()).map_err(|error| {
+        Error::Refused(format!("Git LFS sent locks Bonsai can't read: {error}"))
+    })?;
+    let mut locks: Vec<LfsLock> = locks
+        .into_iter()
+        .map(|lock| LfsLock {
+            id: lock.id,
+            path: lock.path,
+            owner: lock.owner.map(|o| o.name).unwrap_or_default(),
+            locked_at: lock.locked_at,
+        })
+        .collect();
+    locks.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(locks)
+}
+
 /// The pointer Git LFS commits instead of a file's contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LfsPointer {
@@ -181,6 +226,39 @@ impl Repository {
     pub fn lfs_pull(&self) -> Result<()> {
         self.require_lfs()?;
         self.lfs_git(["lfs", "pull"])?;
+        Ok(())
+    }
+
+    /// The files locked on the LFS server, by anyone.
+    pub fn lfs_locks(&self) -> Result<Vec<LfsLock>> {
+        self.require_lfs()?;
+        let output = self.lfs_git(["lfs", "locks", "--json"])?;
+        let locks = parse_lfs_locks(&output.stdout_lossy())?;
+        if locks.is_empty() {
+            // Git LFS 3.4 prints `[]` and succeeds when it can't reach the
+            // server with --json; without it, it reports the error.
+            self.lfs_git(["lfs", "locks"])?;
+        }
+        Ok(locks)
+    }
+
+    /// Locks `path` on the LFS server so only you can push changes to it.
+    pub fn lfs_lock(&self, path: &str) -> Result<()> {
+        self.require_lfs()?;
+        self.lfs_git(["lfs", "lock", "--json", "--", path])?;
+        Ok(())
+    }
+
+    /// Releases `lock`. Without `force` Git LFS refuses a file with
+    /// uncommitted changes, or a lock someone else holds; with it, the
+    /// server decides whether you may break the lock.
+    pub fn lfs_unlock(&self, lock: &LfsLock, force: bool) -> Result<()> {
+        self.require_lfs()?;
+        let mut args = vec!["lfs", "unlock", "--json", "--id", lock.id.as_str()];
+        if force {
+            args.push("--force");
+        }
+        self.lfs_git(args)?;
         Ok(())
     }
 }

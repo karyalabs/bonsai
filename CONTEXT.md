@@ -72,6 +72,14 @@ on the LFS server. Storing a file with LFS adds its pattern; files already in
 history stay as they are until purged or rewritten.
 _Avoid_: Large files (any big file), annex
 
+**LFS lock**:
+A claim on one file, held on the LFS server, so only its holder can push
+changes to it: for files that can't be merged, such as artwork. A file is
+locked from its menu in Files; Repository Settings lists every lock with
+who holds it, and unlocks one (Force breaks someone else's, if the server
+allows it).
+_Avoid_: Checkout (other version control systems' word), reservation
+
 **Sparse checkout**:
 A working tree with only some of the repository's folders on disk, chosen in
 Repository Settings (Git's cone mode: whole folders, plus the files at the
