@@ -1353,6 +1353,62 @@ fn edits_and_deletes_comments() {
 }
 
 #[test]
+fn reacts_to_comments_on_github() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/issues/7/comments?per_page=100",
+            json(
+                200,
+                r#"[{"id":901,"user":{"login":"grace","type":"User"},"body":"Ship it","created_at":"2026-11-12T09:00:00Z",
+                     "reactions":{"url":"x","total_count":3,"+1":2,"-1":0,"laugh":0,"hooray":1,"confused":0,"heart":0,"rocket":0,"eyes":0}}]"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/issues/comments/901/reactions?content=%2B1&per_page=100",
+            json(
+                200,
+                r#"[{"id":11,"user":{"login":"grace"},"content":"+1"},{"id":12,"user":{"login":"Ada"},"content":"+1"}]"#,
+            ),
+        ),
+        (
+            Method::Delete,
+            "https://api.github.com/repos/ada/engine/issues/comments/901/reactions/12",
+            json(204, ""),
+        ),
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/issues/comments/901/reactions?content=rocket&per_page=100",
+            json(200, "[]"),
+        ),
+        (
+            Method::Post,
+            "https://api.github.com/repos/ada/engine/issues/comments/901/reactions",
+            json(201, r#"{"id":13}"#),
+        ),
+    ]);
+    let github = GitHub::new(&client);
+    assert!(github.can_react());
+    let comments = block_on(github.comments("t", "ada/engine", ItemKind::PullRequest, 7)).unwrap();
+    let counts: Vec<(&str, u32)> = comments[0]
+        .reactions
+        .iter()
+        .map(|r| (r.content.as_str(), r.count))
+        .collect();
+    assert_eq!(counts, [("+1", 2), ("hooray", 1)]);
+    assert!(!block_on(github.toggle_reaction("t", "ada/engine", "901", "+1", "ada")).unwrap());
+    assert!(block_on(github.toggle_reaction("t", "ada/engine", "901", "rocket", "ada")).unwrap());
+    assert_eq!(
+        String::from_utf8_lossy(&client.requests()[4].body),
+        r#"{"content":"rocket"}"#
+    );
+    assert!(client.finished());
+    let gitlab_client = Recorded::new(Vec::new());
+    assert!(!GitLab::new(&gitlab_client).can_react());
+}
+
+#[test]
 fn puts_items_in_milestones() {
     let github_client = Recorded::new(vec![
         (

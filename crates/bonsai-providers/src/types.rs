@@ -254,6 +254,38 @@ pub struct Comment {
     pub body: String,
     /// RFC 3339.
     pub created_at: String,
+    /// Reactions people left on it, when the host reports them.
+    pub reactions: Vec<Reaction>,
+}
+
+/// The reactions a comment can get, as GitHub names them, in the order
+/// hosts show them.
+pub const REACTIONS: [&str; 8] = [
+    "+1", "-1", "laugh", "hooray", "confused", "heart", "rocket", "eyes",
+];
+
+/// The emoji for a reaction in [`REACTIONS`].
+#[must_use]
+pub fn reaction_emoji(content: &str) -> &'static str {
+    match content {
+        "+1" => "👍",
+        "-1" => "👎",
+        "laugh" => "😄",
+        "hooray" => "🎉",
+        "confused" => "😕",
+        "heart" => "❤️",
+        "rocket" => "🚀",
+        "eyes" => "👀",
+        _ => "•",
+    }
+}
+
+/// How many people left one reaction on a comment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reaction {
+    /// One of [`REACTIONS`].
+    pub content: String,
+    pub count: u32,
 }
 
 /// A review comment on one line of a pull request's diff.
@@ -940,6 +972,30 @@ pub trait Provider: Send + Sync {
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} items can't be assigned from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether reactions can be left on conversation comments from Bonsai.
+    fn can_react(&self) -> bool {
+        false
+    }
+
+    /// Leaves the reaction `content` ([`REACTIONS`]) on the conversation
+    /// comment with `id`, or takes it back if `me` already left it. Returns
+    /// whether it is now there.
+    fn toggle_reaction<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _id: &'a str,
+        _content: &'a str,
+        _me: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} reactions can't be left from Bonsai."
             )))
         })
     }

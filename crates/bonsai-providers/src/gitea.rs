@@ -1228,6 +1228,7 @@ impl CommentBody {
             author: self.user.map(User::into_person).unwrap_or_default(),
             body: self.body.unwrap_or_default(),
             created_at: self.created_at,
+            reactions: Vec::new(),
         }
     }
 }

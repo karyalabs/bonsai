@@ -10,8 +10,8 @@ use crate::{
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
     ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Page, Person, Provider, ProviderKind, PullRequest,
-    Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request, Response, Result,
-    StateFilter, Verdict, form_encode, percent_encode,
+    REACTIONS, Reaction, Release, ReleaseAsset, RemoteRepository, RepositoryQuery, Request,
+    Response, Result, StateFilter, Verdict, form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -556,6 +556,15 @@ struct CommentBody {
     user: Option<CommentUser>,
     body: Option<String>,
     created_at: String,
+    #[serde(default)]
+    reactions: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// One person's reaction, as a comment's reaction list reports it.
+#[derive(Deserialize)]
+struct ReactionBody {
+    id: u64,
+    user: Option<Author>,
 }
 
 impl CommentBody {
@@ -572,6 +581,21 @@ impl CommentBody {
                 .unwrap_or_default(),
             body: self.body.unwrap_or_default(),
             created_at: self.created_at,
+            reactions: self
+                .reactions
+                .map(|counts| {
+                    REACTIONS
+                        .iter()
+                        .filter_map(|content| {
+                            let count = counts.get(*content)?.as_u64()?;
+                            Some(Reaction {
+                                content: (*content).to_owned(),
+                                count: u32::try_from(count).ok().filter(|n| *n > 0)?,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
@@ -866,6 +890,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                             user: c.user,
                             body: c.body,
                             created_at: c.created_at,
+                            reactions: None,
                         }
                         .into_comment(),
                     }
@@ -920,6 +945,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     user: c.user,
                     body: c.body,
                     created_at: c.created_at,
+                    reactions: None,
                 }
                 .into_comment(),
             })
@@ -955,6 +981,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 user: c.user,
                 body: c.body,
                 created_at: c.created_at,
+                reactions: None,
             }
             .into_comment())
         })
@@ -1465,6 +1492,53 @@ impl<C: HttpClient> Provider for GitHub<C> {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    fn can_react(&self) -> bool {
+        true
+    }
+
+    fn toggle_reaction<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: &'a str,
+        content: &'a str,
+        me: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/issues/comments/{id}/reactions",
+                self.repo_url(full_name)?
+            );
+            let response = self
+                .send(
+                    Request::get(format!(
+                        "{url}?content={}&per_page=100",
+                        percent_encode(content)
+                    )),
+                    Some(token),
+                )
+                .await?;
+            let reactions: Vec<ReactionBody> = self.parse(&response.body)?;
+            let mine = reactions.into_iter().find(|r| {
+                r.user
+                    .as_ref()
+                    .is_some_and(|u| u.login.eq_ignore_ascii_case(me))
+            });
+            if let Some(mine) = mine {
+                self.send(Request::delete(format!("{url}/{}", mine.id)), Some(token))
+                    .await?;
+                return Ok(false);
+            }
+            self.send(
+                Request::post(url, json!({ "content": content }).to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(true)
         })
     }
 

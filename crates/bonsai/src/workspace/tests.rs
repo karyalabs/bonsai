@@ -2015,6 +2015,7 @@ mod hosted {
         let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
         ada(&root, &store);
         let client = Canned(vec![
+            ("/reactions", "[]".to_owned()),
             ("/issues/comments/", "{}".to_owned()),
             (
                 "/issues/4/comments",
@@ -2064,6 +2065,16 @@ mod hosted {
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.comment_edit().is_none()));
         assert_eq!(comments(cx)[0].0, "Edited");
+        // Anyone's comment takes a reaction.
+        view.update(cx, |view, cx| view.toggle_reaction("902", "heart", cx));
+        cx.run_until_parked();
+        let hearts = view.read_with(cx, |view, _| match view.conversation(4) {
+            Some(crate::hosted::Conversation::Loaded(comments)) => comments[1].reactions.clone(),
+            _ => Vec::new(),
+        });
+        assert_eq!(hearts.len(), 1);
+        assert_eq!((hearts[0].content.as_str(), hearts[0].count), ("heart", 1));
+        assert!(view.read_with(cx, |view, _| view.reacted("902", "heart")));
         view.update(cx, |view, cx| view.confirm_delete_comment(Some("901"), cx));
         assert_eq!(
             view.read_with(cx, |view, _| view

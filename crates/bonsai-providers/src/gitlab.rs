@@ -622,6 +622,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                             author: note.author.map(User::into_person).unwrap_or_default(),
                             body: note.body,
                             created_at: note.created_at,
+                            reactions: Vec::new(),
                         },
                     })
                 })
@@ -693,6 +694,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     author: note.author.map(User::into_person).unwrap_or_default(),
                     body: note.body,
                     created_at: note.created_at,
+                    reactions: Vec::new(),
                 },
             })
         })
@@ -1582,6 +1584,7 @@ impl Note {
             author: self.author.map(User::into_person).unwrap_or_default(),
             body: self.body,
             created_at: self.created_at,
+            reactions: Vec::new(),
         }
     }
 }

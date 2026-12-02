@@ -15,7 +15,8 @@ use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
     ChangedFile, Check, CheckState, Comment, FileChange, HttpClient, Issue, ItemEdit, ItemKind,
     ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod, Milestone, Person, Provider,
-    ProviderKind, PullRequest, StateFilter, Verdict, hosted_repository,
+    ProviderKind, PullRequest, REACTIONS, Reaction, StateFilter, Verdict, hosted_repository,
+    reaction_emoji,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -459,6 +460,13 @@ pub struct HostedView {
     confirm_delete_comment: Option<(u64, String)>,
     /// The comment whose edit or deletion is being sent.
     saving_comment: Option<String>,
+    /// The comment whose reaction picker is open.
+    picking_reaction: Option<String>,
+    /// The comment a reaction is being left on or taken back from.
+    reacting: Option<String>,
+    /// Reactions left from here, by comment id and reaction, to show as
+    /// yours.
+    my_reactions: std::collections::HashSet<(String, String)>,
     /// The pull request being made a draft, or ready for review.
     drafting: Option<u64>,
     tasks: Vec<Task<()>>,
@@ -488,6 +496,38 @@ pub enum Milestones {
     Loading,
     Loaded(Vec<Milestone>),
     Failed(SharedString),
+}
+
+/// Counts one more (or one fewer) `content` reaction, keeping them in
+/// [`REACTIONS`] order and dropping one nobody has left.
+pub fn count_reaction(reactions: &mut Vec<Reaction>, content: &str, added: bool) {
+    if let Some(i) = reactions.iter().position(|r| r.content == content) {
+        if added {
+            reactions[i].count += 1;
+        } else if reactions[i].count <= 1 {
+            reactions.remove(i);
+        } else {
+            reactions[i].count -= 1;
+        }
+    } else if added {
+        let rank = |c: &str| {
+            REACTIONS
+                .iter()
+                .position(|r| *r == c)
+                .unwrap_or(REACTIONS.len())
+        };
+        let at = reactions
+            .iter()
+            .position(|r| rank(&r.content) > rank(content))
+            .unwrap_or(reactions.len());
+        reactions.insert(
+            at,
+            Reaction {
+                content: content.to_owned(),
+                count: 1,
+            },
+        );
+    }
 }
 
 /// How a milestone's due date reads: "Due Dec 10, 2026".
@@ -749,6 +789,9 @@ impl HostedView {
             comment_edit: None,
             confirm_delete_comment: None,
             saving_comment: None,
+            picking_reaction: None,
+            reacting: None,
+            my_reactions: std::collections::HashSet::new(),
             drafting: None,
             tasks: Vec::new(),
         }
@@ -1366,6 +1409,90 @@ impl HostedView {
             && self
                 .session()
                 .is_ok_and(|(_, _, provider)| provider.can_edit_comments())
+    }
+
+    /// Whether reactions can be left on `comment` from here.
+    #[must_use]
+    pub fn can_react(&self, comment: &Comment) -> bool {
+        !comment.id.is_empty()
+            && self.me().is_some()
+            && self
+                .session()
+                .is_ok_and(|(_, _, provider)| provider.can_react())
+    }
+
+    /// Opens or closes the reaction picker on the comment with `id`.
+    pub fn pick_reaction(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.picking_reaction = if self.picking_reaction.as_deref() == Some(id) {
+            None
+        } else {
+            Some(id.to_owned())
+        };
+        cx.notify();
+    }
+
+    /// Leaves `content` on the selected item's comment with `id`, or takes
+    /// it back if it is already yours.
+    pub fn toggle_reaction(&mut self, id: &str, content: &str, cx: &mut Context<Self>) {
+        let Some(number) = self.selected else {
+            return;
+        };
+        if self.reacting.is_some() {
+            return;
+        }
+        let Some(me) = self.me().map(str::to_owned) else {
+            return;
+        };
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        let id = id.to_owned();
+        let content = content.to_owned();
+        self.reacting = Some(id.clone());
+        self.picking_reaction = None;
+        self.action_error = None;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .toggle_reaction(&api, &target.full_name, &id, &content, &me)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.reacting = None;
+                match result {
+                    Ok(added) => {
+                        let key = (id.clone(), content.clone());
+                        if added {
+                            this.my_reactions.insert(key);
+                        } else {
+                            this.my_reactions.remove(&key);
+                        }
+                        if let Some(Conversation::Loaded(comments)) =
+                            this.conversations.get_mut(&number)
+                            && let Some(comment) = comments.iter_mut().find(|c| c.id == id)
+                        {
+                            count_reaction(&mut comment.reactions, &content, added);
+                        }
+                    }
+                    Err(error) => {
+                        this.action_error =
+                            Some((number, format!("Couldn't react: {error}").into()));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Whether `content` on the comment with `id` was left from here.
+    #[must_use]
+    pub fn reacted(&self, id: &str, content: &str) -> bool {
+        self.my_reactions
+            .contains(&(id.to_owned(), content.to_owned()))
     }
 
     /// The comment being edited, and its editor.
@@ -4170,6 +4297,9 @@ impl HostedView {
                 cx,
             ));
         }
+        if let Some(reactions) = Self::render_reactions(view, this, index, comment, cx) {
+            card = card.child(reactions);
+        }
         if confirming {
             let on_delete = view.clone();
             let on_keep = view.clone();
@@ -4208,6 +4338,110 @@ impl HostedView {
             );
         }
         card.into_any_element()
+    }
+
+    /// A comment's reactions, each a button that leaves or takes back that
+    /// reaction, and a picker for a new one.
+    fn render_reactions(
+        view: &Entity<Self>,
+        this: &Self,
+        index: usize,
+        comment: &Comment,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let can_react = this.can_react(comment);
+        if comment.reactions.is_empty() && !can_react {
+            return None;
+        }
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let busy = this.reacting.as_deref() == Some(comment.id.as_str());
+        let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
+        for reaction in &comment.reactions {
+            let mine = this.reacted(&comment.id, &reaction.content);
+            let on_click = view.clone();
+            let id = comment.id.clone();
+            let content = reaction.content.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!(
+                    "hosted.reaction.{index}.{}",
+                    reaction.content
+                )))
+                .variant(if mine {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Outline
+                })
+                .size(ButtonSize::Xs)
+                .aria_label(format!("{} {}", reaction.content, reaction.count))
+                .disabled(!can_react || busy)
+                .child(format!(
+                    "{} {}",
+                    reaction_emoji(&reaction.content),
+                    reaction.count
+                ))
+                .on_click(move |_, _, cx| {
+                    on_click.update(cx, |this, cx| this.toggle_reaction(&id, &content, cx));
+                }),
+            );
+        }
+        if can_react {
+            let on_pick = view.clone();
+            let id = comment.id.clone();
+            row = row.child(
+                Button::new(("hosted.reaction.add", index))
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::IconSm)
+                    .aria_label("Add reaction")
+                    .disabled(busy)
+                    .child(
+                        lucide(LucideIcon::FaceSlightlySmilingPlus)
+                            .size(px(14.))
+                            .text_color(c.muted_foreground),
+                    )
+                    .on_click(move |_, _, cx| {
+                        on_pick.update(cx, |this, cx| this.pick_reaction(&id, cx));
+                    }),
+            );
+        }
+        let picking = can_react && this.picking_reaction.as_deref() == Some(comment.id.as_str());
+        let picker = picking.then(|| {
+            let mut picker = div()
+                .flex()
+                .flex_wrap()
+                .gap(px(2.))
+                .p(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.border)
+                .bg(c.popover);
+            for content in REACTIONS {
+                let on_click = view.clone();
+                let id = comment.id.clone();
+                picker = picker.child(
+                    Button::new(SharedString::from(format!(
+                        "hosted.reaction.pick.{index}.{content}"
+                    )))
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::IconSm)
+                    .aria_label(content)
+                    .child(reaction_emoji(content))
+                    .on_click(move |_, _, cx| {
+                        on_click.update(cx, |this, cx| this.toggle_reaction(&id, content, cx));
+                    }),
+                );
+            }
+            div().flex().child(picker)
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(row)
+                .children(picker)
+                .into_any_element(),
+        )
     }
 
     /// The milestone an item is in, and a menu to change it.
@@ -5548,10 +5782,30 @@ mod tests {
                 author: Person::default(),
                 body: body.into(),
                 created_at: String::new(),
+                reactions: Vec::new(),
             },
             thread: "1".into(),
             resolved: false,
         }
+    }
+
+    #[test]
+    fn counts_reactions_in_order() {
+        let mut reactions = Vec::new();
+        count_reaction(&mut reactions, "rocket", true);
+        count_reaction(&mut reactions, "+1", true);
+        count_reaction(&mut reactions, "+1", true);
+        count_reaction(&mut reactions, "heart", true);
+        let shown = |r: &[Reaction]| {
+            r.iter()
+                .map(|r| format!("{}{}", r.content, r.count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&reactions), ["+12", "heart1", "rocket1"]);
+        count_reaction(&mut reactions, "+1", false);
+        count_reaction(&mut reactions, "heart", false);
+        count_reaction(&mut reactions, "eyes", false);
+        assert_eq!(shown(&reactions), ["+11", "rocket1"]);
     }
 
     #[test]
