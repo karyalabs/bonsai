@@ -1998,9 +1998,11 @@ mod hosted {
             workspace.open_path(&local, true, cx).unwrap();
         });
         cx.run_until_parked();
+        // Read in the background, so the sidebar can count them.
+        let inbox = workspace.read_with(cx, |w, _| w.inbox_view()).unwrap();
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 3));
         cx.dispatch_action(commands::ShowInbox);
         cx.run_until_parked();
-        let inbox = workspace.read_with(cx, |w, _| w.inbox_view()).unwrap();
         inbox.read_with(cx, |inbox, _| {
             assert_eq!(inbox.notifications().len(), 3);
             assert_eq!(inbox.selected().unwrap().title, "Add the sync bar");

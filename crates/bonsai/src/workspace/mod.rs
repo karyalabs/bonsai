@@ -142,7 +142,8 @@ struct RepositoryTab {
     issues: Option<(Entity<HostedView>, Subscription)>,
     runs: Option<Entity<RunsView>>,
     releases: Option<Entity<ReleasesView>>,
-    inbox: Option<(Entity<InboxView>, Subscription)>,
+    inbox: Entity<InboxView>,
+    _inbox_events: Subscription,
     _events: Subscription,
     _history_events: Subscription,
     _changes_events: Subscription,
@@ -465,6 +466,20 @@ impl Workspace {
                 pull
             });
             cx.observe(&branch_pull, |_, _, cx| cx.notify()).detach();
+            let inbox_env = self.hosted_env();
+            let inbox = cx.new(|cx| {
+                let mut inbox = InboxView::new(model.clone(), cx);
+                inbox.set_hosted_env(inbox_env, cx);
+                inbox
+            });
+            cx.observe(&inbox, |_, _, cx| cx.notify()).detach();
+            let inbox_events = cx.subscribe(&inbox, |this, _, event: &InboxEvent, cx| {
+                let (section, number) = match *event {
+                    InboxEvent::OpenPull(number) => (Section::PullRequests, number),
+                    InboxEvent::OpenIssue(number) => (Section::Issues, number),
+                };
+                this.show_hosted_item(section, number, cx);
+            });
             let refs = cx.new(|cx| RefsPanel::new(model.clone(), cx));
             refs.update(cx, |refs, cx| refs.set_pulls(branch_pull.clone(), cx));
             let sync = cx.new(|cx| SyncBar::new(model.clone(), cx));
@@ -728,7 +743,8 @@ impl Workspace {
                 issues: None,
                 runs: None,
                 releases: None,
-                inbox: None,
+                inbox,
+                _inbox_events: inbox_events,
                 _changes_events: changes_events,
                 _history_events: history_events,
                 _refs_events: refs_events,
@@ -2581,7 +2597,7 @@ impl Workspace {
             releases.update(cx, ReleasesView::load);
         }
         if section == Section::Inbox
-            && let Some(inbox) = self.ensure_inbox(cx)
+            && let Some(inbox) = self.inbox_view()
         {
             inbox.update(cx, InboxView::load);
         }
@@ -2598,6 +2614,8 @@ impl Workspace {
                 .update(cx, |diff, _| diff.set_hosted_env(env.clone()));
             tab.branch_pull
                 .update(cx, |pull, cx| pull.set_hosted_env(env.clone(), cx));
+            tab.inbox
+                .update(cx, |inbox, cx| inbox.set_hosted_env(env.clone(), cx));
             tab.changes
                 .update(cx, |changes, cx| changes.set_hosted_env(env.clone(), cx));
             tab.history
@@ -2695,35 +2713,10 @@ impl Workspace {
         Some(releases)
     }
 
-    /// The active tab's Inbox, building it on first use.
-    fn ensure_inbox(&mut self, cx: &mut Context<Self>) -> Option<Entity<InboxView>> {
-        let active = self.active;
-        let tab = self.tabs.get(active)?;
-        if let Some((inbox, _)) = &tab.inbox {
-            return Some(inbox.clone());
-        }
-        let model = tab.model.clone();
-        let env = self.hosted_env();
-        let inbox = cx.new(|_| InboxView::new(model, env));
-        let events = cx.subscribe(&inbox, |this, _, event: &InboxEvent, cx| {
-            let (section, number) = match *event {
-                InboxEvent::OpenPull(number) => (Section::PullRequests, number),
-                InboxEvent::OpenIssue(number) => (Section::Issues, number),
-            };
-            this.show_hosted_item(section, number, cx);
-        });
-        self.tabs[active].inbox = Some((inbox.clone(), events));
-        Some(inbox)
-    }
-
-    /// The active tab's Inbox, if it is built.
+    /// The active tab's Inbox.
     #[must_use]
     pub fn inbox_view(&self) -> Option<Entity<InboxView>> {
-        self.tabs
-            .get(self.active)?
-            .inbox
-            .as_ref()
-            .map(|(inbox, _)| inbox.clone())
+        Some(self.tabs.get(self.active)?.inbox.clone())
     }
 
     /// The active tab's Releases view, if it is built.
@@ -3255,6 +3248,7 @@ impl Workspace {
             })
         });
         if hosted {
+            let unread = self.inbox_view().map_or(0, |inbox| inbox.read(cx).unread());
             sidebar = sidebar
                 .child(
                     SidebarItem::new("workspace.section.inbox", "Inbox")
@@ -3263,6 +3257,9 @@ impl Workspace {
                                 .size(px(16.))
                                 .text_color(c.sidebar_foreground),
                         )
+                        .when(unread > 0, |item| {
+                            item.trailing(sidebar_badge(unread.to_string(), cx))
+                        })
                         .selected(self.section == Section::Inbox)
                         .on_activate(cx.listener(|this, _, _, cx| {
                             this.set_section(Section::Inbox, cx);
