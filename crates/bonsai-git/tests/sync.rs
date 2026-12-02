@@ -263,3 +263,64 @@ fn publishes_branches_and_manages_remotes() {
     s.a.remove_remote("upstream").unwrap();
     assert_eq!(s.a.snapshot().unwrap().remotes.len(), 0);
 }
+
+#[test]
+fn force_pushes_a_rebased_stack_in_one_go() {
+    let s = setup();
+    let root = s.a.root();
+    // A stack: part-1 under part-2, both published.
+    run(root, &["switch", "-q", "-c", "part-1"]);
+    commit(root, "p1.txt", "1");
+    run(root, &["switch", "-q", "-c", "part-2"]);
+    commit(root, "p2.txt", "2");
+    for branch in ["part-1", "part-2"] {
+        s.a.push(
+            &PushRequest::new("origin", branch).set_upstream(),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    // An unrelated branch isn't part of the stack.
+    run(root, &["branch", "-q", "elsewhere", "main"]);
+    // main moves on, and the stack is rebased onto it, moving part-1 too.
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m");
+    s.a.push(&PushRequest::new("origin", "main"), None, None)
+        .unwrap();
+    run(root, &["switch", "-q", "part-2"]);
+    run(root, &["rebase", "-q", "--update-refs", "main"]);
+
+    assert_eq!(
+        s.a.branch_stack("part-2", "origin/main").unwrap(),
+        ["part-1", "part-2"]
+    );
+    assert_eq!(
+        s.a.branch_stack("part-1", "origin/main").unwrap(),
+        ["part-1"]
+    );
+
+    // Different remotes can't go in one push.
+    let mixed = [
+        PushRequest::new("origin", "part-1").force_with_lease(),
+        PushRequest::new("upstream", "part-2").force_with_lease(),
+    ];
+    assert!(s.a.push_branches(&mixed, None, None).is_err());
+
+    let stack = [
+        PushRequest::new("origin", "part-1").force_with_lease(),
+        PushRequest::new("origin", "part-2").force_with_lease(),
+    ];
+    s.a.push_branches(&stack, None, None).unwrap();
+    for branch in ["part-1", "part-2"] {
+        assert_eq!(
+            run(&s.remote, &["rev-parse", branch]),
+            run(root, &["rev-parse", branch]),
+            "{branch}"
+        );
+    }
+    assert_eq!(
+        run(&s.remote, &["rev-parse", "part-1~1"]),
+        run(&s.remote, &["rev-parse", "main"])
+    );
+}

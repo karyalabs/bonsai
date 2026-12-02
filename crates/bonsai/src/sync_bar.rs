@@ -44,26 +44,8 @@ impl PushPlan {
         if snapshot.remotes.is_empty() {
             return Self::Unavailable("Add a remote to push to.");
         }
-        let upstream = snapshot
-            .branches
-            .iter()
-            .find(|b| b.name == *name)
-            .and_then(|b| b.upstream.as_ref())
-            .filter(|u| !u.gone);
-        if let Some(upstream) = upstream {
-            // The longest remote name that prefixes the upstream wins, since
-            // remote names may contain `/`.
-            if let Some(remote) = snapshot
-                .remotes
-                .iter()
-                .filter(|r| upstream.name.starts_with(&format!("{}/", r.name)))
-                .max_by_key(|r| r.name.len())
-            {
-                let remote_branch = &upstream.name[remote.name.len() + 1..];
-                return Self::Upstream(
-                    PushRequest::new(remote.name.clone(), name.clone()).to_branch(remote_branch),
-                );
-            }
+        if let Some(request) = upstream_request(snapshot, name) {
+            return Self::Upstream(request);
         }
         let mut remotes: Vec<String> = snapshot.remotes.iter().map(|r| r.name.clone()).collect();
         // `origin` first, as Git's default.
@@ -75,13 +57,85 @@ impl PushPlan {
     }
 }
 
+/// A push of `branch` to its upstream, when it has one on a known remote.
+#[must_use]
+pub fn upstream_request(snapshot: &Snapshot, branch: &str) -> Option<PushRequest> {
+    let upstream = snapshot
+        .branches
+        .iter()
+        .find(|b| b.name == branch)
+        .and_then(|b| b.upstream.as_ref())
+        .filter(|u| !u.gone)?;
+    // The longest remote name that prefixes the upstream wins, since
+    // remote names may contain `/`.
+    let remote = snapshot
+        .remotes
+        .iter()
+        .filter(|r| upstream.name.starts_with(&format!("{}/", r.name)))
+        .max_by_key(|r| r.name.len())?;
+    let remote_branch = &upstream.name[remote.name.len() + 1..];
+    Some(PushRequest::new(remote.name.clone(), branch.to_owned()).to_branch(remote_branch))
+}
+
+/// Where `branch`'s own commits start: the main branch's upstream, else
+/// the main branch, unless `branch` is the main branch.
+#[must_use]
+pub fn main_base(snapshot: &Snapshot, branch: &str) -> Option<String> {
+    let main = ["main", "master", "trunk", "develop"]
+        .into_iter()
+        .find_map(|name| snapshot.branches.iter().find(|b| b.name == name))?;
+    if main.name == branch {
+        return None;
+    }
+    Some(
+        main.upstream
+            .as_ref()
+            .filter(|u| !u.gone)
+            .map_or_else(|| main.name.clone(), |u| u.name.clone()),
+    )
+}
+
+/// The force pushes that bring a rebased stack's remote branches up to
+/// date: every branch in `stack` with an upstream on the current branch's
+/// remote, when at least one of them differs from its upstream and there
+/// are two or more. Lowest first, ending with the current branch.
+#[must_use]
+pub fn stack_pushes(snapshot: &Snapshot, current: &str, stack: &[String]) -> Vec<PushRequest> {
+    let Some(remote) = upstream_request(snapshot, current).map(|r| r.remote) else {
+        return Vec::new();
+    };
+    let requests: Vec<PushRequest> = stack
+        .iter()
+        .filter_map(|name| upstream_request(snapshot, name))
+        .filter(|r| r.remote == remote)
+        .map(PushRequest::force_with_lease)
+        .collect();
+    let differs = requests.iter().any(|r| {
+        snapshot
+            .branches
+            .iter()
+            .find(|b| b.name == r.branch)
+            .and_then(|b| b.upstream.as_ref())
+            .is_some_and(|u| u.ahead > 0 || u.behind > 0)
+    });
+    if requests.len() < 2 || !differs {
+        return Vec::new();
+    }
+    requests
+}
+
 pub struct SyncBar {
     model: Entity<RepositoryModel>,
     pull_menu: Entity<MenuState>,
     push_menu: Entity<MenuState>,
     rebase: bool,
     force: DialogHandle,
-    force_request: Option<PushRequest>,
+    /// What the force push dialog would push: one branch, or a stack.
+    force_requests: Vec<PushRequest>,
+    /// Force pushes for the current branch's stack, worked out after each
+    /// refresh.
+    stack: Vec<PushRequest>,
+    stack_task: Option<gpui_kit::Task<()>>,
     /// Why the last push did nothing.
     notice: Option<&'static str>,
     /// The pull in flight that a push follows once it lands.
@@ -93,7 +147,10 @@ impl SyncBar {
     pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
         let events = cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
             match event {
-                RepositoryEvent::SnapshotChanged => this.rebuild_menus(cx),
+                RepositoryEvent::SnapshotChanged => {
+                    this.load_stack(cx);
+                    this.rebuild_menus(cx);
+                }
                 RepositoryEvent::OperationFinished { name, error, .. }
                     if this.push_after.as_ref() == Some(name) =>
                 {
@@ -112,13 +169,60 @@ impl SyncBar {
             push_menu: cx.new(|cx| MenuState::new(Vec::new(), cx)),
             rebase: crate::settings::get(cx).pull == crate::settings::PullSetting::Rebase,
             force: DialogHandle::new(false),
-            force_request: None,
+            force_requests: Vec::new(),
+            stack: Vec::new(),
+            stack_task: None,
             notice: None,
             push_after: None,
             _events: events,
         };
+        this.load_stack(cx);
         this.rebuild_menus(cx);
         this
+    }
+
+    #[must_use]
+    pub fn stack(&self) -> &[PushRequest] {
+        &self.stack
+    }
+
+    /// Finds the branches stacked under the current one, in the background.
+    fn load_stack(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot(cx).cloned() else {
+            return;
+        };
+        let Head::Branch { name, .. } = &snapshot.head else {
+            self.stack.clear();
+            return;
+        };
+        let name = name.clone();
+        let Some(onto) = main_base(&snapshot, &name) else {
+            self.stack.clear();
+            return;
+        };
+        // A stack is only worth pushing when some remote copy differs.
+        let differs = snapshot
+            .branches
+            .iter()
+            .filter_map(|b| b.upstream.as_ref())
+            .any(|u| !u.gone && (u.ahead > 0 || u.behind > 0));
+        if upstream_request(&snapshot, &name).is_none() || !differs {
+            self.stack.clear();
+            return;
+        }
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn({
+            let name = name.clone();
+            async move { repository.branch_stack(&name, &onto) }
+        });
+        self.stack_task = Some(cx.spawn(async move |this, cx| {
+            let stack = task.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.stack = stack_pushes(&snapshot, &name, &stack);
+                this.rebuild_menus(cx);
+                cx.notify();
+            });
+        }));
     }
 
     fn snapshot<'a>(&self, cx: &'a gpui_kit::App) -> Option<&'a Snapshot> {
@@ -218,9 +322,34 @@ impl SyncBar {
     /// Asks before a force push with lease to the upstream.
     pub fn confirm_force_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(PushPlan::Upstream(request)) = self.snapshot(cx).map(PushPlan::from_snapshot) {
-            self.force_request = Some(request.force_with_lease());
+            self.force_requests = vec![request.force_with_lease()];
             self.force.open(window, cx);
         }
+    }
+
+    /// Asks before force pushing every branch of the current stack.
+    pub fn confirm_stack_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.stack.is_empty() {
+            self.force_requests = self.stack.clone();
+            self.force.open(window, cx);
+        }
+    }
+
+    /// Force pushes several branches in one atomic push.
+    pub fn push_stack(&mut self, requests: Vec<PushRequest>, cx: &mut Context<Self>) {
+        let Some(first) = requests.first() else {
+            return;
+        };
+        let name = format!("Force push {} branches to {}", requests.len(), first.remote);
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                name,
+                move |repository, progress, cancel| {
+                    repository.push_branches(&requests, Some(progress), Some(cancel))
+                },
+                cx,
+            );
+        });
     }
 
     fn rebuild_menus(&mut self, cx: &mut Context<Self>) {
@@ -264,6 +393,19 @@ impl SyncBar {
                             bar.confirm_force_push(window, cx);
                         })),
                 );
+                if !self.stack.is_empty() {
+                    push.push(
+                        MenuItem::new(
+                            "sync.push.stack",
+                            format!("Force Push Stack ({} Branches)…", self.stack.len()),
+                        )
+                        .description("Every branch stacked under this one, in one push")
+                        .icon(LucideIcon::Layers)
+                        .on_click(with(&this, |bar, window, cx| {
+                            bar.confirm_stack_push(window, cx);
+                        })),
+                    );
+                }
             }
             Some(PushPlan::Publish { branch, remotes }) => {
                 for (i, remote) in remotes.into_iter().enumerate() {
@@ -294,35 +436,49 @@ impl SyncBar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let target = self
-            .force_request
-            .as_ref()
-            .map(|r| {
+        let target = |r: &PushRequest| {
+            format!(
+                "{}/{}",
+                r.remote,
+                r.remote_branch.as_deref().unwrap_or(&r.branch)
+            )
+        };
+        let (title, body) = match self.force_requests.as_slice() {
+            [] => (String::new(), String::new()),
+            [one] => (
+                format!("Force push to {}?", target(one)),
+                "This replaces the remote branch with yours. Bonsai uses a lease: if someone pushed commits you haven't fetched, the push stops instead of deleting their work.".to_owned(),
+            ),
+            many => (
+                format!("Force push {} stacked branches?", many.len()),
                 format!(
-                    "{}/{}",
-                    r.remote,
-                    r.remote_branch.as_deref().unwrap_or(&r.branch)
-                )
-            })
-            .unwrap_or_default();
-        let popup = confirm::popup(
-            "sync.force",
-            format!("Force push to {target}?"),
-            "This replaces the remote branch with yours. Bonsai uses a lease: if someone pushed commits you haven't fetched, the push stops instead of deleting their work.",
-            cx,
-        )
-        .child(
+                    "This replaces {} on the remote with your branches, all at once or not at all. Each has a lease: if someone pushed commits you haven't fetched, nothing is pushed.",
+                    join(&many.iter().map(target).collect::<Vec<_>>())
+                ),
+            ),
+        };
+        let popup = confirm::popup("sync.force", title, body, cx).child(
             Confirm::new(
                 "sync.force",
-                "Force Push",
+                if self.force_requests.len() > 1 {
+                    "Force Push All"
+                } else {
+                    "Force Push"
+                },
                 |this: &mut Self, window, cx| {
-                    this.force_request = None;
+                    this.force_requests.clear();
                     this.force.close(window, cx);
                 },
                 |this, window, cx| {
                     this.force.close(window, cx);
-                    if let Some(request) = this.force_request.take() {
-                        this.run_push(request, cx);
+                    let mut requests = std::mem::take(&mut this.force_requests);
+                    match requests.len() {
+                        0 => {}
+                        1 => {
+                            let request = requests.remove(0);
+                            this.run_push(request, cx);
+                        }
+                        _ => this.push_stack(requests, cx),
                     }
                 },
             )
@@ -351,6 +507,15 @@ fn set_rebase(
         bar.rebuild_menus(cx);
         cx.notify();
     })
+}
+
+/// `a, b and c`.
+fn join(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 fn plural(n: u32) -> &'static str {
@@ -562,6 +727,71 @@ mod tests {
             assert!(model.running().is_none());
             assert!(model.progress().is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    fn force_pushes_a_rebased_stack(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        let remote_path = remote.path().to_str().unwrap();
+        git(root, &["remote", "add", "origin", remote_path]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(root, &["push", "-q", "-u", "origin", "main"]);
+        git(root, &["switch", "-q", "-c", "part-1"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "part 1"]);
+        git(root, &["push", "-q", "-u", "origin", "part-1"]);
+        git(root, &["switch", "-q", "-c", "part-2"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "part 2"]);
+        git(root, &["push", "-q", "-u", "origin", "part-2"]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (bar, cx) = cx.add_window_view(|_, cx| SyncBar::new(model.clone(), cx));
+        cx.run_until_parked();
+        // Nothing to push yet.
+        bar.read_with(cx, |bar, _| assert_eq!(bar.stack(), &[] as &[PushRequest]));
+
+        git(root, &["switch", "-q", "main"]);
+        git(
+            root,
+            &["commit", "-q", "--allow-empty", "-m", "main moves on"],
+        );
+        git(root, &["push", "-q", "origin", "main"]);
+        git(root, &["switch", "-q", "part-2"]);
+        git(root, &["rebase", "-q", "--update-refs", "main"]);
+        model.update(cx, RepositoryModel::refresh);
+        cx.run_until_parked();
+        let stack = bar.read_with(cx, |bar, _| bar.stack().to_vec());
+        let names: Vec<&str> = stack.iter().map(|r| r.branch.as_str()).collect();
+        assert_eq!(names, ["part-1", "part-2"]);
+        assert!(stack.iter().all(|r| r.force && r.remote == "origin"));
+
+        bar.update(cx, |bar, cx| bar.push_stack(stack, cx));
+        cx.run_until_parked();
+        let tip = |dir: &std::path::Path, rev: &str| {
+            let g = Git::locate(None).unwrap();
+            g.run(&g.command(["rev-parse", rev]).cwd(dir))
+                .unwrap()
+                .stdout_lossy()
+        };
+        assert_eq!(tip(remote.path(), "part-1"), tip(root, "part-1"));
+        assert_eq!(tip(remote.path(), "part-2"), tip(root, "part-2"));
+        bar.read_with(cx, |bar, _| assert_eq!(bar.stack(), &[] as &[PushRequest]));
+    }
+
+    #[test]
+    fn joins_names_in_words() {
+        assert_eq!(join(&["a".into()]), "a");
+        assert_eq!(join(&["a".into(), "b".into(), "c".into()]), "a, b and c");
     }
 
     fn snapshot(upstream: Option<&str>, remotes: &[&str]) -> Snapshot {
