@@ -2915,6 +2915,56 @@ impl HostedView {
         self.drafts.get(&number).map_or(&[], Vec::as_slice)
     }
 
+    /// The text of the line the line composer is open on, when it is on
+    /// the new side of the diff: what a suggested change starts from.
+    #[must_use]
+    pub fn target_line_text(&self) -> Option<String> {
+        let (number, target) = self.line_target.as_ref()?;
+        let new_line = target.new_line?;
+        let Some(Files::Loaded(files)) = self.files(*number) else {
+            return None;
+        };
+        let patch = files
+            .iter()
+            .find(|f| f.path == target.path)?
+            .patch
+            .as_ref()?;
+        patch
+            .lines()
+            .zip(line_numbers(patch))
+            .find(|(line, (_, new))| *new == Some(new_line) && !line.starts_with('-'))
+            .map(|(line, _)| line.get(1..).unwrap_or_default().to_owned())
+    }
+
+    /// Whether the host turns a ```` ```suggestion ```` block into a change
+    /// the author can apply.
+    fn can_suggest(&self) -> bool {
+        matches!(
+            self.provider_kind(),
+            Some(ProviderKind::GitHub | ProviderKind::GitLab)
+        )
+    }
+
+    /// Puts a suggested change for the line into the line composer, starting
+    /// from the line as it is, after anything already written.
+    pub fn insert_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(line), Some(composer)) = (self.target_line_text(), self.line_composer.clone())
+        else {
+            return;
+        };
+        let current = composer.read(cx).value().to_string();
+        let block = format!("```suggestion\n{line}\n```");
+        let next = if current.trim().is_empty() {
+            block
+        } else {
+            format!("{}\n\n{block}", current.trim_end())
+        };
+        composer.update(cx, |input, cx| {
+            input.set_value(next, window, cx);
+            input.focus(window, cx);
+        });
+    }
+
     /// Holds the line composer's text back to send with a review, instead
     /// of sending it now.
     pub fn add_to_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6717,6 +6767,8 @@ impl HostedView {
         let cancel = view.clone();
         let send = view.clone();
         let hold = view.clone();
+        let suggest = view.clone();
+        let can_suggest = !replying && this.can_suggest() && this.target_line_text().is_some();
         Some(
             div()
                 .px(px(10.))
@@ -6742,6 +6794,25 @@ impl HostedView {
                                 .flex()
                                 .justify_end()
                                 .gap(px(8.))
+                                .when(can_suggest, |row| {
+                                    row.child(
+                                        Button::new("hosted.line-comment.suggest")
+                                            .variant(ButtonVariant::Ghost)
+                                            .size(ButtonSize::Sm)
+                                            .child(
+                                                lucide(LucideIcon::FilePenLine)
+                                                    .size(px(14.))
+                                                    .text_color(c.muted_foreground),
+                                            )
+                                            .label("Suggest")
+                                            .on_click(move |_, window, cx| {
+                                                suggest.update(cx, |this, cx| {
+                                                    this.insert_suggestion(window, cx);
+                                                });
+                                            }),
+                                    )
+                                    .child(div().flex_1())
+                                })
                                 .child(
                                     Button::new("hosted.line-comment.cancel")
                                         .variant(ButtonVariant::Outline)
