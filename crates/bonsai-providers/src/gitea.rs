@@ -1033,6 +1033,52 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn can_edit_comments(&self) -> bool {
+        true
+    }
+
+    fn edit_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        _: u64,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send_json(
+                Request::patch,
+                token,
+                format!("{}/issues/comments/{id}", self.repo_url(full_name)?),
+                &json!({ "body": body }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn delete_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        _: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::delete(format!(
+                    "{}/issues/comments/{id}",
+                    self.repo_url(full_name)?
+                )),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn can_set_milestone(&self) -> bool {
         true
     }
@@ -1168,6 +1214,8 @@ impl LabelBody {
 
 #[derive(Deserialize)]
 struct CommentBody {
+    #[serde(default)]
+    id: u64,
     user: Option<User>,
     body: Option<String>,
     created_at: String,
@@ -1176,6 +1224,7 @@ struct CommentBody {
 impl CommentBody {
     fn into_comment(self) -> Comment {
         Comment {
+            id: crate::types::comment_id(self.id),
             author: self.user.map(User::into_person).unwrap_or_default(),
             body: self.body.unwrap_or_default(),
             created_at: self.created_at,
@@ -1220,6 +1269,7 @@ impl ReviewComment {
             thread: self.id.to_string(),
             resolved: false,
             comment: CommentBody {
+                id: 0,
                 user: self.user,
                 body: self.body,
                 created_at: self.created_at,

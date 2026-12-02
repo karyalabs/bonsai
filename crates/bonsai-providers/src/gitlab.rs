@@ -618,6 +618,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         thread,
                         resolved: note.resolved,
                         comment: Comment {
+                            id: String::new(),
                             author: note.author.map(User::into_person).unwrap_or_default(),
                             body: note.body,
                             created_at: note.created_at,
@@ -688,6 +689,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 thread,
                 resolved: false,
                 comment: Comment {
+                    id: String::new(),
                     author: note.author.map(User::into_person).unwrap_or_default(),
                     body: note.body,
                     created_at: note.created_at,
@@ -1287,6 +1289,59 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_edit_comments(&self) -> bool {
+        true
+    }
+
+    fn edit_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::put(
+                    format!(
+                        "{}/{}/{number}/notes/{id}",
+                        self.project_url(full_name),
+                        item_path(kind)
+                    ),
+                    json!({ "body": body }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn delete_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::delete(format!(
+                    "{}/{}/{number}/notes/{id}",
+                    self.project_url(full_name),
+                    item_path(kind)
+                )),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn can_set_milestone(&self) -> bool {
         true
     }
@@ -1510,6 +1565,8 @@ struct ReleaseLink {
 
 #[derive(Deserialize)]
 struct Note {
+    #[serde(default)]
+    id: u64,
     body: String,
     author: Option<User>,
     #[serde(default)]
@@ -1521,6 +1578,7 @@ struct Note {
 impl Note {
     fn into_comment(self) -> Comment {
         Comment {
+            id: crate::types::comment_id(self.id),
             author: self.author.map(User::into_person).unwrap_or_default(),
             body: self.body,
             created_at: self.created_at,

@@ -1250,6 +1250,109 @@ fn assigns_pull_requests_and_issues() {
 }
 
 #[test]
+fn edits_and_deletes_comments() {
+    let github_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/issues/7/comments?per_page=100",
+            json(
+                200,
+                r#"[{"id":901,"user":{"login":"ada","type":"User"},"body":"First","created_at":"2026-11-12T09:00:00Z"}]"#,
+            ),
+        ),
+        (
+            Method::Patch,
+            "https://api.github.com/repos/ada/engine/issues/comments/901",
+            json(200, "{}"),
+        ),
+        (
+            Method::Delete,
+            "https://api.github.com/repos/ada/engine/issues/comments/901",
+            json(204, ""),
+        ),
+    ]);
+    let github = GitHub::new(&github_client);
+    assert!(github.can_edit_comments());
+    let comments = block_on(github.comments("t", "ada/engine", ItemKind::PullRequest, 7)).unwrap();
+    assert_eq!(comments[0].id, "901");
+    block_on(github.edit_comment("t", "ada/engine", ItemKind::PullRequest, 7, "901", "Second"))
+        .unwrap();
+    block_on(github.delete_comment("t", "ada/engine", ItemKind::PullRequest, 7, "901")).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&github_client.requests()[1].body),
+        r#"{"body":"Second"}"#
+    );
+    assert!(github_client.finished());
+
+    let gitlab_client = Recorded::new(vec![
+        (
+            Method::Put,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/issues/3/notes/55",
+            json(200, "{}"),
+        ),
+        (
+            Method::Delete,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/7/notes/56",
+            json(204, ""),
+        ),
+    ]);
+    let gitlab = GitLab::new(&gitlab_client);
+    block_on(gitlab.edit_comment("t", "team/engine", ItemKind::Issue, 3, "55", "Fixed")).unwrap();
+    block_on(gitlab.delete_comment("t", "team/engine", ItemKind::PullRequest, 7, "56")).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&gitlab_client.requests()[0].body),
+        r#"{"body":"Fixed"}"#
+    );
+    assert!(gitlab_client.finished());
+
+    let gitea_client = Recorded::new(vec![
+        (
+            Method::Patch,
+            "https://codeberg.org/api/v1/repos/ada/engine/issues/comments/12",
+            json(200, "{}"),
+        ),
+        (
+            Method::Delete,
+            "https://codeberg.org/api/v1/repos/ada/engine/issues/comments/12",
+            json(204, ""),
+        ),
+    ]);
+    let gitea = Gitea::new(&gitea_client, "codeberg.org");
+    block_on(gitea.edit_comment("t", "ada/engine", ItemKind::Issue, 4, "12", "Fixed")).unwrap();
+    block_on(gitea.delete_comment("t", "ada/engine", ItemKind::Issue, 4, "12")).unwrap();
+    assert!(gitea_client.finished());
+
+    let bitbucket_client = Recorded::new(vec![
+        (
+            Method::Put,
+            "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/7/comments/88",
+            json(200, "{}"),
+        ),
+        (
+            Method::Delete,
+            "https://api.bitbucket.org/2.0/repositories/analytical/engine/issues/2/comments/89",
+            json(204, ""),
+        ),
+    ]);
+    let bitbucket = Bitbucket::new(&bitbucket_client);
+    block_on(bitbucket.edit_comment(
+        "t",
+        "analytical/engine",
+        ItemKind::PullRequest,
+        7,
+        "88",
+        "Fixed",
+    ))
+    .unwrap();
+    block_on(bitbucket.delete_comment("t", "analytical/engine", ItemKind::Issue, 2, "89")).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&bitbucket_client.requests()[0].body),
+        r#"{"content":{"raw":"Fixed"}}"#
+    );
+    assert!(bitbucket_client.finished());
+}
+
+#[test]
 fn puts_items_in_milestones() {
     let github_client = Recorded::new(vec![
         (
