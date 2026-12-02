@@ -208,6 +208,8 @@ pub struct Issue {
     pub created_at: String,
     pub updated_at: String,
     pub web_url: String,
+    /// Closed as not planned rather than done (GitHub).
+    pub not_planned: bool,
 }
 
 /// A milestone pull requests and issues can be grouped under.
@@ -1165,6 +1167,27 @@ pub trait Provider: Send + Sync {
     ) -> BoxFuture<'a, Result<()>> {
         let name = self.kind().name();
         Box::pin(async move { Err(Error::Rejected(format!("{name} has no notifications."))) })
+    }
+
+    /// Whether an issue can be closed as not planned, rather than done:
+    /// GitHub can.
+    fn can_close_not_planned(&self) -> bool {
+        false
+    }
+
+    /// Closes an issue as not planned.
+    fn close_not_planned<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} can't close issues as not planned."
+            )))
+        })
     }
 
     /// Whether pull requests and issues can be put in a milestone from

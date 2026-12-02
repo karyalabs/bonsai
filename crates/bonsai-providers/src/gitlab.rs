@@ -1962,6 +1962,7 @@ impl IssueBody {
             created_at: self.created_at,
             updated_at: self.updated_at,
             web_url: self.web_url,
+            not_planned: false,
         }
     }
 }

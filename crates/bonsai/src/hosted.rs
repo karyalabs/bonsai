@@ -212,6 +212,8 @@ pub struct Item {
     pub updated_at: String,
     pub web_url: String,
     pub pull: Option<PullInfo>,
+    /// An issue closed as not planned rather than done.
+    pub not_planned: bool,
 }
 
 impl From<PullRequest> for Item {
@@ -237,6 +239,7 @@ impl From<PullRequest> for Item {
                 auto_merge: p.auto_merge,
                 reviewers: p.reviewers,
             }),
+            not_planned: false,
         }
     }
 }
@@ -257,6 +260,7 @@ impl From<Issue> for Item {
             updated_at: i.updated_at,
             web_url: i.web_url,
             pull: None,
+            not_planned: i.not_planned,
         }
     }
 }
@@ -303,6 +307,31 @@ fn comment_count(n: u32) -> String {
         "1 comment".to_owned()
     } else {
         format!("{n} comments")
+    }
+}
+
+/// An item's state in words: "Not Planned" for an issue closed that way.
+fn item_state_label(item: &Item) -> &'static str {
+    if item.not_planned && item.state == ItemState::Closed {
+        "Not Planned"
+    } else {
+        state_label(item.state)
+    }
+}
+
+fn item_icon(kind: HostedKind, item: &Item) -> LucideIcon {
+    if item.not_planned && item.state == ItemState::Closed {
+        LucideIcon::CircleSlash
+    } else {
+        state_icon(kind, item.state)
+    }
+}
+
+fn item_color(item: &Item, cx: &App) -> gpui_kit::Hsla {
+    if item.not_planned && item.state == ItemState::Closed {
+        UiTheme::read(cx).colors.muted_foreground.into()
+    } else {
+        state_color(item.state, cx)
     }
 }
 
@@ -2379,6 +2408,55 @@ impl HostedView {
         }
     }
 
+    /// Whether the selected issue can be closed as not planned.
+    fn can_close_not_planned(&self, item: &Item) -> bool {
+        self.kind == HostedKind::Issues
+            && item.state.is_open()
+            && self
+                .session()
+                .is_ok_and(|(_, _, provider)| provider.can_close_not_planned())
+    }
+
+    /// Closes the selected issue as not planned rather than done.
+    pub fn close_not_planned(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected().cloned() else {
+            return;
+        };
+        if !self.can_close_not_planned(&item) || self.changing_state.is_some() {
+            return;
+        }
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.action_error = Some((item.number, error));
+                cx.notify();
+                return;
+            }
+        };
+        let number = item.number;
+        self.changing_state = Some(number);
+        self.action_error = None;
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = provider
+                .close_not_planned(&api, &target.full_name, number)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.changing_state = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                            item.state = ItemState::Closed;
+                            item.not_planned = true;
+                        }
+                    }
+                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     /// Closes the selected item when it is open, and reopens it when closed.
     pub fn toggle_open(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.selected().cloned() else {
@@ -2414,6 +2492,7 @@ impl HostedView {
                             } else {
                                 ItemState::Closed
                             };
+                            item.not_planned = false;
                         }
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
@@ -3399,7 +3478,7 @@ impl HostedView {
         let c = &theme.colors;
         let selected = self.selected == Some(item.number);
         let number = item.number;
-        let color = state_color(item.state, cx);
+        let color = item_color(item, cx);
         let mut meta = format!(
             "#{} · {} · {}",
             item.number,
@@ -3429,7 +3508,7 @@ impl HostedView {
             .on_click(cx.listener(move |this, _, _, cx| this.select(number, cx)))
             .child(
                 div().pt(px(2.)).child(
-                    lucide(state_icon(self.kind, item.state))
+                    lucide(item_icon(self.kind, item))
                         .size(px(16.))
                         .text_color(color),
                 ),
@@ -3568,7 +3647,7 @@ impl HostedView {
         let reviewers_row = Self::render_reviewers(this, &item, cx);
         let assignees_row = Self::render_assignees(this, &item, cx);
         let milestone_row = Self::render_milestone(this, &item, cx);
-        let color = state_color(item.state, cx);
+        let color = item_color(&item, cx);
         let web = item.web_url.clone();
         let mut meta = format!(
             "{} opened {} · updated {}",
@@ -3614,6 +3693,8 @@ impl HostedView {
             HostedKind::PullRequests => "Pull Request",
             HostedKind::Issues => "Issue",
         };
+        let can_close_not_planned = this.can_close_not_planned(&item);
+        let not_planned = view.clone();
         let toggle_label = match (item.state.is_open(), changing_state) {
             (true, false) => format!("Close {noun}"),
             (true, true) => "Closing…".to_owned(),
@@ -4095,11 +4176,11 @@ impl HostedView {
                             .text_xs()
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .child(
-                                lucide(state_icon(kind, item.state))
+                                lucide(item_icon(kind, &item))
                                     .size(px(12.))
                                     .text_color(color),
                             )
-                            .child(state_label(item.state)),
+                            .child(item_state_label(&item)),
                     )
                     .child(
                         div()
@@ -4306,6 +4387,23 @@ impl HostedView {
                                 .label(toggle_label)
                                 .disabled(changing_state)
                                 .on_click(move |_, _, cx| toggle.update(cx, Self::toggle_open)),
+                        )
+                    })
+                    .when(can_close_not_planned, |this| {
+                        this.child(
+                            Button::new("hosted.close-not-planned")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .child(
+                                    lucide(LucideIcon::CircleSlash)
+                                        .size(px(14.))
+                                        .text_color(c.foreground),
+                                )
+                                .label("Close as Not Planned")
+                                .disabled(changing_state)
+                                .on_click(move |_, _, cx| {
+                                    not_planned.update(cx, Self::close_not_planned);
+                                }),
                         )
                     }),
             )
@@ -5985,6 +6083,7 @@ mod tests {
                 auto_merge: false,
                 reviewers: Vec::new(),
             }),
+            not_planned: false,
         };
         for query in [
             "",

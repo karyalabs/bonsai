@@ -2359,6 +2359,86 @@ mod hosted {
         assert_eq!(current(cx), None);
     }
 
+    #[gpui_kit::test]
+    fn closes_issues_as_not_planned(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let issue = |number: u64, state: &str, reason: &str| {
+            format!(
+                r#"{{"number":{number},"title":"Issue {number}","body":null,"user":{{"login":"linus"}},"state":"{state}","state_reason":{reason},"labels":[],"comments":0,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/issues/{number}"}}"#
+            )
+        };
+        let client = Arc::new(Routes {
+            routes: vec![
+                (
+                    Method::Get,
+                    "/repos/ada/engine/issues?",
+                    format!(
+                        "[{},{}]",
+                        issue(4, "open", "null"),
+                        issue(3, "closed", r#""not_planned""#)
+                    ),
+                ),
+                (Method::Patch, "/issues/4", "{}".into()),
+            ],
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowIssues);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| {
+            view.set_filter(bonsai_providers::StateFilter::All, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let three = view.items().iter().find(|i| i.number == 3).unwrap();
+            assert!(three.not_planned, "GitHub's state reason is read");
+        });
+        view.update(cx, |view, cx| {
+            view.select(4, cx);
+            view.close_not_planned(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let four = view.selected().unwrap();
+            assert_eq!(four.state, ItemState::Closed);
+            assert!(four.not_planned);
+        });
+        let sent = client.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent[0].1,
+            serde_json::json!({ "state": "closed", "state_reason": "not_planned" })
+        );
+    }
+
     /// GitHub that lists no pull requests and records the one created.
     struct Creates(std::sync::Mutex<Vec<serde_json::Value>>);
 

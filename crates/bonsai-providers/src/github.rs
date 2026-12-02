@@ -1708,6 +1708,30 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    fn can_close_not_planned(&self) -> bool {
+        true
+    }
+
+    fn close_not_planned<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::patch(
+                    format!("{}/issues/{number}", self.repo_url(full_name)?),
+                    json!({ "state": "closed", "state_reason": "not_planned" }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn can_set_milestone(&self) -> bool {
         true
     }
@@ -2270,6 +2294,7 @@ struct IssueBody {
     updated_at: String,
     html_url: String,
     pull_request: Option<serde_json::Value>,
+    state_reason: Option<String>,
 }
 
 impl IssueBody {
@@ -2291,6 +2316,7 @@ impl IssueBody {
             created_at: self.created_at,
             updated_at: self.updated_at,
             web_url: self.html_url,
+            not_planned: self.state_reason.as_deref() == Some("not_planned"),
         }
     }
 }
