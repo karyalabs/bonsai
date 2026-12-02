@@ -17,6 +17,7 @@ mod diff;
 mod error;
 mod external_tool;
 mod files;
+mod ignored;
 mod insights;
 mod integrate;
 mod lfs;
@@ -59,6 +60,7 @@ pub use diff::{
 pub use error::{Error, Result};
 pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
 pub use files::{GrepHit, GrepResults};
+pub use ignored::{IgnoredEntry, parse_ignored};
 pub use insights::{
     CHURN_LIMIT, ChurnCommit, Insights, InsightsAuthor, InsightsCommit, civil_from_days,
     days_from_civil,
