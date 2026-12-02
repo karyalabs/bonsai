@@ -376,6 +376,19 @@ impl Render for CloneDialog {
                         c.muted_foreground,
                     ))
                     .child(option_row(
+                        Checkbox::new("clone.files-on-demand")
+                            .checked(self.options.files_on_demand)
+                            .disabled(running)
+                            .aria_label("Download file contents as needed")
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.options.files_on_demand = *checked;
+                                cx.notify();
+                            })),
+                        "Download file contents as needed",
+                        "All history, with older versions of files downloaded when you open them.",
+                        c.muted_foreground,
+                    ))
+                    .child(option_row(
                         Checkbox::new("clone.submodules")
                             .checked(self.options.submodules)
                             .disabled(running)
@@ -444,6 +457,8 @@ fn option_row(
         .child(div().pt(px(2.)).child(checkbox))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .child(label)

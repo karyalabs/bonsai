@@ -88,6 +88,10 @@ pub struct CloneOptions {
     pub shallow: bool,
     /// Also clone the repository's submodules.
     pub submodules: bool,
+    /// Every commit, but file contents only for the checked-out one
+    /// (`--filter=blob:none`); Git downloads older versions when something
+    /// reads them. Servers that don't support it send everything.
+    pub files_on_demand: bool,
 }
 
 impl CloneOptions {
@@ -97,6 +101,9 @@ impl CloneOptions {
             // Shallow clones fetch one branch unless told otherwise, and
             // Bonsai shows every branch.
             args.extend(["--depth=1", "--no-single-branch"]);
+        }
+        if self.files_on_demand {
+            args.push("--filter=blob:none");
         }
         if self.submodules {
             args.push("--recurse-submodules");
@@ -165,6 +172,21 @@ impl Repository {
                 Err(error)
             }
         }
+    }
+
+    /// Whether this is a partial clone that downloads file contents as
+    /// needed (`remote.<name>.promisor`).
+    pub fn is_partial(&self) -> Result<bool> {
+        let output = self.git().run_unchecked(
+            &self
+                .git()
+                .command(["config", "--get-regexp", r"^remote\..*\.promisor$"])
+                .cwd(self.root()),
+        )?;
+        Ok(output
+            .stdout_lossy()
+            .lines()
+            .any(|line| line.trim_end().ends_with(" true")))
     }
 
     /// Whether this is a shallow clone, missing older history.
