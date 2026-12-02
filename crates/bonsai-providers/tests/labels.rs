@@ -14,6 +14,11 @@ fn bug() -> Label {
     }
 }
 
+/// A request body as JSON, so key order doesn't matter.
+fn body(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
 #[test]
 fn github_creates_labels() {
     let client = Recorded::new(vec![(
@@ -26,8 +31,8 @@ fn github_creates_labels() {
     let label = block_on(github.create_label("t", "ada/engine", "bug", "d73a4a")).unwrap();
     assert_eq!(label, bug());
     assert_eq!(
-        String::from_utf8_lossy(&client.requests()[0].body),
-        r#"{"color":"d73a4a","name":"bug"}"#
+        body(&client.requests()[0].body),
+        serde_json::json!({ "name": "bug", "color": "d73a4a" })
     );
     assert!(client.finished());
 }
@@ -44,8 +49,8 @@ fn gitlab_creates_labels() {
     let label = block_on(gitlab.create_label("t", "ada/engine", "bug", "d73a4a")).unwrap();
     assert_eq!(label, bug());
     assert_eq!(
-        String::from_utf8_lossy(&client.requests()[0].body),
-        r##"{"color":"#d73a4a","name":"bug"}"##
+        body(&client.requests()[0].body),
+        serde_json::json!({ "name": "bug", "color": "#d73a4a" })
     );
     assert!(client.finished());
 }
