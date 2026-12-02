@@ -1016,6 +1016,103 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn checks_pull_requests_out_in_worktrees(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let upstream = root.join("upstream");
+        Repository::init(&Git::locate(None).unwrap(), &upstream, Some("main")).unwrap();
+        git(&upstream, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(&upstream, &["switch", "-q", "-c", "feature/sync"]);
+        git(&upstream, &["commit", "-q", "--allow-empty", "-m", "Sync"]);
+        git(&upstream, &["switch", "-q", "main"]);
+        git(
+            &upstream,
+            &["commit", "-q", "--allow-empty", "-m", "From a fork"],
+        );
+        let fork = git(&upstream, &["rev-parse", "HEAD"]);
+        git(&upstream, &["update-ref", "refs/pull/6/head", &fork]);
+        git(&upstream, &["reset", "-q", "--hard", "HEAD~1"]);
+
+        let local = root.join("engine");
+        git(
+            &root,
+            &["clone", "-q", upstream.to_str().unwrap(), "engine"],
+        );
+        let hosted = "https://github.com/ada/engine.git";
+        git(&local, &["remote", "set-url", "origin", hosted]);
+        git(
+            &local,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", upstream.display()),
+                hosted,
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Canned(vec![(
+            "/repos/ada/engine/pulls",
+            format!(
+                "[{},{}]",
+                pull(7, "feature/sync", "ada/engine", false),
+                pull(6, "layout", "grace/engine", true)
+            ),
+        )]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        let active_root = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |w, cx| {
+                w.tabs[w.active]
+                    .model
+                    .read(cx)
+                    .repository()
+                    .root()
+                    .to_path_buf()
+            })
+        };
+
+        // A branch from the same repository: a tracking branch in a folder
+        // next to this one, opened in a tab. The current branch stays.
+        view.update(cx, HostedView::check_out_in_worktree);
+        cx.run_until_parked();
+        let sync = root.join("engine-feature-sync");
+        assert_eq!(active_root(cx), sync);
+        assert_eq!(git(&sync, &["branch", "--show-current"]), "feature/sync");
+        assert_eq!(
+            git(&sync, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+            "origin/feature/sync"
+        );
+        assert_eq!(git(&local, &["branch", "--show-current"]), "main");
+
+        // A fork's, by its pull ref, into pr-6.
+        workspace.update(cx, |w, cx| w.open_path(&local, true, cx).unwrap());
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| {
+            view.select(6, cx);
+            view.check_out_in_worktree(cx);
+        });
+        cx.run_until_parked();
+        let pr = root.join("engine-pr-6");
+        assert_eq!(active_root(cx), pr);
+        assert_eq!(git(&pr, &["rev-parse", "HEAD"]), fork);
+    }
+
+    #[gpui_kit::test]
     fn lists_pull_requests_and_checks_them_out(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

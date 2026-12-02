@@ -2637,6 +2637,12 @@ impl Workspace {
                 this.sheet_request = Some(SheetRequest::CreatePull);
                 cx.notify();
             }
+            HostedEvent::OpenRepository(path) => {
+                if let Err(error) = this.open_path(path, true, cx) {
+                    this.message = Some(error);
+                }
+                cx.notify();
+            }
         });
         view.update(cx, HostedView::activate);
         let tab = &mut self.tabs[active];
