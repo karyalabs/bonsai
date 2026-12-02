@@ -1,7 +1,7 @@
 //! The commit composer under the Changes list: summary, body, amend, signing
 //! and recent messages (CONTEXT.md: Commit).
 
-use bonsai_git::{CommitOptions, CommitWarning, Head, Signing};
+use bonsai_git::{AbsorbPlan, CommitOptions, CommitWarning, Head, Signing};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -247,6 +247,10 @@ pub struct CommitComposer {
     checking: Option<Task<()>>,
     /// What that found, waiting for Commit Anyway or Cancel.
     warnings: Option<Vec<CommitWarning>>,
+    /// Where Absorb would put the staged changes, shown for confirming, or
+    /// why it can't.
+    absorb: Option<Result<AbsorbPlan, SharedString>>,
+    absorb_task: Option<Task<()>>,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -368,6 +372,8 @@ impl CommitComposer {
             pending: None,
             checking: None,
             warnings: None,
+            absorb: None,
+            absorb_task: None,
             error: None,
             _subscriptions: subscriptions,
         };
@@ -817,6 +823,158 @@ impl CommitComposer {
         cx.notify();
     }
 
+    /// Works out which earlier commits the staged changes belong to, and
+    /// shows that for confirming.
+    pub fn plan_absorb(&mut self, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move { repository.absorb_plan() });
+        self.absorb_task = Some(cx.spawn(async move |this, cx| {
+            let plan = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.absorb_task = None;
+                this.absorb = Some(plan.map_err(|error| error.to_string().into()));
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The Absorb plan being shown, or why there is none.
+    #[must_use]
+    pub fn absorb_plan(&self) -> Option<&Result<AbsorbPlan, SharedString>> {
+        self.absorb.as_ref()
+    }
+
+    /// Folds the staged changes into the commits the plan names.
+    pub fn absorb_now(&mut self, cx: &mut Context<Self>) {
+        self.absorb = None;
+        self.model.update(cx, |model, cx| {
+            model.run(
+                "Absorb",
+                move |repository| repository.absorb(true).map(drop),
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_absorb(&mut self, cx: &mut Context<Self>) {
+        self.absorb = None;
+        cx.notify();
+    }
+
+    /// Absorb's plan with Absorb and Cancel.
+    fn render_absorb(
+        plan: &Result<AbsorbPlan, SharedString>,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let c = &theme.colors;
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(c.border)
+            .bg(c.muted)
+            .text_xs();
+        let plan = match plan {
+            Err(error) => {
+                return card
+                    .child(div().text_color(c.destructive).child(error.clone()))
+                    .child(
+                        div().flex().justify_end().child(
+                            Button::new("composer.absorb.close")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Close")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_absorb(cx))),
+                        ),
+                    );
+            }
+            Ok(plan) => plan,
+        };
+        let changes = |n: usize| {
+            if n == 1 {
+                "1 change".to_owned()
+            } else {
+                format!("{n} changes")
+            }
+        };
+        let title = if plan.targets.is_empty() {
+            "None of the staged changes edit lines from a single unpushed commit.".to_owned()
+        } else {
+            let total: usize = plan.targets.iter().map(|t| t.changes).sum();
+            format!("Absorb {} into earlier commits", changes(total))
+        };
+        let mut list = div().flex().flex_col().gap(px(2.));
+        for target in &plan.targets {
+            list = list.child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(theme.fonts.mono.clone())
+                            .text_color(c.muted_foreground)
+                            .child(target.oid.as_str().chars().take(7).collect::<String>()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .child(target.summary.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(c.muted_foreground)
+                            .child(changes(target.changes)),
+                    ),
+            );
+        }
+        let can = !plan.targets.is_empty();
+        card.child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(title))
+            .child(list)
+            .when(plan.left > 0, |this| {
+                this.child(
+                    div()
+                        .text_color(c.muted_foreground)
+                        .child(if plan.left == 1 {
+                            "1 change stays staged.".to_owned()
+                        } else {
+                            format!("{} stay staged.", changes(plan.left))
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("composer.absorb.cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .label(if can { "Cancel" } else { "Close" })
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_absorb(cx))),
+                    )
+                    .when(can, |this| {
+                        this.child(
+                            Button::new("composer.absorb.go")
+                                .size(ButtonSize::Sm)
+                                .label("Absorb")
+                                .on_click(cx.listener(|this, _, _, cx| this.absorb_now(cx))),
+                        )
+                    }),
+            )
+    }
+
     /// What the last look through the changes found.
     #[must_use]
     pub fn warnings(&self) -> Option<&[CommitWarning]> {
@@ -1119,6 +1277,9 @@ impl Render for CommitComposer {
             .when_some(self.warnings.clone(), |this, warnings| {
                 this.child(self.render_warnings(&warnings, &theme, cx))
             })
+            .when_some(self.absorb.clone(), |this, plan| {
+                this.child(Self::render_absorb(&plan, &theme, cx))
+            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -1248,6 +1409,21 @@ impl Render for CommitComposer {
                                         )
                                         .child(current.unwrap_or_else(|| "type".to_owned())),
                                 ),
+                        )
+                    })
+                    .when(!self.amend && self.staged_count(cx) > 0, |this| {
+                        this.child(
+                            Button::new("composer.absorb")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::IconSm)
+                                .aria_label("Absorb into earlier commits")
+                                .disabled(self.absorb_task.is_some())
+                                .child(
+                                    lucide(LucideIcon::Combine)
+                                        .size(px(15.))
+                                        .text_color(c.muted_foreground),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.plan_absorb(cx))),
                         )
                     })
                     .when(!self.authors.is_empty(), |this| {
