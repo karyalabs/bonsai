@@ -249,6 +249,40 @@ fn cherry_picks_reverts_and_resets() {
 }
 
 #[test]
+fn reverts_and_cherry_picks_merge_commits() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-qc", "topic"]);
+    commit(root, "b.txt", "b\n", "add b");
+    commit(root, "c.txt", "c\n", "add c");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "d.txt", "d\n", "add d");
+    run(
+        root,
+        &["merge", "-q", "--no-ff", "-m", "Merge topic", "topic"],
+    );
+    let merge = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_eq!(
+        repository.revert_merge(&merge).unwrap(),
+        Integration::Completed
+    );
+    assert!(!root.join("b.txt").exists());
+    assert!(!root.join("c.txt").exists());
+    assert!(root.join("d.txt").exists(), "main's own change stays");
+
+    // The merge's changes land on another branch as one commit.
+    run(root, &["switch", "-qc", "other", "HEAD~2"]);
+    assert!(!root.join("b.txt").exists());
+    assert_eq!(
+        repository.cherry_pick_merge(&merge).unwrap(),
+        Integration::Completed
+    );
+    assert!(root.join("b.txt").exists());
+    assert!(root.join("c.txt").exists());
+    assert_eq!(subjects(root)[0], "Merge topic");
+}
+
+#[test]
 fn cherry_picks_and_reverts_several_commits() {
     let (dir, repository) = repo();
     let root = dir.path();

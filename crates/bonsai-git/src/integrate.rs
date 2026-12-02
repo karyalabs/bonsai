@@ -174,6 +174,29 @@ impl Repository {
         self.integrate(vec!["revert".into(), "--no-edit".into(), commit.into()])
     }
 
+    /// Creates a commit that undoes merge commit `commit`: the changes it
+    /// brought in, measured from its first parent, the branch merged into.
+    pub fn revert_merge(&self, commit: &str) -> Result<Integration> {
+        self.integrate(vec![
+            "revert".into(),
+            "--no-edit".into(),
+            "-m".into(),
+            "1".into(),
+            commit.into(),
+        ])
+    }
+
+    /// Applies the changes merge commit `commit` brought in, measured from
+    /// its first parent, as one commit on the current branch.
+    pub fn cherry_pick_merge(&self, commit: &str) -> Result<Integration> {
+        self.integrate(vec![
+            "cherry-pick".into(),
+            "-m".into(),
+            "1".into(),
+            commit.into(),
+        ])
+    }
+
     /// Creates a commit undoing each of `commits`, in the order given:
     /// newest first, so each revert applies cleanly on top of the last.
     pub fn revert_commits(&self, commits: &[&str]) -> Result<Integration> {

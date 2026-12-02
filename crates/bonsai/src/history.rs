@@ -1143,13 +1143,29 @@ impl HistoryView {
         }
     }
 
-    /// Cherry-picks the commit onto the current branch.
+    /// Whether the loaded commit `oid` is a merge.
+    fn is_merge(&self, oid: &Oid) -> bool {
+        self.commits
+            .iter()
+            .find(|c| c.oid == *oid)
+            .is_some_and(|c| c.parents.len() > 1)
+    }
+
+    /// Cherry-picks the commit onto the current branch. A merge brings the
+    /// changes it merged in, as one commit.
     pub fn cherry_pick(&mut self, oid: Oid, cx: &mut Context<Self>) {
         let name = format!("Cherry-pick {}", short(&oid));
+        let merge = self.is_merge(&oid);
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
-                move |repository| repository.cherry_pick(&[oid.as_str()]).map(drop),
+                move |repository| {
+                    if merge {
+                        repository.cherry_pick_merge(oid.as_str()).map(drop)
+                    } else {
+                        repository.cherry_pick(&[oid.as_str()]).map(drop)
+                    }
+                },
                 cx,
             );
         });
@@ -1288,13 +1304,21 @@ impl HistoryView {
         .detach();
     }
 
-    /// Adds a commit that undoes the commit.
+    /// Adds a commit that undoes the commit. For a merge, that undoes the
+    /// changes it merged in.
     pub fn revert(&mut self, oid: Oid, cx: &mut Context<Self>) {
         let name = format!("Revert {}", short(&oid));
+        let merge = self.is_merge(&oid);
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
-                move |repository| repository.revert(oid.as_str()).map(drop),
+                move |repository| {
+                    if merge {
+                        repository.revert_merge(oid.as_str()).map(drop)
+                    } else {
+                        repository.revert(oid.as_str()).map(drop)
+                    }
+                },
                 cx,
             );
         });
@@ -1564,6 +1588,11 @@ impl HistoryView {
             .icon(LucideIcon::Crosshair),
         );
         if let Some(current) = self.current_branch(cx) {
+            let merge = commit.parents.len() > 1;
+            // A merge's items say what they take: the changes it merged in.
+            let for_merge = |item: MenuItem, text: &'static str| {
+                if merge { item.description(text) } else { item }
+            };
             let with_view = |f: ViewAction| {
                 let this = this.clone();
                 move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
@@ -1578,20 +1607,27 @@ impl HistoryView {
             };
             items.extend([
                 MenuItem::separator(),
-                MenuItem::new("history.cherry-pick", format!("Cherry-pick onto {current}"))
-                    .icon(LucideIcon::Cherry)
-                    .disabled(commit.parents.len() > 1)
-                    .on_click(with_view({
-                        let oid = oid.clone();
-                        Box::new(move |view, cx| view.cherry_pick(oid.clone(), cx))
-                    })),
-                MenuItem::new("history.revert", "Revert…")
-                    .icon(LucideIcon::Undo2)
-                    .disabled(commit.parents.len() > 1)
-                    .on_click(with_view({
-                        let oid = oid.clone();
-                        Box::new(move |view, cx| view.revert(oid.clone(), cx))
-                    })),
+                for_merge(
+                    MenuItem::new("history.cherry-pick", format!("Cherry-pick onto {current}"))
+                        .icon(LucideIcon::Cherry),
+                    "Brings in what the merge did, as one commit",
+                )
+                .on_click(with_view({
+                    let oid = oid.clone();
+                    Box::new(move |view, cx| view.cherry_pick(oid.clone(), cx))
+                })),
+                for_merge(
+                    MenuItem::new(
+                        "history.revert",
+                        if merge { "Revert Merge" } else { "Revert" },
+                    )
+                    .icon(LucideIcon::Undo2),
+                    "Undoes what the merge brought in",
+                )
+                .on_click(with_view({
+                    let oid = oid.clone();
+                    Box::new(move |view, cx| view.revert(oid.clone(), cx))
+                })),
                 MenuItem::submenu(
                     "history.reset",
                     format!("Reset {current} to Here"),
@@ -2249,6 +2285,48 @@ mod tests {
                 assert_eq!(picked.len(), 1);
                 // The selection survived the reload.
                 assert_eq!(view.selected().map(|c| c.oid.clone()), Some(feature));
+            });
+        }
+
+        #[gpui_kit::test]
+        fn reverts_a_merge_commit(cx: &mut TestAppContext) {
+            cx.update(crate::ui::theme::init);
+            let dir = tempfile::tempdir().unwrap();
+            let git = Git::locate(None).unwrap();
+            let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+            std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+            run(dir.path(), &["add", "."]);
+            run(dir.path(), &["commit", "-qm", "base"]);
+            run(dir.path(), &["switch", "-qc", "feature"]);
+            std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+            run(dir.path(), &["add", "."]);
+            run(dir.path(), &["commit", "-qm", "Add the b file"]);
+            run(dir.path(), &["switch", "-q", "main"]);
+            run(
+                dir.path(),
+                &["merge", "-q", "--no-ff", "-m", "Merge feature", "feature"],
+            );
+
+            let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+            let refs = cx.new(|cx| RefsPanel::new(model.clone(), cx));
+            let history = cx.new(|cx| HistoryView::new(model.clone(), refs, cx));
+            cx.run_until_parked();
+            history.update(cx, HistoryView::start);
+            cx.run_until_parked();
+            let merge = history.read_with(cx, |view, _| {
+                let merge = &view.commits()[0];
+                assert_eq!(merge.summary, "Merge feature");
+                merge.oid.clone()
+            });
+            history.update(cx, |view, cx| view.revert(merge, cx));
+            cx.run_until_parked();
+            assert!(!dir.path().join("b.txt").exists());
+            history.read_with(cx, |view, _| {
+                assert!(
+                    view.commits()[0]
+                        .summary
+                        .starts_with("Revert \"Merge feature\"")
+                );
             });
         }
 
