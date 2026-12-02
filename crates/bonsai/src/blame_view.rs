@@ -264,6 +264,35 @@ impl BlameView {
                         )),
                 )
             })
+            .when(
+                self.status == BlameStatus::Ready && self.blame.ignored_revs > 0,
+                |this| {
+                    this.child(
+                        div()
+                            .id("blame.ignored-revs")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::EyeOff)
+                                    .size(px(12.))
+                                    .text_color(c.muted_foreground),
+                            )
+                            .child(format!(
+                                "Skips {}",
+                                plural(self.blame.ignored_revs, "commit")
+                            ))
+                            .tooltip(|_, cx| {
+                                text_tooltip(
+                                    "Commits in .git-blame-ignore-revs, such as reformatting, are looked past: each line shows the commit before them, as on GitHub.".into(),
+                                    cx,
+                                )
+                            }),
+                    )
+                },
+            )
             .child(div().flex_1())
             .when(!self.trail.is_empty(), |this| {
                 this.child(

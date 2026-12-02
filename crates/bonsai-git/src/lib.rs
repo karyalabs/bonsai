@@ -50,7 +50,9 @@ mod worktrees;
 
 pub use archive::{archive_format, archive_name};
 pub use bisect::{BisectCommit, BisectState, BisectVerdict};
-pub use blame::{Blame, BlameCommit, BlameLine, parse_porcelain};
+pub use blame::{
+    Blame, BlameCommit, BlameLine, IGNORE_REVS_FILE, count_ignored_revs, parse_porcelain,
+};
 pub use branch::{CheckoutBlocker, StaleBranch, StaleReason, is_valid_ref_name};
 pub use clone::{CloneOptions, CloneProgress, clone_name};
 pub use commit::{CommitOptions, Signing};
