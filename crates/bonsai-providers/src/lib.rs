@@ -20,8 +20,8 @@ pub use http::{BoxFuture, HttpClient, Method, Request, Response, form_encode, pe
 pub use oauth::{Pkce, Tokens};
 pub use remote_url::hosted_repository;
 pub use types::{
-    Account, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange, Issue,
-    ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod,
+    Account, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error, FileChange,
+    Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod,
     NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider, ProviderKind,
     PullRequest, Release, RemoteRepository, RepositoryQuery, Result, StateFilter, Verdict,
     count_lines, draft_title,

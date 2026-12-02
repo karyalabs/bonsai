@@ -5,12 +5,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, Error, FileChange,
-    HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
-    MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person, Provider,
-    ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, StateFilter, Verdict, draft_title, form_encode, github::next_link, oauth::Tokens,
-    percent_encode,
+    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
+    FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment,
+    LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRelease, NewRepository, Page, Person,
+    Provider, ProviderKind, PullRequest, Release, RemoteRepository, RepositoryQuery, Request,
+    Response, Result, StateFilter, Verdict, draft_title, form_encode, github::next_link,
+    oauth::Tokens, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -781,12 +781,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
             Ok(statuses
                 .into_iter()
                 .map(|status| Check {
-                    state: match status.status.as_str() {
-                        "success" => CheckState::Success,
-                        "failed" => CheckState::Failure,
-                        "canceled" | "skipped" | "manual" => CheckState::Skipped,
-                        _ => CheckState::Pending,
-                    },
+                    state: status_state(&status.status),
                     name: status.name,
                     url: status.target_url,
                 })
@@ -913,6 +908,93 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 Some(token),
             )
             .await?;
+            Ok(())
+        })
+    }
+
+    fn can_list_runs(&self) -> bool {
+        true
+    }
+
+    fn ci_runs<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        branch: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<CiRun>>> {
+        Box::pin(async move {
+            let mut url = format!("{}/pipelines?per_page=30", self.project_url(full_name));
+            if let Some(branch) = branch {
+                url = format!("{url}&ref={}", percent_encode(branch));
+            }
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let pipelines: Vec<Pipeline> = self.parse(&response.body)?;
+            Ok(pipelines
+                .into_iter()
+                .map(|pipeline| CiRun {
+                    id: pipeline.id,
+                    state: status_state(&pipeline.status),
+                    name: pipeline.name.unwrap_or_else(|| "Pipeline".into()),
+                    title: format!("Pipeline #{}", pipeline.iid.unwrap_or(pipeline.id)),
+                    branch: pipeline.git_ref,
+                    sha: pipeline.sha,
+                    event: pipeline.source,
+                    created_at: pipeline.created_at,
+                    url: pipeline.web_url,
+                    actor: pipeline.user.map(|user| user.username),
+                })
+                .collect())
+        })
+    }
+
+    fn ci_run_jobs<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+    ) -> BoxFuture<'a, Result<Vec<Check>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/pipelines/{id}/jobs?per_page=100",
+                self.project_url(full_name)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let jobs: Vec<PipelineJob> = self.parse(&response.body)?;
+            Ok(jobs
+                .into_iter()
+                .map(|job| Check {
+                    state: status_state(&job.status),
+                    name: job.name,
+                    url: job.web_url,
+                })
+                .collect())
+        })
+    }
+
+    /// GitLab retries a pipeline's failed and cancelled jobs either way.
+    fn rerun_ci_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+        _failed_only: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/pipelines/{id}/retry", self.project_url(full_name));
+            self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
+        })
+    }
+
+    fn cancel_ci_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/pipelines/{id}/cancel", self.project_url(full_name));
+            self.send(Request::post(url, ""), Some(token)).await?;
             Ok(())
         })
     }
@@ -1210,6 +1292,44 @@ struct MergeRequestDiff {
 struct Pipeline {
     id: u64,
     status: String,
+    #[serde(default)]
+    iid: Option<u64>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "ref")]
+    git_ref: String,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    web_url: String,
+    #[serde(default)]
+    user: Option<PipelineUser>,
+}
+
+#[derive(Deserialize)]
+struct PipelineUser {
+    username: String,
+}
+
+#[derive(Deserialize)]
+struct PipelineJob {
+    name: String,
+    status: String,
+    web_url: Option<String>,
+}
+
+/// How far a pipeline, job or commit status has got.
+fn status_state(status: &str) -> CheckState {
+    match status {
+        "success" => CheckState::Success,
+        "failed" => CheckState::Failure,
+        "canceled" | "skipped" | "manual" => CheckState::Skipped,
+        _ => CheckState::Pending,
+    }
 }
 
 #[derive(Deserialize)]
