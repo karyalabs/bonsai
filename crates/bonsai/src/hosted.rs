@@ -491,6 +491,32 @@ pub enum Candidates {
     Failed(SharedString),
 }
 
+/// Where one comment is in being edited or deleted.
+struct CommentState {
+    editing: Option<Entity<TextareaState>>,
+    confirming: bool,
+    saving: bool,
+}
+
+impl CommentState {
+    fn of(view: &HostedView, number: u64, id: &str) -> Self {
+        Self {
+            editing: view
+                .comment_edit
+                .as_ref()
+                .filter(|(n, edited, _)| *n == number && edited == id)
+                .map(|(_, _, editor)| editor.clone()),
+            confirming: view.confirming_delete_comment() == Some(id),
+            saving: view.saving_comment.as_deref() == Some(id),
+        }
+    }
+
+    /// Neither being edited nor waiting for its deletion to be confirmed.
+    fn idle(&self) -> bool {
+        self.editing.is_none() && !self.confirming
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Milestones {
     Loading,
@@ -1503,16 +1529,40 @@ impl HostedView {
             .map(|(_, id, editor)| (id.as_str(), editor))
     }
 
-    /// Opens the conversation comment with `id` on the selected item for
-    /// editing.
+    /// Whether this account can edit and delete its line comment
+    /// `comment` from here.
+    #[must_use]
+    pub fn can_edit_line_comment(&self, comment: &LineComment) -> bool {
+        !comment.comment.id.is_empty()
+            && self
+                .me()
+                .is_some_and(|me| comment.comment.author.username.eq_ignore_ascii_case(me))
+            && self
+                .session()
+                .is_ok_and(|(_, _, provider)| provider.can_edit_line_comments())
+    }
+
+    /// The comment with `id` on item `number`, and whether it is a line
+    /// comment rather than one in the conversation.
+    fn find_comment(&self, number: u64, id: &str) -> Option<(&Comment, bool)> {
+        if let Some(Conversation::Loaded(comments)) = self.conversations.get(&number)
+            && let Some(comment) = comments.iter().find(|c| c.id == id)
+        {
+            return Some((comment, false));
+        }
+        self.line_comments(number)
+            .iter()
+            .find(|c| c.comment.id == id)
+            .map(|c| (&c.comment, true))
+    }
+
+    /// Opens the comment with `id` on the selected item, in its
+    /// conversation or on its lines, for editing.
     pub fn edit_comment(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(number) = self.selected else {
             return;
         };
-        let Some(Conversation::Loaded(comments)) = self.conversations.get(&number) else {
-            return;
-        };
-        let Some(comment) = comments.iter().find(|c| c.id == id) else {
+        let Some((comment, _)) = self.find_comment(number, id) else {
             return;
         };
         let body = comment.body.clone();
@@ -1551,13 +1601,20 @@ impl HostedView {
             }
         };
         let kind = self.item_kind();
+        let line = self.find_comment(number, &id).is_some_and(|(_, line)| line);
         self.saving_comment = Some(id.clone());
         self.action_error = None;
         cx.notify();
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = provider
-                .edit_comment(&api, &target.full_name, kind, number, &id, &body)
-                .await;
+            let result = if line {
+                provider
+                    .edit_line_comment(&api, &target.full_name, number, &id, &body)
+                    .await
+            } else {
+                provider
+                    .edit_comment(&api, &target.full_name, kind, number, &id, &body)
+                    .await
+            };
             let _ = this.update(cx, |this, cx| {
                 this.saving_comment = None;
                 match result {
@@ -1566,7 +1623,17 @@ impl HostedView {
                             this.conversations.get_mut(&number)
                             && let Some(comment) = comments.iter_mut().find(|c| c.id == id)
                         {
-                            comment.body = body;
+                            comment.body.clone_from(&body);
+                        }
+                        if line
+                            && let Some(comment) = this
+                                .line_comments
+                                .entry(number)
+                                .or_default()
+                                .iter_mut()
+                                .find(|c| c.comment.id == id)
+                        {
+                            comment.comment.body = body;
                         }
                         this.comment_edit = None;
                     }
@@ -1612,17 +1679,29 @@ impl HostedView {
             }
         };
         let kind = self.item_kind();
+        let line = self.find_comment(number, &id).is_some_and(|(_, line)| line);
         self.saving_comment = Some(id.clone());
         self.action_error = None;
         cx.notify();
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = provider
-                .delete_comment(&api, &target.full_name, kind, number, &id)
-                .await;
+            let result = if line {
+                provider
+                    .delete_line_comment(&api, &target.full_name, number, &id)
+                    .await
+            } else {
+                provider
+                    .delete_comment(&api, &target.full_name, kind, number, &id)
+                    .await
+            };
             let _ = this.update(cx, |this, cx| {
                 this.saving_comment = None;
                 this.confirm_delete_comment = None;
                 match result {
+                    Ok(()) if line => {
+                        if let Some(comments) = this.line_comments.get_mut(&number) {
+                            comments.retain(|c| c.comment.id != id);
+                        }
+                    }
                     Ok(()) => {
                         if let Some(Conversation::Loaded(comments)) =
                             this.conversations.get_mut(&number)
@@ -4189,14 +4268,8 @@ impl HostedView {
     ) -> AnyElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let editing = this
-            .comment_edit
-            .as_ref()
-            .filter(|(n, id, _)| *n == number && *id == comment.id)
-            .map(|(_, _, editor)| editor.clone());
-        let saving = this.saving_comment.as_deref() == Some(comment.id.as_str());
-        let confirming = this.confirming_delete_comment() == Some(comment.id.as_str());
-        let own = editing.is_none() && !confirming && this.can_edit_comment(comment);
+        let state = CommentState::of(this, number, &comment.id);
+        let own = state.idle() && this.can_edit_comment(comment);
         let mut header = div()
             .flex()
             .items_center()
@@ -4214,41 +4287,12 @@ impl HostedView {
                     .child(when(&comment.created_at)),
             );
         if own {
-            let on_edit = view.clone();
-            let on_delete = view.clone();
-            let edit_id = comment.id.clone();
-            let delete_id = comment.id.clone();
-            header = header
-                .child(
-                    Button::new(("hosted.comment.edit", index))
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::IconSm)
-                        .aria_label("Edit comment")
-                        .child(
-                            lucide(LucideIcon::Pencil)
-                                .size(px(13.))
-                                .text_color(c.muted_foreground),
-                        )
-                        .on_click(move |_, window, cx| {
-                            on_edit.update(cx, |this, cx| this.edit_comment(&edit_id, window, cx));
-                        }),
-                )
-                .child(
-                    Button::new(("hosted.comment.delete", index))
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::IconSm)
-                        .aria_label("Delete comment")
-                        .child(
-                            lucide(LucideIcon::Trash2)
-                                .size(px(13.))
-                                .text_color(c.muted_foreground),
-                        )
-                        .on_click(move |_, _, cx| {
-                            on_delete.update(cx, |this, cx| {
-                                this.confirm_delete_comment(Some(&delete_id), cx);
-                            });
-                        }),
-                );
+            header = header.child(Self::comment_actions(
+                view,
+                &format!("hosted.comment.{index}"),
+                &comment.id,
+                cx,
+            ));
         }
         let mut card = div()
             .flex()
@@ -4257,39 +4301,14 @@ impl HostedView {
             .p(px(12.))
             .rounded(px(8.))
             .border_1()
-            .border_color(if confirming { c.destructive } else { c.border })
+            .border_color(if state.confirming {
+                c.destructive
+            } else {
+                c.border
+            })
             .child(header);
-        if let Some(editor) = editing {
-            let on_save = view.clone();
-            let on_cancel = view.clone();
-            let empty = editor.read(cx).value().trim().is_empty();
-            card = card
-                .child(Textarea::new(&editor).aria_label("Edit comment"))
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(
-                            Button::new("hosted.comment.cancel")
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Sm)
-                                .label("Cancel")
-                                .disabled(saving)
-                                .on_click(move |_, _, cx| {
-                                    on_cancel.update(cx, Self::cancel_comment_edit);
-                                }),
-                        )
-                        .child(
-                            Button::new("hosted.comment.save")
-                                .size(ButtonSize::Sm)
-                                .label(if saving { "Saving…" } else { "Save" })
-                                .disabled(saving || empty)
-                                .on_click(move |_, _, cx| {
-                                    on_save.update(cx, Self::save_comment_edit);
-                                }),
-                        ),
-                );
+        if let Some(editor) = &state.editing {
+            card = card.child(Self::comment_editor(view, editor, state.saving, cx));
         } else {
             card = card.child(markdown(
                 SharedString::from(format!("hosted.comment.{number}.{index}")),
@@ -4300,44 +4319,134 @@ impl HostedView {
         if let Some(reactions) = Self::render_reactions(view, this, index, comment, cx) {
             card = card.child(reactions);
         }
-        if confirming {
-            let on_delete = view.clone();
-            let on_keep = view.clone();
-            card = card.child(
+        if state.confirming {
+            card = card.child(Self::delete_confirm(view, state.saving));
+        }
+        card.into_any_element()
+    }
+
+    /// Edit and Delete buttons for one of the account's own comments.
+    fn comment_actions(view: &Entity<Self>, key: &str, id: &str, cx: &App) -> AnyElement {
+        let theme = UiTheme::read(cx);
+        let c = &theme.colors;
+        let on_edit = view.clone();
+        let on_delete = view.clone();
+        let edit_id = id.to_owned();
+        let delete_id = id.to_owned();
+        div()
+            .flex()
+            .items_center()
+            .child(
+                Button::new(SharedString::from(format!("{key}.edit")))
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::IconSm)
+                    .aria_label("Edit comment")
+                    .child(
+                        lucide(LucideIcon::Pencil)
+                            .size(px(13.))
+                            .text_color(c.muted_foreground),
+                    )
+                    .on_click(move |_, window, cx| {
+                        on_edit.update(cx, |this, cx| this.edit_comment(&edit_id, window, cx));
+                    }),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{key}.delete")))
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::IconSm)
+                    .aria_label("Delete comment")
+                    .child(
+                        lucide(LucideIcon::Trash2)
+                            .size(px(13.))
+                            .text_color(c.muted_foreground),
+                    )
+                    .on_click(move |_, _, cx| {
+                        on_delete.update(cx, |this, cx| {
+                            this.confirm_delete_comment(Some(&delete_id), cx);
+                        });
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The editor for a comment being edited, with Cancel and Save.
+    fn comment_editor(
+        view: &Entity<Self>,
+        editor: &Entity<TextareaState>,
+        saving: bool,
+        cx: &App,
+    ) -> AnyElement {
+        let on_save = view.clone();
+        let on_cancel = view.clone();
+        let empty = editor.read(cx).value().trim().is_empty();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(Textarea::new(editor).aria_label("Edit comment"))
+            .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .justify_end()
                     .gap(px(8.))
-                    .pt(px(4.))
                     .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .child("Delete this comment? This can't be undone."),
-                    )
-                    .child(
-                        Button::new("hosted.comment.keep")
+                        Button::new("hosted.comment.cancel")
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Sm)
-                            .label("Keep")
+                            .label("Cancel")
                             .disabled(saving)
                             .on_click(move |_, _, cx| {
-                                on_keep
-                                    .update(cx, |this, cx| this.confirm_delete_comment(None, cx));
+                                on_cancel.update(cx, Self::cancel_comment_edit);
                             }),
                     )
                     .child(
-                        Button::new("hosted.comment.delete-confirm")
-                            .variant(ButtonVariant::Destructive)
+                        Button::new("hosted.comment.save")
                             .size(ButtonSize::Sm)
-                            .label(if saving { "Deleting…" } else { "Delete" })
-                            .disabled(saving)
-                            .on_click(move |_, _, cx| on_delete.update(cx, Self::delete_comment)),
+                            .label(if saving { "Saving…" } else { "Save" })
+                            .disabled(saving || empty)
+                            .on_click(move |_, _, cx| {
+                                on_save.update(cx, Self::save_comment_edit);
+                            }),
                     ),
-            );
-        }
-        card.into_any_element()
+            )
+            .into_any_element()
+    }
+
+    /// Asks to confirm deleting a comment.
+    fn delete_confirm(view: &Entity<Self>, saving: bool) -> AnyElement {
+        let on_delete = view.clone();
+        let on_keep = view.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .pt(px(4.))
+            .child(
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .child("Delete this comment? This can't be undone."),
+            )
+            .child(
+                Button::new("hosted.comment.keep")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .label("Keep")
+                    .disabled(saving)
+                    .on_click(move |_, _, cx| {
+                        on_keep.update(cx, |this, cx| this.confirm_delete_comment(None, cx));
+                    }),
+            )
+            .child(
+                Button::new("hosted.comment.delete-confirm")
+                    .variant(ButtonVariant::Destructive)
+                    .size(ButtonSize::Sm)
+                    .label(if saving { "Deleting…" } else { "Delete" })
+                    .disabled(saving)
+                    .on_click(move |_, _, cx| on_delete.update(cx, Self::delete_comment)),
+            )
+            .into_any_element()
     }
 
     /// A comment's reactions, each a button that leaves or takes back that
@@ -4969,7 +5078,26 @@ impl HostedView {
                 continue;
             }
             for comment in &in_thread {
-                out.push(line_comment_card(comment, theme).into_any_element());
+                let number = this.selected.unwrap_or_default();
+                let state = CommentState::of(this, number, &comment.comment.id);
+                let extras = LineCardExtras {
+                    actions: (state.idle() && this.can_edit_line_comment(comment)).then(|| {
+                        Self::comment_actions(
+                            view,
+                            &format!("hosted.line-comment.{}", comment.comment.id),
+                            &comment.comment.id,
+                            cx,
+                        )
+                    }),
+                    editor: state
+                        .editing
+                        .as_ref()
+                        .map(|editor| Self::comment_editor(view, editor, state.saving, cx)),
+                    confirm: state
+                        .confirming
+                        .then(|| Self::delete_confirm(view, state.saving)),
+                };
+                out.push(line_comment_card(comment, theme, extras).into_any_element());
             }
             let open = this.reply_thread.as_ref().is_some_and(|(_, t)| t == thread);
             if open {
@@ -5129,8 +5257,27 @@ impl HostedView {
 }
 
 /// One line comment, under its line or after the file's diff.
-fn line_comment_card(comment: &LineComment, theme: &UiTheme) -> impl IntoElement {
+/// What a line comment card shows beyond the comment: Edit and Delete on
+/// the account's own, its editor while it is edited, and the question
+/// before it is deleted.
+struct LineCardExtras {
+    actions: Option<AnyElement>,
+    editor: Option<AnyElement>,
+    confirm: Option<AnyElement>,
+}
+
+fn line_comment_card(
+    comment: &LineComment,
+    theme: &UiTheme,
+    extras: LineCardExtras,
+) -> impl IntoElement {
     let c = &theme.colors;
+    let LineCardExtras {
+        actions,
+        editor,
+        confirm,
+    } = extras;
+    let confirming = confirm.is_some();
     let line = match (comment.line, comment.old_line) {
         (Some(n), _) => format!("line {n}"),
         (None, Some(n)) => format!("old line {n}"),
@@ -5144,13 +5291,14 @@ fn line_comment_card(comment: &LineComment, theme: &UiTheme) -> impl IntoElement
             .p(px(10.))
             .rounded(px(6.))
             .border_1()
-            .border_color(c.border)
+            .border_color(if confirming { c.destructive } else { c.border })
             .bg(c.background)
             .font_family(theme.fonts.body.clone())
             .whitespace_normal()
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .gap(px(6.))
                     .text_xs()
                     .child(
@@ -5160,60 +5308,66 @@ fn line_comment_card(comment: &LineComment, theme: &UiTheme) -> impl IntoElement
                     )
                     .child(
                         div()
+                            .flex_1()
                             .text_color(c.muted_foreground)
                             .child(format!("{} · {line}", when(&comment.comment.created_at))),
-                    ),
-            )
-            .map(|card| match split_suggestion(&comment.comment.body) {
-                None => card.child(div().text_sm().child(comment.comment.body.clone())),
-                Some((before, code, after)) => card
-                    .when(!before.is_empty(), |card| {
-                        card.child(div().text_sm().child(before))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(c.border)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .bg(c.muted)
-                                    .text_xs()
-                                    .text_color(c.muted_foreground)
-                                    .child("Suggested change"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(8.))
-                                    .py(px(6.))
-                                    .bg(gpui_kit::Hsla::from(c.success).opacity(0.12))
-                                    .font_family(theme.fonts.mono.clone())
-                                    .text_sm()
-                                    .whitespace_nowrap()
-                                    .flex()
-                                    .flex_col()
-                                    .children(code.lines().map(|l| {
-                                        div().child(if l.is_empty() {
-                                            " ".to_owned()
-                                        } else {
-                                            l.to_owned()
-                                        })
-                                    }))
-                                    .when(code.is_empty(), |box_| {
-                                        box_.text_color(c.muted_foreground)
-                                            .child("Remove these lines")
-                                    }),
-                            ),
                     )
-                    .when(!after.is_empty(), |card| {
-                        card.child(div().text_sm().child(after))
-                    }),
-            }),
+                    .children(actions),
+            )
+            .map(
+                |card| match (editor, split_suggestion(&comment.comment.body)) {
+                    (Some(editor), _) => card.child(editor),
+                    (None, None) => card.child(div().text_sm().child(comment.comment.body.clone())),
+                    (None, Some((before, code, after))) => card
+                        .when(!before.is_empty(), |card| {
+                            card.child(div().text_sm().child(before))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(c.border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .bg(c.muted)
+                                        .text_xs()
+                                        .text_color(c.muted_foreground)
+                                        .child("Suggested change"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(6.))
+                                        .bg(gpui_kit::Hsla::from(c.success).opacity(0.12))
+                                        .font_family(theme.fonts.mono.clone())
+                                        .text_sm()
+                                        .whitespace_nowrap()
+                                        .flex()
+                                        .flex_col()
+                                        .children(code.lines().map(|l| {
+                                            div().child(if l.is_empty() {
+                                                " ".to_owned()
+                                            } else {
+                                                l.to_owned()
+                                            })
+                                        }))
+                                        .when(code.is_empty(), |box_| {
+                                            box_.text_color(c.muted_foreground)
+                                                .child("Remove these lines")
+                                        }),
+                                ),
+                        )
+                        .when(!after.is_empty(), |card| {
+                            card.child(div().text_sm().child(after))
+                        }),
+                },
+            )
+            .children(confirm),
     )
 }
 

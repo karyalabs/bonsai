@@ -886,7 +886,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                         thread: thread.to_string(),
                         resolved: resolved.contains(&thread),
                         comment: CommentBody {
-                            id: 0,
+                            id: c.id,
                             user: c.user,
                             body: c.body,
                             created_at: c.created_at,
@@ -941,7 +941,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 thread: c.in_reply_to_id.unwrap_or(c.id).to_string(),
                 resolved: false,
                 comment: CommentBody {
-                    id: 0,
+                    id: c.id,
                     user: c.user,
                     body: c.body,
                     created_at: c.created_at,
@@ -977,7 +977,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 .await?;
             let c: ReviewComment = self.parse(&response.body)?;
             Ok(CommentBody {
-                id: 0,
+                id: c.id,
                 user: c.user,
                 body: c.body,
                 created_at: c.created_at,
@@ -1539,6 +1539,49 @@ impl<C: HttpClient> Provider for GitHub<C> {
             )
             .await?;
             Ok(true)
+        })
+    }
+
+    fn can_edit_line_comments(&self) -> bool {
+        true
+    }
+
+    fn edit_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: u64,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::patch(
+                    format!("{}/pulls/comments/{id}", self.repo_url(full_name)?),
+                    json!({ "body": body }).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn delete_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::delete(format!("{}/pulls/comments/{id}", self.repo_url(full_name)?)),
+                Some(token),
+            )
+            .await?;
+            Ok(())
         })
     }
 

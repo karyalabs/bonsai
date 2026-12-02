@@ -1092,6 +1092,109 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn edits_and_deletes_own_line_comments(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let line = |id: u64, login: &str, body: &str| {
+            format!(
+                r#"{{"id":{id},"path":"sync.rs","line":2,"side":"RIGHT","user":{{"login":"{login}"}},"body":"{body}","created_at":"2026-11-12T09:00:00Z"}}"#
+            )
+        };
+        let client = Arc::new(Routes {
+            routes: vec![
+                (
+                    Method::Get,
+                    "/pulls?",
+                    format!("[{}]", pull(7, "feature/sync", "ada/engine", false)),
+                ),
+                (Method::Get, "/issues/7/comments", "[]".into()),
+                (Method::Get, "/pulls/7/files", "[]".into()),
+                (
+                    Method::Get,
+                    "/pulls/7/comments",
+                    format!(
+                        "[{},{}]",
+                        line(31, "ada", "Rename this"),
+                        line(32, "linus", "Agreed")
+                    ),
+                ),
+                (Method::Patch, "/pulls/comments/31", "{}".into()),
+                (Method::Delete, "/pulls/comments/31", String::new()),
+            ],
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| {
+            view.select(7, cx);
+            view.show_files(true, cx);
+        });
+        cx.run_until_parked();
+        let lines = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.line_comments(7)
+                    .iter()
+                    .map(|c| (c.comment.body.clone(), view.can_edit_line_comment(c)))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            lines(cx),
+            [
+                ("Rename this".to_owned(), true),
+                ("Agreed".to_owned(), false)
+            ]
+        );
+        view.update_in(cx, |view, window, cx| view.edit_comment("31", window, cx));
+        let editor = view.read_with(cx, |view, _| view.comment_edit().unwrap().1.clone());
+        editor.update_in(cx, |e, window, cx| {
+            e.set_value("Rename it to sync", window, cx);
+        });
+        view.update(cx, crate::hosted::HostedView::save_comment_edit);
+        cx.run_until_parked();
+        assert_eq!(lines(cx)[0].0, "Rename it to sync");
+        let sent = client.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter()
+                .any(|(url, body)| url.ends_with("/pulls/comments/31")
+                    && body["body"] == "Rename it to sync")
+        );
+        view.update(cx, |view, cx| view.confirm_delete_comment(Some("31"), cx));
+        view.update(cx, crate::hosted::HostedView::delete_comment);
+        cx.run_until_parked();
+        assert_eq!(lines(cx), [("Agreed".to_owned(), false)]);
+    }
+
+    #[gpui_kit::test]
     fn checks_pull_requests_out_in_worktrees(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
