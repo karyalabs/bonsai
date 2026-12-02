@@ -1973,6 +1973,99 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn previews_a_pull_requests_merge_and_updates_its_branch(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        // origin/main and origin/feature/sync both change the same line.
+        std::fs::write(local.join("sync.rs"), "one\n").unwrap();
+        git(&local, &["add", "--all"]);
+        git(&local, &["commit", "-q", "-m", "Start"]);
+        git(&local, &["switch", "-q", "-c", "feature/sync"]);
+        std::fs::write(local.join("sync.rs"), "feature\n").unwrap();
+        git(&local, &["commit", "-q", "-am", "Sync"]);
+        git(&local, &["switch", "-q", "main"]);
+        std::fs::write(local.join("sync.rs"), "main\n").unwrap();
+        git(&local, &["commit", "-q", "-am", "Main"]);
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "More"]);
+        git(&local, &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(
+            &local,
+            &[
+                "update-ref",
+                "refs/remotes/origin/feature/sync",
+                "feature/sync",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Arc::new(Routes {
+            routes: vec![
+                (
+                    Method::Get,
+                    "/pulls?",
+                    format!("[{}]", pull(7, "feature/sync", "ada/engine", false)),
+                ),
+                (Method::Get, "/issues/7/comments", "[]".into()),
+                (
+                    Method::Put,
+                    "/pulls/7/update-branch",
+                    r#"{"message":"Updating pull request branch."}"#.into(),
+                ),
+            ],
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| {
+            view.select(7, cx);
+            view.load_conversation(cx);
+        });
+        cx.run_until_parked();
+        // The pull request's head commit isn't here, so its branch's last
+        // fetched commit stands in.
+        view.read_with(cx, |view, _| {
+            let preview = view.merge_preview().expect("the merge is previewed");
+            assert_eq!(preview.conflicts, ["sync.rs"]);
+            assert_eq!(preview.behind, 2);
+        });
+
+        view.update(cx, HostedView::update_branch);
+        cx.run_until_parked();
+        let sent = client.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter()
+                .any(|(url, _)| url.ends_with("/pulls/7/update-branch")),
+            "{sent:?}"
+        );
+    }
+
+    #[gpui_kit::test]
     fn reads_the_conversation_merges_and_opens_issues(cx: &mut TestAppContext) {
         use bonsai_providers::Method;
         let dir = tempfile::tempdir().unwrap();

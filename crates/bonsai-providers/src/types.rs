@@ -916,6 +916,28 @@ pub trait Provider: Send + Sync {
 
     /// Whether a pull request can be made a draft, or ready for review,
     /// from Bonsai.
+    /// Whether the host can bring a pull request's branch up to date with
+    /// its base.
+    fn can_update_branch(&self) -> bool {
+        false
+    }
+
+    /// Brings a pull request's branch up to date with its base on the host:
+    /// a merge of the base on GitHub and Gitea, a rebase on GitLab.
+    fn update_branch<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} pull requests can't be updated from Bonsai."
+            )))
+        })
+    }
+
     fn can_set_draft(&self) -> bool {
         false
     }
