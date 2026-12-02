@@ -1329,6 +1329,9 @@ impl<C: HttpClient> Provider for GitHub<C> {
             if let Some(title) = &edit.title {
                 body.insert("title".to_owned(), json!(title));
             }
+            if let Some(text) = &edit.body {
+                body.insert("body".to_owned(), json!(text));
+            }
             if let Some(labels) = &edit.labels {
                 body.insert("labels".to_owned(), json!(labels));
             }

@@ -213,6 +213,7 @@ fn opens_merges_reviews_and_edits() {
         5,
         &ItemEdit {
             title: Some("Sync tabs".into()),
+            body: None,
             labels: Some(vec!["ui".into()]),
         },
     ))

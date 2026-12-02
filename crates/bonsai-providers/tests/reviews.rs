@@ -950,6 +950,7 @@ fn edits_titles_and_labels_on_each_provider() {
     assert_eq!(labels[0].color.as_deref(), Some("d73a4a"));
     let edit = ItemEdit {
         title: Some("Add the sync bar to the toolbar".to_owned()),
+        body: None,
         labels: Some(vec!["bug".to_owned(), "ui".to_owned()]),
     };
     block_on(github.edit_item("t", "ada/engine", ItemKind::PullRequest, 7, &edit)).unwrap();
@@ -979,6 +980,7 @@ fn edits_titles_and_labels_on_each_provider() {
     assert_eq!(labels[0].color.as_deref(), Some("428BCA"));
     let edit = ItemEdit {
         title: None,
+        body: None,
         labels: Some(vec!["backend".to_owned(), "ui".to_owned()]),
     };
     block_on(gitlab.edit_item("t", "team/engine", ItemKind::PullRequest, 4, &edit)).unwrap();
@@ -999,6 +1001,7 @@ fn edits_titles_and_labels_on_each_provider() {
     assert_eq!(none, []);
     let edit = ItemEdit {
         title: Some("Crash on start".to_owned()),
+        body: None,
         labels: None,
     };
     block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::Issue, 2, &edit)).unwrap();
@@ -1007,6 +1010,7 @@ fn edits_titles_and_labels_on_each_provider() {
     assert_eq!(sent["title"], "Crash on start");
     let labelled = ItemEdit {
         title: None,
+        body: None,
         labels: Some(vec!["bug".to_owned()]),
     };
     let refused =
@@ -1327,4 +1331,72 @@ fn makes_pull_requests_drafts_and_ready() {
 
     let bitbucket_client = Recorded::new(Vec::new());
     assert!(!Bitbucket::new(&bitbucket_client).can_set_draft());
+}
+
+#[test]
+fn edits_descriptions_on_each_provider() {
+    use bonsai_providers::ItemEdit;
+    let edit = ItemEdit {
+        body: Some("Fixes the **sync** bar.".to_owned()),
+        ..ItemEdit::default()
+    };
+    let sent = |client: &Recorded| -> serde_json::Value {
+        serde_json::from_slice(&client.requests()[0].body).unwrap()
+    };
+
+    let client = Recorded::new(vec![(
+        Method::Patch,
+        "https://api.github.com/repos/ada/engine/issues/7",
+        json(200, "{}"),
+    )]);
+    block_on(GitHub::new(&client).edit_item("t", "ada/engine", ItemKind::PullRequest, 7, &edit))
+        .unwrap();
+    assert_eq!(
+        sent(&client),
+        serde_json::json!({"body": "Fixes the **sync** bar."})
+    );
+
+    let client = Recorded::new(vec![(
+        Method::Put,
+        "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4",
+        json(200, "{}"),
+    )]);
+    block_on(GitLab::new(&client).edit_item("t", "team/engine", ItemKind::PullRequest, 4, &edit))
+        .unwrap();
+    assert_eq!(sent(&client)["description"], "Fixes the **sync** bar.");
+
+    let client = Recorded::new(vec![(
+        Method::Patch,
+        "https://codeberg.org/api/v1/repos/ada/engine/issues/3",
+        json(200, "{}"),
+    )]);
+    block_on(Gitea::new(&client, "codeberg.org").edit_item(
+        "t",
+        "ada/engine",
+        ItemKind::Issue,
+        3,
+        &edit,
+    ))
+    .unwrap();
+    assert_eq!(sent(&client)["body"], "Fixes the **sync** bar.");
+
+    let client = Recorded::new(vec![
+        (
+            Method::Put,
+            "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/5",
+            json(200, "{}"),
+        ),
+        (
+            Method::Put,
+            "https://api.bitbucket.org/2.0/repositories/analytical/engine/issues/2",
+            json(200, "{}"),
+        ),
+    ]);
+    let bitbucket = Bitbucket::new(&client);
+    block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::PullRequest, 5, &edit))
+        .unwrap();
+    block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::Issue, 2, &edit)).unwrap();
+    let issue: serde_json::Value = serde_json::from_slice(&client.requests()[1].body).unwrap();
+    assert_eq!(sent(&client)["description"], "Fixes the **sync** bar.");
+    assert_eq!(issue["content"]["raw"], "Fixes the **sync** bar.");
 }

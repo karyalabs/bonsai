@@ -805,12 +805,19 @@ impl<C: HttpClient> Provider for Gitea<C> {
         edit: &'a ItemEdit,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            let mut fields = serde_json::Map::new();
             if let Some(title) = &edit.title {
+                fields.insert("title".to_owned(), json!(title));
+            }
+            if let Some(text) = &edit.body {
+                fields.insert("body".to_owned(), json!(text));
+            }
+            if !fields.is_empty() {
                 self.send_json(
                     Request::patch,
                     token,
                     format!("{}/issues/{number}", self.repo_url(full_name)?),
-                    &json!({ "title": title }),
+                    &serde_json::Value::Object(fields),
                 )
                 .await?;
             }

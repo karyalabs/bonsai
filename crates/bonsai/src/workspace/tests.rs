@@ -2144,7 +2144,7 @@ mod hosted {
     }
 
     #[gpui_kit::test]
-    fn edits_a_pull_requests_title_and_labels(cx: &mut TestAppContext) {
+    fn edits_a_pull_requests_title_description_and_labels(cx: &mut TestAppContext) {
         use bonsai_providers::Method;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -2206,6 +2206,10 @@ mod hosted {
         title.update_in(cx, |input, window, cx| {
             input.set_value("Add the sync bar to the toolbar", window, cx);
         });
+        let body = view.read_with(cx, |view, _| view.editing().unwrap().body.clone());
+        body.update_in(cx, |input, window, cx| {
+            input.set_value("Fetches in the background.\n\n- Shows progress", window, cx);
+        });
         view.update(cx, |view, cx| {
             assert_eq!(view.editing().unwrap().labels, ["ui"]);
             view.toggle_edit_label("bug", cx);
@@ -2217,6 +2221,7 @@ mod hosted {
             assert!(view.editing().is_none(), "saving closes the editor");
             let item = view.selected().unwrap();
             assert_eq!(item.title, "Add the sync bar to the toolbar");
+            assert_eq!(item.body, "Fetches in the background.\n\n- Shows progress");
             let names: Vec<_> = item.labels.iter().map(|l| l.name.as_str()).collect();
             assert_eq!(names, ["bug"]);
             assert_eq!(item.labels[0].color.as_deref(), Some("d73a4a"));
@@ -2228,6 +2233,10 @@ mod hosted {
             .unwrap();
         assert_eq!(edit.1["title"], "Add the sync bar to the toolbar");
         assert_eq!(edit.1["labels"], serde_json::json!(["bug"]));
+        assert_eq!(
+            edit.1["body"],
+            "Fetches in the background.\n\n- Shows progress"
+        );
     }
 
     #[gpui_kit::test]
