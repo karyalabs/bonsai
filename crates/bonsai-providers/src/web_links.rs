@@ -84,17 +84,32 @@ impl WebRepository {
     /// A file at `revision`, scrolled to `line` when given.
     #[must_use]
     pub fn file(&self, revision: &str, path: &str, line: Option<u32>) -> String {
+        self.file_lines(revision, path, line.map(|n| (n, n)))
+    }
+
+    /// A file at `revision` with lines `first` to `last` marked, as
+    /// "Copy Link to Lines" shares them. One line when they're the same.
+    #[must_use]
+    pub fn file_lines(&self, revision: &str, path: &str, lines: Option<(u32, u32)>) -> String {
         let path = encode_path(path);
         let revision = encode_path(revision);
-        match self.kind {
-            ProviderKind::Bitbucket => {
-                let anchor = line.map(|n| format!("#lines-{n}")).unwrap_or_default();
-                format!("{}/src/{revision}/{path}{anchor}", self.home)
+        let anchor = lines.map_or_else(String::new, |(first, last)| {
+            let (first, last) = (first.min(last), first.max(last));
+            match (self.kind, first == last) {
+                (ProviderKind::Bitbucket, true) => format!("#lines-{first}"),
+                (ProviderKind::Bitbucket, false) => format!("#lines-{first}:{last}"),
+                (_, true) => format!("#L{first}"),
+                (ProviderKind::GitLab, false) => format!("#L{first}-{last}"),
+                (ProviderKind::GitHub | ProviderKind::Gitea, false) => {
+                    format!("#L{first}-L{last}")
+                }
             }
+        });
+        match self.kind {
+            ProviderKind::Bitbucket => format!("{}/src/{revision}/{path}{anchor}", self.home),
             ProviderKind::Gitea => {
                 // Gitea's file pages name the kind of revision: a full
                 // commit hash, or else a branch.
-                let anchor = line.map(|n| format!("#L{n}")).unwrap_or_default();
                 let kind =
                     if revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit()) {
                         "commit"
@@ -104,7 +119,6 @@ impl WebRepository {
                 format!("{}/src/{kind}/{revision}/{path}{anchor}", self.home)
             }
             ProviderKind::GitHub | ProviderKind::GitLab => {
-                let anchor = line.map(|n| format!("#L{n}")).unwrap_or_default();
                 format!("{}/blob/{revision}/{path}{anchor}", self.pages())
             }
         }
@@ -193,5 +207,30 @@ mod tests {
             "https://git.example.com/team/engine/-/tree/main"
         );
         assert_eq!(WebRepository::from_remote("/tmp/local", None), None);
+    }
+
+    #[test]
+    fn marks_a_run_of_lines_the_way_each_site_reads_it() {
+        let lines = Some((3, 7));
+        let hub = WebRepository::from_remote("git@github.com:ada/engine.git", None).unwrap();
+        assert_eq!(
+            hub.file_lines("abc", "a.rs", lines),
+            "https://github.com/ada/engine/blob/abc/a.rs#L3-L7"
+        );
+        let lab = WebRepository::from_remote("git@gitlab.com:ada/engine.git", None).unwrap();
+        assert_eq!(
+            lab.file_lines("abc", "a.rs", Some((7, 3))),
+            "https://gitlab.com/ada/engine/-/blob/abc/a.rs#L3-7"
+        );
+        let bit = WebRepository::from_remote("git@bitbucket.org:ada/engine.git", None).unwrap();
+        assert_eq!(
+            bit.file_lines("abc", "a.rs", lines),
+            "https://bitbucket.org/ada/engine/src/abc/a.rs#lines-3:7"
+        );
+        let tea = WebRepository::from_remote("https://codeberg.org/ada/engine", None).unwrap();
+        assert_eq!(
+            tea.file_lines("main", "a.rs", Some((4, 4))),
+            "https://codeberg.org/ada/engine/src/branch/main/a.rs#L4"
+        );
     }
 }

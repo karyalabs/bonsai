@@ -13,6 +13,7 @@ use bonsai_git::{
     LfsPointer, LinePosition, LineSide, Oid, SignatureStatus, SubmoduleCommit, SubmoduleMove,
     Whitespace, format_bytes, hunk_changes, parse_lfs_patch, parse_submodule_patch, partial_patch,
 };
+use bonsai_providers::WebRepository;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Image, ImageFormat,
@@ -271,6 +272,11 @@ pub struct DiffPane {
     reach: Option<(Oid, CommitReach)>,
     /// The note being written, and the commit it is for.
     pub(crate) note_editor: Option<(Oid, Entity<TextareaState>)>,
+    /// The repository's site, read each frame, so a commit's lines can be
+    /// linked there.
+    web: Option<WebRepository>,
+    /// A passing note under the toolbar, such as "Link copied".
+    notice: Option<SharedString>,
     _events: Subscription,
 }
 
@@ -349,6 +355,8 @@ impl DiffPane {
             checks_stale: std::collections::HashSet::new(),
             reach: None,
             note_editor: None,
+            web: None,
+            notice: None,
             _events: events,
         }
     }
@@ -506,6 +514,7 @@ impl DiffPane {
             return;
         }
         self.blame = None;
+        self.notice = None;
         self.target = target;
         self.title = title;
         self.rebuild_more(cx);
@@ -912,6 +921,9 @@ impl DiffPane {
                 DiffAction::new("history", "Find Where This Changed").icon(LucideIcon::Clock),
             );
         }
+        if self.web.is_some() && matches!(self.target, Some(DiffTarget::Commit(_))) {
+            actions.push(DiffAction::new("link", "Copy Link to Lines").icon(LucideIcon::Link));
+        }
         actions
     }
 
@@ -955,6 +967,11 @@ impl DiffPane {
     /// Stages, unstages or (after confirming) discards the selected lines.
     pub fn act(&mut self, intent: &DiffIntent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(range) = &intent.range else { return };
+        self.notice = None;
+        if intent.action.as_ref() == "link" {
+            self.copy_link(range, cx);
+            return;
+        }
         if intent.action.as_ref() == "history" {
             match self.selected_code(range) {
                 Some(code) => {
@@ -992,6 +1009,36 @@ impl DiffPane {
             return;
         }
         self.apply(partial, mode, cx);
+    }
+
+    /// Copies a link to the selected lines on the repository's site, and
+    /// says when the commit isn't on a remote branch yet.
+    fn copy_link(&mut self, range: &DiffLineRange, cx: &mut Context<Self>) {
+        let (Some(web), Some(DiffTarget::Commit(oid))) = (&self.web, &self.target) else {
+            return;
+        };
+        let parent = self
+            .details
+            .as_ref()
+            .filter(|details| &details.oid == oid)
+            .and_then(|details| details.parents.first());
+        let Some(url) = line_link(web, oid, parent, range) else {
+            self.error = Some("These lines have no place on the site to link to.".into());
+            cx.notify();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.error = None;
+        let unpushed = self
+            .reach
+            .as_ref()
+            .is_some_and(|(reached, reach)| reached == oid && reach.remote_branches.is_empty());
+        self.notice = Some(if unpushed {
+            "Link copied. It opens once this commit is pushed.".into()
+        } else {
+            "Link copied.".into()
+        });
+        cx.notify();
     }
 
     fn partial(&self, range: &DiffLineRange, mode: ApplyMode) -> Option<String> {
@@ -2486,6 +2533,11 @@ impl Render for DiffPane {
                     .into_any_element()
             }
             PaneStatus::Ready => {
+                self.web = self
+                    .model
+                    .read(cx)
+                    .snapshot()
+                    .and_then(|s| crate::web::repository_web(s, cx));
                 let actions = self.line_actions();
                 let view = cx.entity().downgrade();
                 let single = self.target.as_ref().and_then(single_path).is_some();
@@ -2531,9 +2583,55 @@ impl Render for DiffPane {
                         .child(error),
                 )
             })
+            .when_some(self.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_sm()
+                        .text_color(c.muted_foreground)
+                        .child(
+                            lucide(LucideIcon::Check)
+                                .size(px(14.))
+                                .text_color(c.success),
+                        )
+                        .child(notice),
+                )
+            })
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_discard(window, cx))
     }
+}
+
+/// A link to lines of `oid`'s diff on the repository's site: added and
+/// kept lines in the commit's file, removed ones in its parent's. A
+/// selection across both sides links its added or kept end.
+#[must_use]
+pub fn line_link(
+    web: &WebRepository,
+    oid: &Oid,
+    parent: Option<&Oid>,
+    range: &DiffLineRange,
+) -> Option<String> {
+    let line = |n: usize| u32::try_from(n).ok();
+    let (revision, lines) = if range.side() == range.end_side() {
+        let revision = match range.side() {
+            DiffSide::Modified => oid.to_string(),
+            DiffSide::Original => parent?.to_string(),
+        };
+        (revision, (line(range.start())?, line(range.end())?))
+    } else {
+        let n = if range.side() == DiffSide::Modified {
+            range.start()
+        } else {
+            range.end()
+        };
+        (oid.to_string(), (line(n)?, line(n)?))
+    };
+    Some(web.file_lines(&revision, range.path(), Some(lines)))
 }
 
 /// The people a commit message credits with `Co-authored-by` trailers, as
@@ -2619,6 +2717,34 @@ pub fn reach_text(reach: &CommitReach) -> (Option<(String, bool)>, String) {
 mod tests {
     use bonsai_git::{Git, Repository};
     use gpui_kit::TestAppContext;
+
+    #[test]
+    fn links_a_commits_lines_on_its_site() {
+        use bonsai_providers::WebRepository;
+        use gpui_kit::component::diff::{DiffLineRange, DiffSide};
+
+        let web = WebRepository::from_remote("git@github.com:ada/engine.git", None).unwrap();
+        let oid = bonsai_git::Oid::new("a".repeat(40));
+        let parent = bonsai_git::Oid::new("b".repeat(40));
+        let home = "https://github.com/ada/engine/blob";
+        let added = DiffLineRange::new("src/a.rs", DiffSide::Modified, 3, 5);
+        assert_eq!(
+            super::line_link(&web, &oid, Some(&parent), &added).as_deref(),
+            Some(format!("{home}/{oid}/src/a.rs#L3-L5").as_str())
+        );
+        let removed = DiffLineRange::new("src/a.rs", DiffSide::Original, 8, 8);
+        assert_eq!(
+            super::line_link(&web, &oid, Some(&parent), &removed).as_deref(),
+            Some(format!("{home}/{parent}/src/a.rs#L8").as_str())
+        );
+        assert_eq!(super::line_link(&web, &oid, None, &removed), None);
+        let both = DiffLineRange::new("src/a.rs", DiffSide::Original, 8, 9)
+            .with_end_side(DiffSide::Modified);
+        assert_eq!(
+            super::line_link(&web, &oid, Some(&parent), &both).as_deref(),
+            Some(format!("{home}/{oid}/src/a.rs#L9").as_str())
+        );
+    }
 
     #[test]
     fn reads_co_authors_from_trailers() {
