@@ -261,11 +261,11 @@ impl CommitComposer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let summary = cx.new(|cx| InputState::new(window, cx).placeholder("Summary"));
+        let summary = cx.new(|cx| InputState::new(window, cx).placeholder("Summary: what this commit does (required)"));
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(4)
-                .placeholder("Description")
+                .placeholder("Description: why, and anything a reviewer should know (optional)")
         });
         let recent_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(360.)));
         let authors_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(320.)));
@@ -1042,7 +1042,7 @@ impl CommitComposer {
         }
     }
 
-    fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.amend = amend;
         let last = self.recent.first().cloned();
         if amend {

@@ -66,6 +66,17 @@ impl Group {
         }
     }
 
+    /// The heading's plain-words line on what the group means for the next
+    /// commit.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Conflicted => "resolve before committing",
+            Self::Staged => "in the next commit",
+            Self::Unstaged => "not in the next commit yet",
+            Self::Untracked => "new files Git isn't tracking yet",
+        }
+    }
+
     fn key(self) -> &'static str {
         match self {
             Self::Conflicted => "conflicted",
@@ -1337,6 +1348,18 @@ impl ChangesView {
                         let _ = view.update(cx, |view, cx| view.row_action(action, window, cx));
                     })
             };
+        let text_button = |id: SharedString, label: &'static str, action: RowAction| {
+            let view = view.clone();
+            Button::new(id)
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Xs)
+                .label(label)
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let action = action.clone();
+                    let _ = view.update(cx, |view, cx| view.row_action(action, window, cx));
+                })
+        };
         let Some(change) = &row.change else {
             let group = row.group;
             let actions = div()
@@ -1344,22 +1367,19 @@ impl ChangesView {
                 .items_center()
                 .gap(px(2.))
                 .map(|this| match group {
-                    Group::Staged => this.child(action_button(
+                    Group::Staged => this.child(text_button(
                         "changes.heading.unstage".into(),
-                        LucideIcon::Minus,
                         "Unstage All",
                         RowAction::UnstageAll,
                     )),
                     Group::Unstaged | Group::Untracked => this
-                        .child(action_button(
+                        .child(text_button(
                             format!("changes.heading.discard.{}", group.key()).into(),
-                            LucideIcon::Undo2,
-                            "Discard All…",
+                            "Discard…",
                             RowAction::DiscardGroup(group),
                         ))
-                        .child(action_button(
+                        .child(text_button(
                             format!("changes.heading.stage.{}", group.key()).into(),
-                            LucideIcon::Plus,
                             "Stage All",
                             RowAction::StageGroup(group),
                         )),
@@ -1376,16 +1396,35 @@ impl ChangesView {
                 .items_center()
                 .gap(px(6.))
                 .text_xs()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(c.muted_foreground)
-                .child(row.group.title().to_uppercase())
+                .child(
+                    div()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(c.foreground)
+                        .child(row.group.title()),
+                )
                 .child(
                     div()
                         .px(px(6.))
                         .rounded(px(8.))
-                        .bg(c.muted)
+                        .bg(if group == Group::Staged {
+                            c.accent
+                        } else {
+                            c.muted
+                        })
+                        .text_color(if group == Group::Staged {
+                            c.primary
+                        } else {
+                            c.muted_foreground
+                        })
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .child(row.count.to_string()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(c.muted_foreground)
+                        .child(group.hint()),
                 )
                 .child(div().flex_1())
                 .child(actions)
@@ -1770,13 +1809,15 @@ impl Render for ChangesView {
                 )
             },
         )
-        .empty(
-            div()
+        .empty(match self.model.read(cx).snapshot() {
+            Some(snapshot) if total == 0 => clean_state(snapshot, &theme).into_any_element(),
+            _ => div()
                 .p(px(16.))
                 .text_sm()
                 .text_color(c.muted_foreground)
-                .child(empty),
-        )
+                .child(empty)
+                .into_any_element(),
+        })
         .on_event(move |event, _, cx| {
             let _ = view.update(cx, |view, cx| match event {
                 VirtualListEvent::SelectionChanged | VirtualListEvent::FocusChanged => {
@@ -1810,57 +1851,59 @@ impl Render for ChangesView {
             .flex()
             .flex_col()
             .children(banner)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(c.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&filter).aria_label("Filter changes")),
-                    )
-                    .child(
-                        ToggleGroup::new("changes.mode")
-                            .aria_label("Show changes as")
-                            .segmented(true)
-                            .value([if self.tree_mode { "tree" } else { "list" }])
-                            .item(
-                                ToggleGroupItem::new("changes.mode.list", "list")
-                                    .aria_label("List")
-                                    .child(
-                                        lucide(LucideIcon::List)
-                                            .size(px(14.))
-                                            .text_color(c.foreground),
-                                    ),
-                            )
-                            .item(
-                                ToggleGroupItem::new("changes.mode.tree", "tree")
-                                    .aria_label("Tree")
-                                    .child(
-                                        lucide(LucideIcon::FolderTree)
-                                            .size(px(14.))
-                                            .text_color(c.foreground),
-                                    ),
-                            )
-                            .on_change({
-                                let view = cx.entity().downgrade();
-                                move |values, _, cx| {
-                                    if let Some(value) = values.first() {
-                                        let tree = value == "tree";
-                                        let _ = view.update(cx, |view, cx| {
-                                            view.set_tree_mode(tree, cx);
-                                        });
+            .when(total > 0, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(c.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&filter).aria_label("Filter changes")),
+                        )
+                        .child(
+                            ToggleGroup::new("changes.mode")
+                                .aria_label("Show changes as")
+                                .segmented(true)
+                                .value([if self.tree_mode { "tree" } else { "list" }])
+                                .item(
+                                    ToggleGroupItem::new("changes.mode.list", "list")
+                                        .aria_label("List")
+                                        .child(
+                                            lucide(LucideIcon::List)
+                                                .size(px(14.))
+                                                .text_color(c.foreground),
+                                        ),
+                                )
+                                .item(
+                                    ToggleGroupItem::new("changes.mode.tree", "tree")
+                                        .aria_label("Tree")
+                                        .child(
+                                            lucide(LucideIcon::FolderTree)
+                                                .size(px(14.))
+                                                .text_color(c.foreground),
+                                        ),
+                                )
+                                .on_change({
+                                    let view = cx.entity().downgrade();
+                                    move |values, _, cx| {
+                                        if let Some(value) = values.first() {
+                                            let tree = value == "tree";
+                                            let _ = view.update(cx, |view, cx| {
+                                                view.set_tree_mode(tree, cx);
+                                            });
+                                        }
                                     }
-                                }
-                            }),
-                    ),
-            )
+                                }),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("changes.body")
@@ -1878,8 +1921,271 @@ impl Render for ChangesView {
             )
             .children(self.render_skipped(&theme, cx))
             .child(self.render_discard(window, cx))
-            .child(composer)
+            .map(|this| {
+                // With nothing to commit, the composer only matters for
+                // amending; until then a slim bar offers that.
+                if total == 0 && operation.is_none() && !composer.read(cx).is_amending() {
+                    let composer = composer.downgrade();
+                    this.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .border_t_1()
+                            .border_color(c.border)
+                            .child(
+                                Button::new("changes.clean.amend")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label("Edit Last Commit…")
+                                    .on_click(move |_, window, cx| {
+                                        let _ = composer.update(cx, |composer, cx| {
+                                            composer.set_amend(true, window, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+                } else {
+                    this.child(composer)
+                }
+            })
     }
+}
+
+/// What the Changes list shows when everything is committed: that it is,
+/// where the branch stands against its upstream, and the next steps, each a
+/// button, so a clean work tree is a starting point rather than a blank.
+fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoElement + use<> {
+    let c = theme.colors;
+    let branch = match &snapshot.head {
+        bonsai_git::Head::Branch { name, .. } => snapshot.branches.iter().find(|b| b.name == *name),
+        bonsai_git::Head::Detached { .. } => None,
+    };
+    let branch_name = branch.map_or_else(|| "this commit".to_owned(), |b| b.name.clone());
+    let upstream = branch.and_then(|b| b.upstream.as_ref());
+    let plural = |n: u32, word: &str| {
+        if n == 1 {
+            format!("1 {word}")
+        } else {
+            format!("{n} {word}s")
+        }
+    };
+    let action = |id: &'static str,
+                  label: String,
+                  icon: LucideIcon,
+                  variant: ButtonVariant,
+                  run: fn() -> Box<dyn gpui_kit::Action>| {
+        Button::new(id)
+            .variant(variant)
+            .size(ButtonSize::Sm)
+            .aria_label(label.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(lucide(icon).size(px(14.)).text_color(
+                        if variant == ButtonVariant::Default {
+                            c.primary_foreground
+                        } else {
+                            c.foreground
+                        },
+                    ))
+                    .child(label),
+            )
+            .on_click(move |_, window, cx| window.dispatch_action(run(), cx))
+    };
+    let status_row = |icon: LucideIcon, text: String, button: Option<Button>| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c.border)
+            .bg(c.card)
+            .child(lucide(icon).size(px(16.)).text_color(c.primary).flex_none())
+            .child(div().flex_1().min_w_0().text_sm().child(text))
+            .children(button)
+    };
+    let mut rows = Vec::new();
+    match upstream {
+        Some(upstream) if upstream.gone => rows.push(status_row(
+            LucideIcon::CloudOff,
+            format!("{} is gone from the remote.", upstream.name),
+            None,
+        )),
+        Some(upstream) => {
+            if upstream.behind > 0 {
+                rows.push(status_row(
+                    LucideIcon::ArrowDown,
+                    format!(
+                        "{} has {} you don't have yet.",
+                        upstream.name,
+                        plural(upstream.behind, "new commit")
+                    ),
+                    Some(action(
+                        "changes.clean.pull",
+                        "Pull".into(),
+                        LucideIcon::ArrowDown,
+                        ButtonVariant::Default,
+                        || Box::new(crate::commands::Pull),
+                    )),
+                ));
+            }
+            if upstream.ahead > 0 {
+                rows.push(status_row(
+                    LucideIcon::ArrowUp,
+                    format!(
+                        "{} on {branch_name} not pushed yet.",
+                        plural(upstream.ahead, "commit")
+                    ),
+                    Some(action(
+                        "changes.clean.push",
+                        "Push".into(),
+                        LucideIcon::ArrowUp,
+                        if upstream.behind > 0 {
+                            ButtonVariant::Outline
+                        } else {
+                            ButtonVariant::Default
+                        },
+                        || Box::new(crate::commands::Push),
+                    )),
+                ));
+            }
+            if upstream.ahead == 0 && upstream.behind == 0 {
+                rows.push(status_row(
+                    LucideIcon::CircleCheck,
+                    format!("{branch_name} is up to date with {}.", upstream.name),
+                    None,
+                ));
+            }
+        }
+        None if branch.is_some() && !snapshot.remotes.is_empty() => rows.push(status_row(
+            LucideIcon::CloudUpload,
+            format!("{branch_name} isn't on a remote yet."),
+            Some(action(
+                "changes.clean.publish-branch",
+                "Push".into(),
+                LucideIcon::ArrowUp,
+                ButtonVariant::Default,
+                || Box::new(crate::commands::Push),
+            )),
+        )),
+        None if snapshot.remotes.is_empty() => rows.push(status_row(
+            LucideIcon::CloudUpload,
+            "This repository is only on this Mac.".to_owned(),
+            Some(action(
+                "changes.clean.publish",
+                "Publish…".into(),
+                LucideIcon::CloudUpload,
+                ButtonVariant::Default,
+                || Box::new(crate::commands::PublishRepository),
+            )),
+        )),
+        None => {}
+    }
+    let next = div()
+        .flex()
+        .flex_wrap()
+        .gap(px(8.))
+        .child(action(
+            "changes.clean.new-branch",
+            "New Branch".into(),
+            LucideIcon::GitBranchPlus,
+            ButtonVariant::Outline,
+            || Box::new(crate::commands::NewBranch),
+        ))
+        .child(action(
+            "changes.clean.switch",
+            "Switch Branch".into(),
+            LucideIcon::GitBranch,
+            ButtonVariant::Outline,
+            || Box::new(crate::commands::SwitchBranch),
+        ))
+        .child(action(
+            "changes.clean.history",
+            "History".into(),
+            LucideIcon::GitGraph,
+            ButtonVariant::Outline,
+            || Box::new(crate::commands::ShowHistory),
+        ))
+        .child(action(
+            "changes.clean.editor",
+            "Open in Editor".into(),
+            LucideIcon::Code,
+            ButtonVariant::Outline,
+            || Box::new(crate::commands::OpenInEditor),
+        ));
+    div()
+        .w_full()
+        .max_w(px(640.))
+        .mx_auto()
+        .px(px(24.))
+        .pt(px(56.))
+        .pb(px(28.))
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(40.))
+                        .rounded(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(c.accent)
+                        .child(
+                            lucide(LucideIcon::Check)
+                                .size(px(20.))
+                                .text_color(c.primary),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Everything is committed"),
+                        )
+                        .child(div().text_sm().text_color(c.muted_foreground).child(
+                            "Edit files in your editor and they show up here to review and commit.",
+                        )),
+                ),
+        )
+        .when(!rows.is_empty(), |this| {
+            this.child(div().flex().flex_col().gap(px(8.)).children(rows))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(c.muted_foreground)
+                        .child("Next"),
+                )
+                .child(next),
+        )
 }
 
 #[cfg(test)]

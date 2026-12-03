@@ -3581,7 +3581,7 @@ impl Workspace {
                         cx,
                     ));
             }
-            None if snapshot.is_some() => {
+            None if snapshot.is_some_and(|s| s.remotes.is_empty()) => {
                 // No remote Bonsai can talk to: say where pull requests
                 // would be, and how to get them.
                 sidebar = sidebar
@@ -4486,8 +4486,15 @@ impl Render for Workspace {
                 let model = model.read(cx);
                 let snapshot = model.snapshot().cloned();
                 let error = model.snapshot_error().cloned();
-                let activity = matches!(self.section, Section::Activity | Section::Tools)
-                    && snapshot.is_some();
+                // Changes with nothing to show needs no diff pane: its clean
+                // state fills the window instead.
+                let clean = self.section == Section::Changes
+                    && snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.changes.is_empty() && s.operation.is_none());
+                let activity = (matches!(self.section, Section::Activity | Section::Tools)
+                    && snapshot.is_some())
+                    || clean;
                 let list = self.render_list(snapshot.as_ref(), error, cx);
                 let detail = self.render_detail(cx);
                 // The activity log lays out its own list and detail.
