@@ -79,6 +79,24 @@ different. Why it changed and how: docs/design/redesign-2026-12.md.
 - The commit button no longer pushes its menu out of view when the
   branch has a long name. (#238)
 
+### History, branches and pull requests
+
+- **Whole branch names in History.** Ref labels show `origin/main` and
+  `fix/age-negative` in full instead of cutting them off; the author
+  column is just the avatar, so the summary has room too. (#238)
+- **See what you haven't pushed.** Commits a push would send carry an ↑
+  in History, for every branch that's ahead of its upstream. (#238)
+- **Cleaner diffs.** The raw `@@ -1,2 +1,2 @@` line between hunks is
+  gone; line numbers already say where you are. (#238)
+- **A branch menu in a sensible order.** Switch and New Branch come
+  first, then compare, merge, rebase and reset, then rename and
+  describe, with Delete alone at the bottom. (#238)
+- **Tidier pull requests and issues.** Lists are titled "Pull requests ·
+  3 open" with a clear New Pull Request button, the state and people
+  filters share one row, and in a pull request the people and milestone
+  sit together while Edit, Convert to Draft and Close step back behind
+  Check Out and Open in Browser. (#238)
+
 ### Welcome
 
 - **Pick up where you left off.** Recent and pinned repositories come

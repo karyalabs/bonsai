@@ -5458,14 +5458,22 @@ impl HostedView {
             .when(!item.labels.is_empty() && !editing, |this| {
                 this.child(labels)
             })
-            .children(assignees_row)
-            .children(milestone_row)
-            .children(closes_row)
-            .children(reviewers_row)
+            // People, milestone and links as one compact block.
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(assignees_row)
+                    .children(milestone_row)
+                    .children(closes_row)
+                    .children(reviewers_row),
+            )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap(px(8.))
                     .when(item.pull.is_some(), |this| {
                         this.child(
@@ -5549,6 +5557,8 @@ impl HostedView {
                             .label("Open in Browser")
                             .on_click(move |_, _, cx| cx.open_url(&web)),
                     )
+                    // Managing the item comes after working with it, quieter.
+                    .child(div().flex_1())
                     .when_some(leftover, |this, leftover| {
                         let tooltip: SharedString = if leftover.local {
                             format!("Delete {} on {} and here", leftover.branch, leftover.remote)
@@ -5564,7 +5574,7 @@ impl HostedView {
                                 })
                                 .child(
                                     Button::new("hosted.delete-branch")
-                                        .variant(ButtonVariant::Outline)
+                                        .variant(ButtonVariant::Ghost)
                                         .size(ButtonSize::Sm)
                                         .child(
                                             lucide(LucideIcon::Trash2)
@@ -5581,7 +5591,7 @@ impl HostedView {
                     .when(!editing, |this| {
                         this.child(
                             Button::new("hosted.edit")
-                                .variant(ButtonVariant::Outline)
+                                .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::Sm)
                                 .child(
                                     lucide(LucideIcon::Pencil)
@@ -5597,7 +5607,7 @@ impl HostedView {
                     .when(can_set_draft && item.state == ItemState::Open, |this| {
                         this.child(
                             Button::new("hosted.to-draft")
-                                .variant(ButtonVariant::Outline)
+                                .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::Sm)
                                 .child(
                                     lucide(LucideIcon::GitPullRequestDraft)
@@ -5618,7 +5628,7 @@ impl HostedView {
                     .when(can_change_state, |this| {
                         this.child(
                             Button::new("hosted.toggle-open")
-                                .variant(ButtonVariant::Outline)
+                                .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::Sm)
                                 .label(toggle_label)
                                 .disabled(changing_state)
@@ -5628,7 +5638,7 @@ impl HostedView {
                     .when(can_close_not_planned, |this| {
                         this.child(
                             Button::new("hosted.close-not-planned")
-                                .variant(ButtonVariant::Outline)
+                                .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::Sm)
                                 .child(
                                     lucide(LucideIcon::CircleSlash)
@@ -7620,10 +7630,15 @@ impl Render for HostedView {
             .fork_notice()
             .map(|(ok, text)| (ok, text.clone()))
             .filter(|_| self.kind == HostedKind::PullRequests);
-        let title = match &self.availability {
-            Availability::Ready(target) => target.full_name.clone(),
-            _ => String::new(),
+        let title = match self.kind {
+            HostedKind::PullRequests => "Pull requests",
+            HostedKind::Issues => "Issues",
         };
+        let open = self
+            .items
+            .iter()
+            .filter(|item| matches!(item.state, ItemState::Open | ItemState::Draft))
+            .count();
         let header = div()
             .flex()
             .flex_col()
@@ -7641,10 +7656,23 @@ impl Render for HostedView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
-                            .truncate()
-                            .text_color(c.muted_foreground)
-                            .child(title),
+                            .flex()
+                            .items_baseline()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .when(ready && open > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.muted_foreground)
+                                        .child(format!("{open} open")),
+                                )
+                            }),
                     )
                     .when(self.loading, |this| {
                         this.child(Spinner::new("hosted.loading"))
@@ -7680,7 +7708,10 @@ impl Render for HostedView {
                                     .size(px(14.))
                                     .text_color(c.foreground),
                                 )
-                                .label("New")
+                                .label(match kind {
+                                    HostedKind::PullRequests => "New Pull Request",
+                                    HostedKind::Issues => "New Issue",
+                                })
                                 .aria_label(match kind {
                                     HostedKind::PullRequests => "New Pull Request",
                                     HostedKind::Issues => "New Issue",
@@ -7719,8 +7750,17 @@ impl Render for HostedView {
                         .child(text),
                 )
             })
-            .child(filter)
-            .child(involves)
+            // Which and whose on one line, so the list starts higher.
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(filter)
+                    .child(involves),
+            )
             .child(Input::new(&search).aria_label("Filter"));
         let status = self.render_status(cx);
         let mut list = div()

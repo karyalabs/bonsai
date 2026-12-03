@@ -87,6 +87,33 @@ All five pages now share one full-width **Connect GitHub** page (or GitLab, Bitb
 
 ![](../screenshots/redesign/after-accounts.png)
 
+### History and diffs
+Ref labels show their whole name (`origin/main`, `fix/age-negative`) instead of `origin/m…`. The author column is now just the avatar, which gives the summary and labels the room they need; the name is in the details. Commits a push would send carry an ↑ beside their summary, for every branch that is ahead of its upstream, so "what haven't I pushed?" is answered at a glance. Diffs no longer show raw `@@ -1,2 +1,2 @@` lines between hunks: the line numbers already say where you are.
+
+| Before | After |
+|---|---|
+| ![](../screenshots/redesign/before-history.png) | ![](../screenshots/redesign/after-history.png) |
+
+### Branch menu
+Right-clicking a branch now lists actions by how often they're used: switch and branch off first, then compare, merge, rebase and reset, then how the branch shows and tracks, then rename and describe, with Delete alone at the bottom. Switch has a switch icon instead of a check mark, which read as "already current".
+
+| Before | After |
+|---|---|
+| ![](../screenshots/redesign/before-branch-menu.png) | ![](../screenshots/redesign/after-branch-menu.png) |
+
+### Pull requests and issues once signed in
+The list is titled "Pull requests · 3 open" instead of repeating the repository name from the title bar, and the button says **New Pull Request** rather than just New. Open/Closed/All and Everyone/Mine/To Review share one row, so the list starts higher. In a pull request, assignees, milestone, linked issues and reviewers sit in one compact block; working actions (Check Out, Open in Worktree, Open in Browser) stay as buttons, and managing actions (Edit, Convert to Draft, Close) are quieter text buttons after them. Behind-base and merge controls are separate boxes, and the description, conversation, commits and files follow.
+
+| Before | After |
+|---|---|
+| ![](../screenshots/redesign/before-pulls.png) | ![](../screenshots/redesign/after-pulls.png) |
+
+![](../screenshots/redesign/after-pull-review.png)
+
+Issues, CI runs, releases and the inbox follow the same header and layout:
+
+![](../screenshots/redesign/after-hosted-pages.png)
+
 ### Checked and kept
 Merge conflicts already had a clear flow: a banner with Abort and Continue, and each conflict with Use Current, Use Incoming and Use Both. It now uses the new look. Switching branches with changes carries them over and offers Undo.
 
