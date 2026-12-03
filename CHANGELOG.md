@@ -5,6 +5,188 @@ notes come from its section here, so a version bump must add one (see
 docs/releasing.md). Write for people using Bonsai: what they can do now and
 what got fixed, grouped by feature, with the pull requests in brackets.
 
+## 0.30.0 (2026-12-03)
+
+A big one. Pull requests can be reviewed, discussed and merged without
+leaving Bonsai, with a new Inbox for your notifications. CI runs and
+releases get their own views. Git Flow, Absorb and Apply Lines arrive for
+shaping history. A commit guard catches secrets before they're committed,
+and big repositories get partial clones, sparse checkouts and Git's file
+watcher.
+
+### Pull requests and issues
+
+- **Inbox.** A new section lists your unread notifications for the open
+  repository: GitHub and Gitea/Forgejo notifications and GitLab to-dos.
+  Open one in Bonsai (which marks it read) or in a browser, or mark it
+  read. Mark All Read clears them all. The sidebar keeps an unread count,
+  refreshed after each fetch. (#200, #201)
+- **Review requests on Welcome.** The Welcome screen lists the open pull
+  requests waiting for your review, and the ones you opened, across every
+  repository on GitHub, GitLab, Gitea and Forgejo. (#162, #163)
+- **Reviewing.**
+  - Hold line comments back with Add to Review and send them together as
+    one review, with or without a verdict. (#209)
+  - Mark files Viewed to fold them; a file that changes again unfolds.
+    (#206)
+  - Changed files show their code owners from CODEOWNERS, and Request
+    Review offers those owners first. (#216, #217)
+  - Suggested changes show as code. Apply Suggestion writes one into the
+    file when the branch is checked out, and Suggest in the line comment
+    box starts one. (#191, #214)
+- **A pull request at a glance.**
+  - A Commits tab, with a jump to each commit in History. (#208)
+  - The issues it closes. (#210)
+  - Whether it conflicts with its base and how far behind it is, with
+    Update Branch. (#186)
+  - Its milestone and due date, which you can change. (#192)
+  - Labels, assignments, review requests, title changes, merges and force
+    pushes appear between the comments. (#215)
+- **Merging.** Merge When Checks Pass on GitHub, GitLab and Gitea. Open in
+  Worktree checks a pull request out in a folder and tab of its own,
+  leaving your branch alone. (#187, #189)
+- **Comments.**
+  - Edit and delete your own comments and review comments. (#194, #197)
+  - Leave and take back reactions on GitHub. (#195)
+  - Typing `@` suggests people and `#` suggests pull requests and issues;
+    `#123` in any text opens that item in Bonsai. (#213, #221)
+  - Save replies you write often. (#207)
+  - A half-written comment stays with its own pull request or issue,
+    marked Draft in the list. (#212)
+- **Starting work.**
+  - New Pull Request and New Issue start from the repository's templates.
+    (#171)
+  - Start Branch on an issue makes a branch whose pull request closes it.
+    (#190)
+  - Fork a repository and open pull requests from your fork, on GitHub,
+    GitLab, Gitea and Bitbucket. (#204, #205)
+- **Lists and labels.**
+  - Filter by title, number, author, label, branch or `milestone:`.
+    (#156, #193)
+  - Edit a description in place. (#155)
+  - Create a label right from the label editor. (#202)
+  - Close a GitHub issue as not planned. (#203)
+
+### CI and releases
+
+- **CI Runs (⌘0).** The latest GitHub Actions runs, GitLab pipelines and
+  Bitbucket Pipelines, with their jobs and each job's log inline (the
+  first failed one opens by itself). Re-run failed jobs, run everything
+  again, cancel a run, or start a workflow on the current branch from the
+  Run menu. (#152, #170, #185, #218)
+- **CI marks in History.** Each commit shows whether its checks passed,
+  failed or are still running. (#154)
+- **Releases.** A view of the host's releases with their notes and
+  downloads. You can delete a release; its tag stays. (#153)
+
+### Commits and History
+
+- **Absorb.** Folds staged fixes into the unpushed commits whose lines they
+  change, showing the plan first. (#219, #220)
+- **Apply Lines.** Select lines in any commit's, stash's or comparison's
+  diff and bring just those changes into your files. (#198, #199)
+- **Commit guard.** Before committing, Bonsai looks for files that usually
+  hold secrets (such as `.env`), lines that look like keys or tokens, and
+  files over 50 MB, and asks before committing them. (#168)
+- **Merge commits.** Revert a merge, or cherry-pick what it brought in,
+  from History. (#211)
+- **Conventional Commits.** A type menu in the commit box, in repositories
+  that use them. (#164)
+- **Compare Branch Versions.** After a rebase, amend or force-push, pairs
+  each commit with its earlier version and shows how its patch changed.
+  (#172)
+- **Links and copying.**
+  - Copy Link to Lines in a commit's diff, and a link button on each run in
+    Blame. (#222, #223)
+  - A Copy submenu for a commit's short hash, summary, author, link, full
+    message or a reference such as `b24e75b (Add deploy guide link,
+    2026-11-25)`. (#233)
+- **Commit details.** These show:
+  - Co-authors with their avatars. (#178)
+  - The first release that includes the commit, and the branches that
+    contain it. (#180)
+  - Links to the parent commits and that release. (#184)
+  - Names from `.mailmap`; `author:` finds commits under an old name too.
+    (#196)
+- **Hide in History.** Leave a branch, remote branch or tag out of All
+  Branches; the scope menu brings hidden ones back. (#224)
+- **Blame skips reformatting** listed in `.git-blame-ignore-revs`. (#177)
+
+### Branches, stashes and Git Flow
+
+- **Git Flow** (Repository › Git Flow…) sets up the feature, release and
+  hotfix model and starts and finishes branches. It uses plain Git and
+  git-flow's own settings, so the git-flow tool needn't be installed.
+  Finishing a release or hotfix merges it into production and develop and
+  tags it. (#236)
+- **Stacked branches.** A rebase can move the branches stacked inside the
+  rebased one. Force Push Stack pushes them all at once, and a stacked
+  branch's pull request targets the branch below it. (#174, #175, #176)
+- **Drag and drop.** Drag a branch onto another in the sidebar to merge,
+  squash merge or rebase. (#188)
+- **Branch descriptions** show in the sidebar and Switch Branch, and start
+  a new pull request's description. (#183)
+- **Rename a stash** from its menu. (#234)
+
+### Changes and files
+
+- **Skip Changes** keeps your edits to a tracked file, such as
+  machine-specific settings, on disk but out of Changes and commits. A bar
+  under the list, and the file's menu in Files, track it again. (#231,
+  #232)
+- **Go to File (⌘P)** finds any file, changed ones first. (#182)
+
+### Accounts, identities and signing
+
+- **SSH Keys.**
+  - Accounts lists your keys and can create one.
+  - Add a key to GitHub, GitLab, Gitea or Bitbucket in one click, and test
+    whether a host accepts it. (#165, #170)
+  - Sign Commits signs with that key, so your commits show as Verified.
+    (#167, #173)
+- **Signing tags too.** Signing in Repository Settings covers annotated
+  tags as well as commits. (#230)
+- **Identities.** Settings → Identities sets a name and email for every
+  repository inside a folder, such as a work email under `~/work`. (#181)
+
+### Big repositories
+
+- **Partial clone.** Clone can download older file versions only when you
+  open them. (#166)
+- **Sparse checkout.** Leave folders you don't work in out of the working
+  tree. (#157)
+- **Faster refreshes.** Turn on Git's file watcher and scheduled
+  background maintenance. (#169)
+
+### Cleaning up and recovering
+
+- **Remove Ignored Files** lists build output and caches largest first.
+  (#158)
+- **Restore Deleted Files** brings back files earlier commits deleted.
+  (#160)
+- **Remember conflict resolutions** with Git's rerere. (#159)
+- **Git LFS locks.** Lock a file from Files; Repository Settings lists and
+  unlocks locks. (#161)
+
+### Welcome and tabs
+
+- **Recent repositories** show their branch, uncommitted changes, and how
+  far they are ahead of or behind upstream. (#179)
+- **Pin repositories** to the top of Welcome. Pins also show in the title
+  bar's menu, File › Open Recent and the Dock menu. (#225, #226, #229)
+- **Tab menu.** Right-click a tab to close others or those to its right,
+  move it, pin it, reveal it in Finder or copy its path. (#228)
+
+### Fixes
+
+- New Tag without a message works when tag signing is on. (#230)
+- Branch, tag, remote, worktree and stash dialogs take typing as soon as
+  they open. (#234, #235)
+- The Welcome screen and the Keyboard Shortcuts list scroll again. (#225,
+  #227)
+- Pull Requests and Issues opened in a new tab no longer say the
+  repository has no hosted remote. (#189)
+
 ## 0.29.0 (2026-12-02)
 
 Bonsai can now update itself, and much more of a pull request's
