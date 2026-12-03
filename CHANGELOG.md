@@ -56,6 +56,29 @@ different. Why it changed and how: docs/design/redesign-2026-12.md.
   are labeled buttons that are always visible. The summary and
   description fields say what each is for. (#238)
 
+### New repositories, syncing and signing in
+
+- **A repository with no commits says so.** It shows No commits yet and
+  how to make a first commit, instead of claiming the work tree matches
+  a last commit. With no remote, the title bar offers Publish Repository
+  in place of Fetch, Pull and Push. (#238)
+- **Publish Branch.** A branch that isn't on the remote yet says Publish
+  Branch instead of Push. (#238)
+- **A clearer Pull menu.** It starts with Pull from origin/main, then
+  Merge or Rebase When Diverged, each with a line on what it does.
+  (#238)
+- **Toasts say what happened.** For example, "Switched to
+  feature/harvest-calendar · Undo with ⌘Z" in place of "Done.". (#238)
+- **One Connect page.** Until you sign in, Pull Requests, Issues, CI
+  Runs, Releases and Inbox share one page that lists what connecting
+  gives you, with a Connect button. In Accounts, Done is the one primary
+  button. (#238)
+- **Search finds the right thing.** In the palette, Switch Branch and Go
+  to File, results are ranked with label matches first. Scattered
+  letters match labels only, so "clone" finds Clone Repository. (#238)
+- The commit button no longer pushes its menu out of view when the
+  branch has a long name. (#238)
+
 ### Welcome
 
 - **Pick up where you left off.** Recent and pinned repositories come
