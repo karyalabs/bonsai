@@ -1188,6 +1188,9 @@ impl Render for CommitComposer {
         let staged = self.staged_count(cx);
         let target = self
             .branch_name(cx)
+            // A long name would push the button's menu out of the pane; the
+            // title bar shows the branch anyway.
+            .filter(|name| name.chars().count() <= 16)
             .map(|name| format!(" to {name}"))
             .unwrap_or_default();
         let all = if self.commits_all(cx) {

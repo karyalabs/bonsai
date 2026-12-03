@@ -56,6 +56,42 @@ The palette opens on **Suggested**: what's worth doing next for this repository 
 |---|---|
 | ![](../screenshots/redesign/before-clean.png) | ![](../screenshots/redesign/after-clean.png) |
 
+### A new or empty repository
+A repository with no commits says so: **No commits yet**, add files to start your first commit, with Show in Finder and Open in Editor. Before, it said "The work tree matches the last commit" when there was no last commit. With no remote, the title bar shows **Publish Repository** instead of Fetch, Pull and Push, which had nothing to talk to.
+
+| Before | After |
+|---|---|
+| ![](../screenshots/redesign/before-empty.png) | ![](../screenshots/redesign/after-empty.png) |
+
+### Sync
+- A branch that isn't on the remote yet shows **Publish Branch** instead of Push.
+- The Pull menu starts with **Pull from origin/main**, then **Merge When Diverged** or **Rebase When Diverged**, each with a line on what it does. Before, it showed a bare "Merge ✓ / Rebase".
+- Toasts say what happened, such as "Switched to feature/harvest-calendar · Undo with ⌘Z", instead of the operation's name followed by "Done.".
+
+![](../screenshots/redesign/after-pullmenu.png)
+![](../screenshots/redesign/after-switch.png)
+
+### Search that finds the right thing
+Search in the palette, Switch Branch and Go to File is ranked. A label that starts with what you typed comes first, then a label with a word that starts with it, then keywords. Letters scattered in order only match labels, so "clone" finds Clone Repository rather than Recover Lost Commits. While you type, the results are one list with the best match first.
+
+| Before | After |
+|---|---|
+| ![](../screenshots/redesign/before-search.png) | ![](../screenshots/redesign/after-search.png) |
+
+### Pull requests, issues, CI, releases and inbox before signing in
+All five pages now share one full-width **Connect GitHub** page (or GitLab, Bitbucket or Gitea). It lists what signing in gives you and has one Connect button. Before, each page said something slightly different, three of them had no button, and an empty detail pane sat beside them. In the Accounts sheet, the per-service buttons are outlined so that Done is the only primary button.
+
+| Before | After |
+|---|---|
+| ![](../screenshots/redesign/before-connect.png) | ![](../screenshots/redesign/after-connect.png) |
+
+![](../screenshots/redesign/after-accounts.png)
+
+### Checked and kept
+Merge conflicts already had a clear flow: a banner with Abort and Continue, and each conflict with Use Current, Use Incoming and Use Both. It now uses the new look. Switching branches with changes carries them over and offers Undo.
+
+![](../screenshots/redesign/after-conflict.png)
+
 ### Welcome
 Recent repositories come first, because returning is the common case. The Open, Clone and New actions follow. **Good to know** introduces four things that make Bonsai different: ⌘K, ⌘Z undoing Git, purging a leaked secret, and pull requests and CI in the app.
 
