@@ -526,7 +526,7 @@ impl InsightsView {
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(c.muted_foreground)
-                    .child(title.to_uppercase()),
+                    .child(title.to_owned()),
             )
             .when_some(detail, |this, detail| {
                 this.child(div().text_xs().text_color(c.muted_foreground).child(detail))

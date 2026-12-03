@@ -261,7 +261,9 @@ impl CommitComposer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let summary = cx.new(|cx| InputState::new(window, cx).placeholder("Summary: what this commit does (required)"));
+        let summary = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Summary: what this commit does (required)")
+        });
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(4)

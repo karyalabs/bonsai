@@ -570,7 +570,7 @@ impl Render for RemoteBrowser {
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(c.muted_foreground)
-                    .child("YOUR REPOSITORIES"),
+                    .child("Your repositories"),
             )
             .child(
                 Button::new("remote.accounts")

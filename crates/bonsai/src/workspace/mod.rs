@@ -4075,11 +4075,6 @@ impl Workspace {
                     .flex_col()
                     .gap(px(28.))
                     .child(header)
-                    .child(actions)
-                    .when_some(
-                        self.remote_browser().cloned(),
-                        gpui_kit::ParentElement::child,
-                    )
                     .when(!pinned.is_empty(), |this| {
                         this.child(
                             div()
@@ -4091,7 +4086,7 @@ impl Workspace {
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(c.muted_foreground)
-                                        .child("PINNED"),
+                                        .child("Pinned"),
                                 )
                                 .child(
                                     div()
@@ -4119,7 +4114,7 @@ impl Workspace {
                                                 .text_xs()
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(c.muted_foreground)
-                                                .child("RECENT"),
+                                                .child("Recent"),
                                         )
                                         .child(
                                             Button::new("welcome.recent.clear")
@@ -4142,6 +4137,12 @@ impl Workspace {
                                 ),
                         )
                     })
+                    .child(actions)
+                    .when_some(
+                        self.remote_browser().cloned(),
+                        gpui_kit::ParentElement::child,
+                    )
+                    .child(welcome_highlights(c))
                     .child(
                         div()
                             .flex()
@@ -4675,6 +4676,80 @@ pub(crate) fn bonsai_mark(mode: ThemeMode) -> Arc<Image> {
         ThemeMode::Dark => DARK.clone(),
         ThemeMode::Light => LIGHT.clone(),
     }
+}
+
+/// Four things worth knowing on day one, on the Welcome screen, so the
+/// features that make Bonsai different are seen before they're needed.
+fn welcome_highlights(c: &UiColors) -> impl IntoElement + use<> {
+    let card = |icon: LucideIcon, title: &'static str, body: &'static str| {
+        div()
+            .w(px(290.))
+            .min_h(px(84.))
+            .flex()
+            .gap(px(10.))
+            .p(px(12.))
+            .rounded(px(10.))
+            .bg(c.muted)
+            .child(lucide(icon).size(px(16.)).flex_none().text_color(c.primary))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(17.))
+                            .text_color(c.muted_foreground)
+                            .child(body),
+                    ),
+            )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(c.muted_foreground)
+                .child("Good to know"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(12.))
+                .child(card(
+                    LucideIcon::Command,
+                    "⌘K does everything",
+                    "Type what you want to do. It also suggests what's next for the repository.",
+                ))
+                .child(card(
+                    LucideIcon::Undo2,
+                    "⌘Z undoes Git",
+                    "Undo a commit, a branch switch, a discard or a deleted branch.",
+                ))
+                .child(card(
+                    LucideIcon::ShieldAlert,
+                    "Purge a leaked secret",
+                    "Find .env files and credentials in history and remove them from every commit.",
+                ))
+                .child(card(
+                    LucideIcon::GitPullRequest,
+                    "Pull requests, issues and CI",
+                    "Review, merge and rerun without leaving the app, on GitHub, GitLab, Bitbucket or Gitea.",
+                )),
+        )
 }
 
 /// How long the Welcome screen keeps recent repositories' summaries before

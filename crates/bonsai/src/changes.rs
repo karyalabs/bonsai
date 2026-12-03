@@ -1617,7 +1617,7 @@ impl ChangesView {
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(c.muted_foreground)
-                        .child(row.label.to_uppercase())
+                        .child(row.label.clone())
                         .into_any_element(),
                     _ => div()
                         .min_w_0()
