@@ -766,7 +766,7 @@ fn git_flow_sets_up_then_starts_a_feature(cx: &mut TestAppContext) {
         ("main", "develop")
     );
     assert_eq!(
-        dialog.read_with(cx, |dialog, cx| dialog.open_branches(cx)),
+        dialog.read_with(cx, super::GitFlowDialog::open_branches),
         Vec::new()
     );
 }
