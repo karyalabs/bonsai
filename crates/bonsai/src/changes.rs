@@ -1925,6 +1925,12 @@ impl Render for ChangesView {
                 // With nothing to commit, the composer only matters for
                 // amending; until then a slim bar offers that.
                 if total == 0 && operation.is_none() && !composer.read(cx).is_amending() {
+                    let unborn = self.model.read(cx).snapshot().is_some_and(|s| {
+                        matches!(s.head, bonsai_git::Head::Branch { oid: None, .. })
+                    });
+                    if unborn {
+                        return this;
+                    }
                     let composer = composer.downgrade();
                     this.child(
                         div()
@@ -1963,6 +1969,7 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
         bonsai_git::Head::Branch { name, .. } => snapshot.branches.iter().find(|b| b.name == *name),
         bonsai_git::Head::Detached { .. } => None,
     };
+    let unborn = matches!(snapshot.head, bonsai_git::Head::Branch { oid: None, .. });
     let branch_name = branch.map_or_else(|| "this commit".to_owned(), |b| b.name.clone());
     let upstream = branch.and_then(|b| b.upstream.as_ref());
     let plural = |n: u32, word: &str| {
@@ -2076,7 +2083,7 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
                 || Box::new(crate::commands::Push),
             )),
         )),
-        None if snapshot.remotes.is_empty() => rows.push(status_row(
+        None if snapshot.remotes.is_empty() && !unborn => rows.push(status_row(
             LucideIcon::CloudUpload,
             "This repository is only on this Mac.".to_owned(),
             Some(action(
@@ -2089,11 +2096,17 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
         )),
         None => {}
     }
-    let next = div()
-        .flex()
-        .flex_wrap()
-        .gap(px(8.))
-        .child(action(
+    let next = div().flex().flex_wrap().gap(px(8.));
+    let next = if unborn {
+        next.child(action(
+            "changes.clean.finder",
+            "Show in Finder".into(),
+            LucideIcon::FolderOpen,
+            ButtonVariant::Outline,
+            || Box::new(crate::commands::RevealInFinder),
+        ))
+    } else {
+        next.child(action(
             "changes.clean.new-branch",
             "New Branch".into(),
             LucideIcon::GitBranchPlus,
@@ -2114,13 +2127,14 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
             ButtonVariant::Outline,
             || Box::new(crate::commands::ShowHistory),
         ))
-        .child(action(
-            "changes.clean.editor",
-            "Open in Editor".into(),
-            LucideIcon::Code,
-            ButtonVariant::Outline,
-            || Box::new(crate::commands::OpenInEditor),
-        ));
+    }
+    .child(action(
+        "changes.clean.editor",
+        "Open in Editor".into(),
+        LucideIcon::Code,
+        ButtonVariant::Outline,
+        || Box::new(crate::commands::OpenInEditor),
+    ));
     div()
         .w_full()
         .max_w(px(640.))
@@ -2146,8 +2160,12 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
                         .justify_center()
                         .bg(c.accent)
                         .child(
-                            lucide(LucideIcon::Check)
-                                .size(px(20.))
+                            lucide(if unborn {
+                                LucideIcon::Sprout
+                            } else {
+                                LucideIcon::Check
+                            })
+                            .size(px(20.))
                                 .text_color(c.primary),
                         ),
                 )
@@ -2162,10 +2180,18 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
                             div()
                                 .text_base()
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child("Everything is committed"),
+                                .child(if unborn {
+                                    "No commits yet"
+                                } else {
+                                    "Everything is committed"
+                                }),
                         )
                         .child(div().text_sm().text_color(c.muted_foreground).child(
-                            "Edit files in your editor and they show up here to review and commit.",
+                            if unborn {
+                                "Add files to the repository's folder and they show up here for your first commit."
+                            } else {
+                                "Edit files in your editor and they show up here to review and commit."
+                            },
                         )),
                 ),
         )

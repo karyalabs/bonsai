@@ -3581,27 +3581,6 @@ impl Workspace {
                         cx,
                     ));
             }
-            None if snapshot.is_some_and(|s| s.remotes.is_empty()) => {
-                // No remote Bonsai can talk to: say where pull requests
-                // would be, and how to get them.
-                sidebar = sidebar
-                    .child(
-                        div()
-                            .mt(px(10.))
-                            .child(sidebar_group_label("Collaborate", cx)),
-                    )
-                    .child(
-                        SidebarItem::new("workspace.publish", "Publish Repository…")
-                            .icon(
-                                lucide(LucideIcon::CloudUpload)
-                                    .size(px(16.))
-                                    .text_color(c.sidebar_foreground),
-                            )
-                            .on_activate(|_, window, cx| {
-                                window.dispatch_action(Box::new(commands::PublishRepository), cx);
-                            }),
-                    );
-            }
             None => {}
         }
         sidebar = sidebar
@@ -4302,8 +4281,12 @@ fn finished_notice(
         }
     };
     let redo = *undo == UndoNote::Redoable;
-    let (title, description) = commit_notice(name, model, description, cx)
-        .unwrap_or_else(|| (name.to_owned(), description.to_owned()));
+    let (title, description) = commit_notice(name, model, description, cx).unwrap_or_else(|| {
+        (
+            past_tense(name),
+            description.trim_start_matches("Done. ").to_owned(),
+        )
+    });
     Some(
         Notice::new(title)
             .description(description)
@@ -4374,8 +4357,21 @@ pub fn success_title(operation: &str) -> Option<String> {
 /// says what happened, so it needs no "Done." under it.
 #[must_use]
 pub fn past_tense(operation: &str) -> String {
-    const VERBS: [(&str, &str); 7] = [
+    const VERBS: &[(&str, &str)] = &[
         ("Export", "Exported"),
+        ("Create", "Created"),
+        ("Delete", "Deleted"),
+        ("Rename", "Renamed"),
+        ("Switch", "Switched"),
+        ("Merge", "Merged"),
+        ("Rebase", "Rebased"),
+        ("Cherry-pick", "Cherry-picked"),
+        ("Revert", "Reverted"),
+        ("Discard", "Discarded"),
+        ("Stash", "Stashed"),
+        ("Apply", "Applied"),
+        ("Drop", "Dropped"),
+        ("Reset", "Reset"),
         ("Fetch all remotes", "Fetched all remotes"),
         ("Fetch", "Fetched"),
         ("Pull", "Pulled"),

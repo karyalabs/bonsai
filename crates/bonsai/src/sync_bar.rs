@@ -354,18 +354,52 @@ impl SyncBar {
 
     fn rebuild_menus(&mut self, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
-        let pull = vec![
+        let upstream = self.snapshot(cx).and_then(|snapshot| match &snapshot.head {
+            Head::Branch { name, .. } => snapshot
+                .branches
+                .iter()
+                .find(|b| b.name == *name)
+                .and_then(|b| b.upstream.as_ref())
+                .map(|u| u.name.clone()),
+            Head::Detached { .. } => None,
+        });
+        let mut pull = Vec::new();
+        if let Some(upstream) = upstream {
+            pull.push(
+                MenuItem::new("sync.pull.now", format!("Pull from {upstream}"))
+                    .icon(LucideIcon::ArrowDown)
+                    .on_click(with(&this, |bar, _, cx| {
+                        bar.pull(cx);
+                    })),
+            );
+            pull.push(MenuItem::separator());
+        }
+        pull.push(
             MenuItem::new(
                 "sync.pull.merge",
-                if self.rebase { "Merge" } else { "Merge ✓" },
+                if self.rebase {
+                    "Merge When Diverged"
+                } else {
+                    "Merge When Diverged ✓"
+                },
             )
+            .description("Keep both histories, joined by a merge commit")
+            .icon(LucideIcon::GitMerge)
             .on_click(set_rebase(&this, false)),
+        );
+        pull.push(
             MenuItem::new(
                 "sync.pull.rebase",
-                if self.rebase { "Rebase ✓" } else { "Rebase" },
+                if self.rebase {
+                    "Rebase When Diverged ✓"
+                } else {
+                    "Rebase When Diverged"
+                },
             )
+            .description("Replay your commits on top, for a straight history")
+            .icon(LucideIcon::GitCommitVertical)
             .on_click(set_rebase(&this, true)),
-        ];
+        );
         self.pull_menu
             .update(cx, |menu, cx| menu.set_items(pull, cx));
 
@@ -561,6 +595,12 @@ impl Render for SyncBar {
                 .text_color(c.muted_foreground)
         };
         let busy = running.is_some();
+        let no_remote = self.snapshot(cx).is_some_and(|s| s.remotes.is_empty());
+        // A branch with no upstream yet is published, not pushed.
+        let publish = self
+            .snapshot(cx)
+            .map(PushPlan::from_snapshot)
+            .is_some_and(|plan| matches!(plan, PushPlan::Publish { .. }));
 
         div()
             .flex()
@@ -608,55 +648,78 @@ impl Render for SyncBar {
                         }),
                 )
             })
-            .child(
-                bar_button("sync.fetch", "Fetch all remotes (⌥⌘F)", busy, &theme)
-                    .child(icon(LucideIcon::RefreshCw))
-                    .child("Fetch")
-                    .on_click(cx.listener(|this, _, _, cx| this.fetch(cx))),
-            )
-            .child(split(
-                bar_button(
-                    "sync.pull",
-                    if behind > 0 {
-                        format!("Pull {behind} commit{} (⌥⌘L)", plural(behind))
-                    } else {
-                        "Pull (⌥⌘L)".to_owned()
-                    },
-                    busy,
-                    &theme,
+            .when(no_remote, |this| {
+                // Nothing to fetch from or push to yet: the one thing to
+                // do is put the repository somewhere.
+                this.child(
+                    bar_button(
+                        "sync.publish",
+                        "Put this repository on GitHub, GitLab, Bitbucket or Gitea",
+                        busy,
+                        &theme,
+                    )
+                    .child(icon(LucideIcon::CloudUpload))
+                    .child("Publish Repository")
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(crate::commands::PublishRepository), cx);
+                    }),
                 )
-                .child(icon(LucideIcon::ArrowDown))
-                .child(if self.rebase { "Pull (Rebase)" } else { "Pull" })
-                .children(count(behind))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pull(cx);
-                })),
-                Menu::new(&self.pull_menu, "Pull options")
-                    .trigger_style_with(ghost_trigger(&theme, ButtonSize::IconSm))
-                    .trigger(chevron()),
-            ))
-            .child(split(
-                bar_button(
-                    "sync.push",
-                    if ahead > 0 {
-                        format!("Push {ahead} commit{} (⌥⌘P)", plural(ahead))
-                    } else {
-                        "Push (⌥⌘P)".to_owned()
-                    },
-                    busy,
-                    &theme,
+            })
+            .when(!no_remote, |this| {
+                this.child(
+                    bar_button("sync.fetch", "Fetch all remotes (⌥⌘F)", busy, &theme)
+                        .child(icon(LucideIcon::RefreshCw))
+                        .child("Fetch")
+                        .on_click(cx.listener(|this, _, _, cx| this.fetch(cx))),
                 )
-                .child(icon(LucideIcon::ArrowUp))
-                .child("Push")
-                .children(count(ahead))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.notice = this.push(cx);
-                    cx.notify();
-                })),
-                Menu::new(&self.push_menu, "Push options")
-                    .trigger_style_with(ghost_trigger(&theme, ButtonSize::IconSm))
-                    .trigger(chevron()),
-            ))
+                .child(split(
+                    bar_button(
+                        "sync.pull",
+                        if behind > 0 {
+                            format!("Pull {behind} commit{} (⌥⌘L)", plural(behind))
+                        } else {
+                            "Pull (⌥⌘L)".to_owned()
+                        },
+                        busy,
+                        &theme,
+                    )
+                    .child(icon(LucideIcon::ArrowDown))
+                    .child(if self.rebase { "Pull (Rebase)" } else { "Pull" })
+                    .children(count(behind))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pull(cx);
+                    })),
+                    Menu::new(&self.pull_menu, "Pull options")
+                        .trigger_style_with(ghost_trigger(&theme, ButtonSize::IconSm))
+                        .trigger(chevron()),
+                ))
+                .child(split(
+                    bar_button(
+                        "sync.push",
+                        if ahead > 0 {
+                            format!("Push {ahead} commit{} (⌥⌘P)", plural(ahead))
+                        } else {
+                            "Push (⌥⌘P)".to_owned()
+                        },
+                        busy,
+                        &theme,
+                    )
+                    .child(icon(if publish {
+                        LucideIcon::Upload
+                    } else {
+                        LucideIcon::ArrowUp
+                    }))
+                    .child(if publish { "Publish Branch" } else { "Push" })
+                    .children(count(ahead))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notice = this.push(cx);
+                        cx.notify();
+                    })),
+                    Menu::new(&self.push_menu, "Push options")
+                        .trigger_style_with(ghost_trigger(&theme, ButtonSize::IconSm))
+                        .trigger(chevron()),
+                ))
+            })
             .child(self.render_force(window, cx))
     }
 }
