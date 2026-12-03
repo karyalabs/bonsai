@@ -2391,7 +2391,7 @@ impl RefsPanel {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(self.section_label("worktrees", "WORKTREES", listed, cx))
+                .child(self.section_label("worktrees", "Worktrees", listed, cx))
                 .child(
                     Button::new("refs.add-worktree")
                         .variant(ButtonVariant::Ghost)
@@ -2512,7 +2512,7 @@ impl RefsPanel {
                 .justify_between()
                 .child(self.section_label(
                     "submodules",
-                    "SUBMODULES",
+                    "Submodules",
                     snapshot.submodules.len(),
                     cx,
                 ))
@@ -2759,7 +2759,7 @@ impl Render for RefsPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(self.section_label("branches", "BRANCHES", snapshot.branches.len(), cx))
+                    .child(self.section_label("branches", "Branches", snapshot.branches.len(), cx))
                     .child(
                         Button::new("refs.add-branch")
                             .variant(ButtonVariant::Ghost)
@@ -2963,7 +2963,7 @@ impl Render for RefsPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(self.section_label("remotes", "REMOTES", remotes.len(), cx))
+                    .child(self.section_label("remotes", "Remotes", remotes.len(), cx))
                     .child(
                         Button::new("refs.add-remote")
                             .variant(ButtonVariant::Ghost)
@@ -3075,7 +3075,7 @@ impl Render for RefsPanel {
             if !snapshot.tags.is_empty() {
                 list = list.child(div().h(px(12.))).child(self.section_label(
                     "tags",
-                    "TAGS",
+                    "Tags",
                     snapshot.tags.len(),
                     cx,
                 ));
@@ -3115,7 +3115,7 @@ impl Render for RefsPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(self.section_label("stashes", "STASHES", snapshot.stashes.len(), cx))
+                    .child(self.section_label("stashes", "Stashes", snapshot.stashes.len(), cx))
                     .child(
                         Button::new("refs.add-stash")
                             .variant(ButtonVariant::Ghost)

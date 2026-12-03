@@ -14,9 +14,11 @@ mod file_picker;
 mod git_flow;
 mod new_repo;
 mod optimize;
+mod palette;
 mod remove_ignored;
 mod restore_deleted;
 pub(crate) mod title_bar;
+mod tools_hub;
 
 use bonsai_git::{DiffTarget, Git, Oid, Repository, Snapshot, Summary};
 pub use branch_picker::{BranchChoice, branch_items, parse_choice};
@@ -46,7 +48,7 @@ use crate::{
     bisect_bar::{BisectBar, BisectEvent},
     branch_pull::BranchPull,
     changes::{ChangesEvent, ChangesView},
-    commands::{self, COMMANDS},
+    commands,
     compare_view::{CompareEvent, CompareView},
     conflict_view::ConflictView,
     create_pull_sheet::{CreatePullEvent, CreatePullSheet},
@@ -73,13 +75,13 @@ use crate::{
     sync_bar::SyncBar,
     ui::{
         button::{Button, ButtonVariant},
-        command::{CommandEvent, CommandItem, CommandState, command_dialog_popup},
+        command::{CommandEvent, CommandState, command_dialog_popup},
         context_menu::context_menu,
         dialog::{DialogHandle, dialog, dialog_popup, dialog_with},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         menu::{MenuItem, MenuState},
         resizable::{PaneLimits, Resizable},
-        sidebar::{Sidebar, SidebarItem, sidebar_badge},
+        sidebar::{Sidebar, SidebarItem, sidebar_badge, sidebar_group_label},
         tabs::{Tab, Tabs},
         theme::{ThemeMode, UiColors, UiTheme},
         toast::{Notice, ToastPlacement, ToastState},
@@ -102,6 +104,8 @@ pub enum Section {
     Runs,
     Releases,
     Inbox,
+    /// Every tool beyond the daily loop, on one page.
+    Tools,
 }
 
 /// A sheet a view asked the workspace to open.
@@ -113,6 +117,25 @@ enum SheetRequest {
 }
 
 impl Section {
+    /// Whether the section is the Tools page or a view opened from it.
+    fn is_tool(self) -> bool {
+        matches!(
+            self,
+            Self::Tools | Self::Compare | Self::Insights | Self::Reflog | Self::Activity
+        )
+    }
+
+    /// The name a view opened from Tools shows beside its way back.
+    fn tool_title(self) -> Option<&'static str> {
+        match self {
+            Self::Compare => Some("Compare Branches"),
+            Self::Insights => Some("Insights"),
+            Self::Reflog => Some("Recover Lost Commits"),
+            Self::Activity => Some("Command Log"),
+            _ => None,
+        }
+    }
+
     fn hosted(self) -> Option<HostedKind> {
         match self {
             Self::PullRequests => Some(HostedKind::PullRequests),
@@ -168,6 +191,10 @@ pub struct Workspace {
     session: Session,
     session_path: Option<PathBuf>,
     palette: DialogHandle,
+    /// Bumped each time the palette opens, so it's built fresh with what's
+    /// worth doing now.
+    palette_generation: u64,
+    palette_suggestions: Vec<palette::Suggestion>,
     clone_handle: DialogHandle,
     clone: Option<Entity<CloneDialog>>,
     clone_events: Option<Subscription>,
@@ -279,6 +306,8 @@ impl Workspace {
             session: session.clone(),
             session_path,
             palette: DialogHandle::new(false),
+            palette_generation: 0,
+            palette_suggestions: Vec::new(),
             clone_handle: DialogHandle::new(false),
             clone: None,
             clone_events: None,
@@ -2734,6 +2763,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let model = self.active_model().cloned().filter(|_| !self.welcome);
+        let snapshot = model.as_ref().and_then(|m| m.read(cx).snapshot().cloned());
+        let hosted = snapshot.as_ref().is_some_and(|s| {
+            s.remotes.iter().any(|r| {
+                r.fetch_url
+                    .as_deref()
+                    .and_then(bonsai_providers::hosted_repository)
+                    .is_some()
+            })
+        });
+        self.palette_suggestions = palette::suggestions(snapshot.as_ref(), hosted);
+        self.palette_generation += 1;
         self.palette.open(window, cx);
         cx.notify();
     }
@@ -2788,7 +2829,8 @@ impl Workspace {
                 | Section::Issues
                 | Section::Runs
                 | Section::Releases
-                | Section::Inbox => {}
+                | Section::Inbox
+                | Section::Tools => {}
             }
         }
         if section == Section::Runs
@@ -3070,6 +3112,11 @@ impl Workspace {
     #[must_use]
     pub fn compare_view(&self) -> Option<Entity<CompareView>> {
         self.tabs.get(self.active).map(|tab| tab.compare.clone())
+    }
+
+    fn on_tools(&mut self, _: &commands::ShowTools, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_section(Section::Tools, cx);
+        cx.notify();
     }
 
     fn on_insights(&mut self, _: &commands::ShowInsights, _: &mut Window, cx: &mut Context<Self>) {
@@ -3410,190 +3457,217 @@ impl Workspace {
             .child(div().flex_1().min_w_0().child(tabs))
     }
 
+    /// One of the sidebar's places, selected while `section` (or, for Tools,
+    /// any tool's own view) is showing.
+    fn nav_item(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        icon: LucideIcon,
+        section: Section,
+        badge: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> SidebarItem {
+        let theme = UiTheme::read(cx);
+        let selected = if section == Section::Tools {
+            self.section.is_tool()
+        } else {
+            self.section == section
+        };
+        let color = if selected {
+            theme.colors.primary
+        } else {
+            theme.colors.sidebar_foreground
+        };
+        SidebarItem::new(id, label)
+            .icon(lucide(icon).size(px(16.)).text_color(color))
+            .when_some(badge, |item, badge| item.trailing(sidebar_badge(badge, cx)))
+            .selected(selected)
+            .on_activate(cx.listener(move |this, _, _, cx| {
+                this.set_section(section, cx);
+                cx.notify();
+            }))
+    }
+
     fn render_sidebar(
         &self,
         snapshot: Option<&Snapshot>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let theme = UiTheme::read(cx);
+        let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let changes = snapshot.map_or(0, |s| s.changes.len());
-        let mut sidebar = Sidebar::new("workspace.sidebar", "Repository")
-            .content_padding(px(8.))
-            .child(
-                SidebarItem::new("workspace.section.changes", "Changes")
-                    .icon(
-                        lucide(LucideIcon::FilePen)
-                            .size(px(16.))
-                            .text_color(c.sidebar_foreground),
-                    )
-                    .when(changes > 0, |item| {
-                        item.trailing(sidebar_badge(changes.to_string(), cx))
-                    })
-                    .selected(self.section == Section::Changes)
-                    .on_activate(cx.listener(|this, _, _, cx| {
-                        this.set_section(Section::Changes, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                SidebarItem::new("workspace.section.history", "History")
-                    .icon(
-                        lucide(LucideIcon::GitGraph)
-                            .size(px(16.))
-                            .text_color(c.sidebar_foreground),
-                    )
-                    .selected(self.section == Section::History)
-                    .on_activate(cx.listener(|this, _, _, cx| {
-                        this.set_section(Section::History, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                SidebarItem::new("workspace.section.files", "Files")
-                    .icon(
-                        lucide(LucideIcon::FolderTree)
-                            .size(px(16.))
-                            .text_color(c.sidebar_foreground),
-                    )
-                    .selected(self.section == Section::Files)
-                    .on_activate(cx.listener(|this, _, _, cx| {
-                        this.set_section(Section::Files, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                SidebarItem::new("workspace.section.compare", "Compare")
-                    .icon(
-                        lucide(LucideIcon::GitCompareArrows)
-                            .size(px(16.))
-                            .text_color(c.sidebar_foreground),
-                    )
-                    .selected(self.section == Section::Compare)
-                    .on_activate(cx.listener(|this, _, _, cx| {
-                        this.set_section(Section::Compare, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                SidebarItem::new("workspace.section.insights", "Insights")
-                    .icon(
-                        lucide(LucideIcon::ChartColumn)
-                            .size(px(16.))
-                            .text_color(c.sidebar_foreground),
-                    )
-                    .selected(self.section == Section::Insights)
-                    .on_activate(cx.listener(|this, _, _, cx| {
-                        this.set_section(Section::Insights, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                SidebarItem::new("workspace.section.reflog", "Reflog")
-                    .icon(
-                        lucide(LucideIcon::ArchiveRestore)
-                            .size(px(16.))
-                            .text_color(c.sidebar_foreground),
-                    )
-                    .selected(self.section == Section::Reflog)
-                    .on_activate(cx.listener(|this, _, _, cx| {
-                        this.set_section(Section::Reflog, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                SidebarItem::new("workspace.section.activity", "Activity")
-                    .icon(
-                        lucide(LucideIcon::ScrollText)
-                            .size(px(16.))
-                            .text_color(c.sidebar_foreground),
-                    )
-                    .selected(self.section == Section::Activity)
-                    .on_activate(cx.listener(|this, _, _, cx| {
-                        this.set_section(Section::Activity, cx);
-                        cx.notify();
-                    })),
-            );
-        // Pull requests and issues, for a repository with a hosted remote.
-        let hosted = snapshot.is_some_and(|s| {
-            s.remotes.iter().any(|r| {
+        let host = snapshot.and_then(|s| {
+            s.remotes.iter().find_map(|r| {
                 r.fetch_url
                     .as_deref()
                     .and_then(bonsai_providers::hosted_repository)
-                    .is_some()
+                    .map(|(host, _)| host)
             })
         });
-        if hosted {
-            let unread = self.inbox_view().map_or(0, |inbox| inbox.read(cx).unread());
-            sidebar = sidebar
-                .child(
-                    SidebarItem::new("workspace.section.inbox", "Inbox")
-                        .icon(
-                            lucide(LucideIcon::Inbox)
-                                .size(px(16.))
-                                .text_color(c.sidebar_foreground),
-                        )
-                        .when(unread > 0, |item| {
-                            item.trailing(sidebar_badge(unread.to_string(), cx))
-                        })
-                        .selected(self.section == Section::Inbox)
-                        .on_activate(cx.listener(|this, _, _, cx| {
-                            this.set_section(Section::Inbox, cx);
-                        })),
-                )
-                .child(
-                    SidebarItem::new("workspace.section.pull-requests", "Pull Requests")
-                        .icon(
-                            lucide(LucideIcon::GitPullRequest)
-                                .size(px(16.))
-                                .text_color(c.sidebar_foreground),
-                        )
-                        .selected(self.section == Section::PullRequests)
-                        .on_activate(cx.listener(|this, _, _, cx| {
-                            this.set_section(Section::PullRequests, cx);
-                        })),
-                )
-                .child(
-                    SidebarItem::new("workspace.section.issues", "Issues")
-                        .icon(
-                            lucide(LucideIcon::CircleDot)
-                                .size(px(16.))
-                                .text_color(c.sidebar_foreground),
-                        )
-                        .selected(self.section == Section::Issues)
-                        .on_activate(cx.listener(|this, _, _, cx| {
-                            this.set_section(Section::Issues, cx);
-                        })),
-                )
-                .child(
-                    SidebarItem::new("workspace.section.runs", "CI Runs")
-                        .icon(
-                            lucide(LucideIcon::Workflow)
-                                .size(px(16.))
-                                .text_color(c.sidebar_foreground),
-                        )
-                        .selected(self.section == Section::Runs)
-                        .on_activate(cx.listener(|this, _, _, cx| {
-                            this.set_section(Section::Runs, cx);
-                        })),
-                )
-                .child(
-                    SidebarItem::new("workspace.section.releases", "Releases")
-                        .icon(
-                            lucide(LucideIcon::Package)
-                                .size(px(16.))
-                                .text_color(c.sidebar_foreground),
-                        )
-                        .selected(self.section == Section::Releases)
-                        .on_activate(cx.listener(|this, _, _, cx| {
-                            this.set_section(Section::Releases, cx);
-                        })),
-                );
+        let mut sidebar = Sidebar::new("workspace.sidebar", "Repository")
+            .content_padding(px(8.))
+            .child(self.nav_item(
+                "workspace.section.changes",
+                "Changes",
+                LucideIcon::FilePen,
+                Section::Changes,
+                (changes > 0).then(|| changes.to_string()),
+                cx,
+            ))
+            .child(self.nav_item(
+                "workspace.section.history",
+                "History",
+                LucideIcon::GitGraph,
+                Section::History,
+                None,
+                cx,
+            ))
+            .child(self.nav_item(
+                "workspace.section.files",
+                "Files",
+                LucideIcon::FolderTree,
+                Section::Files,
+                None,
+                cx,
+            ));
+        match host {
+            Some(host) => {
+                let unread = self.inbox_view().map_or(0, |inbox| inbox.read(cx).unread());
+                sidebar = sidebar
+                    .child(
+                        div()
+                            .mt(px(10.))
+                            .child(sidebar_group_label(host_label(&host), cx)),
+                    )
+                    .child(self.nav_item(
+                        "workspace.section.pull-requests",
+                        "Pull Requests",
+                        LucideIcon::GitPullRequest,
+                        Section::PullRequests,
+                        None,
+                        cx,
+                    ))
+                    .child(self.nav_item(
+                        "workspace.section.issues",
+                        "Issues",
+                        LucideIcon::CircleDot,
+                        Section::Issues,
+                        None,
+                        cx,
+                    ))
+                    .child(self.nav_item(
+                        "workspace.section.runs",
+                        "CI Runs",
+                        LucideIcon::Workflow,
+                        Section::Runs,
+                        None,
+                        cx,
+                    ))
+                    .child(self.nav_item(
+                        "workspace.section.releases",
+                        "Releases",
+                        LucideIcon::Package,
+                        Section::Releases,
+                        None,
+                        cx,
+                    ))
+                    .child(self.nav_item(
+                        "workspace.section.inbox",
+                        "Inbox",
+                        LucideIcon::Inbox,
+                        Section::Inbox,
+                        (unread > 0).then(|| unread.to_string()),
+                        cx,
+                    ));
+            }
+            None if snapshot.is_some() => {
+                // No remote Bonsai can talk to: say where pull requests
+                // would be, and how to get them.
+                sidebar = sidebar
+                    .child(
+                        div()
+                            .mt(px(10.))
+                            .child(sidebar_group_label("Collaborate", cx)),
+                    )
+                    .child(
+                        SidebarItem::new("workspace.publish", "Publish Repository…")
+                            .icon(
+                                lucide(LucideIcon::CloudUpload)
+                                    .size(px(16.))
+                                    .text_color(c.sidebar_foreground),
+                            )
+                            .on_activate(|_, window, cx| {
+                                window.dispatch_action(Box::new(commands::PublishRepository), cx);
+                            }),
+                    );
+            }
+            None => {}
         }
+        sidebar = sidebar
+            .child(div().mt(px(10.)).child(sidebar_group_label("More", cx)))
+            .child(self.nav_item(
+                "workspace.section.tools",
+                "Tools",
+                LucideIcon::LayoutGrid,
+                Section::Tools,
+                None,
+                cx,
+            ));
         if let Some(tab) = self.tabs.get(self.active) {
-            sidebar = sidebar.child(tab.refs.clone());
+            sidebar = sidebar.child(div().h(px(6.))).child(tab.refs.clone());
         }
         div().size_full().bg(c.sidebar).child(sidebar)
+    }
+
+    /// The strip above a view opened from Tools: the way back, and which
+    /// tool this is.
+    fn render_tool_bar(
+        &self,
+        title: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = UiTheme::read(cx);
+        let c = &theme.colors;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(34.))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(c.border)
+            .bg(c.background)
+            .text_sm()
+            .child(
+                div()
+                    .id("workspace.tools.back")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_color(c.muted_foreground)
+                    .hover(|style| style.bg(c.accent).text_color(c.foreground))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_section(Section::Tools, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        lucide(LucideIcon::ArrowLeft)
+                            .size(px(14.))
+                            .text_color(c.muted_foreground),
+                    )
+                    .child("Tools"),
+            )
+            .child(
+                lucide(LucideIcon::ChevronRight)
+                    .size(px(12.))
+                    .text_color(c.muted_foreground),
+            )
+            .child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(title))
     }
 
     fn render_list(
@@ -3658,6 +3732,20 @@ impl Workspace {
                 Some(view) => view.into_any_element(),
                 None => div().into_any_element(),
             },
+            (Section::Tools, Some(snapshot), _) => {
+                let hosted = snapshot.remotes.iter().any(|r| {
+                    r.fetch_url
+                        .as_deref()
+                        .and_then(bonsai_providers::hosted_repository)
+                        .is_some()
+                });
+                let name = self
+                    .tabs
+                    .get(self.active)
+                    .map(|tab| tab.title.clone())
+                    .unwrap_or_default();
+                tools_hub::render(name, hosted, cx).into_any_element()
+            }
             (Section::Inbox, Some(_), _) => match self.inbox_view() {
                 Some(view) => view.into_any_element(),
                 None => div().into_any_element(),
@@ -4119,12 +4207,18 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let handle = self.palette.clone();
         let workspace = cx.entity().downgrade();
+        let key = SharedString::from(format!(
+            "workspace.palette.state.{}",
+            self.palette_generation
+        ));
+        let suggestions = self.palette_suggestions.clone();
         dialog_with(
             "workspace.palette",
             &self.palette,
             move |window, cx| {
-                let state = window.use_keyed_state("workspace.palette.state", cx, |window, cx| {
-                    let state = cx.new(|cx| CommandState::new(palette_items(), window, cx));
+                let state = window.use_keyed_state(key.clone(), cx, |window, cx| {
+                    let items = palette::items(&suggestions);
+                    let state = cx.new(|cx| CommandState::new(items, window, cx));
                     let handle = handle.clone();
                     let workspace = workspace.clone();
                     let subscription = cx.subscribe_in(
@@ -4133,7 +4227,7 @@ impl Workspace {
                         move |_, _, event, window, cx| match event {
                             CommandEvent::Confirm(id) => {
                                 handle.close(window, cx);
-                                if let Some(command) = commands::find(id) {
+                                if let Some(command) = commands::find(palette::command_id(id)) {
                                     if let Some(workspace) = workspace.upgrade() {
                                         let focus = workspace.read(cx).focus.clone();
                                         window.focus(&focus, cx);
@@ -4155,22 +4249,6 @@ impl Workspace {
             cx,
         )
     }
-}
-
-fn palette_items() -> Vec<CommandItem> {
-    COMMANDS
-        .iter()
-        .filter(|command| command.palette)
-        .map(|command| {
-            let mut item = CommandItem::new(command.id, command.label)
-                .group(command.group)
-                .keywords(command.keywords.iter().copied());
-            if let Some(keys) = command.keys.first() {
-                item = item.shortcut(*keys);
-            }
-            item
-        })
-        .collect()
 }
 
 fn message_panel(
@@ -4333,6 +4411,17 @@ pub fn split_message(message: &str) -> (String, String) {
     }
 }
 
+/// The sidebar heading for a hosting service's places, by its host.
+fn host_label(host: &str) -> SharedString {
+    match host {
+        "github.com" => "GitHub".into(),
+        "gitlab.com" => "GitLab".into(),
+        "bitbucket.org" => "Bitbucket".into(),
+        "codeberg.org" => "Codeberg".into(),
+        other => SharedString::from(other.to_owned()),
+    }
+}
+
 fn tab_title(root: &Path) -> SharedString {
     root.file_name()
         .map_or_else(|| root.to_string_lossy(), |name| name.to_string_lossy())
@@ -4397,7 +4486,8 @@ impl Render for Workspace {
                 let model = model.read(cx);
                 let snapshot = model.snapshot().cloned();
                 let error = model.snapshot_error().cloned();
-                let activity = self.section == Section::Activity && snapshot.is_some();
+                let activity = matches!(self.section, Section::Activity | Section::Tools)
+                    && snapshot.is_some();
                 let list = self.render_list(snapshot.as_ref(), error, cx);
                 let detail = self.render_detail(cx);
                 // The activity log lays out its own list and detail.
@@ -4419,6 +4509,16 @@ impl Render for Workspace {
                         cx.notify();
                     }))
                     .into_any_element()
+                };
+                let panes = match self.section.tool_title() {
+                    Some(title) if snapshot.is_some() => div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_tool_bar(title, cx))
+                        .child(div().flex_1().min_h_0().child(panes))
+                        .into_any_element(),
+                    _ => panes,
                 };
                 if self.session.sidebar_open {
                     Resizable::new(
@@ -4463,6 +4563,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_files))
             .on_action(cx.listener(Self::on_reflog))
             .on_action(cx.listener(Self::on_insights))
+            .on_action(cx.listener(Self::on_tools))
             .on_action(cx.listener(Self::on_compare))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_undo))
