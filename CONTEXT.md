@@ -92,6 +92,14 @@ top of the repository). Left-out folders are still in every commit and
 come back with Check Out Everything.
 _Avoid_: Partial clone (that skips downloading objects), shallow clone
 
+**Git Flow**:
+A branching model: feature branches start from a development branch
+(`develop`) and merge back into it; release and hotfix branches merge into
+the production branch (`main`) as well, tagged with their version there.
+Repository › Git Flow sets it up and starts and finishes branches, with
+plain Git and the same `gitflow.*` settings as the git-flow tool.
+_Avoid_: GitHub Flow (one main branch and pull requests)
+
 **Skipped file**:
 A tracked file whose local edits Git leaves out of Changes and every
 commit, such as a settings file changed for one machine (Git's
