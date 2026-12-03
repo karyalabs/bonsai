@@ -305,6 +305,23 @@ pub fn read_session(
     Some((target.full_name, api, provider))
 }
 
+/// The host of this repository's hosted remote when no account is
+/// connected for it, such as `github.com`: the pages that read the host
+/// have nothing to show until one is.
+#[must_use]
+pub fn account_needed(snapshot: Option<&Snapshot>, accounts: &[Connected]) -> Option<String> {
+    match availability(snapshot, accounts) {
+        Availability::NoAccount(host) => Some(host),
+        _ => None,
+    }
+}
+
+/// A hosting service's display name.
+#[must_use]
+pub fn service_name(host: &str) -> String {
+    host_name(host)
+}
+
 /// Where a release of this repository goes: the hosted remote with an
 /// account, or why there is none.
 pub fn release_target(
@@ -4681,8 +4698,11 @@ impl HostedView {
                 ),
                 Availability::NoAccount(host) => (
                     LucideIcon::UserRound,
-                    format!("Connect {host}").into(),
-                    format!("Add an account for {host} to see this repository's {noun}.").into(),
+                    format!("Connect {} to see {noun}", host_name(host)).into(),
+                    format!(
+                        "Sign in once and Bonsai shows this repository's {noun}, with reviews, checks and merging, right here."
+                    )
+                    .into(),
                     true,
                 ),
                 Availability::Ready(_) => {
@@ -4711,6 +4731,10 @@ impl HostedView {
                 }
             };
         let theme = UiTheme::read(cx);
+        let host = match &self.availability {
+            Availability::NoAccount(host) => Some(host_name(host)),
+            _ => None,
+        };
         Some(
             div()
                 .flex_1()
@@ -4719,34 +4743,50 @@ impl HostedView {
                 .justify_center()
                 .p(px(24.))
                 .child(
-                    Empty::new().w_full().max_w(px(360.)).header(
-                        EmptyHeader::new()
-                            .media(
-                                EmptyMedia::new()
-                                    .with_variant(EmptyMediaVariant::Icon)
-                                    .child(
-                                        lucide(icon)
-                                            .size(px(16.))
-                                            .text_color(theme.colors.foreground),
-                                    ),
-                            )
-                            .title(EmptyTitle::new().child(title))
-                            .description(EmptyDescription::new().child(description)),
-                    ),
-                )
-                .when(accounts, |this| {
-                    this.flex_col().gap(px(12.)).child(
-                        Button::new("hosted.accounts")
-                            .variant(ButtonVariant::Outline)
-                            .size(ButtonSize::Sm)
-                            .label("Accounts…")
-                            .on_click(
-                                cx.listener(|_, _, _, cx| cx.emit(HostedEvent::ManageAccounts)),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(
+                            Empty::new().w_full().max_w(px(380.)).header(
+                                EmptyHeader::new()
+                                    .media(
+                                        EmptyMedia::new()
+                                            .with_variant(EmptyMediaVariant::Icon)
+                                            .child(
+                                                lucide(icon)
+                                                    .size(px(16.))
+                                                    .text_color(theme.colors.primary),
+                                            ),
+                                    )
+                                    .title(EmptyTitle::new().child(title))
+                                    .description(EmptyDescription::new().child(description)),
                             ),
-                    )
-                })
+                        )
+                        .when(accounts, |this| {
+                            this.child(
+                                Button::new("hosted.accounts")
+                                    .variant(ButtonVariant::Default)
+                                    .label(format!(
+                                        "Connect {}…",
+                                        host.unwrap_or_else(|| "an account".into())
+                                    ))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(HostedEvent::ManageAccounts);
+                                    })),
+                            )
+                        }),
+                )
                 .into_any_element(),
         )
+    }
+
+    /// Whether the view has nothing to list until an account is added, so
+    /// it can take the whole window for that.
+    #[must_use]
+    pub fn needs_account(&self) -> bool {
+        matches!(self.availability, Availability::NoAccount(_))
     }
 
     /// The selected item's description and actions, for the detail pane.
@@ -7770,6 +7810,17 @@ pub fn matches_query(item: &Item, query: &str) -> bool {
                 .as_ref()
                 .is_some_and(|pull| has(&pull.head, &word) || has(&pull.base, &word))
     })
+}
+
+/// A hosting service's name for its host, such as GitHub for github.com.
+fn host_name(host: &str) -> String {
+    match host {
+        "github.com" => "GitHub".to_owned(),
+        "gitlab.com" => "GitLab".to_owned(),
+        "bitbucket.org" => "Bitbucket".to_owned(),
+        "codeberg.org" => "Codeberg".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 #[cfg(test)]

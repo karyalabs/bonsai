@@ -194,6 +194,9 @@ pub struct Workspace {
     /// Bumped each time the palette opens, so it's built fresh with what's
     /// worth doing now.
     palette_generation: u64,
+    /// Connected accounts, read at most every few seconds, for the hosted
+    /// pages' sign-in state.
+    connected: std::cell::RefCell<Option<(Instant, Vec<crate::accounts::Connected>)>>,
     palette_suggestions: Vec<palette::Suggestion>,
     clone_handle: DialogHandle,
     clone: Option<Entity<CloneDialog>>,
@@ -307,6 +310,7 @@ impl Workspace {
             session_path,
             palette: DialogHandle::new(false),
             palette_generation: 0,
+            connected: std::cell::RefCell::new(None),
             palette_suggestions: Vec::new(),
             clone_handle: DialogHandle::new(false),
             clone: None,
@@ -3531,8 +3535,8 @@ impl Workspace {
                 None,
                 cx,
             ));
-        match host {
-            Some(host) => {
+        if let Some(host) = host {
+            {
                 let unread = self.inbox_view().map_or(0, |inbox| inbox.read(cx).unread());
                 sidebar = sidebar
                     .child(
@@ -3581,7 +3585,6 @@ impl Workspace {
                         cx,
                     ));
             }
-            None => {}
         }
         sidebar = sidebar
             .child(div().mt(px(10.)).child(sidebar_group_label("More", cx)))
@@ -3597,6 +3600,130 @@ impl Workspace {
             sidebar = sidebar.child(div().h(px(6.))).child(tab.refs.clone());
         }
         div().size_full().bg(c.sidebar).child(sidebar)
+    }
+
+    /// The host the current hosted page needs an account for, if any.
+    fn account_needed(&self, snapshot: Option<&Snapshot>) -> Option<String> {
+        if !matches!(
+            self.section,
+            Section::PullRequests
+                | Section::Issues
+                | Section::Runs
+                | Section::Releases
+                | Section::Inbox
+        ) {
+            return None;
+        }
+        // The hosted pages' own environment when they have one, so the
+        // sign-in state matches what they read.
+        let (path, store) = match &self.hosted_env {
+            Some(env) => (env.accounts_path.clone(), env.store.clone()),
+            None => (
+                self.accounts_path(),
+                std::sync::Arc::from(bonsai_keychain::default_store()),
+            ),
+        };
+        let mut cache = self.connected.borrow_mut();
+        let stale = cache
+            .as_ref()
+            .is_none_or(|(read, _)| read.elapsed() > Duration::from_secs(2));
+        if stale {
+            let accounts = Accounts::load(path, store);
+            *cache = Some((Instant::now(), accounts.list().to_vec()));
+        }
+        let connected = cache
+            .as_ref()
+            .map(|(_, list)| list.as_slice())
+            .unwrap_or_default();
+        if crate::http::replaying() {
+            return None;
+        }
+        crate::hosted::account_needed(snapshot, connected)
+    }
+
+    /// One page for every hosted section while no account is connected:
+    /// what signing in gives, and the button to do it.
+    fn render_connect(&self, host: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = UiTheme::read(cx);
+        let c = &theme.colors;
+        let service = crate::hosted::service_name(host);
+        let feature = |icon: LucideIcon, title: &'static str, body: &'static str| {
+            div()
+                .flex()
+                .gap(px(10.))
+                .child(lucide(icon).size(px(16.)).flex_none().text_color(c.primary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(div().text_xs().text_color(c.muted_foreground).child(body)),
+                )
+        };
+        div()
+            .id("workspace.connect")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(c.background)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(560.))
+                    .mx_auto()
+                    .px(px(24.))
+                    .pt(px(64.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(format!("Connect {service}")),
+                            )
+                            .child(div().text_sm().text_color(c.muted_foreground).child(format!(
+                                "This repository lives on {host}. Sign in once and everything below works for every repository there."
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .p(px(16.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(c.border)
+                            .bg(c.card)
+                            .child(feature(LucideIcon::GitPullRequest, "Pull requests", "Review, comment, approve and merge, with checks and conflicts at a glance."))
+                            .child(feature(LucideIcon::CircleDot, "Issues", "Browse, file and close issues next to the code."))
+                            .child(feature(LucideIcon::Workflow, "CI runs", "See why a build failed, rerun or cancel it."))
+                            .child(feature(LucideIcon::Package, "Releases", "Publish a release from a tag, with notes and files."))
+                            .child(feature(LucideIcon::Inbox, "Inbox", "Your notifications for this repository, marked read as you go.")),
+                    )
+                    .child(
+                        div().flex().child(
+                            Button::new("workspace.connect.accounts")
+                                .label(format!("Connect {service}…"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(commands::ManageAccounts), cx);
+                                }),
+                        ),
+                    ),
+            )
     }
 
     /// The strip above a view opened from Tools: the way back, and which
@@ -4489,10 +4616,18 @@ impl Render for Workspace {
                     && snapshot
                         .as_ref()
                         .is_some_and(|s| s.changes.is_empty() && s.operation.is_none());
+                let needed = self.account_needed(snapshot.as_ref());
+                let signed_out = needed.is_some();
                 let activity = (matches!(self.section, Section::Activity | Section::Tools)
                     && snapshot.is_some())
-                    || clean;
-                let list = self.render_list(snapshot.as_ref(), error, cx);
+                    || clean
+                    || signed_out;
+                let list = match &needed {
+                    Some(host) => self.render_connect(host, cx).into_any_element(),
+                    None => self
+                        .render_list(snapshot.as_ref(), error, cx)
+                        .into_any_element(),
+                };
                 let detail = self.render_detail(cx);
                 // The activity log lays out its own list and detail.
                 let panes = if activity {
