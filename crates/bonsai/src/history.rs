@@ -3,7 +3,7 @@
 //! History).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -349,6 +349,45 @@ pub fn labels(snapshot: &Snapshot) -> HashMap<Oid, Vec<GraphLabel>> {
     labels
 }
 
+/// The commits on local branches that their upstreams don't have yet,
+/// among `commits`: what pushing those branches would send.
+#[must_use]
+pub fn unpushed(snapshot: &Snapshot, commits: &[CommitInfo]) -> HashSet<Oid> {
+    let parents: HashMap<&Oid, &[Oid]> = commits
+        .iter()
+        .map(|c| (&c.oid, c.parents.as_slice()))
+        .collect();
+    let walk = |from: &Oid, stop: &HashSet<Oid>| {
+        let mut seen = HashSet::new();
+        let mut stack = vec![from.clone()];
+        while let Some(oid) = stack.pop() {
+            if stop.contains(&oid) || !parents.contains_key(&oid) || !seen.insert(oid.clone()) {
+                continue;
+            }
+            if let Some(next) = parents.get(&oid) {
+                stack.extend(next.iter().cloned());
+            }
+        }
+        seen
+    };
+    let mut out = HashSet::new();
+    for branch in &snapshot.branches {
+        let Some(tracking) = branch.upstream.as_ref().filter(|t| t.ahead > 0 && !t.gone) else {
+            continue;
+        };
+        let Some(upstream) = snapshot
+            .remote_branches
+            .iter()
+            .find(|r| format!("{}/{}", r.remote, r.name) == tracking.name)
+        else {
+            continue;
+        };
+        let pushed = walk(&upstream.oid, &HashSet::new());
+        out.extend(walk(&branch.oid, &pushed));
+    }
+    out
+}
+
 /// The graph row for a commit. Its ref labels are drawn in the row content
 /// (see [`HistoryView::render_row`]), where they can shrink.
 fn graph_row(commit: &CommitInfo, row: &Row) -> GraphRow {
@@ -412,7 +451,7 @@ fn ref_pill(label: &GraphLabel, theme: &UiTheme) -> gpui_kit::AnyElement {
         .flex()
         .flex_shrink(1.)
         .min_w(px(36.))
-        .max_w(px(150.))
+        .max_w(px(180.))
         .items_center()
         .gap(px(4.))
         .h(px(20.))
@@ -496,6 +535,9 @@ pub struct HistoryView {
     ci: Rc<HashMap<String, CheckState>>,
     ci_read_at: Option<Instant>,
     ci_task: Option<Task<()>>,
+    /// The unpushed commits, for the loaded page count and refs they were
+    /// worked out for.
+    unpushed: Option<(usize, String, Rc<HashSet<Oid>>)>,
 }
 
 /// How long CI marks stand before they are read again.
@@ -682,6 +724,7 @@ impl HistoryView {
             ci: Rc::new(HashMap::new()),
             ci_read_at: None,
             ci_task: None,
+            unpushed: None,
         }
     }
 
@@ -1789,6 +1832,8 @@ impl HistoryView {
         labels: &[GraphLabel],
         // How CI went on the commit, and whether any commit has CI.
         ci: (Option<CheckState>, bool),
+        // Whether a push would send it.
+        unpushed: bool,
         theme: &UiTheme,
     ) -> gpui_kit::AnyElement {
         let Some(commit) = commit else {
@@ -1814,7 +1859,7 @@ impl HistoryView {
                         .flex()
                         .flex_shrink(1.)
                         .min_w_0()
-                        .max_w(px(220.))
+                        .max_w(px(280.))
                         .items_center()
                         .gap(px(4.))
                         .children(labels.iter().take(MAX_LABELS).map(|l| ref_pill(l, theme)))
@@ -1836,8 +1881,18 @@ impl HistoryView {
                 div()
                     .flex_1()
                     .min_w(px(96.))
-                    .truncate()
-                    .child(commit.summary.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .when(unpushed, |this| {
+                        this.child(
+                            lucide(LucideIcon::ArrowUp)
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(c.primary),
+                        )
+                    })
+                    .child(div().min_w_0().truncate().child(commit.summary.clone())),
             )
             // A slot for every row once any commit has CI, so columns line up.
             .when(ci.1, |this| {
@@ -1859,28 +1914,14 @@ impl HistoryView {
                         }),
                 )
             })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(px(116.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(avatar(
-                        &commit.author_name,
-                        &commit.author_email,
-                        px(18.),
-                        dark,
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(c.muted_foreground)
-                            .child(commit.author_name.clone()),
-                    ),
-            )
+            // The author's avatar only: the summary and refs need the width
+            // more, and the name is a click away in the details.
+            .child(div().flex_shrink_0().child(avatar(
+                &commit.author_name,
+                &commit.author_email,
+                px(18.),
+                dark,
+            )))
             .child(
                 div()
                     .flex_shrink_0()
@@ -1908,6 +1949,30 @@ fn short(oid: &Oid) -> String {
     oid.as_str().chars().take(7).collect()
 }
 
+impl HistoryView {
+    /// The loaded commits a push would send, worked out again only when
+    /// more commits load or the refs move.
+    fn unpushed_commits(&mut self, cx: &App) -> Rc<HashSet<Oid>> {
+        let key = self.refs_key.clone().unwrap_or_default();
+        let len = self.commits.len();
+        if let Some((l, k, set)) = &self.unpushed
+            && *l == len
+            && *k == key
+        {
+            return set.clone();
+        }
+        let set = Rc::new(
+            self.model
+                .read(cx)
+                .snapshot()
+                .map(|snapshot| unpushed(snapshot, &self.commits))
+                .unwrap_or_default(),
+        );
+        self.unpushed = Some((len, key, set.clone()));
+        set
+    }
+}
+
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.start(cx);
@@ -1920,6 +1985,7 @@ impl Render for HistoryView {
         let commits = self.commits.clone();
         let labels: Rc<HashMap<Oid, Vec<GraphLabel>>> = Rc::new(self.labels.clone());
         let ci = self.ci.clone();
+        let unpushed = self.unpushed_commits(cx);
         let row_theme = theme.clone();
         let view = cx.entity().downgrade();
         let len = commits.len();
@@ -1940,7 +2006,8 @@ impl Render for HistoryView {
                     .and_then(|c| labels.get(&c.oid))
                     .map_or(&[][..], Vec::as_slice);
                 let state = commit.and_then(|c| ci.get(c.oid.as_str()).copied());
-                Self::render_row(commit, refs, (state, !ci.is_empty()), &row_theme)
+                let ahead = commit.is_some_and(|c| unpushed.contains(&c.oid));
+                Self::render_row(commit, refs, (state, !ci.is_empty()), ahead, &row_theme)
             },
         )
         .empty(
@@ -2218,6 +2285,58 @@ mod tests {
             texts(Some(&web)).last().unwrap().1,
             "https://github.com/acme/app/commit/0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn unpushed_is_what_the_upstream_lacks() {
+        use bonsai_git::{Branch, RemoteBranch, Tracking};
+        // c on top of b on top of a; origin/main is at a, with a merge m
+        // of b and a side commit s that the upstream lacks too.
+        let commits = [
+            commit("m", &["c", "s"]),
+            commit("s", &["a"]),
+            commit("c", &["b"]),
+            commit("b", &["a"]),
+            commit("a", &[]),
+        ];
+        let snapshot = Snapshot {
+            head: Head::Branch {
+                name: "main".into(),
+                oid: Some(Oid::new("m")),
+            },
+            changes: Vec::new(),
+            branches: vec![Branch {
+                name: "main".into(),
+                oid: Oid::new("m"),
+                is_head: true,
+                upstream: Some(Tracking {
+                    name: "origin/main".into(),
+                    gone: false,
+                    ahead: 4,
+                    behind: 0,
+                }),
+            }],
+            remote_branches: vec![RemoteBranch {
+                remote: "origin".into(),
+                name: "main".into(),
+                oid: Oid::new("a"),
+            }],
+            tags: Vec::new(),
+            remotes: Vec::new(),
+            stashes: Vec::new(),
+            worktrees: Vec::new(),
+            submodules: Vec::new(),
+            operation: None,
+            descriptions: std::collections::BTreeMap::new(),
+            hidden: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let mut found: Vec<_> = unpushed(&snapshot, &commits)
+            .into_iter()
+            .map(|o| o.as_str().to_owned())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["b", "c", "m", "s"]);
     }
 
     #[test]
