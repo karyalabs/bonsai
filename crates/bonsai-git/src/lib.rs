@@ -20,6 +20,7 @@ mod diff;
 mod error;
 mod external_tool;
 mod files;
+mod flow;
 mod guard;
 mod identities;
 mod ignored;
@@ -75,6 +76,7 @@ pub use diff::{
 pub use error::{Error, Result};
 pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
 pub use files::{GrepHit, GrepResults};
+pub use flow::{FlowBranch, FlowConfig, FlowKind};
 pub use guard::{CommitWarning, LARGE_FILE, added_lines};
 pub use identities::{FolderIdentity, folder_pattern};
 pub use ignored::{IgnoredEntry, parse_ignored};

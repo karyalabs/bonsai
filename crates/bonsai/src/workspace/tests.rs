@@ -467,6 +467,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.restore-deleted",
         "repository.branch-versions",
         "repository.optimize",
+        "repository.git-flow",
         "repository.apply-patch",
         "edit.redo",
         "repository.bisect",
@@ -707,6 +708,67 @@ fn optimizes_the_repository_and_says_what_it_saved(cx: &mut TestAppContext) {
         }
         other => panic!("not finished: {other:?}"),
     }
+}
+
+#[gpui_kit::test]
+fn git_flow_sets_up_then_starts_a_feature(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "flow");
+    let git = Git::locate(None).unwrap();
+    git.run(
+        &git.command([
+            "-c",
+            "user.name=Ada Lovelace",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Start",
+        ])
+        .cwd(&root),
+    )
+    .unwrap();
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::GitFlow);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.git_flow_dialog().cloned().unwrap()
+    });
+    assert_eq!(
+        dialog.read_with(cx, |dialog, _| dialog.status().clone()),
+        super::GitFlowStatus::SetUp
+    );
+    dialog.update(cx, super::GitFlowDialog::confirm);
+    cx.run_until_parked();
+    // Done closes the dialog; opening it again finds the settings.
+    assert!(workspace.read_with(cx, |workspace, _| workspace.git_flow_dialog().is_none()));
+    cx.dispatch_action(commands::GitFlow);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.git_flow_dialog().cloned().unwrap()
+    });
+    let super::GitFlowStatus::Ready(config) =
+        dialog.read_with(cx, |dialog, _| dialog.status().clone())
+    else {
+        panic!("not set up");
+    };
+    assert_eq!(
+        (config.main.as_str(), config.develop.as_str()),
+        ("main", "develop")
+    );
+    assert_eq!(
+        dialog.read_with(cx, |dialog, cx| dialog.open_branches(cx)),
+        Vec::new()
+    );
 }
 
 #[gpui_kit::test]
