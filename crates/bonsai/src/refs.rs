@@ -2946,7 +2946,12 @@ impl Render for RefsPanel {
                 );
             }
 
-            list = list.child(self.render_worktrees(snapshot, cx));
+            // Only the main worktree: the section would be an empty
+            // heading. A branch's menu still offers Check Out in New
+            // Worktree.
+            if snapshot.worktrees.iter().filter(|w| !w.bare).count() > 1 {
+                list = list.child(self.render_worktrees(snapshot, cx));
+            }
             if !snapshot.submodules.is_empty() {
                 list = list.child(self.render_submodules(snapshot, cx));
             }
