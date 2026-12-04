@@ -34,7 +34,7 @@ use crate::{
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         dialog::{DialogHandle, dialog},
-        diff::{DiffAction, DiffIntent, DiffView},
+        diff::{DiffAction, DiffHunkSeparator, DiffIntent, DiffView},
         menu::{Menu, MenuItem, MenuState},
         textarea::{Textarea, TextareaState},
         theme::UiTheme,
@@ -2548,6 +2548,9 @@ impl Render for DiffPane {
                         view.hunk_action(action, self.hunks.clone())
                     })
                     .header_visible(!single)
+                    // Line numbers already say where a hunk is; a raw `@@`
+                    // header only adds noise.
+                    .hunk_separator(DiffHunkSeparator::Simple)
                     .soft_wrap(self.wrap)
                     .on_intent(move |intent, window, cx| {
                         let _ = view.update(cx, |pane, cx| pane.act(intent, window, cx));

@@ -586,7 +586,7 @@ fn shortcuts(close: Close, cx: &mut App) -> gpui_kit::AnyElement {
                             .text_xs()
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(c.muted_foreground)
-                            .child(name.to_uppercase()),
+                            .child(*name),
                     )
                     .child(list),
             );

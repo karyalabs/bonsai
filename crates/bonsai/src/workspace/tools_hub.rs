@@ -1,0 +1,425 @@
+//! Tools: one page that lists everything Bonsai can do beyond the daily
+//! loop of changes, history and sync, each with what it's for, so a feature
+//! never depends on someone stumbling over its menu item.
+
+use gpui_icons::{LucideIcon, lucide};
+use gpui_kit::{
+    App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _, px,
+};
+
+use crate::{
+    commands,
+    ui::{kbd::Kbd, theme::UiTheme},
+};
+
+/// One tool: the command it runs and how the page describes it.
+pub struct Tool {
+    pub command: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub icon: LucideIcon,
+    /// Only for a repository with a GitHub, GitLab, Bitbucket or Gitea remote.
+    pub hosted: bool,
+}
+
+const fn tool(
+    command: &'static str,
+    title: &'static str,
+    description: &'static str,
+    icon: LucideIcon,
+) -> Tool {
+    Tool {
+        command,
+        title,
+        description,
+        icon,
+        hosted: false,
+    }
+}
+
+const fn hosted(
+    command: &'static str,
+    title: &'static str,
+    description: &'static str,
+    icon: LucideIcon,
+) -> Tool {
+    Tool {
+        command,
+        title,
+        description,
+        icon,
+        hosted: true,
+    }
+}
+
+/// The page's groups, in order: each a heading, a line on what the group is
+/// for, and its tools.
+pub const GROUPS: &[(&str, &str, &[Tool])] = &[
+    (
+        "Understand",
+        "See what happened and how branches differ.",
+        &[
+            tool(
+                "view.compare",
+                "Compare Branches",
+                "What one branch has that another doesn't, commit by commit and file by file.",
+                LucideIcon::GitCompareArrows,
+            ),
+            tool(
+                "view.insights",
+                "Insights",
+                "Who works on what, when commits happen, and which files change most.",
+                LucideIcon::ChartColumn,
+            ),
+            tool(
+                "repository.branch-versions",
+                "Compare Branch Versions",
+                "What changed in a branch after a rebase or force push.",
+                LucideIcon::Layers,
+            ),
+            tool(
+                "view.activity",
+                "Command Log",
+                "Every Git command Bonsai ran, with its full output.",
+                LucideIcon::ScrollText,
+            ),
+        ],
+    ),
+    (
+        "Recover",
+        "Get back work that seems lost.",
+        &[
+            tool(
+                "view.reflog",
+                "Recover Lost Commits",
+                "Every place HEAD has been, so a reset, rebase or deleted branch can be undone.",
+                LucideIcon::ArchiveRestore,
+            ),
+            tool(
+                "repository.restore-deleted",
+                "Restore Deleted Files",
+                "Bring back files a past commit removed.",
+                LucideIcon::FileClock,
+            ),
+            tool(
+                "repository.bisect",
+                "Find a Bad Commit",
+                "Binary-search history for the commit that broke something.",
+                LucideIcon::Crosshair,
+            ),
+        ],
+    ),
+    (
+        "Rewrite and secure",
+        "Change history safely, with a backup first.",
+        &[
+            tool(
+                "repository.scan-history",
+                "Find Secrets and Large Files",
+                "Scan every commit for credentials, .env files and big blobs.",
+                LucideIcon::ShieldAlert,
+            ),
+            tool(
+                "repository.purge",
+                "Purge from History",
+                "Remove a file, such as a leaked .env, from every commit.",
+                LucideIcon::Eraser,
+            ),
+            tool(
+                "repository.absorb",
+                "Absorb Staged Changes",
+                "Fold staged fixes into the earlier commits they belong to.",
+                LucideIcon::Combine,
+            ),
+            tool(
+                "repository.apply-patch",
+                "Apply Patch",
+                "Apply a .patch or .diff file, or a mailbox of commits.",
+                LucideIcon::FileDiff,
+            ),
+        ],
+    ),
+    (
+        "Tidy up",
+        "Keep the repository small and the branch list short.",
+        &[
+            tool(
+                "repository.clean-up-branches",
+                "Clean Up Branches",
+                "Delete branches that are merged or gone from the remote.",
+                LucideIcon::GitBranch,
+            ),
+            tool(
+                "repository.remove-ignored",
+                "Remove Ignored Files",
+                "Free disk space taken by build output, caches and dependencies.",
+                LucideIcon::BrushCleaning,
+            ),
+            tool(
+                "repository.optimize",
+                "Optimize Repository",
+                "Pack objects and write the commit graph so Git stays fast.",
+                LucideIcon::Gauge,
+            ),
+        ],
+    ),
+    (
+        "Workflow",
+        "Structure how branches move.",
+        &[
+            tool(
+                "repository.git-flow",
+                "Git Flow",
+                "Start and finish feature, release and hotfix branches.",
+                LucideIcon::Workflow,
+            ),
+            tool(
+                "repository.stash",
+                "Stash Changes",
+                "Set your changes aside and come back to them later.",
+                LucideIcon::Archive,
+            ),
+            tool(
+                "repository.add-submodule",
+                "Add Submodule",
+                "Nest another repository inside this one.",
+                LucideIcon::FolderTree,
+            ),
+            tool(
+                "repository.settings",
+                "Repository Settings",
+                "Identity, signing, hooks, LFS, sparse checkout and maintenance.",
+                LucideIcon::Settings2,
+            ),
+        ],
+    ),
+    (
+        "Collaborate",
+        "Work with GitHub, GitLab, Bitbucket and Gitea.",
+        &[
+            hosted(
+                "repository.create-pull-request",
+                "New Pull Request",
+                "Open a pull request for the current branch.",
+                LucideIcon::GitPullRequestCreate,
+            ),
+            hosted(
+                "repository.new-issue",
+                "New Issue",
+                "Report a bug or ask for a feature.",
+                LucideIcon::CircleDot,
+            ),
+            hosted(
+                "repository.fork",
+                "Fork Repository",
+                "Make your own copy to contribute from.",
+                LucideIcon::GitFork,
+            ),
+            tool(
+                "repository.publish",
+                "Publish Repository",
+                "Put this repository on GitHub, GitLab, Bitbucket or Gitea.",
+                LucideIcon::CloudUpload,
+            ),
+            tool(
+                "app.accounts",
+                "Accounts",
+                "Sign in to the services you push to.",
+                LucideIcon::KeyRound,
+            ),
+        ],
+    ),
+    (
+        "Open elsewhere",
+        "Hand off to the tools you already use.",
+        &[
+            tool(
+                "repository.terminal",
+                "Open in Terminal",
+                "A shell in the repository's folder.",
+                LucideIcon::SquareTerminal,
+            ),
+            tool(
+                "repository.editor",
+                "Open in Editor",
+                "The repository in your code editor.",
+                LucideIcon::Code,
+            ),
+            tool(
+                "repository.reveal",
+                "Show in Finder",
+                "The repository's folder.",
+                LucideIcon::FolderOpen,
+            ),
+            hosted(
+                "repository.open-web",
+                "Open in Browser",
+                "The repository on its website.",
+                LucideIcon::Globe,
+            ),
+        ],
+    ),
+];
+
+#[cfg(test)]
+/// Every tool's command, for the tests.
+fn tool_commands() -> impl Iterator<Item = &'static str> {
+    GROUPS
+        .iter()
+        .flat_map(|(_, _, tools)| tools.iter().map(|tool| tool.command))
+}
+
+/// The Tools page for the repository called `repository`. `hosted` says
+/// whether it has a remote on a service Bonsai can talk to.
+pub fn render(repository: SharedString, hosted: bool, cx: &App) -> impl IntoElement + use<> {
+    let theme = UiTheme::read(cx).clone();
+    let c = theme.colors;
+    let mut page = div()
+        .w_full()
+        .max_w(px(1040.))
+        .mx_auto()
+        .px(px(32.))
+        .py(px(28.))
+        .flex()
+        .flex_col()
+        .gap(px(28.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Tools"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(c.muted_foreground)
+                        .child(format!(
+                            "Everything Bonsai can do with {repository} beyond committing and syncing. Every tool is also in the command palette (⌘K)."
+                        )),
+                ),
+        );
+    for (group_index, (name, blurb, tools)) in GROUPS.iter().enumerate() {
+        let mut grid = div().flex().flex_wrap().gap(px(12.));
+        for (index, tool) in tools.iter().enumerate() {
+            let Some(command) = commands::find(tool.command) else {
+                continue;
+            };
+            let available = hosted || !tool.hosted;
+            let action = command.action;
+            let keys = command.keys.first().copied();
+            grid = grid.child(
+                div()
+                    .id(("tools.card", group_index * 100 + index))
+                    .w(px(312.))
+                    .min_h(px(92.))
+                    .flex()
+                    .gap(px(12.))
+                    .p(px(14.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.card)
+                    .when(available, |card| {
+                        card.cursor_pointer()
+                            .hover(|style| style.bg(c.accent).border_color(c.ring))
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(action(), cx);
+                            })
+                    })
+                    .when(!available, |card| card.opacity(0.5))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(32.))
+                            .rounded(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(c.accent)
+                            .child(lucide(tool.icon).size(px(16.)).text_color(c.primary)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(tool.title),
+                                    )
+                                    .when_some(keys, |row, keys| row.child(Kbd::shortcut(keys))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(17.))
+                                    .text_color(c.muted_foreground)
+                                    .child(if available {
+                                        tool.description
+                                    } else {
+                                        "Needs a remote on GitHub, GitLab, Bitbucket or Gitea."
+                                    }),
+                            ),
+                    ),
+            );
+        }
+        page = page.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(*name),
+                        )
+                        .child(div().text_xs().text_color(c.muted_foreground).child(*blurb)),
+                )
+                .child(grid),
+        );
+    }
+    div()
+        .id("tools.scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .bg(c.background)
+        .child(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_runs_a_real_command() {
+        for command in tool_commands() {
+            assert!(
+                commands::find(command).is_some(),
+                "{command} is not a command"
+            );
+        }
+    }
+}

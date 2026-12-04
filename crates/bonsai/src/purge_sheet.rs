@@ -1032,7 +1032,7 @@ impl PurgeSheet {
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(c.muted_foreground)
-                .child(text.to_uppercase())
+                .child(text.to_owned())
         };
         let paths: Vec<String> = scan
             .paths

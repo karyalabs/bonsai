@@ -5,6 +5,106 @@ notes come from its section here, so a version bump must add one (see
 docs/releasing.md). Write for people using Bonsai: what they can do now and
 what got fixed, grouped by feature, with the pull requests in brackets.
 
+## 0.31.0 (2026-12-03)
+
+A redesign from the ground up. Bonsai has its own look, a sidebar built
+around the daily loop of changes, history and sync, and a new Tools page
+that names every feature and says what it's for. The command palette now
+suggests what to do next, a clean working tree tells you where your
+branch stands, and Welcome introduces the things that make Bonsai
+different. Why it changed and how: docs/design/redesign-2026-12.md.
+
+### A look of its own
+
+- **Bonsai green.** The logo's foliage green marks primary actions,
+  selection and focus, and the greys are tinted to match, in light and
+  dark. (#238)
+- **Calmer headings.** Section headings across the app use sentence case
+  in place of capitals. (#238)
+
+### Finding your way
+
+- **A sidebar for the daily loop.** Changes, History and Files come
+  first. Pull Requests, Issues, CI Runs, Releases and Inbox sit under
+  your hosting service's name (GitHub, GitLab…). A repository with no
+  remote shows Publish Repository there instead. The Worktrees heading
+  appears only when there's more than one worktree. (#238)
+- **Tools.** One page (⇧⌘K) lists everything beyond committing and
+  syncing, grouped as Understand, Recover, Rewrite and secure, Tidy up,
+  Workflow, Collaborate and Open elsewhere. Each tool has a line on what
+  it does and its shortcut. Compare Branches, Insights, Recover Lost
+  Commits (the reflog) and the Command Log (formerly Activity) open from
+  here, with a way back. (#238)
+- **A palette that suggests what's next.** ⌘K opens on Suggested: what's
+  worth doing for the repository right now, such as resolve conflicts,
+  commit staged files, pull or push commits, push a new branch or open a
+  pull request. Every command after that has an icon, under Go To,
+  Actions, Edit, Window, Help and App. A tool's description is also a
+  search term, so typing "leak" finds Purge from History. (#238)
+
+### Changes and committing
+
+- **Everything is committed.** With nothing to commit, Changes fills the
+  window. It shows where your branch stands against its upstream, with
+  Pull and Push buttons (or Push or Publish when the branch isn't on a
+  remote yet), and next steps: New Branch, Switch Branch, History and
+  Open in Editor. The composer folds into Edit Last Commit… until you
+  need it. (#238)
+- **Plain words.** Each group says what it means for your next commit:
+  Staged is in the next commit, Unstaged isn't yet, and Untracked files
+  are new files Git isn't tracking. Stage All, Unstage All and Discard…
+  are labeled buttons that are always visible. The summary and
+  description fields say what each is for. (#238)
+
+### New repositories, syncing and signing in
+
+- **A repository with no commits says so.** It shows No commits yet and
+  how to make a first commit, instead of claiming the work tree matches
+  a last commit. With no remote, the title bar offers Publish Repository
+  in place of Fetch, Pull and Push. (#238)
+- **Publish Branch.** A branch that isn't on the remote yet says Publish
+  Branch instead of Push. (#238)
+- **A clearer Pull menu.** It starts with Pull from origin/main, then
+  Merge or Rebase When Diverged, each with a line on what it does.
+  (#238)
+- **Toasts say what happened.** For example, "Switched to
+  feature/harvest-calendar · Undo with ⌘Z" in place of "Done.". (#238)
+- **One Connect page.** Until you sign in, Pull Requests, Issues, CI
+  Runs, Releases and Inbox share one page that lists what connecting
+  gives you, with a Connect button. In Accounts, Done is the one primary
+  button. (#238)
+- **Search finds the right thing.** In the palette, Switch Branch and Go
+  to File, results are ranked with label matches first. Scattered
+  letters match labels only, so "clone" finds Clone Repository. (#238)
+- The commit button no longer pushes its menu out of view when the
+  branch has a long name. (#238)
+
+### History, branches and pull requests
+
+- **Whole branch names in History.** Ref labels show `origin/main` and
+  `fix/age-negative` in full instead of cutting them off; the author
+  column is just the avatar, so the summary has room too. (#238)
+- **See what you haven't pushed.** Commits a push would send carry an ↑
+  in History, for every branch that's ahead of its upstream. (#238)
+- **Cleaner diffs.** The raw `@@ -1,2 +1,2 @@` line between hunks is
+  gone; line numbers already say where you are. (#238)
+- **A branch menu in a sensible order.** Switch and New Branch come
+  first, then compare, merge, rebase and reset, then rename and
+  describe, with Delete alone at the bottom. (#238)
+- **Tidier pull requests and issues.** Lists are titled "Pull requests ·
+  3 open" with a clear New Pull Request button, the state and people
+  filters share one row, and in a pull request the people and milestone
+  sit together while Edit, Convert to Draft and Close step back behind
+  Check Out and Open in Browser. (#238)
+
+### Welcome
+
+- **Pick up where you left off.** Recent and pinned repositories come
+  first, then Open, Clone and New. (#238)
+- **Good to know.** Four cards introduce ⌘K, undoing Git with ⌘Z,
+  purging a leaked secret, and pull requests and CI inside the app.
+  (#238)
+
 ## 0.30.0 (2026-12-03)
 
 A big one. Pull requests can be reviewed, discussed and merged without

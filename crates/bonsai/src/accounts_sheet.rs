@@ -773,14 +773,12 @@ impl AccountsSheet {
             )
             .child(
                 Button::new(SharedString::from(format!("accounts.add.{}", kind.name())))
-                    .variant(if connected.is_empty() {
-                        ButtonVariant::Default
-                    } else {
-                        ButtonVariant::Outline
-                    })
+                    // Four green buttons in a row shout; the sheet's one
+                    // primary action is Done.
+                    .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .label(if connected.is_empty() {
-                        "Connect"
+                        "Connect…"
                     } else {
                         "Add Another"
                     })
@@ -1164,7 +1162,7 @@ impl AccountsSheet {
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(c.muted_foreground)
                 .child(lucide(icon).size(px(12.)).text_color(c.muted_foreground))
-                .child(title.to_uppercase())
+                .child(title)
         };
         div()
             .flex()

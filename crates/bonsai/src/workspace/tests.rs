@@ -438,6 +438,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "window.previous-tab",
         "view.command-palette",
         "view.toggle-sidebar",
+        "view.tools",
         "view.changes",
         "view.history",
         "view.files",

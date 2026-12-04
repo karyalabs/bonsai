@@ -1394,10 +1394,13 @@ impl RefsPanel {
     ) -> Vec<MenuItem> {
         let this = cx.entity().downgrade();
         let name = branch.name.clone();
-        let mut items = vec![Self::history_item(branch.oid.clone(), cx)];
+        // Most used first: switch and branch off, then bring work across,
+        // then how the branch shows and tracks, then edits, delete last.
+        let mut items = Vec::new();
+        let mut shown = vec![Self::history_item(branch.oid.clone(), cx)];
         // The current branch always shows: HEAD reaches it.
         if !branch.is_head {
-            items.push(self.hide_item(format!("refs/heads/{name}"), snapshot));
+            shown.push(self.hide_item(format!("refs/heads/{name}"), snapshot));
         }
         let elsewhere = self
             .worktree_of(&name, snapshot, cx)
@@ -1413,7 +1416,7 @@ impl RefsPanel {
         } else if !branch.is_head {
             items.push(
                 MenuItem::new("refs.checkout", format!("Switch to {name}"))
-                    .icon(LucideIcon::Check)
+                    .icon(LucideIcon::ArrowRightLeft)
                     .on_click(with(&this, {
                         let name = name.clone();
                         move |view, _, cx| view.checkout(Checkout::Branch(name.clone()), cx)
@@ -1442,39 +1445,13 @@ impl RefsPanel {
                     },
                 )),
         );
-        items.push(
-            MenuItem::new("refs.rename", "Rename…")
-                .icon(LucideIcon::Pencil)
-                .on_click(show(&this, RefDialog::RenameBranch { name: name.clone() })),
-        );
-        items.push(
-            MenuItem::new(
-                "refs.describe",
-                if snapshot.descriptions.contains_key(&name) {
-                    "Edit Description…"
-                } else {
-                    "Add Description…"
-                },
-            )
-            .icon(LucideIcon::NotebookPen)
-            .on_click(show(
-                &this,
-                RefDialog::DescribeBranch { name: name.clone() },
-            )),
-        );
-        items.push(
-            MenuItem::new("refs.delete", "Delete…")
-                .icon(LucideIcon::Trash2)
-                .disabled(branch.is_head || elsewhere.is_some())
-                .on_click(show(
-                    &this,
-                    RefDialog::DeleteBranch {
-                        name: name.clone(),
-                        unmerged: false,
-                    },
-                )),
-        );
+        let integrate = self.integrate_items(&name, cx);
+        if !integrate.is_empty() {
+            items.push(MenuItem::separator());
+            items.extend(integrate);
+        }
         items.push(MenuItem::separator());
+        items.extend(shown);
 
         // Remote branches with the same name first.
         let mut candidates: Vec<String> = snapshot
@@ -1552,9 +1529,41 @@ impl RefsPanel {
             &name,
             cx,
         ));
-        items.extend(self.integrate_items(&name, cx));
         items.push(MenuItem::separator());
-        items.push(copy_item(name));
+        items.push(
+            MenuItem::new("refs.rename", "Rename…")
+                .icon(LucideIcon::Pencil)
+                .on_click(show(&this, RefDialog::RenameBranch { name: name.clone() })),
+        );
+        items.push(
+            MenuItem::new(
+                "refs.describe",
+                if snapshot.descriptions.contains_key(&name) {
+                    "Edit Description…"
+                } else {
+                    "Add Description…"
+                },
+            )
+            .icon(LucideIcon::NotebookPen)
+            .on_click(show(
+                &this,
+                RefDialog::DescribeBranch { name: name.clone() },
+            )),
+        );
+        items.push(copy_item(name.clone()));
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::new("refs.delete", "Delete…")
+                .icon(LucideIcon::Trash2)
+                .disabled(branch.is_head || elsewhere.is_some())
+                .on_click(show(
+                    &this,
+                    RefDialog::DeleteBranch {
+                        name: name.clone(),
+                        unmerged: false,
+                    },
+                )),
+        );
         items
     }
 
@@ -2391,7 +2400,7 @@ impl RefsPanel {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(self.section_label("worktrees", "WORKTREES", listed, cx))
+                .child(self.section_label("worktrees", "Worktrees", listed, cx))
                 .child(
                     Button::new("refs.add-worktree")
                         .variant(ButtonVariant::Ghost)
@@ -2512,7 +2521,7 @@ impl RefsPanel {
                 .justify_between()
                 .child(self.section_label(
                     "submodules",
-                    "SUBMODULES",
+                    "Submodules",
                     snapshot.submodules.len(),
                     cx,
                 ))
@@ -2759,7 +2768,7 @@ impl Render for RefsPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(self.section_label("branches", "BRANCHES", snapshot.branches.len(), cx))
+                    .child(self.section_label("branches", "Branches", snapshot.branches.len(), cx))
                     .child(
                         Button::new("refs.add-branch")
                             .variant(ButtonVariant::Ghost)
@@ -2946,7 +2955,12 @@ impl Render for RefsPanel {
                 );
             }
 
-            list = list.child(self.render_worktrees(snapshot, cx));
+            // Only the main worktree: the section would be an empty
+            // heading. A branch's menu still offers Check Out in New
+            // Worktree.
+            if snapshot.worktrees.iter().filter(|w| !w.bare).count() > 1 {
+                list = list.child(self.render_worktrees(snapshot, cx));
+            }
             if !snapshot.submodules.is_empty() {
                 list = list.child(self.render_submodules(snapshot, cx));
             }
@@ -2963,7 +2977,7 @@ impl Render for RefsPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(self.section_label("remotes", "REMOTES", remotes.len(), cx))
+                    .child(self.section_label("remotes", "Remotes", remotes.len(), cx))
                     .child(
                         Button::new("refs.add-remote")
                             .variant(ButtonVariant::Ghost)
@@ -3075,7 +3089,7 @@ impl Render for RefsPanel {
             if !snapshot.tags.is_empty() {
                 list = list.child(div().h(px(12.))).child(self.section_label(
                     "tags",
-                    "TAGS",
+                    "Tags",
                     snapshot.tags.len(),
                     cx,
                 ));
@@ -3115,7 +3129,7 @@ impl Render for RefsPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(self.section_label("stashes", "STASHES", snapshot.stashes.len(), cx))
+                    .child(self.section_label("stashes", "Stashes", snapshot.stashes.len(), cx))
                     .child(
                         Button::new("refs.add-stash")
                             .variant(ButtonVariant::Ghost)

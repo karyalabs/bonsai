@@ -445,7 +445,7 @@ impl SettingsSheet {
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(c.muted_foreground)
                     .child(lucide(icon).size(px(12.)).text_color(c.muted_foreground))
-                    .child(title.to_uppercase()),
+                    .child(title),
             )
             .child(card)
     }
