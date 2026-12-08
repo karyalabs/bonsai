@@ -895,6 +895,8 @@ impl Render for ConflictView {
                 .border_color(c.border)
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_xs()
                         .text_color(c.muted_foreground)
                         .child(if done {
@@ -909,25 +911,27 @@ impl Render for ConflictView {
                         }),
                 )
                 .child(
-                    Button::new("conflict.save")
-                        .variant(if done {
-                            ButtonVariant::Default
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .size(ButtonSize::Sm)
-                        .disabled(resolved == 0)
-                        .child(lucide(LucideIcon::Check).size(px(14.)).text_color(if done {
-                            c.primary_foreground
-                        } else {
-                            c.foreground
-                        }))
-                        .label(if done {
-                            "Save and Mark Resolved"
-                        } else {
-                            "Save Progress"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                    div().flex_shrink_0().child(
+                        Button::new("conflict.save")
+                            .variant(if done {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .size(ButtonSize::Sm)
+                            .disabled(resolved == 0)
+                            .child(lucide(LucideIcon::Check).size(px(14.)).text_color(if done {
+                                c.primary_foreground
+                            } else {
+                                c.foreground
+                            }))
+                            .label(if done {
+                                "Save and Mark Resolved"
+                            } else {
+                                "Save Progress"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                    ),
                 )
         });
         div()
