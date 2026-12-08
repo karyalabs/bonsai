@@ -6195,6 +6195,12 @@ impl HostedView {
         if pull.reviewers.is_empty() && !can_ask {
             return None;
         }
+        // Some hosts leave reviewers out of their lists of pull requests.
+        let unlisted = this
+            .session()
+            .ok()
+            .filter(|(_, _, provider)| !provider.lists_reviewers())
+            .map(|(_, _, provider)| provider.kind().name());
         let requesting = this.requesting_review == Some(item.number);
         let mut row = div()
             .flex()
@@ -6204,12 +6210,12 @@ impl HostedView {
             .text_xs()
             .child(div().text_color(c.muted_foreground).child("Reviewers"));
         if pull.reviewers.is_empty() {
-            row = row.child(
-                div()
-                    .italic()
-                    .text_color(c.muted_foreground)
-                    .child("No one asked yet"),
-            );
+            row = row.child(div().italic().text_color(c.muted_foreground).child(
+                unlisted.map_or_else(
+                    || "No one asked yet".to_owned(),
+                    |host| format!("See them on {host}"),
+                ),
+            ));
         }
         for (i, name) in pull.reviewers.iter().enumerate() {
             row = row.child(Tag::new(("hosted.reviewer", i), name.clone()));
@@ -7565,20 +7571,26 @@ impl Render for HostedView {
                 HostedKind::Issues => "Opened by Me".to_owned(),
             },
         ));
+        // Without reviewers in the list there is nothing to filter by.
+        let lists_reviewers = !self
+            .session()
+            .is_ok_and(|(_, _, provider)| !provider.lists_reviewers());
         if self.kind == HostedKind::PullRequests {
-            let waiting = self
-                .items
-                .iter()
-                .filter(|item| self.involves_me(item, Involves::ReviewRequested))
-                .count();
-            involves_options.push((
-                Involves::ReviewRequested,
-                if waiting > 0 {
-                    format!("To Review · {waiting}")
-                } else {
-                    "To Review".to_owned()
-                },
-            ));
+            if lists_reviewers {
+                let waiting = self
+                    .items
+                    .iter()
+                    .filter(|item| self.involves_me(item, Involves::ReviewRequested))
+                    .count();
+                involves_options.push((
+                    Involves::ReviewRequested,
+                    if waiting > 0 {
+                        format!("To Review · {waiting}")
+                    } else {
+                        "To Review".to_owned()
+                    },
+                ));
+            }
         } else {
             let assigned = self
                 .items
