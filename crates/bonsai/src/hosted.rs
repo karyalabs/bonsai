@@ -1561,11 +1561,22 @@ impl HostedView {
     /// it, or on the host when it doesn't.
     pub fn open_commit(&mut self, commit: &PullCommit, cx: &mut Context<Self>) {
         let repository = self.model.read(cx).repository().clone();
-        if repository.has_commit(&commit.sha) {
-            cx.emit(HostedEvent::ShowCommit(commit.sha.clone()));
-        } else if let Some(url) = &commit.web_url {
-            cx.open_url(url);
-        }
+        let commit = commit.clone();
+        // Asking Git runs a process, so not on the main thread.
+        let has = cx.background_spawn({
+            let sha = commit.sha.clone();
+            async move { repository.has_commit(&sha) }
+        });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let has = has.await;
+            let _ = this.update(cx, |_, cx| {
+                if has {
+                    cx.emit(HostedEvent::ShowCommit(commit.sha));
+                } else if let Some(url) = &commit.web_url {
+                    cx.open_url(url);
+                }
+            });
+        }));
     }
 
     fn load_files(&mut self, cx: &mut Context<Self>) {
@@ -1577,8 +1588,21 @@ impl HostedView {
             return;
         }
         if self.code_owners_for != Some(number) {
+            // Read off the main thread; the files load again once it's in,
+            // in case the rules ask for them.
             self.code_owners_for = Some(number);
-            self.code_owners = self.model.read(cx).repository().code_owners();
+            let repository = self.model.read(cx).repository().clone();
+            let read = cx.background_spawn(async move { repository.code_owners() });
+            self.tasks.push(cx.spawn(async move |this, cx| {
+                let owners = read.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.code_owners_for == Some(number) {
+                        this.code_owners = owners;
+                        this.load_files(cx);
+                        cx.notify();
+                    }
+                });
+            }));
         }
         // With code owners, the files also say who should review.
         let owned = self.code_owners.as_ref().is_some_and(|o| !o.is_empty());

@@ -14,8 +14,8 @@ use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, HighlightStyle,
     Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
     Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, StyledText, Subscription, UniformListScrollHandle, WeakEntity, Window, div,
-    img, prelude::FluentBuilder as _, px, uniform_list,
+    StyledImage as _, StyledText, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    div, img, prelude::FluentBuilder as _, px, uniform_list,
 };
 
 use crate::{
@@ -179,6 +179,10 @@ pub struct FilesView {
     scroll: UniformListScrollHandle,
     generation: u64,
     list_generation: u64,
+    /// Ignores a tree built for paths or a filter that have since changed.
+    tree_generation: u64,
+    /// Builds the tree off the main thread; `None` once it is shown.
+    tree_task: Option<Task<()>>,
     /// A file to show once the list has loaded.
     pending_reveal: Option<PathBuf>,
     _events: Subscription,
@@ -431,6 +435,8 @@ impl FilesView {
             scroll: UniformListScrollHandle::new(),
             generation: 0,
             list_generation: 0,
+            tree_generation: 0,
+            tree_task: None,
             pending_reveal: None,
             _events: events,
         }
@@ -493,10 +499,8 @@ impl FilesView {
                     Ok(paths) => {
                         this.paths = Arc::new(paths);
                         this.status = ListStatus::Ready;
+                        // A pending reveal waits for the tree.
                         this.sync(cx);
-                        if let Some(path) = this.pending_reveal.take() {
-                            this.reveal(&path, cx);
-                        }
                         if this.search_contents {
                             this.run_search(cx);
                         }
@@ -510,21 +514,43 @@ impl FilesView {
         cx.notify();
     }
 
-    /// Rebuilds the tree from the paths and the filter.
+    /// Rebuilds the tree from the paths and the filter. With 100,000 paths
+    /// a build takes tens of milliseconds, so it runs in the background and
+    /// only the newest one is shown.
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let nodes = file_tree(&self.paths, &self.filter_text);
-        let mut folders = Vec::new();
-        if !self.filter_text.trim().is_empty() {
-            folder_ids(&nodes, &mut folders);
-        } else if self.tree.visible_len() == 0 {
-            // Open the top folders when there are only a few.
-            if nodes.len() <= 3 {
-                folders.extend(nodes.iter().map(|node| node.id.clone()));
+        self.tree_generation += 1;
+        let generation = self.tree_generation;
+        let paths = self.paths.clone();
+        let filter = self.filter_text.clone();
+        let build = cx.background_spawn(async move {
+            let nodes = file_tree(&paths, &filter);
+            let mut folders = Vec::new();
+            if !filter.trim().is_empty() {
+                folder_ids(&nodes, &mut folders);
             }
-        }
-        let _ = self.tree.replace_nodes(nodes);
-        self.tree.expand_folders(folders);
-        cx.notify();
+            (nodes, folders, filter.trim().is_empty())
+        });
+        self.tree_task = Some(cx.spawn(async move |this, cx| {
+            let (nodes, mut folders, unfiltered) = build.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.tree_generation != generation {
+                    return;
+                }
+                this.tree_task = None;
+                // Open the top folders when there are only a few.
+                if unfiltered && this.tree.visible_len() == 0 && nodes.len() <= 3 {
+                    folders.extend(nodes.iter().map(|node| node.id.clone()));
+                }
+                let _ = this.tree.replace_nodes(nodes);
+                this.tree.expand_folders(folders);
+                if this.status == ListStatus::Ready
+                    && let Some(path) = this.pending_reveal.take()
+                {
+                    this.reveal(&path, cx);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Shows only the paths that contain `text`.
@@ -679,7 +705,7 @@ impl FilesView {
     /// Shows `path` as it is in the work tree, once the list has loaded.
     pub fn show_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.set_revision(None, cx);
-        if self.status == ListStatus::Ready {
+        if self.status == ListStatus::Ready && self.tree_task.is_none() {
             self.reveal(path, cx);
         } else {
             self.pending_reveal = Some(path.to_path_buf());
@@ -1914,5 +1940,66 @@ mod tests {
         assert!(matches!(read_content(&root.join("gone")), Content::Missing));
         assert_eq!(byte_size(512), "512 bytes");
         assert_eq!(byte_size(1536), "1.5 KB");
+    }
+
+    mod app {
+        use bonsai_git::{Git, Repository};
+        use gpui_kit::TestAppContext;
+
+        use super::super::*;
+
+        #[gpui_kit::test]
+        fn builds_the_tree_in_the_background_and_keeps_the_newest(cx: &mut TestAppContext) {
+            cx.update(crate::ui::theme::init);
+            let dir = tempfile::tempdir().unwrap();
+            let git = Git::locate(None).unwrap();
+            let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+            for file in ["src/a.rs", "src/b.rs", "docs/c.md"] {
+                std::fs::write(dir.path().join(file), "x\n").unwrap();
+            }
+            git.run(&git.command(["add", "."]).cwd(dir.path())).unwrap();
+
+            let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+            let view = cx.new(|cx| FilesView::new(model.clone(), cx));
+            cx.run_until_parked();
+            view.update(cx, FilesView::activate);
+            cx.run_until_parked();
+            let known = |view: &FilesView, id: &str| view.tree().depth(&id.into()).is_some();
+            view.read_with(cx, |view, _| {
+                assert!(known(view, "src/a.rs") && known(view, "docs/c.md"));
+                // Two top folders, opened: docs/, c.md, src/, a.rs, b.rs.
+                assert_eq!(view.tree().visible_len(), 5);
+            });
+
+            // Two keystrokes before either build finishes: the tree waits,
+            // then shows only the second.
+            view.update(cx, |view, cx| {
+                view.set_filter("a.rs", cx);
+                view.set_filter("c.md", cx);
+                assert!(
+                    known(view, "src/a.rs"),
+                    "the old tree stays until the new one is built"
+                );
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert!(known(view, "docs/c.md"));
+                assert!(!known(view, "src/a.rs"));
+                assert_eq!(view.tree().visible_len(), 2);
+            });
+
+            // Showing a file while the tree is being built waits for it.
+            view.update(cx, |view, cx| {
+                view.set_filter("", cx);
+                view.show_path(Path::new("src/b.rs"), cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.selected(), Some(&PathBuf::from("src/b.rs")));
+                assert_eq!(view.tree().selected(), [SharedString::from("src/b.rs")]);
+            });
+        }
     }
 }

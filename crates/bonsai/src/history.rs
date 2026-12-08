@@ -497,6 +497,9 @@ pub struct HistoryView {
     refs: Entity<RefsPanel>,
     graph: CommitGraphState,
     commits: Rc<Vec<CommitInfo>>,
+    /// Each loaded commit's index in `commits`, so the selection resolves
+    /// to commits without scanning the whole history.
+    positions: HashMap<Oid, usize>,
     layout: Layout<Oid>,
     /// The `git log` the next page comes from; taken while a page loads.
     reader: Option<LogReader>,
@@ -700,6 +703,7 @@ impl HistoryView {
             refs,
             graph,
             commits: Rc::new(Vec::new()),
+            positions: HashMap::new(),
             layout: Layout::new(),
             reader: None,
             keep: None,
@@ -929,6 +933,7 @@ impl HistoryView {
         if skip == 0 {
             self.layout = Layout::new();
             self.commits = Rc::new(Vec::new());
+            self.positions.clear();
         }
         let commits: Vec<Commit<Oid>> = page
             .iter()
@@ -956,6 +961,12 @@ impl HistoryView {
         } else {
             self.graph.append_rows(rows)
         };
+        let start = self.commits.len();
+        self.positions.extend(
+            page.iter()
+                .enumerate()
+                .map(|(i, c)| (c.oid.clone(), start + i)),
+        );
         Rc::make_mut(&mut self.commits).extend(page);
         // Start on the newest commit, so its diff shows at once.
         if skip == 0
@@ -995,11 +1006,23 @@ impl HistoryView {
     /// Selects and scrolls to the loaded commit whose hash starts with
     /// `hash`. Returns whether one was found.
     pub fn reveal_hash(&mut self, hash: &str, cx: &mut Context<Self>) -> bool {
-        let Some(commit) = self
-            .commits
-            .iter()
-            .find(|c| c.oid.as_str().starts_with(hash))
-        else {
+        // A full hash (a kept selection, a revealed commit) is a lookup, so
+        // paging back to it doesn't rescan the history on every page.
+        let commit = match self.commit(hash) {
+            Some(commit) => Some(commit),
+            None if self
+                .commits
+                .first()
+                .is_some_and(|c| c.oid.as_str().len() == hash.len()) =>
+            {
+                None
+            }
+            None => self
+                .commits
+                .iter()
+                .find(|c| c.oid.as_str().starts_with(hash)),
+        };
+        let Some(commit) = commit else {
             return false;
         };
         let id = ElementId::Name(commit.oid.as_str().to_owned().into());
@@ -1190,26 +1213,37 @@ impl HistoryView {
             .focused()
             .filter(|id| selected.contains(id))
             .or_else(|| selected.into_iter().next())?;
-        let ElementId::Name(name) = id else {
-            return None;
-        };
-        self.commits
-            .iter()
-            .find(|c| c.oid.as_str() == name.as_ref())
+        self.commit_for(&id)
     }
 
     /// Every selected commit, newest first as History lists them.
     #[must_use]
     pub fn selected_commits(&self) -> Vec<&CommitInfo> {
-        let selected = self.graph.selected();
-        self.commits
+        // The graph lists the selection in display order, which is the
+        // order of `commits`.
+        self.graph
+            .selected()
             .iter()
-            .filter(|c| {
-                selected
-                    .iter()
-                    .any(|id| matches!(id, ElementId::Name(n) if n.as_ref() == c.oid.as_str()))
-            })
+            .filter_map(|id| self.commit_for(id))
             .collect()
+    }
+
+    /// The loaded commit `oid`, a full hash.
+    fn commit(&self, oid: &str) -> Option<&CommitInfo> {
+        self.positions.get(oid).and_then(|&i| self.commits.get(i))
+    }
+
+    /// The loaded commit a graph row ID names.
+    fn commit_for(&self, id: &ElementId) -> Option<&CommitInfo> {
+        self.index_of(id).and_then(|i| self.commits.get(i))
+    }
+
+    /// The index in `commits` of the row ID `id`.
+    fn index_of(&self, id: &ElementId) -> Option<usize> {
+        let ElementId::Name(name) = id else {
+            return None;
+        };
+        self.positions.get(name.as_ref()).copied()
     }
 
     /// Tells the workspace what to show in the diff pane.
@@ -1238,9 +1272,7 @@ impl HistoryView {
 
     /// Whether the loaded commit `oid` is a merge.
     fn is_merge(&self, oid: &Oid) -> bool {
-        self.commits
-            .iter()
-            .find(|c| c.oid == *oid)
+        self.commit(oid.as_str())
             .is_some_and(|c| c.parents.len() > 1)
     }
 
@@ -1498,9 +1530,7 @@ impl HistoryView {
         // Squashing into the parent edits from the grandparent, if the
         // parent is loaded and isn't a merge.
         let grandparent = base.as_ref().and_then(|parent| {
-            self.commits
-                .iter()
-                .find(|c| c.oid == *parent)
+            self.commit(parent.as_str())
                 .filter(|c| c.parents.len() < 2)
                 .map(|c| c.parents.first().cloned())
         });
@@ -2025,12 +2055,7 @@ impl Render for HistoryView {
                 ) {
                     view.rebuild_menu(cx);
                     view.emit_selection(cx);
-                    let focused = view.graph.focused();
-                    let index = focused.and_then(|id| {
-                        view.commits.iter().position(
-                            |c| matches!(&id, ElementId::Name(n) if n.as_ref() == c.oid.as_str()),
-                        )
-                    });
+                    let index = view.graph.focused().and_then(|id| view.index_of(&id));
                     if index.is_some_and(|i| i + PREFETCH >= len) {
                         view.load_more(cx);
                     }
@@ -2674,7 +2699,39 @@ mod tests {
                     view.selected().map(|c| c.summary.as_str()),
                     Some("commit 1")
                 );
+                assert_positions(view);
             });
+
+            // A multiple selection resolves through the index map, in
+            // display order whatever order it was set in.
+            history.update(cx, |view, _| {
+                let id =
+                    |i: usize| ElementId::Name(view.commits()[i].oid.as_str().to_owned().into());
+                view.graph.set_selected([id(1_100), id(3), id(600)]);
+                let summaries: Vec<&str> = view
+                    .selected_commits()
+                    .iter()
+                    .map(|c| c.summary.as_str())
+                    .collect();
+                assert_eq!(summaries, ["commit 1197", "commit 600", "commit 100"]);
+                assert!(view.index_of(&ElementId::Name("nope".into())).is_none());
+            });
+
+            // A reload starts the map again and keeps it in step.
+            history.update(cx, HistoryView::reload);
+            cx.run_until_parked();
+            history.read_with(cx, |view, _| {
+                assert_eq!(view.commits().len(), 1_200);
+                assert_positions(view);
+            });
+        }
+
+        /// Every loaded commit maps to its own index, and nothing else.
+        fn assert_positions(view: &HistoryView) {
+            assert_eq!(view.positions.len(), view.commits().len());
+            for (i, commit) in view.commits().iter().enumerate() {
+                assert_eq!(view.positions.get(commit.oid.as_str()), Some(&i));
+            }
         }
 
         #[gpui_kit::test]

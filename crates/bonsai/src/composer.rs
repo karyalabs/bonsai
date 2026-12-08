@@ -334,10 +334,7 @@ impl CommitComposer {
                 RepositoryEvent::OperationFinished {
                     name, error: None, ..
                 } if name.as_ref() == "Undo Commit" && this.is_untouched(cx) => {
-                    let message = this.model.read(cx).repository().commit_message("ORIG_HEAD");
-                    if let Ok(message) = message {
-                        this.set_message(&message, window, cx);
-                    }
+                    this.restore_undone_message(window, cx);
                 }
                 // A merge, squash merge or cherry-pick (stopped on conflicts
                 // or not, started here or in a terminal) leaves a message
@@ -497,6 +494,24 @@ impl CommitComposer {
 
     /// Picks up the message Git prepares after a merge, a squash merge or
     /// a conflict, while the message box is untouched.
+    /// Puts the undone commit's message back in the box, read from
+    /// `ORIG_HEAD` in the background, unless the box was typed in meanwhile.
+    fn restore_undone_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move { repository.commit_message("ORIG_HEAD") });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(message) = task.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.is_untouched(cx) {
+                    this.set_message(&message, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn load_prepared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move { repository.prepared_message() });
