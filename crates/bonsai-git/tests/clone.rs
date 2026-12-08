@@ -236,3 +236,31 @@ fn saves_a_bundle_that_clones_like_a_url() {
     assert!(refs.contains("refs/remotes/origin/topic"), "{refs}");
     assert!(refs.contains("refs/tags/v1"), "{refs}");
 }
+
+#[test]
+fn refuses_to_bundle_missing_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_path = dir.path().join("empty");
+    let empty = Repository::init(&git(), &empty_path, Some("main")).unwrap();
+    let bundle = dir.path().join("x.bundle");
+    assert!(matches!(empty.save_bundle(&bundle), Err(Error::Refused(_))));
+
+    let source = source(dir.path());
+    let shallow = Repository::clone_with(
+        &git(),
+        &format!("file://{}", source.display()),
+        &dir.path().join("shallow"),
+        CloneOptions {
+            shallow: true,
+            ..CloneOptions::default()
+        },
+        |_| {},
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        shallow.save_bundle(&bundle),
+        Err(Error::Refused(_))
+    ));
+    assert!(!bundle.exists());
+}

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::{Repository, Result};
+use crate::{Error, Repository, Result};
 
 /// The archive format `git archive` writes for a file name: `.zip`,
 /// `.tar.gz` or `.tgz`, or `.tar`. Anything else is a ZIP.
@@ -67,33 +67,59 @@ impl Repository {
 }
 
 impl Repository {
-    /// Writes every branch and tag, with all their history, to a single
-    /// bundle file at `path`: a backup, or a way to move the repository
-    /// without a server. Clone opens it like a URL. Fails when the
-    /// repository has no branches or tags yet.
+    /// Writes every local branch and tag, with all their history, to a
+    /// single bundle file at `path`: a backup, or a way to move the
+    /// repository without a server. Clone opens it like a URL. LFS file
+    /// contents aren't included, only their pointers.
+    ///
+    /// # Errors
+    /// When there are no commits yet, the repository is a shallow or
+    /// partial clone (the bundle would miss history or file contents), or
+    /// Git fails. A bundle that fails to verify is removed.
     pub fn save_bundle(&self, path: &Path) -> Result<()> {
+        if self.head_is_unborn()? {
+            return Err(Error::Refused(
+                "Nothing to save yet: make a first commit.".to_owned(),
+            ));
+        }
+        if self.is_shallow()? {
+            return Err(Error::Refused(
+                "This repository has only recent history. Fetch the full history first, then save the bundle.".to_owned(),
+            ));
+        }
+        if self.is_partial()? {
+            return Err(Error::Refused(
+                "This repository downloads file contents as needed, so a bundle would miss some. Clone it in full first.".to_owned(),
+            ));
+        }
         let git = self.git();
-        let mut args: Vec<&std::ffi::OsStr> = vec![
+        // HEAD lets a clone pick a branch to check out. Bundles keep HEAD as
+        // a commit, so Git guesses among the branches at that commit.
+        let args: [&std::ffi::OsStr; 7] = [
             "bundle".as_ref(),
             "create".as_ref(),
             "--quiet".as_ref(),
             path.as_os_str(),
+            "HEAD".as_ref(),
+            "--branches".as_ref(),
+            "--tags".as_ref(),
         ];
-        // HEAD tells a clone which branch to check out.
-        if !self.head_is_unborn()? {
-            args.push("HEAD".as_ref());
+        let created = git.run(&git.command(args).cwd(self.root()));
+        let verified = created.and_then(|_| {
+            git.run(
+                &git.command([
+                    std::ffi::OsStr::new("bundle"),
+                    "verify".as_ref(),
+                    "--quiet".as_ref(),
+                    path.as_os_str(),
+                ])
+                .cwd(self.root()),
+            )
+        });
+        if let Err(error) = verified {
+            let _ = std::fs::remove_file(path);
+            return Err(error);
         }
-        args.extend::<[&std::ffi::OsStr; 2]>(["--branches".as_ref(), "--tags".as_ref()]);
-        git.run(&git.command(args).cwd(self.root()))?;
-        git.run(
-            &git.command([
-                std::ffi::OsStr::new("bundle"),
-                "verify".as_ref(),
-                "--quiet".as_ref(),
-                path.as_os_str(),
-            ])
-            .cwd(self.root()),
-        )?;
         Ok(())
     }
 }

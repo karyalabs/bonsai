@@ -149,8 +149,16 @@ impl Repository {
         cancel: Option<CancelToken>,
     ) -> Result<Self> {
         let existed = destination.exists();
+        // A bundle file holds whole history and no LFS contents: depth and
+        // filters don't apply, and checkout must keep LFS pointers as they
+        // are instead of failing to download them.
+        let bundle = Path::new(url).is_file();
         let mut args: Vec<std::ffi::OsString> = vec!["clone".into(), "--progress".into()];
-        args.extend(options.args().into_iter().map(Into::into));
+        if !bundle {
+            args.extend(options.args().into_iter().map(Into::into));
+        } else if options.submodules {
+            args.push("--recurse-submodules".into());
+        }
         args.extend([
             "--".into(),
             url.to_owned().into(),
@@ -163,6 +171,9 @@ impl Repository {
         });
         if let Some(cancel) = cancel {
             command = command.cancel(cancel);
+        }
+        if bundle {
+            command = command.env("GIT_LFS_SKIP_SMUDGE", "1");
         }
         match git.run(&command) {
             Ok(_) => Self::open(git, destination),

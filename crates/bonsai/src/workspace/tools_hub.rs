@@ -195,7 +195,7 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
             tool(
                 "repository.save-bundle",
                 "Save as Bundle",
-                "Every branch and tag in one file, to back up or move the repository without a server.",
+                "Every local branch and tag in one file, to back up or move the repository without a server.",
                 LucideIcon::Package,
             ),
             tool(

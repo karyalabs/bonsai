@@ -1820,7 +1820,13 @@ impl Workspace {
             };
             model.update(cx, |model, cx| {
                 model.run(
-                    format!("Save {name} as a bundle"),
+                    format!(
+                        "Save {name} as {}",
+                        path.file_name().map_or_else(
+                            || "a bundle".to_owned(),
+                            |file| file.to_string_lossy().into_owned()
+                        )
+                    ),
                     move |repository| repository.save_bundle(&path),
                     cx,
                 );
@@ -4548,8 +4554,9 @@ fn commit_notice(
 /// small, frequent ones (staging) show nothing.
 #[must_use]
 pub fn success_title(operation: &str) -> Option<String> {
-    const CONFIRMED: [&str; 13] = [
+    const CONFIRMED: [&str; 14] = [
         "Export",
+        "Save",
         "Fetch",
         "Pull",
         "Push",
@@ -4575,6 +4582,7 @@ pub fn success_title(operation: &str) -> Option<String> {
 pub fn past_tense(operation: &str) -> String {
     const VERBS: &[(&str, &str)] = &[
         ("Export", "Exported"),
+        ("Save", "Saved"),
         ("Create", "Created"),
         ("Delete", "Deleted"),
         ("Rename", "Renamed"),
