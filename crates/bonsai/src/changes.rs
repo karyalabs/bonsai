@@ -759,6 +759,7 @@ impl ChangesView {
                 UndoHints {
                     backup: paths,
                     reset: None,
+                    irreversible: false,
                 },
                 move |repository| {
                     repository.discard(&unstaged)?;

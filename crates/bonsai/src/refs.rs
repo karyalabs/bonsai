@@ -703,6 +703,7 @@ impl RefsPanel {
         let hints = UndoHints {
             backup,
             reset: Some(mode),
+            irreversible: false,
         };
         self.model.update(cx, |model, cx| {
             model.run_with(

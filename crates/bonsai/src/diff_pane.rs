@@ -1070,6 +1070,7 @@ impl DiffPane {
         let hints = UndoHints {
             backup,
             reset: None,
+            irreversible: false,
         };
         self.model.update(cx, |model, cx| {
             model.run_with(
@@ -1089,6 +1090,7 @@ impl DiffPane {
         let hints = UndoHints {
             backup: vec![path],
             reset: None,
+            irreversible: false,
         };
         let (name, conflict) = if mode == ApplyMode::Apply {
             ("Apply lines", APPLY_CONFLICT)

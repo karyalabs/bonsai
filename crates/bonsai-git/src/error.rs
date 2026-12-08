@@ -59,7 +59,7 @@ impl Error {
 fn backup_note(backup: Option<&std::path::Path>) -> String {
     backup.map_or_else(String::new, |path| {
         format!(
-            "\n\nThe original history is saved in {}. Restore it from the purge sheet.",
+            "\n\nThe original history is saved in {}. Restore it with Restore a Backup… in Purge from History or Fix Authors in History.",
             path.display()
         )
     })
