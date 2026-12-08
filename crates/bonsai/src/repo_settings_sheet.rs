@@ -1051,16 +1051,32 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        repository
+            .set_local_config("user.name", Some("Grace Hopper"))
+            .unwrap();
         let model = cx.new(|cx| RepositoryModel::new(repository.clone(), false, cx));
+        let dismissed = std::rc::Rc::new(std::cell::Cell::new(false));
         let (sheet, cx) = cx.add_window_view(|window, cx| {
             // The sheet opens before Git has been read, and can't save empty
             // fields over the repository's settings meanwhile.
             let mut sheet = RepoSettingsSheet::new(model.clone(), window, cx);
+            let flag = dismissed.clone();
+            cx.subscribe_self(move |_, event: &RepoSettingsEvent, _| {
+                if matches!(event, RepoSettingsEvent::Dismissed) {
+                    flag.set(true);
+                }
+            })
+            .detach();
             assert!(sheet.is_loading());
             sheet.save(cx);
             sheet
         });
         cx.run_until_parked();
+        assert!(!dismissed.get(), "a save while loading does nothing");
+        assert_eq!(
+            repository.repo_settings().unwrap().name.local.as_deref(),
+            Some("Grace Hopper")
+        );
         sheet.read_with(cx, |sheet, _| {
             assert!(!sheet.is_loading());
             assert_eq!(sheet.settings().hooks.len(), 1);

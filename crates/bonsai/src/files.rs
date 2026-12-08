@@ -183,6 +183,9 @@ pub struct FilesView {
     tree_generation: u64,
     /// Builds the tree off the main thread; `None` once it is shown.
     tree_task: Option<Task<()>>,
+    /// The filter the shown tree was built with, `None` before the first
+    /// build, so an empty tree says why while a newer build is pending.
+    tree_filter: Option<String>,
     /// A file to show once the list has loaded.
     pending_reveal: Option<PathBuf>,
     _events: Subscription,
@@ -437,6 +440,7 @@ impl FilesView {
             list_generation: 0,
             tree_generation: 0,
             tree_task: None,
+            tree_filter: None,
             pending_reveal: None,
             _events: events,
         }
@@ -528,15 +532,17 @@ impl FilesView {
             if !filter.trim().is_empty() {
                 folder_ids(&nodes, &mut folders);
             }
-            (nodes, folders, filter.trim().is_empty())
+            (nodes, folders, filter)
         });
         self.tree_task = Some(cx.spawn(async move |this, cx| {
-            let (nodes, mut folders, unfiltered) = build.await;
+            let (nodes, mut folders, filter) = build.await;
+            let unfiltered = filter.trim().is_empty();
             let _ = this.update(cx, |this, cx| {
                 if this.tree_generation != generation {
                     return;
                 }
                 this.tree_task = None;
+                this.tree_filter = Some(filter);
                 // Open the top folders when there are only a few.
                 if unfiltered && this.tree.visible_len() == 0 && nodes.len() <= 3 {
                     folders.extend(nodes.iter().map(|node| node.id.clone()));
@@ -713,6 +719,13 @@ impl FilesView {
     }
 
     pub fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.tree_task.is_some() {
+            // The shown tree is about to be replaced: show the file now and
+            // select it in the new tree once it lands.
+            self.pending_reveal = Some(path.to_path_buf());
+            self.select(Some(path.to_path_buf()), cx);
+            return;
+        }
         let id: SharedString = path.to_string_lossy().into_owned().into();
         self.tree.reveal(&id);
         self.tree.set_selected([id]);
@@ -1305,10 +1318,10 @@ impl FilesView {
                 .p(px(16.))
                 .text_sm()
                 .text_color(theme.colors.muted_foreground)
-                .child(if self.filter_text.trim().is_empty() {
-                    "No tracked files yet."
-                } else {
-                    "No files match the filter."
+                .child(match self.tree_filter.as_deref() {
+                    None => "Listing the files…",
+                    Some(filter) if filter.trim().is_empty() => "No tracked files yet.",
+                    Some(_) => "No files match the filter.",
                 }),
         )
         .on_event(move |event, _, cx| {
@@ -1964,6 +1977,7 @@ mod tests {
             let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
             let view = cx.new(|cx| FilesView::new(model.clone(), cx));
             cx.run_until_parked();
+            view.read_with(cx, |view, _| assert_eq!(view.tree_filter, None));
             view.update(cx, FilesView::activate);
             cx.run_until_parked();
             let known = |view: &FilesView, id: &str| view.tree().depth(&id.into()).is_some();
@@ -1999,6 +2013,24 @@ mod tests {
             view.read_with(cx, |view, _| {
                 assert_eq!(view.selected(), Some(&PathBuf::from("src/b.rs")));
                 assert_eq!(view.tree().selected(), [SharedString::from("src/b.rs")]);
+            });
+
+            // Opening a search hit while the tree is rebuilt shows the file
+            // at once, then selects it in the new tree, keeping the line.
+            view.update(cx, |view, cx| view.set_filter("c.md", cx));
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                view.set_filter("", cx);
+                view.open_hit(Path::new("src/a.rs"), 1, cx);
+                assert_eq!(view.selected(), Some(&PathBuf::from("src/a.rs")));
+                // The empty-state text follows the shown tree, not the box.
+                assert_eq!(view.tree_filter.as_deref(), Some("c.md"));
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.tree().selected(), [SharedString::from("src/a.rs")]);
+                assert_eq!(view.goto_line, Some(1));
+                assert_eq!(view.tree_filter.as_deref(), Some(""));
             });
         }
     }

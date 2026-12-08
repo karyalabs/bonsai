@@ -741,6 +741,9 @@ pub struct HostedView {
     code_owners: Option<CodeOwners>,
     /// The pull request `code_owners` was last read for.
     code_owners_for: Option<u64>,
+    /// Counts clicks on a pull request's commits, so only the newest one
+    /// opens, and only while its pull request's commits are still shown.
+    opening_commit: u64,
     /// Each pull request's CI checks, by number, loaded with its comments.
     checks: std::collections::HashMap<u64, Checks>,
     /// Reads the selected pull request's checks again while some run.
@@ -1207,6 +1210,7 @@ impl HostedView {
             events: std::collections::HashMap::new(),
             code_owners: None,
             code_owners_for: None,
+            opening_commit: 0,
             checks: std::collections::HashMap::new(),
             checks_poll: None,
             rerunning: None,
@@ -1562,6 +1566,9 @@ impl HostedView {
     pub fn open_commit(&mut self, commit: &PullCommit, cx: &mut Context<Self>) {
         let repository = self.model.read(cx).repository().clone();
         let commit = commit.clone();
+        self.opening_commit += 1;
+        let opening = self.opening_commit;
+        let selected = self.selected;
         // Asking Git runs a process, so not on the main thread.
         let has = cx.background_spawn({
             let sha = commit.sha.clone();
@@ -1569,7 +1576,13 @@ impl HostedView {
         });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let has = has.await;
-            let _ = this.update(cx, |_, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if this.opening_commit != opening
+                    || this.selected != selected
+                    || this.section != DetailSection::Commits
+                {
+                    return;
+                }
                 if has {
                     cx.emit(HostedEvent::ShowCommit(commit.sha));
                 } else if let Some(url) = &commit.web_url {

@@ -492,8 +492,6 @@ impl CommitComposer {
         self.set_message(&start, window, cx);
     }
 
-    /// Picks up the message Git prepares after a merge, a squash merge or
-    /// a conflict, while the message box is untouched.
     /// Puts the undone commit's message back in the box, read from
     /// `ORIG_HEAD` in the background, unless the box was typed in meanwhile.
     fn restore_undone_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -512,6 +510,8 @@ impl CommitComposer {
         .detach();
     }
 
+    /// Picks up the message Git prepares after a merge, a squash merge or
+    /// a conflict, while the message box is untouched.
     fn load_prepared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move { repository.prepared_message() });
