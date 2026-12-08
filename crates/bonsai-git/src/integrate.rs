@@ -162,15 +162,45 @@ impl Repository {
         self.integrate(vec!["rebase".into(), onto.into()])
     }
 
-    /// Moves the current branch's commits after `upstream` onto `onto`,
-    /// leaving behind `upstream` and everything before it: for a branch
+    /// Moves `first` and the commits after it on the current branch onto
+    /// `onto`, leaving behind what came before `first`: for a branch
     /// started from the wrong place, or one whose base was squash-merged.
-    pub fn rebase_onto(&self, onto: &str, upstream: &str) -> Result<Integration> {
+    /// Uncommitted changes are stashed and put back.
+    ///
+    /// # Errors
+    /// When `first` is the first commit, isn't on the current branch, is a
+    /// merge or has a merge after it, or Git fails.
+    pub fn move_commits_onto(&self, first: &str, onto: &str) -> Result<Integration> {
+        let run = |args: &[&str]| self.git().run(&self.git().command(args).cwd(self.root()));
+        let first = run(&["rev-parse", "--verify", &format!("{first}^{{commit}}")])?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        if run(&["merge-base", "--is-ancestor", &first, "HEAD"]).is_err() {
+            return Err(Error::Refused(
+                "That commit isn't on the current branch.".to_owned(),
+            ));
+        }
+        let Ok(parent) = run(&["rev-parse", "--verify", "-q", &format!("{first}^")]) else {
+            return Err(Error::Refused(
+                "The first commit can't be moved.".to_owned(),
+            ));
+        };
+        let parent = parent.stdout_lossy().trim().to_owned();
+        // With no merge from `first` to HEAD, the commits moved are exactly
+        // `first` and the ones after it, and none is flattened.
+        let merges = run(&["rev-list", "--merges", &format!("{parent}..HEAD")])?;
+        if !merges.stdout.is_empty() {
+            return Err(Error::Refused(
+                "Commits with a merge among them can't be moved.".to_owned(),
+            ));
+        }
         self.integrate(vec![
             "rebase".into(),
+            "--autostash".into(),
             "--onto".into(),
             onto.into(),
-            upstream.into(),
+            parent.into(),
         ])
     }
 

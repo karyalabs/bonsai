@@ -388,26 +388,37 @@ pub fn unpushed(snapshot: &Snapshot, commits: &[CommitInfo]) -> HashSet<Oid> {
     out
 }
 
-/// Whether `target` is `from` or one of its ancestors among `commits`.
-fn reaches(commits: &[CommitInfo], from: &Oid, target: &Oid) -> bool {
-    let parents: HashMap<&Oid, &[Oid]> = commits
-        .iter()
-        .map(|c| (&c.oid, c.parents.as_slice()))
-        .collect();
-    let mut seen = HashSet::new();
-    let mut stack = vec![from];
-    while let Some(oid) = stack.pop() {
-        if oid == target {
+/// Whether `target` is on `head`'s first-parent line among `commits` with
+/// no merge from it up to `head`: so the commits after it are exactly what
+/// a rebase of `target^..head` replays. History lists a commit before its
+/// parents, so the walk only looks ahead.
+fn on_linear_line(commits: &[CommitInfo], head: &Oid, target: &Oid) -> bool {
+    let Some(mut at) = commits.iter().position(|c| c.oid == *head) else {
+        return false;
+    };
+    loop {
+        let commit = &commits[at];
+        if commit.parents.len() > 1 {
+            return false;
+        }
+        if commit.oid == *target {
             return true;
         }
-        if !seen.insert(oid) {
-            continue;
-        }
-        if let Some(next) = parents.get(oid) {
-            stack.extend(next.iter());
-        }
+        let Some(parent) = commit.parents.first() else {
+            return false;
+        };
+        let Some(next) = commits[at + 1..].iter().position(|c| c.oid == *parent) else {
+            return false;
+        };
+        at += 1 + next;
     }
-    false
+}
+
+/// `main` for `refs/heads/main`, `origin/main` for `refs/remotes/origin/main`.
+fn short_ref(name: &str) -> &str {
+    name.strip_prefix("refs/heads/")
+        .or_else(|| name.strip_prefix("refs/remotes/"))
+        .unwrap_or(name)
 }
 
 /// The graph row for a commit. Its ref labels are drawn in the row content
@@ -1498,21 +1509,23 @@ impl HistoryView {
         });
     }
 
-    /// Moves the current branch's commits from `oid` on (`oid` included)
-    /// onto `onto`, leaving behind what came before `oid`.
-    pub fn move_onto(&mut self, oid: Oid, base: Oid, onto: String, cx: &mut Context<Self>) {
-        let name = format!("Move commits from {} onto {onto}", short(&oid));
+    /// Moves `oid` and the commits after it on the current branch onto
+    /// `onto` (a full ref name), leaving behind what came before `oid`.
+    pub fn move_onto(&mut self, oid: Oid, onto: String, cx: &mut Context<Self>) {
+        let label = short_ref(&onto).to_owned();
+        let name = format!("Move commits from {} onto {label}", short(&oid));
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
-                move |repository| repository.rebase_onto(&onto, base.as_str()).map(drop),
+                move |repository| repository.move_commits_onto(oid.as_str(), &onto).map(drop),
                 cx,
             );
         });
     }
 
-    /// Move Commits from Here onto: a submenu of the other local branches,
-    /// for a commit on the current branch whose parent is loaded or known.
+    /// Move Commits from Here onto: a submenu of the other local branches
+    /// and the remote branches they track, for a commit on the current
+    /// branch's own line with no merge after it.
     fn move_onto_item(
         &self,
         commit: &CommitInfo,
@@ -1520,41 +1533,64 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) -> Option<MenuItem> {
         let snapshot = self.model.read(cx).snapshot()?;
-        let head = snapshot.branches.iter().find(|b| b.is_head)?.oid.clone();
-        if !reaches(&self.commits, &head, &commit.oid) {
+        let head = snapshot.branches.iter().find(|b| b.is_head)?;
+        if !on_linear_line(&self.commits, &head.oid, &commit.oid) {
             return None;
         }
-        let this = cx.entity().downgrade();
-        let mut targets: Vec<&str> = snapshot
+        let mut targets: Vec<String> = snapshot
             .branches
             .iter()
-            .filter(|b| !b.is_head)
-            .map(|b| b.name.as_str())
+            .filter(|b| !b.is_head && b.oid != *base)
+            .map(|b| format!("refs/heads/{}", b.name))
             .collect();
         targets.sort_unstable();
+        let mut remotes: Vec<String> = snapshot
+            .remote_branches
+            .iter()
+            .filter(|r| r.oid != *base)
+            .map(|r| format!("{}/{}", r.remote, r.name))
+            // Not the current branch's own upstream: that's what Pull does.
+            .filter(|name| head.upstream.as_ref().is_none_or(|u| u.name != *name))
+            .filter(|name| {
+                snapshot
+                    .branches
+                    .iter()
+                    .any(|b| b.upstream.as_ref().is_some_and(|u| u.name == *name))
+            })
+            .map(|name| format!("refs/remotes/{name}"))
+            .collect();
+        remotes.sort_unstable();
+        targets.extend(remotes);
         if targets.is_empty() {
             return None;
         }
+        let this = cx.entity().downgrade();
         let items: Vec<MenuItem> = targets
             .into_iter()
             .map(|target| {
                 let oid = commit.oid.clone();
-                let base = base.clone();
-                let onto = target.to_owned();
+                let remote = target.starts_with("refs/remotes/");
                 MenuItem::new(
                     SharedString::from(format!("history.move-onto.{target}")),
-                    target.to_owned(),
+                    short_ref(&target).to_owned(),
                 )
-                .icon(LucideIcon::GitBranch)
+                .icon(if remote {
+                    LucideIcon::Cloud
+                } else {
+                    LucideIcon::GitBranch
+                })
                 .on_click(with_this(&this, move |view, cx| {
-                    view.move_onto(oid.clone(), base.clone(), onto.clone(), cx);
+                    view.move_onto(oid.clone(), target.clone(), cx);
                 }))
             })
             .collect();
         Some(
             MenuItem::submenu("history.move-onto", "Move Commits from Here onto", items)
                 .icon(LucideIcon::GitPullRequestArrow)
-                .description("Moves this and later commits to another branch"),
+                .description(format!(
+                    "Replays this and later commits of {} on another branch",
+                    head.name
+                )),
         )
     }
 
@@ -2376,19 +2412,23 @@ mod tests {
     }
 
     #[test]
-    fn reaches_follows_every_parent() {
+    fn moves_only_along_a_linear_first_parent_line() {
+        // m merges s into c; t is on top of m.
         let commits = [
+            commit("t", &["m"]),
             commit("m", &["c", "s"]),
             commit("s", &["a"]),
             commit("c", &["a"]),
             commit("a", &[]),
-            commit("x", &["a"]),
         ];
-        assert!(reaches(&commits, &Oid::new("m"), &Oid::new("s")));
-        assert!(reaches(&commits, &Oid::new("m"), &Oid::new("a")));
-        assert!(reaches(&commits, &Oid::new("m"), &Oid::new("m")));
-        assert!(!reaches(&commits, &Oid::new("m"), &Oid::new("x")));
-        assert!(!reaches(&commits, &Oid::new("c"), &Oid::new("s")));
+        let oid = Oid::new;
+        assert!(on_linear_line(&commits, &oid("t"), &oid("t")));
+        assert!(!on_linear_line(&commits, &oid("t"), &oid("m")));
+        assert!(!on_linear_line(&commits, &oid("t"), &oid("c")));
+        assert!(!on_linear_line(&commits, &oid("t"), &oid("s")));
+        assert!(on_linear_line(&commits, &oid("c"), &oid("a")));
+        assert!(!on_linear_line(&commits, &oid("s"), &oid("c")));
+        assert_eq!(short_ref("refs/remotes/origin/main"), "origin/main");
     }
 
     #[test]

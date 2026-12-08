@@ -326,16 +326,59 @@ fn moves_a_branchs_own_commits_onto_another_branch() {
     run(root, &["switch", "-qc", "feature"]);
     commit(root, "f.txt", "one\n", "feature one");
     commit(root, "f.txt", "two\n", "feature two");
-    let topic = run(root, &["rev-parse", "topic"]).trim().to_owned();
+    // A tag named like the target must not win over the branch.
+    run(root, &["tag", "main", "topic"]);
+    std::fs::write(root.join("f.txt"), "dirty\n").unwrap();
+    let first = run(root, &["rev-parse", "HEAD~1"]).trim().to_owned();
 
-    let result = repository.rebase_onto("main", &topic).unwrap();
+    let result = repository
+        .move_commits_onto(&first, "refs/heads/main")
+        .unwrap();
 
     assert_eq!(result, Integration::Completed);
     assert_eq!(subjects(root), ["feature two", "feature one", "base"]);
     assert!(!root.join("t.txt").exists());
     assert_eq!(
-        run(root, &["branch", "--show-current"]).trim(),
-        "feature",
-        "the branch stays checked out"
+        std::fs::read_to_string(root.join("f.txt")).unwrap(),
+        "dirty\n",
+        "uncommitted changes come back"
     );
+    assert_eq!(run(root, &["branch", "--show-current"]).trim(), "feature");
+}
+
+#[test]
+fn refuses_to_move_commits_off_the_branch_or_across_a_merge() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-qc", "side"]);
+    commit(root, "s.txt", "side\n", "side work");
+    let side = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    run(root, &["switch", "-qc", "other", "main"]);
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m\n", "main work");
+    let main_work = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    run(
+        root,
+        &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+    );
+    let base = run(root, &["rev-parse", "main~2"]).trim().to_owned();
+    let before = run(root, &["rev-parse", "HEAD"]);
+
+    for first in [&main_work, &side] {
+        assert!(matches!(
+            repository.move_commits_onto(first, "refs/heads/other"),
+            Err(bonsai_git::Error::Refused(_))
+        ));
+    }
+    run(root, &["switch", "-q", "other"]);
+    assert!(matches!(
+        repository.move_commits_onto(&side, "refs/heads/main"),
+        Err(bonsai_git::Error::Refused(_))
+    ));
+    assert!(matches!(
+        repository.move_commits_onto(&base, "refs/heads/main"),
+        Err(bonsai_git::Error::Refused(_))
+    ));
+    run(root, &["switch", "-q", "main"]);
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), before);
 }
