@@ -1,0 +1,973 @@
+//! Fix Authors in History: pick the names and emails to replace, type the
+//! new one, review what changes, rewrite with a safety backup, then force
+//! push the rewritten branches or restore the backup.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use bonsai_git::{AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, Identity, Repository};
+use gpui_icons::{LucideIcon, lucide};
+use gpui_kit::{
+    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
+};
+
+use crate::{
+    confirm::Confirm,
+    purge_sheet::{callout, pill, rewritten_by_remote, short_ref, stat, stepper},
+    repository::{RepositoryEvent, RepositoryModel, UndoHints},
+    ui::{
+        button::{Button, ButtonVariant},
+        checkbox::Checkbox,
+        dialog::{dialog_description, dialog_footer, dialog_title},
+        input::{Input, InputEvent, InputState},
+        theme::UiTheme,
+    },
+};
+
+const STEPS: [&str; 3] = ["Choose people", "Review", "Rewrite"];
+
+/// A finished force push: the remote and Git's error, if any.
+type PushOutcome = (String, Result<(), String>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthorsEvent {
+    Dismissed,
+}
+
+#[derive(Clone, Debug)]
+pub enum Phase {
+    Pick,
+    Scanning,
+    Preview(AuthorScan),
+    Running,
+    Restoring,
+    Done(AuthorReport),
+    Failed(SharedString),
+    Restored(usize),
+}
+
+pub struct AuthorsSheet {
+    model: Entity<RepositoryModel>,
+    backup_dir: PathBuf,
+    phase: Phase,
+    /// Every identity in history, once read.
+    identities: Option<Result<Vec<HistoryIdentity>, SharedString>>,
+    selected: BTreeSet<Identity>,
+    name: Entity<InputState>,
+    email: Entity<InputState>,
+    outcome: Arc<Mutex<Option<Result<AuthorReport, String>>>>,
+    step: Arc<Mutex<Option<AuthorStep>>>,
+    restored: Arc<Mutex<Option<Result<usize, String>>>>,
+    pushed: Arc<Mutex<Vec<PushOutcome>>>,
+    /// Push results per remote: `None` while pushing.
+    pushes: BTreeMap<String, Option<Result<(), SharedString>>>,
+    tasks: Vec<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<AuthorsEvent> for AuthorsSheet {}
+
+impl AuthorsSheet {
+    pub fn new(
+        model: Entity<RepositoryModel>,
+        backup_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("New name"));
+        let email = cx.new(|cx| InputState::new(window, cx).placeholder("New email"));
+        let subscriptions = vec![
+            cx.subscribe_in(&name, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&email, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
+                if matches!(event, RepositoryEvent::OperationFinished { .. }) {
+                    this.pick_up_outcome(cx);
+                }
+            }),
+        ];
+        let mut this = Self {
+            model,
+            backup_dir,
+            phase: Phase::Pick,
+            identities: None,
+            selected: BTreeSet::new(),
+            name,
+            email,
+            outcome: Arc::new(Mutex::new(None)),
+            step: Arc::new(Mutex::new(None)),
+            restored: Arc::new(Mutex::new(None)),
+            pushed: Arc::new(Mutex::new(Vec::new())),
+            pushes: BTreeMap::new(),
+            tasks: Vec::new(),
+            _subscriptions: subscriptions,
+        };
+        this.load(window, cx);
+        this
+    }
+
+    fn repository(&self, cx: &gpui_kit::App) -> Repository {
+        self.model.read(cx).repository().clone()
+    }
+
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let repository = self.repository(cx);
+        let read = cx.background_spawn(async move {
+            (
+                repository.history_identities(),
+                repository.current_identity().ok().flatten(),
+            )
+        });
+        self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+            let (identities, current) = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(current) = current {
+                    this.name
+                        .update(cx, |input, cx| input.set_value(current.name, window, cx));
+                    this.email
+                        .update(cx, |input, cx| input.set_value(current.email, window, cx));
+                }
+                this.identities = Some(identities.map_err(|e| e.to_string().into()));
+                cx.notify();
+            });
+        }));
+    }
+
+    #[must_use]
+    pub fn phase(&self) -> &Phase {
+        &self.phase
+    }
+
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Running | Phase::Scanning | Phase::Restoring
+        )
+    }
+
+    /// The identity history gets in place of the chosen ones.
+    #[must_use]
+    pub fn replacement(&self, cx: &gpui_kit::App) -> Identity {
+        Identity::new(
+            self.name.read(cx).value().trim(),
+            self.email.read(cx).value().trim(),
+        )
+    }
+
+    /// The chosen identities, leaving out the replacement itself.
+    fn chosen(&self, cx: &gpui_kit::App) -> Vec<Identity> {
+        let to = self.replacement(cx);
+        self.selected
+            .iter()
+            .filter(|i| **i != to)
+            .cloned()
+            .collect()
+    }
+
+    fn can_preview(&self, cx: &gpui_kit::App) -> bool {
+        let to = self.replacement(cx);
+        !self.chosen(cx).is_empty()
+            && !to.name.is_empty()
+            && to.email.contains('@')
+            && ![&to.name, &to.email].iter().any(|s| s.contains(['<', '>']))
+    }
+
+    pub fn toggle(&mut self, identity: Identity, cx: &mut Context<Self>) {
+        if !self.selected.remove(&identity) {
+            self.selected.insert(identity);
+        }
+        cx.notify();
+    }
+
+    /// Counts what the rewrite would change and shows the review.
+    pub fn preview(&mut self, cx: &mut Context<Self>) {
+        if !self.can_preview(cx) {
+            return;
+        }
+        let from = self.chosen(cx);
+        self.phase = Phase::Scanning;
+        let repository = self.repository(cx);
+        let scan = cx.background_spawn(async move { repository.author_rewrite_scan(&from) });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                this.phase = match result {
+                    Ok(scan) => Phase::Preview(scan),
+                    Err(error) => Phase::Failed(error.to_string().into()),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn rewrite(&mut self, cx: &mut Context<Self>) {
+        let Phase::Preview(scan) = &self.phase else {
+            return;
+        };
+        if !scan.blockers.is_empty() || !scan.found() {
+            return;
+        }
+        self.phase = Phase::Running;
+        let from = self.chosen(cx);
+        let to = self.replacement(cx);
+        let backup_dir = self.backup_dir.clone();
+        let outcome = self.outcome.clone();
+        let step = self.step.clone();
+        self.model.update(cx, |model, cx| {
+            model.run_with(
+                "Fix authors in history",
+                UndoHints {
+                    irreversible: true,
+                    ..UndoHints::default()
+                },
+                move |repository| {
+                    let report = repository
+                        .rewrite_authors(&from, &to, &backup_dir, &|s| {
+                            if let Ok(mut slot) = step.lock() {
+                                *slot = Some(s);
+                            }
+                        })
+                        .map_err(|e| e.to_string());
+                    if let Ok(mut slot) = outcome.lock() {
+                        *slot = Some(report);
+                    }
+                    // The sheet shows the outcome, success or not.
+                    Ok(())
+                },
+                cx,
+            );
+        });
+        // Redraw the step while the rewrite runs.
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let running = this
+                    .update(cx, |this, cx| {
+                        cx.notify();
+                        matches!(this.phase, Phase::Running)
+                    })
+                    .unwrap_or(false);
+                if !running {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn pick_up_outcome(&mut self, cx: &mut Context<Self>) {
+        if let Some(outcome) = self.outcome.lock().ok().and_then(|mut slot| slot.take()) {
+            self.phase = match outcome {
+                Ok(report) => Phase::Done(report),
+                Err(error) => Phase::Failed(error.into()),
+            };
+        }
+        if let Some(restored) = self.restored.lock().ok().and_then(|mut slot| slot.take()) {
+            self.phase = match restored {
+                Ok(count) => Phase::Restored(count),
+                Err(error) => Phase::Failed(error.into()),
+            };
+        }
+        let pushed = self
+            .pushed
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        for (remote, result) in pushed {
+            self.pushes.insert(remote, Some(result.map_err(Into::into)));
+        }
+        cx.notify();
+    }
+
+    fn remote_names(&self, cx: &gpui_kit::App) -> Vec<String> {
+        self.model
+            .read(cx)
+            .snapshot()
+            .map(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Force pushes one remote's rewritten branches, each with a lease on
+    /// its commit before the rewrite.
+    pub fn push_remote(&mut self, remote: String, cx: &mut Context<Self>) {
+        let Phase::Done(report) = &self.phase else {
+            return;
+        };
+        let remotes = self.remote_names(cx);
+        let Some(branches) = rewritten_by_remote(&report.refs, &remotes).remove(&remote) else {
+            return;
+        };
+        self.pushes.insert(remote.clone(), None);
+        let name = format!("Force push rewritten branches to {remote}");
+        let results = self.pushed.clone();
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                name,
+                move |repository, progress, cancel| {
+                    let outcome = repository
+                        .push_rewritten(&remote, &branches, Some(progress), Some(cancel))
+                        .map_err(|e| e.to_string());
+                    if let Ok(mut results) = results.lock() {
+                        results.push((remote, outcome));
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    /// Restores a backup bundle: the one this rewrite wrote, or one the
+    /// user picks.
+    pub fn restore(&mut self, bundle: PathBuf, cx: &mut Context<Self>) {
+        let slot = self.restored.clone();
+        self.phase = Phase::Restoring;
+        self.model.update(cx, |model, cx| {
+            model.run(
+                "Restore from backup",
+                move |repository| {
+                    let restored = repository
+                        .restore_backup(&bundle)
+                        .map(|changes| changes.len())
+                        .map_err(|e| e.to_string());
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(restored);
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn choose_backup(&mut self, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Restore".into()),
+        });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = prompt.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| this.restore(path, cx));
+            }
+        }));
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AuthorsEvent::Dismissed);
+    }
+
+    fn render_list(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let c = &theme.colors;
+        let note = |text: SharedString| {
+            div()
+                .p(px(8.))
+                .text_sm()
+                .text_color(c.muted_foreground)
+                .child(text)
+                .into_any_element()
+        };
+        let identities = match &self.identities {
+            None => return note("Reading history…".into()),
+            Some(Err(error)) => {
+                return note(format!("Bonsai couldn't read history: {error}").into());
+            }
+            Some(Ok(list)) if list.is_empty() => {
+                return note("This repository has no commits yet.".into());
+            }
+            Some(Ok(list)) => list,
+        };
+        let mut rows = div()
+            .id("authors.list")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .p(px(4.));
+        for (i, found) in identities.iter().enumerate() {
+            let identity = found.identity.clone();
+            let checked = self.selected.contains(&identity);
+            rows = rows.child(
+                div()
+                    .id(("authors.row", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(6.))
+                    .py(px(5.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(c.muted))
+                    .on_click({
+                        let identity = identity.clone();
+                        cx.listener(move |this, _, _, cx| this.toggle(identity.clone(), cx))
+                    })
+                    .child(
+                        div()
+                            .id(("authors.check-wrap", i))
+                            .flex_none()
+                            // The row toggles too; stop the click there so it counts once.
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                Checkbox::new(("authors.check", i))
+                                    .checked(checked)
+                                    .aria_label(identity.to_string())
+                                    .on_change({
+                                        let identity = identity.clone();
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle(identity.clone(), cx);
+                                        })
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_baseline()
+                            .gap(px(6.))
+                            .child(div().text_sm().flex_none().child(identity.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(c.muted_foreground)
+                                    .child(identity.email.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child(format!(
+                                "{} commit{}",
+                                found.commits,
+                                if found.commits == 1 { "" } else { "s" }
+                            )),
+                    ),
+            );
+        }
+        rows.into_any_element()
+    }
+
+    fn render_pick(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let chosen = self.chosen(cx).len();
+        let field = |label: &str, input: &Entity<InputState>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(c.muted_foreground)
+                        .child(label.to_owned()),
+                )
+                .child(Input::new(input).aria_label(label.to_owned()))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(dialog_title("authors.title", cx).child("Fix Authors in History"))
+            .child(stepper(&STEPS, 0, &theme))
+            .child(dialog_description("authors.description", cx).child(
+                "Pick the names and emails to replace on every commit and tag, such as a work email used in a personal project.",
+            ))
+            .child(
+                div()
+                    .h(px(240.))
+                    .border_1()
+                    .border_color(c.border)
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .child(self.render_list(&theme, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(field("Replace with name", &self.name))
+                    .child(field("and email", &self.email)),
+            )
+            .child(
+                dialog_footer(cx)
+                    .child(
+                        Button::new("authors.restore")
+                            .variant(ButtonVariant::Ghost)
+                            .label("Restore a Backup…")
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_backup(cx))),
+                    )
+                    .child(
+                        Button::new("authors.cancel")
+                            .variant(ButtonVariant::Outline)
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                    )
+                    .child(
+                        Button::new("authors.next")
+                            .label(if chosen > 1 {
+                                format!("Review {chosen} Identities")
+                            } else {
+                                "Review".to_owned()
+                            })
+                            .disabled(!self.can_preview(cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.preview(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_preview(&self, scan: &AuthorScan, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let ready = scan.blockers.is_empty() && scan.found();
+        let to = self.replacement(cx);
+        let label = |text: &str| {
+            div()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(c.muted_foreground)
+                .child(text.to_owned())
+        };
+        let refs: Vec<String> = scan.refs.iter().map(|r| short_ref(r)).collect();
+        let extra = refs.len().saturating_sub(12);
+        let changes = self.chosen(cx).into_iter().map(|from| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_sm()
+                .child(div().min_w_0().truncate().child(from.to_string()))
+                .child(
+                    lucide(LucideIcon::ArrowRight)
+                        .size(px(12.))
+                        .flex_none()
+                        .text_color(c.muted_foreground),
+                )
+                .child(div().min_w_0().truncate().child(to.to_string()))
+        });
+        let pushed = scan.refs.iter().any(|r| r.starts_with("refs/remotes/"));
+        let mut warnings = vec![
+            "Commit hashes change from the first changed commit onward, and signatures on rewritten commits and tags are dropped.",
+            "Bonsai saves a backup of every branch and tag first, and never pushes on its own.",
+        ];
+        if pushed {
+            warnings.push(
+                "Some of these commits are already on a remote. After the rewrite, those branches need a force push, and anyone who pulled them should clone again.",
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(dialog_title("authors.title", cx).child("Fix Authors in History"))
+            .child(stepper(&STEPS, 1, &theme))
+            .when(!scan.found(), |this| {
+                this.child(
+                    dialog_description("authors.none", cx).child(
+                        "No commit or tag in this repository's history has those identities.",
+                    ),
+                )
+            })
+            .when(scan.found(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(stat(scan.commits, "commits to change", &theme))
+                        .child(stat(scan.tags, "tags to change", &theme))
+                        .child(stat(scan.refs.len(), "branches and tags", &theme)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(label("Changes"))
+                        .children(changes),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(label("Branches and tags"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .children(refs.into_iter().take(12).map(|r| pill(r, &theme)))
+                                .when(extra > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c.muted_foreground)
+                                            .child(format!("and {extra} more")),
+                                    )
+                                }),
+                        ),
+                )
+                .child(callout(
+                    LucideIcon::TriangleAlert,
+                    c.warning,
+                    &warnings,
+                    &theme,
+                ))
+            })
+            .children(scan.blockers.iter().map(|b| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_sm()
+                    .text_color(c.destructive)
+                    .child(
+                        lucide(LucideIcon::CircleAlert)
+                            .size(px(14.))
+                            .flex_none()
+                            .text_color(c.destructive),
+                    )
+                    .child(b.message())
+            }))
+            .child(
+                Confirm::new(
+                    "authors",
+                    "Rewrite History",
+                    |this: &mut Self, _, cx| {
+                        this.phase = Phase::Pick;
+                        cx.notify();
+                    },
+                    |this, _, cx| this.rewrite(cx),
+                )
+                .cancel_label("Back")
+                .enabled(ready)
+                .footer(cx),
+            )
+            .into_any_element()
+    }
+
+    fn render_done(&self, report: &AuthorReport, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let remotes = self.remote_names(cx);
+        let by_remote = rewritten_by_remote(&report.refs, &remotes);
+        let backup = report.backup.clone();
+        let to = self.replacement(cx);
+        let mut pushes = div().flex().flex_col().gap(px(6.));
+        for (remote, branches) in &by_remote {
+            let names = branches
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let target = remote.clone();
+            pushes = pushes.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .text_sm()
+                    .child(div().min_w_0().child(format!("{remote}: {names}")))
+                    .child(match self.pushes.get(remote) {
+                        None => Button::new(SharedString::from(format!("authors.push.{remote}")))
+                            .variant(ButtonVariant::Destructive)
+                            .label("Force Push with Lease")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.push_remote(target.clone(), cx);
+                            }))
+                            .into_any_element(),
+                        Some(None) => div().text_xs().child("Pushing…").into_any_element(),
+                        Some(Some(Ok(()))) => div().text_xs().child("Pushed").into_any_element(),
+                        Some(Some(Err(error))) => div()
+                            .text_xs()
+                            .text_color(c.destructive)
+                            .child(error.clone())
+                            .into_any_element(),
+                    }),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(lucide(LucideIcon::CircleCheck).size(px(18.)).text_color(c.success))
+                    .child(dialog_title("authors.title", cx).child("Authors Fixed")),
+            )
+            .child(div().text_sm().child(format!(
+                "{} commits rewritten. {} author, committer and tagger entries now say {to}.",
+                report.commits_rewritten, report.lines_changed
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .child(format!("Backup: {}", backup.display())),
+            )
+            .when(!by_remote.is_empty(), |this| {
+                this.child(div().text_sm().child(
+                    "These remote branches still have the old commits. Force push to replace them; the lease stops if someone pushed since your last fetch.",
+                ))
+                .child(pushes)
+            })
+            .child(
+                dialog_footer(cx)
+                    .child(
+                        Button::new("authors.reveal")
+                            .variant(ButtonVariant::Ghost)
+                            .label("Show Backup")
+                            .on_click({
+                                let backup = backup.clone();
+                                move |_, _, cx| cx.reveal_path(&backup)
+                            }),
+                    )
+                    .child(
+                        Button::new("authors.undo")
+                            .variant(ButtonVariant::Outline)
+                            .label("Restore Original History")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.restore(backup.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("authors.done")
+                            .label("Done")
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_running(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let c = &theme.colors;
+        let step = self.step.lock().ok().and_then(|s| *s);
+        let order = [
+            (AuthorStep::Backup, "Save a backup of every branch and tag"),
+            (AuthorStep::Rewrite, "Rewrite history"),
+            (AuthorStep::Cleanup, "Expire reflogs and remove old objects"),
+        ];
+        let current = step.and_then(|step| order.iter().position(|(s, _)| *s == step));
+        let mut list = div().flex().flex_col().gap(px(8.));
+        for (i, (_, label)) in order.iter().enumerate() {
+            let (icon, color) = match current {
+                Some(at) if i < at => (LucideIcon::CircleCheck, c.success),
+                Some(at) if i == at => (LucideIcon::LoaderCircle, c.foreground),
+                _ => (LucideIcon::Circle, c.muted_foreground),
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_sm()
+                    .text_color(if current.is_some_and(|at| i <= at) {
+                        c.foreground
+                    } else {
+                        c.muted_foreground
+                    })
+                    .child(lucide(icon).size(px(14.)).text_color(color))
+                    .child(*label),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(dialog_title("authors.title", cx).child("Fix Authors in History"))
+            .child(stepper(&STEPS, 2, theme))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(c.muted_foreground)
+                    .child(if step.is_none() {
+                        "Waiting for other operations to finish…"
+                    } else {
+                        "Keep Bonsai open until this finishes."
+                    }),
+            )
+            .child(list)
+            .into_any_element()
+    }
+}
+
+impl Render for AuthorsSheet {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let status = |text: &str, cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(dialog_title("authors.title", cx).child("Fix Authors in History"))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(c.muted_foreground)
+                        .child(text.to_owned()),
+                )
+                .into_any_element()
+        };
+        let closing = |title: &str, text: SharedString, cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(dialog_title("authors.title", cx).child(title.to_owned()))
+                .child(div().text_sm().child(text))
+                .child(
+                    dialog_footer(cx).child(
+                        Button::new("authors.close")
+                            .label("Close")
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                    ),
+                )
+                .into_any_element()
+        };
+        let body = match self.phase.clone() {
+            Phase::Pick => self.render_pick(cx),
+            Phase::Scanning => status("Looking through history…", cx),
+            Phase::Restoring => status("Restoring the backup…", cx),
+            Phase::Running => self.render_running(&theme, cx),
+            Phase::Preview(scan) => self.render_preview(&scan, cx),
+            Phase::Done(report) => self.render_done(&report, cx),
+            Phase::Failed(error) => closing("Fixing Authors Failed", error, cx),
+            Phase::Restored(count) => closing(
+                "History Restored",
+                format!(
+                    "{count} branches, tags and remote branches are back where they were before the rewrite."
+                )
+                .into(),
+                cx,
+            ),
+        };
+        div().w_full().child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use bonsai_git::Git;
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let git = Git::locate(None).unwrap();
+        git.run(&git.command(args.iter().copied()).cwd(dir))
+            .unwrap()
+            .stdout_lossy()
+    }
+
+    #[gpui_kit::test]
+    fn rewrites_the_picked_identity_and_restores(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada"),
+            ("user.email", "ada@home.example"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        git(root, &["add", "."]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Ada Work",
+                "-c",
+                "user.email=ada@corp.example",
+                "commit",
+                "-qm",
+                "first",
+            ],
+        );
+        let before = git(root, &["rev-parse", "HEAD"]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let backups = tempfile::tempdir().unwrap();
+        let backup_dir = backups.path().to_path_buf();
+        let (sheet, cx) = cx
+            .add_window_view(|window, cx| AuthorsSheet::new(model.clone(), backup_dir, window, cx));
+        cx.run_until_parked();
+        sheet.update(cx, |sheet, cx| {
+            assert_eq!(
+                sheet.replacement(cx),
+                Identity::new("Ada", "ada@home.example"),
+                "prefilled from the repository's identity"
+            );
+            sheet.toggle(Identity::new("Ada Work", "ada@corp.example"), cx);
+            sheet.preview(cx);
+        });
+        cx.run_until_parked();
+        sheet.update(cx, |sheet, cx| {
+            let Phase::Preview(scan) = sheet.phase() else {
+                panic!("expected the review, got {:?}", sheet.phase());
+            };
+            assert_eq!(scan.commits, 1);
+            sheet.rewrite(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            git(root, &["log", "-1", "--format=%an <%ae>"]).trim(),
+            "Ada <ada@home.example>"
+        );
+        assert_eq!(
+            model.read_with(cx, |model, _| model.undo_name().map(str::to_owned)),
+            None,
+            "git gc removed the old commits, so the backup is the way back, not Undo"
+        );
+        let backup = sheet.update(cx, |sheet, _| match sheet.phase() {
+            Phase::Done(report) => report.backup.clone(),
+            other => panic!("expected done, got {other:?}"),
+        });
+        sheet.update(cx, |sheet, cx| sheet.restore(backup, cx));
+        cx.run_until_parked();
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), before);
+        sheet.update(cx, |sheet, _| {
+            assert!(matches!(sheet.phase(), Phase::Restored(_)));
+        });
+    }
+}

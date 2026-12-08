@@ -45,6 +45,9 @@ pub struct UndoHints {
     pub backup: Vec<PathBuf>,
     /// The mode, when it's a reset, so undo restores the index the same way.
     pub reset: Option<ResetMode>,
+    /// It deletes the objects undo would need, as a history rewrite with
+    /// `git gc` does: record no undo. Its own backup is the way back.
+    pub irreversible: bool,
 }
 
 /// The refs before and after an operation, and the files saved before it.
@@ -420,8 +423,10 @@ impl RepositoryModel {
         cx.notify();
 
         let repository = self.repository.clone();
-        let record = matches!(operation.history, UndoRole::Record) && !operation.quiet;
-        let UndoHints { backup, reset } = operation.hints;
+        let record = matches!(operation.history, UndoRole::Record)
+            && !operation.quiet
+            && !operation.hints.irreversible;
+        let UndoHints { backup, reset, .. } = operation.hints;
         let run = operation.run;
         let work = cx.background_spawn(async move {
             let before = if record {

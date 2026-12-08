@@ -45,6 +45,7 @@ use crate::{
     accounts_sheet::{AccountsEvent, AccountsSheet},
     activity_panel::ActivityPanel,
     app_sheets::AppSheet,
+    authors_sheet::{AuthorsEvent, AuthorsSheet},
     bisect_bar::{BisectBar, BisectEvent},
     branch_pull::BranchPull,
     changes::{ChangesEvent, ChangesView},
@@ -207,6 +208,8 @@ pub struct Workspace {
     purge_handle: DialogHandle,
     purge: Option<Entity<PurgeSheet>>,
     purge_events: Option<Subscription>,
+    authors_handle: DialogHandle,
+    authors: Option<(Entity<AuthorsSheet>, Subscription)>,
     rebase_handle: DialogHandle,
     rebase: Option<Entity<RebaseSheet>>,
     rebase_events: Option<Subscription>,
@@ -321,6 +324,8 @@ impl Workspace {
             purge_handle: DialogHandle::new(false),
             purge: None,
             purge_events: None,
+            authors_handle: DialogHandle::new(false),
+            authors: None,
             rebase_handle: DialogHandle::new(false),
             rebase: None,
             rebase_events: None,
@@ -1195,6 +1200,43 @@ impl Workspace {
             .when_some(self.rebase.clone(), gpui_kit::ParentElement::child);
         dialog("workspace.rebase", &self.rebase_handle, popup, window, cx)
             .on_cancel(move |_, _, _| true)
+    }
+
+    /// Opens Fix Authors in History for the active repository.
+    pub fn show_fix_authors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().cloned().filter(|_| !self.welcome) else {
+            return;
+        };
+        let backups = backup_dir(self.session_path.as_deref());
+        let sheet = cx.new(|cx| AuthorsSheet::new(model, backups, window, cx));
+        let events = cx.subscribe_in(
+            &sheet,
+            window,
+            |this, _, event: &AuthorsEvent, window, cx| match event {
+                AuthorsEvent::Dismissed => {
+                    this.authors_handle.close(window, cx);
+                    this.authors = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.authors = Some((sheet, events));
+        self.authors_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn authors_sheet(&self) -> Option<&Entity<AuthorsSheet>> {
+        self.authors.as_ref().map(|(sheet, _)| sheet)
+    }
+
+    fn on_fix_authors(
+        &mut self,
+        _: &commands::FixAuthors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_fix_authors(window, cx);
     }
 
     #[must_use]
@@ -2638,6 +2680,25 @@ impl Workspace {
         dialog("workspace.purge", &self.purge_handle, popup, window, cx).on_cancel(
             move |_, _, cx| {
                 // A running purge can't be interrupted safely.
+                !content
+                    .as_ref()
+                    .is_some_and(|sheet| sheet.read(cx).is_running())
+            },
+        )
+    }
+
+    fn render_authors(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let content = self.authors.as_ref().map(|(sheet, _)| sheet.clone());
+        let popup = dialog_popup("workspace.authors.popup", "Fix Authors in History", cx)
+            .max_w(px(620.))
+            .when_some(content.clone(), gpui_kit::ParentElement::child);
+        dialog("workspace.authors", &self.authors_handle, popup, window, cx).on_cancel(
+            move |_, _, cx| {
+                // A running rewrite can't be interrupted safely.
                 !content
                     .as_ref()
                     .is_some_and(|sheet| sheet.read(cx).is_running())
@@ -4722,6 +4783,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_pull))
             .on_action(cx.listener(Self::on_push))
             .on_action(cx.listener(Self::on_purge))
+            .on_action(cx.listener(Self::on_fix_authors))
             .on_action(cx.listener(Self::on_scan_history))
             .on_action(cx.listener(Self::on_start_bisect))
             .on_action(cx.listener(Self::on_add_submodule))
@@ -4769,6 +4831,7 @@ impl Render for Workspace {
             .child(self.render_clone(window, cx))
             .child(self.render_new_repo(window, cx))
             .child(self.render_purge(window, cx))
+            .child(self.render_authors(window, cx))
             .child(self.render_rebase(window, cx))
             .child(self.render_accounts(window, cx))
             .child(self.render_settings(window, cx))

@@ -6,6 +6,7 @@
 //! and verifies nothing reachable still has the paths. It never pushes. The
 //! files stay on disk; they become untracked.
 
+mod authors;
 mod pattern;
 mod scan;
 mod stream;
@@ -17,6 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub use authors::{AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, Identity};
 pub use pattern::PurgeTarget;
 use pattern::bytes_to_os;
 pub use scan::{

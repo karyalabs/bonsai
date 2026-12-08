@@ -1,0 +1,244 @@
+use std::{cell::RefCell, path::Path};
+
+use bonsai_git::{AuthorStep, Git, Identity, PurgeBlocker, Repository};
+
+fn git() -> Git {
+    Git::locate(None).expect("git is installed")
+}
+
+fn run(path: &Path, args: &[&str]) -> String {
+    let mut full = vec!["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"];
+    full.extend_from_slice(args);
+    git()
+        .run(&git().command(full).cwd(path))
+        .unwrap()
+        .stdout_lossy()
+}
+
+fn commit_as(root: &Path, who: (&str, &str), committer: (&str, &str), file: &str, message: &str) {
+    std::fs::write(root.join(file), message).unwrap();
+    run(root, &["add", "--all"]);
+    let author = format!("{} <{}>", who.0, who.1);
+    let name = format!("user.name={}", committer.0);
+    let email = format!("user.email={}", committer.1);
+    run(
+        root,
+        &[
+            "-c", &name, "-c", &email, "commit", "-qm", message, "--author", &author,
+        ],
+    );
+}
+
+const WORK: (&str, &str) = ("Ada Work", "ada@corp.example");
+const HOME: (&str, &str) = ("Ada", "ada@home.example");
+const BOB: (&str, &str) = ("Bob", "bob@example.com");
+
+/// main: three commits, one by Bob; a feature branch with a commit Bob
+/// authored and Ada (work) committed; an annotated tag Ada (work) made; a
+/// stash.
+fn repo() -> (tempfile::TempDir, Repository) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    run(root, &["config", "user.name", WORK.0]);
+    run(root, &["config", "user.email", WORK.1]);
+    commit_as(root, WORK, WORK, "a.txt", "first");
+    commit_as(root, BOB, BOB, "b.txt", "bob's work");
+    run(root, &["tag", "-a", "v1", "-m", "v1"]);
+    run(root, &["switch", "-qc", "feature"]);
+    commit_as(root, BOB, WORK, "c.txt", "picked by Ada");
+    run(root, &["switch", "-q", "main"]);
+    commit_as(
+        root,
+        WORK,
+        WORK,
+        "a.txt",
+        "second by Ada Work <ada@corp.example>",
+    );
+    std::fs::write(root.join("a.txt"), "stashed").unwrap();
+    run(root, &["stash", "-q"]);
+    (dir, repository)
+}
+
+fn people(root: &Path, revision: &str) -> Vec<String> {
+    run(root, &["log", revision, "--format=%an <%ae>|%cn <%ce>"])
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn lists_identities_by_commits() {
+    let (_dir, repository) = repo();
+    let found: Vec<(String, usize)> = repository
+        .history_identities()
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.identity.to_string(), i.commits))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Ada Work <ada@corp.example>".to_owned(), 3),
+            ("Bob <bob@example.com>".to_owned(), 2),
+        ]
+    );
+    assert_eq!(
+        repository.current_identity().unwrap(),
+        Some(Identity::new(WORK.0, WORK.1))
+    );
+}
+
+#[test]
+fn scans_rewrites_and_restores() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    let work = Identity::new(WORK.0, WORK.1);
+    let home = Identity::new(HOME.0, HOME.1);
+    let before_main = run(root, &["rev-parse", "main"]);
+    let bob_commit = run(root, &["rev-parse", "main~1"]);
+
+    let scan = repository
+        .author_rewrite_scan(std::slice::from_ref(&work))
+        .unwrap();
+    assert_eq!(scan.blockers, []);
+    assert_eq!((scan.commits, scan.tags), (3, 1));
+    assert_eq!(
+        scan.refs,
+        ["refs/heads/feature", "refs/heads/main", "refs/tags/v1"]
+    );
+
+    let backups = tempfile::tempdir().unwrap();
+    let steps = RefCell::new(Vec::new());
+    let report = repository
+        .rewrite_authors(&[work], &home, backups.path(), &|s| {
+            steps.borrow_mut().push(s);
+        })
+        .unwrap();
+    assert_eq!(
+        *steps.borrow(),
+        [AuthorStep::Backup, AuthorStep::Rewrite, AuthorStep::Cleanup]
+    );
+    assert!(report.backup.exists());
+    // Bob's commit on main gets a new ID too, since its parent changed.
+    assert_eq!(report.commits_rewritten, 4);
+    // Two commits as author and committer, one as committer, one tag.
+    assert_eq!(report.lines_changed, 2 * 2 + 1 + 1);
+
+    assert_eq!(
+        people(root, "main"),
+        [
+            "Ada <ada@home.example>|Ada <ada@home.example>",
+            "Bob <bob@example.com>|Bob <bob@example.com>",
+            "Ada <ada@home.example>|Ada <ada@home.example>",
+        ]
+    );
+    assert_eq!(
+        people(root, "feature")[0],
+        "Bob <bob@example.com>|Ada <ada@home.example>"
+    );
+    assert_eq!(
+        run(
+            root,
+            &[
+                "for-each-ref",
+                "--format=%(taggername) %(taggeremail)",
+                "refs/tags/v1"
+            ]
+        )
+        .trim(),
+        "Ada <ada@home.example>"
+    );
+    // Messages and dates stay; Bob's own commit gets a new ID only because
+    // its parent changed.
+    assert_eq!(
+        run(root, &["log", "-1", "--format=%s", "main"]).trim(),
+        "second by Ada Work <ada@corp.example>"
+    );
+    assert_ne!(run(root, &["rev-parse", "main~1"]), bob_commit);
+    // The stash is kept and the work tree is clean.
+    assert_eq!(run(root, &["stash", "list"]).lines().count(), 1);
+    assert_eq!(run(root, &["status", "--porcelain"]).trim(), "");
+
+    repository.restore_backup(&report.backup).unwrap();
+    assert_eq!(run(root, &["rev-parse", "main"]), before_main);
+}
+
+#[test]
+fn refuses_with_changes_or_without_matches() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    let home = Identity::new(HOME.0, HOME.1);
+    let backups = tempfile::tempdir().unwrap();
+    assert!(
+        repository
+            .rewrite_authors(
+                std::slice::from_ref(&home),
+                &Identity::new("X", "x@example.com"),
+                backups.path(),
+                &|_| {}
+            )
+            .is_err()
+    );
+    std::fs::write(root.join("a.txt"), "dirty").unwrap();
+    let scan = repository
+        .author_rewrite_scan(&[Identity::new(WORK.0, WORK.1)])
+        .unwrap();
+    assert_eq!(scan.blockers, [PurgeBlocker::UncommittedChanges]);
+    assert!(
+        repository
+            .rewrite_authors(
+                &[Identity::new(WORK.0, WORK.1)],
+                &home,
+                backups.path(),
+                &|_| {}
+            )
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(backups.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn history_before_the_first_change_keeps_its_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    run(root, &["config", "user.name", WORK.0]);
+    run(root, &["config", "user.email", WORK.1]);
+    commit_as(root, BOB, BOB, "a.txt", "bob first");
+    run(root, &["branch", "untouched"]);
+    // A tag Ada (work) made on Bob's commit: the tag changes, the commit
+    // doesn't.
+    run(root, &["tag", "-a", "v0", "-m", "v0"]);
+    commit_as(root, WORK, WORK, "b.txt", "ada second");
+    let bob = run(root, &["rev-parse", "untouched"]);
+    let ada = run(root, &["rev-parse", "main"]);
+    let tag = run(root, &["rev-parse", "v0"]);
+
+    let backups = tempfile::tempdir().unwrap();
+    let report = repository
+        .rewrite_authors(
+            &[Identity::new(WORK.0, WORK.1)],
+            &Identity::new(HOME.0, HOME.1),
+            backups.path(),
+            &|_| {},
+        )
+        .unwrap();
+
+    assert_eq!(report.commits_rewritten, 1);
+    assert_eq!(run(root, &["rev-parse", "untouched"]), bob);
+    assert_eq!(run(root, &["rev-parse", "main~1"]), bob);
+    assert_ne!(run(root, &["rev-parse", "main"]), ada);
+    assert_ne!(run(root, &["rev-parse", "v0"]), tag);
+    assert_eq!(run(root, &["rev-parse", "v0^{commit}"]), bob);
+    assert_eq!(
+        run(
+            root,
+            &["for-each-ref", "--format=%(taggeremail)", "refs/tags/v0"]
+        )
+        .trim(),
+        "<ada@home.example>"
+    );
+    let changed: Vec<&str> = report.refs.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(changed, ["refs/heads/main", "refs/tags/v0"]);
+}
