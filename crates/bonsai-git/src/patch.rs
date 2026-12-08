@@ -1,7 +1,7 @@
 //! Partial patches: the selected lines of one file's diff, ready for
 //! `git apply`, so lines can be staged, unstaged or discarded on their own.
 
-use std::fmt::Write as _;
+use std::{collections::HashMap, fmt::Write as _};
 
 use crate::{Repository, Result};
 
@@ -124,8 +124,9 @@ fn header_path(line: &str, prefix: &str) -> Option<String> {
     path.get(2..).map(str::to_owned)
 }
 
-/// One file's section of `patch`: its header lines and its hunks' text.
-fn file_section<'a>(patch: &'a str, file: &str) -> Option<(String, &'a str)> {
+/// Splits `patch` into its files' sections, each from its `diff --git` line
+/// to the next. One pass over the patch.
+fn split_sections(patch: &str) -> Vec<&str> {
     let mut sections = Vec::new();
     let mut start = None;
     let mut offset = 0;
@@ -141,22 +142,31 @@ fn file_section<'a>(patch: &'a str, file: &str) -> Option<(String, &'a str)> {
     if let Some(start) = start {
         sections.push(&patch[start..]);
     }
-    sections.into_iter().find_map(|section| {
-        let mut header = String::new();
-        let mut names = Vec::new();
-        let mut body_at = None;
-        let mut at = 0;
-        for line in lines(section) {
-            if line.starts_with("@@") {
-                body_at = Some(at);
-                break;
-            }
-            names.extend(header_path(line, "--- ").or_else(|| header_path(line, "+++ ")));
-            header.push_str(line);
-            at += line.len();
+    sections
+}
+
+/// A file section's header text, the paths its `---` and `+++` lines name,
+/// and its hunks' text, which is `None` when it has no hunks (such as a
+/// binary file or a mode change).
+fn parse_section(section: &str) -> (&str, Vec<String>, Option<&str>) {
+    let mut names = Vec::new();
+    let mut at = 0;
+    for line in lines(section) {
+        if line.starts_with("@@") {
+            return (&section[..at], names, Some(&section[at..]));
         }
+        names.extend(header_path(line, "--- ").or_else(|| header_path(line, "+++ ")));
+        at += line.len();
+    }
+    (section, names, None)
+}
+
+/// One file's section of `patch`: its header lines and its hunks' text.
+fn file_section<'a>(patch: &'a str, file: &str) -> Option<(String, &'a str)> {
+    split_sections(patch).into_iter().find_map(|section| {
+        let (header, names, body) = parse_section(section);
         (names.iter().any(|name| name == file)).then_some(())?;
-        Some((header, &section[body_at?..]))
+        Some((header.to_owned(), body?))
     })
 }
 
@@ -225,11 +235,18 @@ fn matches(line: &Line<'_>, position: LinePosition) -> bool {
 /// The first and last changed line of each hunk of `file` in `patch`, in
 /// diff order, for acting on a whole hunk with [`partial_patch`]. Empty when
 /// the file isn't in the patch or has no hunks.
+///
+/// This walks the whole patch, so for every file of a large patch use
+/// [`PatchHunks`] instead.
 #[must_use]
 pub fn hunk_changes(patch: &str, file: &str) -> Vec<(LinePosition, LinePosition)> {
-    let Some((_, body)) = file_section(patch, file) else {
-        return Vec::new();
-    };
+    file_section(patch, file)
+        .map(|(_, body)| body_changes(body))
+        .unwrap_or_default()
+}
+
+/// The first and last changed line of each hunk in a file section's body.
+fn body_changes(body: &str) -> Vec<(LinePosition, LinePosition)> {
     let position = |line: &Line<'_>| match line.kind {
         Kind::Removed => Some(LinePosition::new(LineSide::Old, line.old)),
         Kind::Added => Some(LinePosition::new(LineSide::New, line.new)),
@@ -244,6 +261,44 @@ pub fn hunk_changes(patch: &str, file: &str) -> Vec<(LinePosition, LinePosition)
             Some((first, last))
         })
         .collect()
+}
+
+/// [`hunk_changes`] for every file of a patch, worked out in one pass.
+///
+/// Asking [`hunk_changes`] for each file walks the whole patch each time,
+/// which for a diff of thousands of files is billions of lines.
+#[derive(Clone, Debug, Default)]
+pub struct PatchHunks {
+    /// Each section's hunks, for the sections that have any.
+    sections: Vec<Vec<(LinePosition, LinePosition)>>,
+    /// The section each path names first, as [`hunk_changes`] would find.
+    by_path: HashMap<String, usize>,
+}
+
+impl PatchHunks {
+    #[must_use]
+    pub fn new(patch: &str) -> Self {
+        let mut hunks = Self::default();
+        for section in split_sections(patch) {
+            let (_, names, Some(body)) = parse_section(section) else {
+                continue;
+            };
+            let index = hunks.sections.len();
+            hunks.sections.push(body_changes(body));
+            for name in names {
+                hunks.by_path.entry(name).or_insert(index);
+            }
+        }
+        hunks
+    }
+
+    /// The same as [`hunk_changes`] on the patch for `file`.
+    #[must_use]
+    pub fn file(&self, file: &str) -> &[(LinePosition, LinePosition)] {
+        self.by_path
+            .get(file)
+            .map_or(&[], |&index| self.sections[index].as_slice())
+    }
 }
 
 /// Builds a patch of only the changed lines between `from` and `to` (in the

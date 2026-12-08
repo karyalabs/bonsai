@@ -94,7 +94,7 @@ pub use log::{
 };
 pub use maintenance::{StorageStats, parse_count_objects};
 pub use merge_preview::MergePreview;
-pub use patch::{ApplyMode, LinePosition, LineSide, hunk_changes, partial_patch};
+pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, partial_patch};
 pub use purge::{
     HistoryScan, PurgeBlocker, PurgeReport, PurgeScan, PurgeStep, PurgeTarget, RefChange,
     ScanFinding, ScanOptions, ScanReason, credentials_in, format_bytes, sensitive_name,

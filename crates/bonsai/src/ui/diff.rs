@@ -8,7 +8,7 @@
 //! buttons report [`DiffIntent`]s with the selected range. Git execution and
 //! patch building stay in the application.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -75,6 +75,56 @@ pub struct DiffIntent {
     pub range: Option<DiffLineRange>,
 }
 
+/// The name of every hunk button's element ID; its integer is the hunk's
+/// index in [`DiffHunks`].
+const HUNK_MARKER: &str = "diff.hunk";
+
+/// The whole-hunk ranges for [`DiffView::hunk_action`], with their gutter
+/// markers built once. Cloning it is cheap, so a frame doesn't copy every
+/// range and build every marker again; build it off the main thread when
+/// the diff loads.
+#[derive(Clone, Default)]
+pub struct DiffHunks {
+    ranges: Arc<[DiffLineRange]>,
+    markers: Arc<[DiffGutterMarker]>,
+}
+
+impl DiffHunks {
+    pub fn new(ranges: impl IntoIterator<Item = DiffLineRange>) -> Self {
+        let ranges: Arc<[DiffLineRange]> = ranges.into_iter().collect();
+        let markers = ranges
+            .iter()
+            .enumerate()
+            .map(|(ix, range)| {
+                DiffGutterMarker::new(
+                    ElementId::named_usize(HUNK_MARKER, ix),
+                    DiffLinePosition::new(range.path().clone(), range.side(), range.start()),
+                )
+            })
+            .collect();
+        Self { ranges, markers }
+    }
+
+    /// The ranges, in the order given.
+    pub fn ranges(&self) -> &[DiffLineRange] {
+        &self.ranges
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// The range a hunk button stands for, by the index in its ID.
+    fn range_of(&self, marker: &DiffGutterMarker) -> Option<&DiffLineRange> {
+        match marker.id() {
+            ElementId::NamedInteger(name, ix) if name.as_ref() == HUNK_MARKER => {
+                self.ranges.get(usize::try_from(*ix).ok()?)
+            }
+            _ => None,
+        }
+    }
+}
+
 type IntentHandler = Rc<dyn Fn(&DiffIntent, &mut Window, &mut App)>;
 
 /// Renders a [`DiffState`] with Nova defaults. Without actions, or with
@@ -87,7 +137,7 @@ pub struct DiffView {
     read_only: bool,
     selection_actions: Vec<DiffAction>,
     file_actions: Vec<DiffAction>,
-    hunk_action: Option<(DiffAction, Vec<DiffLineRange>)>,
+    hunk_action: Option<(DiffAction, DiffHunks)>,
     on_intent: Option<IntentHandler>,
     soft_wrap: bool,
     header_visible: bool,
@@ -145,12 +195,8 @@ impl DiffView {
     ///
     /// The buttons take a gutter lane, which changes the state's layout: give
     /// every view of one [`DiffState`] the same hunk action, or none.
-    pub fn hunk_action(
-        mut self,
-        action: DiffAction,
-        hunks: impl IntoIterator<Item = DiffLineRange>,
-    ) -> Self {
-        self.hunk_action = Some((action, hunks.into_iter().collect()));
+    pub fn hunk_action(mut self, action: DiffAction, hunks: DiffHunks) -> Self {
+        self.hunk_action = Some((action, hunks));
         self
     }
 
@@ -290,30 +336,12 @@ impl RenderOnce for DiffView {
             .hunk_action
             .filter(|(_, hunks)| !self.read_only && !hunks.is_empty())
         {
-            let ranges: Rc<Vec<DiffLineRange>> = Rc::new(hunks);
-            let markers: Vec<DiffGutterMarker> = ranges
-                .iter()
-                .enumerate()
-                .map(|(ix, range)| {
-                    DiffGutterMarker::new(
-                        ElementId::Name(format!("diff.hunk.{}.{ix}", range.path()).into()),
-                        DiffLinePosition::new(range.path().clone(), range.side(), range.start()),
-                    )
-                    .with_label(action.label.clone())
-                })
-                .collect();
             let handler = self.on_intent.clone();
             let marker_theme = theme.clone();
             diff = diff
-                .gutter_markers(markers)
+                .gutter_markers(hunks.markers.iter().cloned())
                 .render_gutter_marker(move |marker, _, _| {
-                    let position = marker.position();
-                    let range = ranges.iter().find(|range| {
-                        range.path() == position.path()
-                            && range.side() == position.side()
-                            && range.start() == position.line()
-                    });
-                    let intent = range.map(|range| DiffIntent {
+                    let intent = hunks.range_of(marker).map(|range| DiffIntent {
                         action: action.id.clone(),
                         path: range.path().clone(),
                         range: Some(range.clone()),
@@ -435,8 +463,13 @@ index 1111111..2222222 100644
                     .file_actions([DiffAction::new("discard", "Discard").destructive(true)])
                     .hunk_action(
                         DiffAction::new("stage-hunk", "Stage hunk").icon(LucideIcon::Plus),
-                        [DiffLineRange::new("src/lib.rs", DiffSide::Original, 2, 2)
-                            .with_end_side(DiffSide::Modified)],
+                        DiffHunks::new([DiffLineRange::new(
+                            "src/lib.rs",
+                            DiffSide::Original,
+                            2,
+                            2,
+                        )
+                        .with_end_side(DiffSide::Modified)]),
                     )
                     .header_visible(true)
                     .on_intent({
@@ -445,6 +478,29 @@ index 1111111..2222222 100644
                     }),
             )
         }
+    }
+
+    #[test]
+    fn hunk_buttons_find_their_range_by_index() {
+        let ranges = [
+            DiffLineRange::new("a.rs", DiffSide::Modified, 3, 4),
+            DiffLineRange::new("b.rs", DiffSide::Original, 1, 1),
+            DiffLineRange::new("b.rs", DiffSide::Original, 9, 12),
+        ];
+        let hunks = DiffHunks::new(ranges.clone());
+        assert_eq!(hunks.ranges(), ranges);
+        for (marker, range) in hunks.markers.iter().zip(&ranges) {
+            assert_eq!(hunks.range_of(marker), Some(range));
+            assert_eq!(marker.position().path(), range.path());
+            assert_eq!(marker.position().side(), range.side());
+            assert_eq!(marker.position().line(), range.start());
+        }
+        let stranger = DiffGutterMarker::new(
+            "other",
+            DiffLinePosition::new("a.rs", DiffSide::Modified, 3),
+        );
+        assert_eq!(hunks.range_of(&stranger), None);
+        assert!(DiffHunks::default().is_empty());
     }
 
     #[gpui_kit::test]
