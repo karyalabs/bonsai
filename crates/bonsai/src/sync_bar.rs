@@ -1,7 +1,7 @@
 //! Fetch, pull and push for the active repository, with progress and
 //! cancel (CONTEXT.md: Sync).
 
-use bonsai_git::{Head, PullMode, PushRequest, Snapshot};
+use bonsai_git::{Branch, Head, PullMode, PushRequest, Remote, Snapshot};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
@@ -60,16 +60,19 @@ impl PushPlan {
 /// A push of `branch` to its upstream, when it has one on a known remote.
 #[must_use]
 pub fn upstream_request(snapshot: &Snapshot, branch: &str) -> Option<PushRequest> {
-    let upstream = snapshot
-        .branches
+    branch_upstream(&snapshot.branches, &snapshot.remotes, branch)
+}
+
+/// [`upstream_request`] from just the branches and remotes it reads.
+fn branch_upstream(branches: &[Branch], remotes: &[Remote], branch: &str) -> Option<PushRequest> {
+    let upstream = branches
         .iter()
         .find(|b| b.name == branch)
         .and_then(|b| b.upstream.as_ref())
         .filter(|u| !u.gone)?;
     // The longest remote name that prefixes the upstream wins, since
     // remote names may contain `/`.
-    let remote = snapshot
-        .remotes
+    let remote = remotes
         .iter()
         .filter(|r| upstream.name.starts_with(&format!("{}/", r.name)))
         .max_by_key(|r| r.name.len())?;
@@ -100,19 +103,23 @@ pub fn main_base(snapshot: &Snapshot, branch: &str) -> Option<String> {
 /// remote, when at least one of them differs from its upstream and there
 /// are two or more. Lowest first, ending with the current branch.
 #[must_use]
-pub fn stack_pushes(snapshot: &Snapshot, current: &str, stack: &[String]) -> Vec<PushRequest> {
-    let Some(remote) = upstream_request(snapshot, current).map(|r| r.remote) else {
+pub fn stack_pushes(
+    branches: &[Branch],
+    remotes: &[Remote],
+    current: &str,
+    stack: &[String],
+) -> Vec<PushRequest> {
+    let Some(remote) = branch_upstream(branches, remotes, current).map(|r| r.remote) else {
         return Vec::new();
     };
     let requests: Vec<PushRequest> = stack
         .iter()
-        .filter_map(|name| upstream_request(snapshot, name))
+        .filter_map(|name| branch_upstream(branches, remotes, name))
         .filter(|r| r.remote == remote)
         .map(PushRequest::force_with_lease)
         .collect();
     let differs = requests.iter().any(|r| {
-        snapshot
-            .branches
+        branches
             .iter()
             .find(|b| b.name == r.branch)
             .and_then(|b| b.upstream.as_ref())
@@ -188,7 +195,7 @@ impl SyncBar {
 
     /// Finds the branches stacked under the current one, in the background.
     fn load_stack(&mut self, cx: &mut Context<Self>) {
-        let Some(snapshot) = self.snapshot(cx).cloned() else {
+        let Some(snapshot) = self.snapshot(cx) else {
             return;
         };
         let Head::Branch { name, .. } = &snapshot.head else {
@@ -196,7 +203,7 @@ impl SyncBar {
             return;
         };
         let name = name.clone();
-        let Some(onto) = main_base(&snapshot, &name) else {
+        let Some(onto) = main_base(snapshot, &name) else {
             self.stack.clear();
             return;
         };
@@ -206,10 +213,12 @@ impl SyncBar {
             .iter()
             .filter_map(|b| b.upstream.as_ref())
             .any(|u| !u.gone && (u.ahead > 0 || u.behind > 0));
-        if upstream_request(&snapshot, &name).is_none() || !differs {
+        if upstream_request(snapshot, &name).is_none() || !differs {
             self.stack.clear();
             return;
         }
+        // Only the refs, not the whole snapshot with every change.
+        let (branches, remotes) = (snapshot.branches.clone(), snapshot.remotes.clone());
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn({
             let name = name.clone();
@@ -218,7 +227,7 @@ impl SyncBar {
         self.stack_task = Some(cx.spawn(async move |this, cx| {
             let stack = task.await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
-                this.stack = stack_pushes(&snapshot, &name, &stack);
+                this.stack = stack_pushes(&branches, &remotes, &name, &stack);
                 this.rebuild_menus(cx);
                 cx.notify();
             });

@@ -2,7 +2,7 @@
 //! actions (CONTEXT.md: Branch, Tag, Stash).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -262,7 +262,62 @@ pub struct RefsPanel {
     collapsed_sections: BTreeSet<&'static str>,
     /// Open pull requests by branch, for badges.
     pulls: Option<(Entity<crate::branch_pull::BranchPull>, Subscription)>,
+    /// What rows look up in the snapshot, kept in step with it.
+    lookups: RowLookups,
     _events: Subscription,
+}
+
+/// What the sidebar's rows look up in the snapshot, worked out once when it
+/// changes rather than on every frame: finding a branch's worktree resolves
+/// paths on disk, and the snapshot lists hidden refs in a `Vec`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RowLookups {
+    /// Each branch checked out in a worktree other than this one, with
+    /// that worktree's path as listed.
+    elsewhere: HashMap<String, PathBuf>,
+    /// The listed paths of the worktree that is this one.
+    current: HashSet<PathBuf>,
+    /// Hidden refs by short name: local branches, remote branches
+    /// (`remote/name`) and tags.
+    hidden_heads: HashSet<String>,
+    hidden_remotes: HashSet<String>,
+    hidden_tags: HashSet<String>,
+}
+
+impl RowLookups {
+    fn new(snapshot: Option<&Snapshot>, root: &Path) -> Self {
+        let mut lookups = Self::default();
+        let Some(snapshot) = snapshot else {
+            return lookups;
+        };
+        let root = canonical(root);
+        for worktree in &snapshot.worktrees {
+            if canonical(&worktree.path) == root {
+                lookups.current.insert(worktree.path.clone());
+            } else if let Some(branch) = &worktree.branch {
+                // The first listed wins, as a search through the list would.
+                lookups
+                    .elsewhere
+                    .entry(branch.clone())
+                    .or_insert_with(|| worktree.path.clone());
+            }
+        }
+        for full in &snapshot.hidden {
+            if let Some(name) = full.strip_prefix("refs/heads/") {
+                lookups.hidden_heads.insert(name.to_owned());
+            } else if let Some(name) = full.strip_prefix("refs/remotes/") {
+                lookups.hidden_remotes.insert(name.to_owned());
+            } else if let Some(name) = full.strip_prefix("refs/tags/") {
+                lookups.hidden_tags.insert(name.to_owned());
+            }
+        }
+        lookups
+    }
+
+    fn remote_hidden(&self, remote: &str, branch: &str) -> bool {
+        !self.hidden_remotes.is_empty()
+            && self.hidden_remotes.contains(&format!("{remote}/{branch}"))
+    }
 }
 
 impl EventEmitter<RefsEvent> for RefsPanel {}
@@ -270,6 +325,9 @@ impl EventEmitter<RefsEvent> for RefsPanel {}
 impl RefsPanel {
     pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
         let events = cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
+            if let RepositoryEvent::SnapshotChanged = event {
+                this.update_lookups(cx);
+            }
             if let RepositoryEvent::OperationFinished { error, .. } = event {
                 let next = this.follow_up.lock().ok().and_then(|mut slot| slot.take());
                 if let Some(next) = next {
@@ -282,6 +340,10 @@ impl RefsPanel {
             }
             cx.notify();
         });
+        let lookups = {
+            let model = model.read(cx);
+            RowLookups::new(model.snapshot(), model.repository().root())
+        };
         Self {
             model,
             menu: cx.new(|cx| MenuState::new(Vec::new(), cx)),
@@ -301,8 +363,14 @@ impl RefsPanel {
             collapsed_remotes: BTreeSet::new(),
             collapsed_sections: BTreeSet::new(),
             pulls: None,
+            lookups,
             _events: events,
         }
+    }
+
+    fn update_lookups(&mut self, cx: &gpui_kit::App) {
+        let model = self.model.read(cx);
+        self.lookups = RowLookups::new(model.snapshot(), model.repository().root());
     }
 
     /// Shows each branch's open pull request from `pulls`.
@@ -439,17 +507,12 @@ impl RefsPanel {
     }
 
     /// The worktree with `branch` checked out, other than this one.
-    fn worktree_of<'a>(
-        &self,
-        branch: &str,
-        snapshot: &'a Snapshot,
-        cx: &gpui_kit::App,
-    ) -> Option<&'a Worktree> {
-        let root = canonical(&self.root(cx));
+    fn worktree_of<'a>(&self, branch: &str, snapshot: &'a Snapshot) -> Option<&'a Worktree> {
+        let path = self.lookups.elsewhere.get(branch)?;
         snapshot
             .worktrees
             .iter()
-            .find(|w| w.branch.as_deref() == Some(branch) && canonical(&w.path) != root)
+            .find(|w| &w.path == path && w.branch.as_deref() == Some(branch))
     }
 
     /// Where a new worktree goes: the folder the person typed, or a sibling
@@ -715,7 +778,7 @@ impl RefsPanel {
     }
 
     /// Merge, rebase and reset items for a revision other than HEAD.
-    fn integrate_items(&self, revision: &str, cx: &mut Context<Self>) -> Vec<MenuItem> {
+    fn integrate_items(&self, revision: &str, cx: &Context<Self>) -> Vec<MenuItem> {
         let Some(current) = self.current_branch(cx) else {
             return Vec::new();
         };
@@ -1318,7 +1381,7 @@ impl RefsPanel {
     }
 
     /// "Export Files…" for a branch or tag: `rev` is its full ref name.
-    fn export_item(id: &'static str, rev: String, name: &str, cx: &mut Context<Self>) -> MenuItem {
+    fn export_item(id: &'static str, rev: String, name: &str, cx: &Context<Self>) -> MenuItem {
         let this = cx.entity().downgrade();
         let name = name.to_owned();
         MenuItem::new(id, "Export Files…")
@@ -1332,7 +1395,7 @@ impl RefsPanel {
     }
 
     /// "Show in History" for a ref pointing at `oid`.
-    fn history_item(oid: Oid, cx: &mut Context<Self>) -> MenuItem {
+    fn history_item(oid: Oid, cx: &Context<Self>) -> MenuItem {
         let this = cx.entity().downgrade();
         MenuItem::new("refs.show-in-history", "Show in History")
             .icon(LucideIcon::GitGraph)
@@ -1390,7 +1453,7 @@ impl RefsPanel {
         &self,
         branch: &Branch,
         snapshot: &Snapshot,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Vec<MenuItem> {
         let this = cx.entity().downgrade();
         let name = branch.name.clone();
@@ -1402,9 +1465,7 @@ impl RefsPanel {
         if !branch.is_head {
             shown.push(self.hide_item(format!("refs/heads/{name}"), snapshot));
         }
-        let elsewhere = self
-            .worktree_of(&name, snapshot, cx)
-            .map(|w| w.path.clone());
+        let elsewhere = self.worktree_of(&name, snapshot).map(|w| w.path.clone());
         if let Some(path) = elsewhere.clone() {
             items.push(
                 MenuItem::new("refs.open-worktree", "Open Its Worktree")
@@ -1582,8 +1643,8 @@ impl RefsPanel {
             .map(|oid| Self::history_item(oid, cx))
             .into_iter()
             .collect();
-        if let Some(snapshot) = self.snapshot(cx).cloned() {
-            items.push(self.hide_item(format!("refs/remotes/{full}"), &snapshot));
+        if let Some(snapshot) = self.snapshot(cx) {
+            items.push(self.hide_item(format!("refs/remotes/{full}"), snapshot));
         }
         items.extend([
             MenuItem::new(
@@ -1707,7 +1768,7 @@ impl RefsPanel {
         }
     }
 
-    fn tag_menu(&self, tag: &str, snapshot: &Snapshot, cx: &mut Context<Self>) -> Vec<MenuItem> {
+    fn tag_menu(&self, tag: &str, snapshot: &Snapshot, cx: &Context<Self>) -> Vec<MenuItem> {
         let this = cx.entity().downgrade();
         let name = tag.to_owned();
         let target = snapshot
@@ -1801,6 +1862,18 @@ impl RefsPanel {
         items.push(MenuItem::separator());
         items.push(copy_item(name));
         items
+    }
+
+    /// A row's menu, built from the snapshot as it is when the menu opens
+    /// so rows needn't keep a copy of it; empty if the ref has gone.
+    fn ref_menu(
+        &self,
+        cx: &Context<Self>,
+        build: impl FnOnce(&Self, &Snapshot, &Context<Self>) -> Option<Vec<MenuItem>>,
+    ) -> Vec<MenuItem> {
+        self.snapshot(cx)
+            .and_then(|snapshot| build(self, snapshot, cx))
+            .unwrap_or_default()
     }
 
     fn set_menu(&self, items: Vec<MenuItem>, cx: &mut Context<Self>) {
@@ -2386,12 +2459,11 @@ impl RefsPanel {
     fn render_worktrees(
         &self,
         snapshot: &Snapshot,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let this = cx.entity().downgrade();
-        let root = canonical(&self.root(cx));
         let listed = snapshot.worktrees.iter().filter(|w| !w.bare).count();
         let listed = if listed <= 1 { 0 } else { listed };
         let mut list = div().flex().flex_col().child(
@@ -2429,7 +2501,7 @@ impl RefsPanel {
             .iter()
             .filter(|w| shown && !w.bare && !alone)
         {
-            let current = canonical(&worktree.path) == root;
+            let current = self.lookups.current.contains(&worktree.path);
             let label = match (&worktree.branch, &worktree.head) {
                 (Some(branch), _) => branch.clone(),
                 (None, Some(head)) => format!("detached at {}", head.short()),
@@ -2497,7 +2569,7 @@ impl RefsPanel {
     fn render_submodules(
         &self,
         snapshot: &Snapshot,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
@@ -2695,7 +2767,7 @@ impl RefsPanel {
         key: &'static str,
         label: &'static str,
         count: usize,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> gpui_kit::AnyElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
@@ -2758,9 +2830,11 @@ impl Render for RefsPanel {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let icon = |name: LucideIcon| lucide(name).size(px(16.)).text_color(c.sidebar_foreground);
-        let snapshot = self.snapshot(cx).cloned();
+        // Borrowed from the model, not copied: the rows' menus read it again
+        // when they open.
+        let snapshot = self.snapshot(cx);
         let mut list = div().flex().flex_col();
-        if let Some(snapshot) = &snapshot {
+        if let Some(snapshot) = snapshot {
             let this = cx.entity().downgrade();
             list = list.child(
                 div()
@@ -2791,11 +2865,7 @@ impl Render for RefsPanel {
                     branch.name.clone(),
                 )
                 .icon(icon(
-                    if !branch.is_head
-                        && snapshot
-                            .hidden
-                            .contains(&format!("refs/heads/{}", branch.name))
-                    {
+                    if !branch.is_head && self.lookups.hidden_heads.contains(&branch.name) {
                         LucideIcon::EyeOff
                     } else {
                         LucideIcon::GitBranch
@@ -2882,7 +2952,7 @@ impl Render for RefsPanel {
                             }),
                     );
                 }
-                if let Some(worktree) = self.worktree_of(&branch.name, snapshot, cx) {
+                if let Some(worktree) = self.worktree_of(&branch.name, snapshot) {
                     let path = worktree.path.clone();
                     if branch.upstream.is_none() {
                         item = item.trailing(
@@ -2901,8 +2971,6 @@ impl Render for RefsPanel {
                     }));
                 }
                 let description = snapshot.descriptions.get(&branch.name).cloned();
-                let branch = branch.clone();
-                let snap = snapshot.clone();
                 // Dropping a branch here, or this one elsewhere, merges or
                 // rebases when one of the two is the current branch.
                 let accepts = {
@@ -2915,6 +2983,7 @@ impl Render for RefsPanel {
                     }
                 };
                 let drop_target = branch.name.clone();
+                let menu_name = branch.name.clone();
                 let drop_view = this.clone();
                 let accent = c.sidebar_accent;
                 list = list.child(
@@ -2948,7 +3017,11 @@ impl Render for RefsPanel {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _, _, cx| {
-                                let items = this.local_menu(&branch, &snap, cx);
+                                let items = this.ref_menu(cx, |this, snapshot, cx| {
+                                    let branch =
+                                        snapshot.branches.iter().find(|b| b.name == menu_name)?;
+                                    Some(this.local_menu(branch, snapshot, cx))
+                                });
                                 this.set_menu(items, cx);
                             }),
                         ),
@@ -3058,16 +3131,11 @@ impl Render for RefsPanel {
                                     )),
                                     branch.name.clone(),
                                 )
-                                .icon(icon(
-                                    if snapshot
-                                        .hidden
-                                        .contains(&format!("refs/remotes/{remote}/{}", branch.name))
-                                    {
-                                        LucideIcon::EyeOff
-                                    } else {
-                                        LucideIcon::Cloud
-                                    },
-                                ))
+                                .icon(icon(if self.lookups.remote_hidden(remote, &branch.name) {
+                                    LucideIcon::EyeOff
+                                } else {
+                                    LucideIcon::Cloud
+                                }))
                                 .on_activate(with(
                                     &this,
                                     move |view, _, cx| {
@@ -3097,7 +3165,6 @@ impl Render for RefsPanel {
             let shown = !self.collapsed_sections.contains("tags");
             for tag in snapshot.tags.iter().filter(|_| shown) {
                 let name = tag.name.clone();
-                let snap = snapshot.clone();
                 list = list.child(
                     div()
                         .child(
@@ -3106,7 +3173,7 @@ impl Render for RefsPanel {
                                 tag.name.clone(),
                             )
                             .icon(icon(
-                                if snapshot.hidden.contains(&format!("refs/tags/{}", tag.name)) {
+                                if self.lookups.hidden_tags.contains(&tag.name) {
                                     LucideIcon::EyeOff
                                 } else {
                                     LucideIcon::Tag
@@ -3116,7 +3183,9 @@ impl Render for RefsPanel {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _, _, cx| {
-                                let items = this.tag_menu(&name, &snap, cx);
+                                let items = this.ref_menu(cx, |this, snapshot, cx| {
+                                    Some(this.tag_menu(&name, snapshot, cx))
+                                });
                                 this.set_menu(items, cx);
                             }),
                         ),
@@ -3206,6 +3275,110 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     use super::*;
+
+    fn worktree(path: &Path, branch: Option<&str>) -> Worktree {
+        Worktree {
+            path: path.to_path_buf(),
+            head: None,
+            branch: branch.map(str::to_owned),
+            bare: false,
+            main: false,
+            locked: None,
+            prunable: false,
+        }
+    }
+
+    fn snapshot_with(worktrees: Vec<Worktree>, hidden: &[&str]) -> Snapshot {
+        Snapshot {
+            head: Head::Detached {
+                oid: Oid::new("a".repeat(40)),
+            },
+            changes: Vec::new(),
+            branches: Vec::new(),
+            remote_branches: Vec::new(),
+            tags: Vec::new(),
+            remotes: Vec::new(),
+            stashes: Vec::new(),
+            worktrees,
+            submodules: Vec::new(),
+            operation: None,
+            descriptions: std::collections::BTreeMap::new(),
+            hidden: hidden.iter().map(|r| (*r).to_owned()).collect(),
+            skipped: Vec::new(),
+        }
+    }
+
+    /// The lookups answer as searching the snapshot on each frame did.
+    #[test]
+    fn row_lookups_match_searching_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let feature = dir.path().join("feature");
+        let other = dir.path().join("other");
+        for folder in [&main, &feature, &other] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        // This worktree reached through a link, and listed by its real path.
+        let link = dir.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&main, &link).unwrap();
+        #[cfg(not(unix))]
+        let link = main.clone();
+        let snapshot = snapshot_with(
+            vec![
+                worktree(&main, Some("main")),
+                worktree(&feature, Some("feature")),
+                // Checked out twice (`--force`): the first listed wins.
+                worktree(&other, Some("feature")),
+                worktree(&dir.path().join("gone"), Some("gone")),
+                worktree(&other, None),
+            ],
+            &[
+                "refs/heads/feature",
+                "refs/remotes/origin/team/x",
+                "refs/tags/v1",
+            ],
+        );
+        let lookups = RowLookups::new(Some(&snapshot), &link);
+        let root = canonical(&link);
+        for branch in ["main", "feature", "gone", "missing"] {
+            let searched = snapshot
+                .worktrees
+                .iter()
+                .find(|w| w.branch.as_deref() == Some(branch) && canonical(&w.path) != root)
+                .map(|w| w.path.clone());
+            assert_eq!(lookups.elsewhere.get(branch).cloned(), searched, "{branch}");
+        }
+        for worktree in &snapshot.worktrees {
+            assert_eq!(
+                lookups.current.contains(&worktree.path),
+                canonical(&worktree.path) == root,
+                "{}",
+                worktree.path.display()
+            );
+        }
+        for name in ["feature", "main", "v1"] {
+            let full = format!("refs/heads/{name}");
+            assert_eq!(
+                lookups.hidden_heads.contains(name),
+                snapshot.hidden.contains(&full)
+            );
+            let full = format!("refs/tags/{name}");
+            assert_eq!(
+                lookups.hidden_tags.contains(name),
+                snapshot.hidden.contains(&full)
+            );
+        }
+        for (remote, branch) in [("origin", "team/x"), ("origin/team", "x"), ("origin", "y")] {
+            let full = format!("refs/remotes/{remote}/{branch}");
+            assert_eq!(
+                lookups.remote_hidden(remote, branch),
+                snapshot.hidden.contains(&full),
+                "{full}"
+            );
+        }
+        assert_eq!(RowLookups::new(None, &link), RowLookups::default());
+    }
 
     #[test]
     fn stash_titles_drop_gits_prefix() {
@@ -3710,9 +3883,9 @@ mod tests {
         // A branch checked out elsewhere opens its worktree instead of switching.
         panel.read_with(cx, |panel, cx| {
             let snapshot = panel.snapshot(cx).unwrap();
-            let elsewhere = panel.worktree_of("feature/login", snapshot, cx).unwrap();
+            let elsewhere = panel.worktree_of("feature/login", snapshot).unwrap();
             assert_eq!(canonical(&elsewhere.path), canonical(&expected));
-            assert!(panel.worktree_of("main", snapshot, cx).is_none());
+            assert!(panel.worktree_of("main", snapshot).is_none());
         });
 
         // Removing one with changes asks before forcing.
