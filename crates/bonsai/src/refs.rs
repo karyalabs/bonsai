@@ -269,7 +269,8 @@ pub struct RefsPanel {
 
 /// What the sidebar's rows look up in the snapshot, worked out once when it
 /// changes rather than on every frame: finding a branch's worktree resolves
-/// paths on disk, and the snapshot lists hidden refs in a `Vec`.
+/// paths on disk, the snapshot lists hidden refs in a `Vec`, and with 200
+/// branches each remote branch's row would search them all.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RowLookups {
     /// Each branch checked out in a worktree other than this one, with
@@ -277,11 +278,22 @@ struct RowLookups {
     elsewhere: HashMap<String, PathBuf>,
     /// The listed paths of the worktree that is this one.
     current: HashSet<PathBuf>,
-    /// Hidden refs by short name: local branches, remote branches
-    /// (`remote/name`) and tags.
+    /// Hidden refs by short name: local branches and tags.
     hidden_heads: HashSet<String>,
-    hidden_remotes: HashSet<String>,
     hidden_tags: HashSet<String>,
+    /// The local branches' names, so checking out a remote branch knows
+    /// whether a local branch of that name exists.
+    local_branches: HashSet<String>,
+    /// The remotes, then any remote only a remote branch names, each with
+    /// its branches but `HEAD` in the snapshot's order.
+    remotes: Vec<RemoteRows>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RemoteRows {
+    name: String,
+    /// Each branch's name and whether it is hidden.
+    branches: Vec<(String, bool)>,
 }
 
 impl RowLookups {
@@ -302,21 +314,39 @@ impl RowLookups {
                     .or_insert_with(|| worktree.path.clone());
             }
         }
+        let mut hidden_remotes = HashSet::new();
         for full in &snapshot.hidden {
             if let Some(name) = full.strip_prefix("refs/heads/") {
                 lookups.hidden_heads.insert(name.to_owned());
             } else if let Some(name) = full.strip_prefix("refs/remotes/") {
-                lookups.hidden_remotes.insert(name.to_owned());
+                hidden_remotes.insert(name);
             } else if let Some(name) = full.strip_prefix("refs/tags/") {
                 lookups.hidden_tags.insert(name.to_owned());
             }
         }
+        lookups.local_branches = snapshot.branches.iter().map(|b| b.name.clone()).collect();
+        let mut index: HashMap<&str, usize> = HashMap::new();
+        let remotes = snapshot.remotes.iter().map(|r| r.name.as_str());
+        for name in remotes.chain(snapshot.remote_branches.iter().map(|b| b.remote.as_str())) {
+            index.entry(name).or_insert_with(|| {
+                lookups.remotes.push(RemoteRows {
+                    name: name.to_owned(),
+                    branches: Vec::new(),
+                });
+                lookups.remotes.len() - 1
+            });
+        }
+        for branch in &snapshot.remote_branches {
+            if branch.name == "HEAD" {
+                continue;
+            }
+            let hidden = !hidden_remotes.is_empty()
+                && hidden_remotes.contains(format!("{}/{}", branch.remote, branch.name).as_str());
+            lookups.remotes[index[branch.remote.as_str()]]
+                .branches
+                .push((branch.name.clone(), hidden));
+        }
         lookups
-    }
-
-    fn remote_hidden(&self, remote: &str, branch: &str) -> bool {
-        !self.hidden_remotes.is_empty()
-            && self.hidden_remotes.contains(&format!("{remote}/{branch}"))
     }
 }
 
@@ -1631,7 +1661,7 @@ impl RefsPanel {
     fn remote_menu(&self, remote: &str, branch: &str, cx: &mut Context<Self>) -> Vec<MenuItem> {
         let this = cx.entity().downgrade();
         let full = format!("{remote}/{branch}");
-        let target = self.remote_checkout(remote, branch, cx);
+        let target = self.remote_checkout(remote, branch);
         let integrate = self.integrate_items(&full, cx);
         let oid = self.snapshot(cx).and_then(|s| {
             s.remote_branches
@@ -1753,11 +1783,8 @@ impl RefsPanel {
 
     /// Switching to a remote branch checks out a local branch of the same
     /// name when one exists, and otherwise creates a tracking branch.
-    fn remote_checkout(&self, remote: &str, branch: &str, cx: &gpui_kit::App) -> Checkout {
-        let exists = self
-            .snapshot(cx)
-            .is_some_and(|s| s.branches.iter().any(|b| b.name == branch));
-        if exists {
+    fn remote_checkout(&self, remote: &str, branch: &str) -> Checkout {
+        if self.lookups.local_branches.contains(branch) {
             Checkout::Branch(branch.to_owned())
         } else {
             Checkout::Remote {
@@ -3038,12 +3065,7 @@ impl Render for RefsPanel {
                 list = list.child(self.render_submodules(snapshot, cx));
             }
 
-            let mut remotes: Vec<&str> = snapshot.remotes.iter().map(|r| r.name.as_str()).collect();
-            for branch in &snapshot.remote_branches {
-                if !remotes.contains(&branch.remote.as_str()) {
-                    remotes.push(&branch.remote);
-                }
-            }
+            let remotes = &self.lookups.remotes;
             list = list.child(
                 div()
                     .mt(px(12.))
@@ -3066,7 +3088,8 @@ impl Render for RefsPanel {
                     ),
             );
             let shown = !self.collapsed_sections.contains("remotes");
-            for remote in remotes.into_iter().filter(|_| shown) {
+            for rows in remotes.iter().filter(|_| shown) {
+                let remote = rows.name.as_str();
                 let collapsed = self.collapsed_remotes.contains(remote);
                 let key = remote.to_owned();
                 let menu_remote = remote.to_owned();
@@ -3103,35 +3126,27 @@ impl Render for RefsPanel {
                 if collapsed {
                     continue;
                 }
-                for branch in snapshot
-                    .remote_branches
-                    .iter()
-                    .filter(|b| b.remote == remote && b.name != "HEAD")
-                {
-                    let target = self.remote_checkout(remote, &branch.name, cx);
-                    let (r, b) = (remote.to_owned(), branch.name.clone());
+                for (branch, hidden) in &rows.branches {
+                    let target = self.remote_checkout(remote, branch);
+                    let (r, b) = (remote.to_owned(), branch.clone());
                     list = list.child(
                         div()
                             .id(SharedString::from(format!(
-                                "remote-branch-row:{remote}/{}",
-                                branch.name
+                                "remote-branch-row:{remote}/{branch}"
                             )))
                             .pl(px(16.))
                             .on_drag(
                                 DraggedBranch {
-                                    revision: format!("{remote}/{}", branch.name),
+                                    revision: format!("{remote}/{branch}"),
                                 },
                                 |dragged, _, _, cx| cx.new(|_| dragged.clone()),
                             )
                             .child(
                                 SidebarItem::new(
-                                    SharedString::from(format!(
-                                        "remote-branch:{remote}/{}",
-                                        branch.name
-                                    )),
-                                    branch.name.clone(),
+                                    SharedString::from(format!("remote-branch:{remote}/{branch}")),
+                                    branch.clone(),
                                 )
-                                .icon(icon(if self.lookups.remote_hidden(remote, &branch.name) {
+                                .icon(icon(if *hidden {
                                     LucideIcon::EyeOff
                                 } else {
                                     LucideIcon::Cloud
@@ -3271,7 +3286,7 @@ impl Render for RefsPanel {
 
 #[cfg(test)]
 mod tests {
-    use bonsai_git::{Git, Repository};
+    use bonsai_git::{Git, Remote, RemoteBranch, Repository};
     use gpui_kit::TestAppContext;
 
     use super::*;
@@ -3324,7 +3339,7 @@ mod tests {
         std::os::unix::fs::symlink(&main, &link).unwrap();
         #[cfg(not(unix))]
         let link = main.clone();
-        let snapshot = snapshot_with(
+        let mut snapshot = snapshot_with(
             vec![
                 worktree(&main, Some("main")),
                 worktree(&feature, Some("feature")),
@@ -3339,6 +3354,36 @@ mod tests {
                 "refs/tags/v1",
             ],
         );
+        let oid = || Oid::new("b".repeat(40));
+        snapshot.branches = ["main", "team/x"]
+            .map(|name| Branch {
+                name: name.to_owned(),
+                oid: oid(),
+                is_head: false,
+                upstream: None,
+            })
+            .to_vec();
+        snapshot.remotes = ["upstream", "origin"]
+            .map(|name| Remote {
+                name: name.to_owned(),
+                fetch_url: None,
+                push_url: None,
+            })
+            .to_vec();
+        // `origin/team` is a remote only its branch names.
+        snapshot.remote_branches = [
+            ("origin", "HEAD"),
+            ("origin", "team/x"),
+            ("origin/team", "x"),
+            ("origin", "main"),
+            ("origin", "y"),
+        ]
+        .map(|(remote, name)| RemoteBranch {
+            remote: remote.to_owned(),
+            name: name.to_owned(),
+            oid: oid(),
+        })
+        .to_vec();
         let lookups = RowLookups::new(Some(&snapshot), &link);
         let root = canonical(&link);
         for branch in ["main", "feature", "gone", "missing"] {
@@ -3369,14 +3414,44 @@ mod tests {
                 snapshot.hidden.contains(&full)
             );
         }
-        for (remote, branch) in [("origin", "team/x"), ("origin/team", "x"), ("origin", "y")] {
-            let full = format!("refs/remotes/{remote}/{branch}");
+        for name in ["main", "team/x", "y"] {
             assert_eq!(
-                lookups.remote_hidden(remote, branch),
-                snapshot.hidden.contains(&full),
-                "{full}"
+                lookups.local_branches.contains(name),
+                snapshot.branches.iter().any(|b| b.name == name),
+                "{name}"
             );
         }
+        // The remotes and their rows, as the sidebar gathered them.
+        let mut remotes: Vec<&str> = snapshot.remotes.iter().map(|r| r.name.as_str()).collect();
+        for branch in &snapshot.remote_branches {
+            if !remotes.contains(&branch.remote.as_str()) {
+                remotes.push(&branch.remote);
+            }
+        }
+        let searched: Vec<RemoteRows> = remotes
+            .into_iter()
+            .map(|remote| RemoteRows {
+                name: remote.to_owned(),
+                branches: snapshot
+                    .remote_branches
+                    .iter()
+                    .filter(|b| b.remote == remote && b.name != "HEAD")
+                    .map(|b| {
+                        let full = format!("refs/remotes/{remote}/{}", b.name);
+                        (b.name.clone(), snapshot.hidden.contains(&full))
+                    })
+                    .collect(),
+            })
+            .collect();
+        assert_eq!(lookups.remotes, searched);
+        assert_eq!(
+            lookups.remotes[1].branches,
+            [
+                ("team/x".to_owned(), true),
+                ("main".to_owned(), false),
+                ("y".to_owned(), false)
+            ]
+        );
         assert_eq!(RowLookups::new(None, &link), RowLookups::default());
     }
 
