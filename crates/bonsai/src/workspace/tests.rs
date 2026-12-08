@@ -460,6 +460,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.pull",
         "repository.push",
         "repository.purge",
+        "repository.fix-authors",
         "repository.scan-history",
         "edit.undo",
         "repository.settings",

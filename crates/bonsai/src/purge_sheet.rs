@@ -25,7 +25,7 @@ use gpui_icons::{LucideIcon, lucide};
 use crate::{
     confirm::Confirm,
     file_icon::file_icon,
-    repository::{RepositoryEvent, RepositoryModel},
+    repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonVariant},
         checkbox::Checkbox,
@@ -39,6 +39,8 @@ use crate::{
 
 /// A finished force push: the remote and Git's error, if any.
 type PushOutcome = (String, Result<(), String>);
+
+const STEPS: [&str; 3] = ["Choose files", "Review", "Rewrite"];
 
 /// Up to this many matching paths, the picker opens every folder.
 const EXPAND_LIMIT: usize = 300;
@@ -450,8 +452,13 @@ impl PurgeSheet {
         let outcome = self.outcome.clone();
         let step = self.step.clone();
         self.model.update(cx, |model, cx| {
-            model.run(
+            model.run_with(
                 "Purge from history",
+                // git gc prunes the old commits: its backup is the way back.
+                UndoHints {
+                    irreversible: true,
+                    ..UndoHints::default()
+                },
                 move |repository| {
                     let report = repository
                         .purge(&targets, &backup_dir, &|s| {
@@ -642,7 +649,7 @@ impl PurgeSheet {
             .flex_col()
             .gap(px(10.))
             .child(dialog_title("purge.title", cx).child("Purge from History"))
-            .child(stepper(0, &theme))
+            .child(stepper(&STEPS, 0, &theme))
             .child(dialog_description("purge.description", cx).child(
                 "Remove files such as a committed .env from every commit on every branch and tag. The files stay on disk, untracked.",
             ))
@@ -1045,7 +1052,7 @@ impl PurgeSheet {
             .flex_col()
             .gap(px(12.))
             .child(dialog_title("purge.title", cx).child("Purge from History"))
-            .child(stepper(1, &theme))
+            .child(stepper(&STEPS, 1, &theme))
             .when(!scan.found(), |this| {
                 this.child(dialog_description("purge.none", cx).child("Nothing in this repository's history matches."))
             })
@@ -1242,13 +1249,10 @@ impl PurgeSheet {
 
 /// The three steps across the top of the sheet, with `current` highlighted
 /// and the ones before it checked.
-fn stepper(current: usize, theme: &UiTheme) -> gpui_kit::Div {
+pub(crate) fn stepper(labels: &[&'static str], current: usize, theme: &UiTheme) -> gpui_kit::Div {
     let c = &theme.colors;
     let mut row = div().flex().items_center().gap(px(8.));
-    for (i, label) in ["Choose files", "Review", "Rewrite"]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, label) in labels.iter().copied().enumerate() {
         if i > 0 {
             row = row.child(div().w(px(24.)).h(px(1.)).bg(c.border));
         }
@@ -1335,7 +1339,7 @@ pub(crate) fn callout(
 }
 
 /// A big number with a label under it.
-fn stat(value: usize, label: &str, theme: &UiTheme) -> gpui_kit::Div {
+pub(crate) fn stat(value: usize, label: &str, theme: &UiTheme) -> gpui_kit::Div {
     div()
         .flex_1()
         .flex()
@@ -1360,7 +1364,7 @@ fn stat(value: usize, label: &str, theme: &UiTheme) -> gpui_kit::Div {
 }
 
 /// A path or ref as a small monospace pill.
-fn pill(text: String, theme: &UiTheme) -> gpui_kit::Div {
+pub(crate) fn pill(text: String, theme: &UiTheme) -> gpui_kit::Div {
     div()
         .px(px(6.))
         .py(px(1.))
@@ -1371,7 +1375,7 @@ fn pill(text: String, theme: &UiTheme) -> gpui_kit::Div {
         .child(text)
 }
 
-fn short_ref(name: &str) -> String {
+pub(crate) fn short_ref(name: &str) -> String {
     name.strip_prefix("refs/heads/")
         .or_else(|| name.strip_prefix("refs/remotes/"))
         .or_else(|| name.strip_prefix("refs/tags/"))
@@ -1441,7 +1445,7 @@ impl Render for PurgeSheet {
                     .flex_col()
                     .gap(px(12.))
                     .child(dialog_title("purge.title", cx).child("Purge from History"))
-                    .child(stepper(2, &theme))
+                    .child(stepper(&STEPS, 2, &theme))
                     .child(
                         div()
                             .text_sm()

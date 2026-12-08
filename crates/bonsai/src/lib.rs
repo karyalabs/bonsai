@@ -5,6 +5,7 @@ pub mod accounts_sheet;
 pub mod activity_panel;
 pub mod app_sheets;
 pub mod askpass;
+pub mod authors_sheet;
 pub mod avatar;
 pub mod bisect_bar;
 pub mod blame_view;

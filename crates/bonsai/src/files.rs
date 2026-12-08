@@ -995,6 +995,7 @@ impl FilesView {
         let hints = UndoHints {
             backup: vec![path.clone()],
             reset: None,
+            irreversible: false,
         };
         self.model.update(cx, |model, cx| {
             model.run_with(

@@ -6,6 +6,7 @@
 //! and verifies nothing reachable still has the paths. It never pushes. The
 //! files stay on disk; they become untracked.
 
+mod authors;
 mod pattern;
 mod scan;
 mod stream;
@@ -17,6 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub use authors::{AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, Identity};
 pub use pattern::PurgeTarget;
 use pattern::bytes_to_os;
 pub use scan::{
@@ -42,6 +44,12 @@ pub enum PurgeBlocker {
     OtherWorktrees(usize),
     /// There is no history to purge.
     NoCommits,
+    /// A shallow clone: the oldest commits it has would be rewritten as
+    /// root commits, and a force push would cut the remote's history short.
+    Shallow,
+    /// HEAD is detached on commits no branch or tag reaches, which a
+    /// rewrite of branches and tags would leave behind.
+    DetachedOffBranch,
 }
 
 impl PurgeBlocker {
@@ -69,6 +77,30 @@ impl PurgeBlocker {
                 if *count == 1 { "" } else { "s" }
             ),
             Self::NoCommits => "This repository has no commits yet.".to_owned(),
+            Self::Shallow => {
+                "This is a shallow clone. Fetch the full history first, so the rewrite doesn't cut it short."
+                    .to_owned()
+            }
+            Self::DetachedOffBranch => {
+                "HEAD is detached on commits no branch or tag has. Switch to a branch, or make one here, first."
+                    .to_owned()
+            }
+        }
+    }
+
+    /// A sentence for the Fix Authors in History sheet.
+    #[must_use]
+    pub fn authors_message(&self) -> String {
+        match self {
+            Self::UncommittedChanges => {
+                "Commit or stash your changes first. Fixing authors rewrites branches, so the work tree must be clean."
+                    .to_owned()
+            }
+            Self::OtherWorktrees(count) => format!(
+                "This repository has {count} other worktree{}. Remove them before fixing authors.",
+                if *count == 1 { "" } else { "s" }
+            ),
+            other => other.message(),
         }
     }
 }
@@ -209,6 +241,9 @@ impl Repository {
         }
         if self.refs()?.is_empty() {
             blockers.push(PurgeBlocker::NoCommits);
+        }
+        if self.is_shallow()? {
+            blockers.push(PurgeBlocker::Shallow);
         }
         Ok(blockers)
     }
