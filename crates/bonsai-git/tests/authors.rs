@@ -242,3 +242,207 @@ fn history_before_the_first_change_keeps_its_hashes() {
     let changed: Vec<&str> = report.refs.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(changed, ["refs/heads/main", "refs/tags/v0"]);
 }
+
+fn rewrite(repository: &Repository, from: &[Identity], to: &Identity) -> bonsai_git::AuthorReport {
+    let backups = tempfile::tempdir().unwrap();
+    repository
+        .rewrite_authors(from, to, backups.path(), &|_| {})
+        .unwrap()
+}
+
+fn plain_repo() -> (tempfile::TempDir, Repository) {
+    let dir = tempfile::tempdir().unwrap();
+    let repository = Repository::init(&git(), dir.path(), Some("main")).unwrap();
+    run(dir.path(), &["config", "user.name", WORK.0]);
+    run(dir.path(), &["config", "user.email", WORK.1]);
+    (dir, repository)
+}
+
+#[test]
+fn lists_tagger_only_identities() {
+    let (dir, repository) = plain_repo();
+    let root = dir.path();
+    commit_as(root, BOB, BOB, "a.txt", "bob");
+    run(
+        root,
+        &[
+            "-c",
+            "user.name=Tess",
+            "-c",
+            "user.email=tess@example.com",
+            "tag",
+            "-a",
+            "v1",
+            "-m",
+            "v1",
+        ],
+    );
+    let found = repository.history_identities().unwrap();
+    let tess = found
+        .iter()
+        .find(|i| i.identity == Identity::new("Tess", "tess@example.com"))
+        .expect("the tagger is listed");
+    assert_eq!((tess.commits, tess.tags), (0, 1));
+}
+
+#[test]
+fn changes_only_the_case_of_an_email() {
+    let (dir, repository) = plain_repo();
+    let root = dir.path();
+    let shouty = ("Ada", "ADA@home.example");
+    commit_as(root, shouty, shouty, "a.txt", "one");
+    commit_as(root, HOME, HOME, "a.txt", "two");
+    let report = rewrite(
+        &repository,
+        &[Identity::new(shouty.0, shouty.1)],
+        &Identity::new(HOME.0, HOME.1),
+    );
+    assert_eq!(
+        report.lines_changed, 2,
+        "only the upper-case commit changes"
+    );
+    assert_eq!(
+        people(root, "main"),
+        [
+            "Ada <ada@home.example>|Ada <ada@home.example>",
+            "Ada <ada@home.example>|Ada <ada@home.example>",
+        ]
+    );
+}
+
+#[test]
+fn rewrites_commits_in_another_encoding() {
+    let (dir, repository) = plain_repo();
+    let root = dir.path();
+    // A Latin-1 commit by José, then one by Ada (work) on top of it.
+    let latin1_name = b"Jos\xe9";
+    let latin1_message = b"caf\xe9\n";
+    std::fs::write(root.join("a.txt"), "one").unwrap();
+    std::fs::write(root.join("msg"), latin1_message).unwrap();
+    run(root, &["add", "a.txt"]);
+    let output = git()
+        .run(
+            &git()
+                .command([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "i18n.commitEncoding=ISO-8859-1",
+                    "commit",
+                    "-q",
+                    "-F",
+                    "msg",
+                ])
+                .cwd(root)
+                .env(
+                    "GIT_AUTHOR_NAME",
+                    <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(latin1_name),
+                )
+                .env("GIT_AUTHOR_EMAIL", "jose@example.com"),
+        )
+        .map(drop);
+    output.unwrap();
+    std::fs::remove_file(root.join("msg")).unwrap();
+    commit_as(root, WORK, WORK, "a.txt", "two");
+    let jose = Identity::new("Jos\u{e9}", "jose@example.com");
+    assert!(
+        repository
+            .history_identities()
+            .unwrap()
+            .iter()
+            .any(|i| i.identity == jose),
+        "names are read in UTF-8"
+    );
+
+    // Changing José's own commit, which is in Latin-1.
+    rewrite(
+        &repository,
+        &[jose],
+        &Identity::new("José", "jose@home.example"),
+    );
+    assert_eq!(
+        run(root, &["log", "-1", "--format=%an <%ae>|%s", "main~1"]).trim(),
+        "José <jose@home.example>|café"
+    );
+}
+
+#[test]
+fn rewrites_a_tag_of_a_tag() {
+    let (dir, repository) = plain_repo();
+    let root = dir.path();
+    commit_as(root, WORK, WORK, "a.txt", "one");
+    run(
+        root,
+        &[
+            "-c",
+            "user.name=Bob",
+            "-c",
+            "user.email=bob@example.com",
+            "tag",
+            "-a",
+            "inner",
+            "-m",
+            "inner",
+        ],
+    );
+    run(
+        root,
+        &[
+            "-c",
+            "user.name=Bob",
+            "-c",
+            "user.email=bob@example.com",
+            "tag",
+            "-a",
+            "outer",
+            "-m",
+            "outer",
+            "inner",
+        ],
+    );
+    let scan = repository
+        .author_rewrite_scan(&[Identity::new(WORK.0, WORK.1)])
+        .unwrap();
+    assert!(scan.refs.contains(&"refs/tags/outer".to_owned()));
+    rewrite(
+        &repository,
+        &[Identity::new(WORK.0, WORK.1)],
+        &Identity::new(HOME.0, HOME.1),
+    );
+    assert_eq!(
+        run(root, &["rev-parse", "outer^{commit}"]),
+        run(root, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn refuses_a_shallow_clone_or_a_detached_head_off_every_branch() {
+    let (origin, _) = plain_repo();
+    commit_as(origin.path(), WORK, WORK, "a.txt", "one");
+    commit_as(origin.path(), WORK, WORK, "a.txt", "two");
+    let clones = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", origin.path().display());
+    run(
+        clones.path(),
+        &["clone", "-q", "--depth", "1", &url, "shallow"],
+    );
+    let shallow = Repository::open(&git(), &clones.path().join("shallow")).unwrap();
+    let work = [Identity::new(WORK.0, WORK.1)];
+    assert!(
+        shallow
+            .author_rewrite_scan(&work)
+            .unwrap()
+            .blockers
+            .contains(&PurgeBlocker::Shallow)
+    );
+
+    let (dir, repository) = plain_repo();
+    let root = dir.path();
+    commit_as(root, WORK, WORK, "a.txt", "one");
+    run(root, &["switch", "-q", "--detach"]);
+    commit_as(root, WORK, WORK, "a.txt", "loose");
+    assert_eq!(
+        repository.author_rewrite_scan(&work).unwrap().blockers,
+        [PurgeBlocker::DetachedOffBranch]
+    );
+}

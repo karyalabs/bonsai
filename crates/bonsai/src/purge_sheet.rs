@@ -25,7 +25,7 @@ use gpui_icons::{LucideIcon, lucide};
 use crate::{
     confirm::Confirm,
     file_icon::file_icon,
-    repository::{RepositoryEvent, RepositoryModel},
+    repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonVariant},
         checkbox::Checkbox,
@@ -452,8 +452,13 @@ impl PurgeSheet {
         let outcome = self.outcome.clone();
         let step = self.step.clone();
         self.model.update(cx, |model, cx| {
-            model.run(
+            model.run_with(
                 "Purge from history",
+                // git gc prunes the old commits: its backup is the way back.
+                UndoHints {
+                    irreversible: true,
+                    ..UndoHints::default()
+                },
                 move |repository| {
                     let report = repository
                         .purge(&targets, &backup_dir, &|s| {

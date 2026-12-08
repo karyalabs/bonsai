@@ -426,6 +426,7 @@ impl RepositoryModel {
         let record = matches!(operation.history, UndoRole::Record)
             && !operation.quiet
             && !operation.hints.irreversible;
+        let irreversible = operation.hints.irreversible;
         let UndoHints { backup, reset, .. } = operation.hints;
         let run = operation.run;
         let work = cx.background_spawn(async move {
@@ -461,7 +462,12 @@ impl RepositoryModel {
                 this.apply_snapshot(snapshot, cx);
                 let changes_after = this.snapshot.as_ref().map(|s| &s.changes);
                 let worktree_changed = changes_before.as_ref() != changes_after;
-                let undo = if result.is_ok() {
+                let undo = if result.is_ok() && irreversible {
+                    // The objects older undo and redo steps name may be gone.
+                    this.undo.clear();
+                    this.redo.clear();
+                    UndoNote::None
+                } else if result.is_ok() {
                     this.note_history(&name, history, states, worktree_changed, reset)
                 } else {
                     this.restore_history(history);

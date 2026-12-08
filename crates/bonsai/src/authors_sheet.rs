@@ -50,6 +50,11 @@ pub enum Phase {
     Done(AuthorReport),
     Failed(SharedString),
     Restored(usize),
+    /// Asks before restoring `bundle`; Cancel goes back to `back`.
+    ConfirmRestore {
+        bundle: PathBuf,
+        back: Box<Phase>,
+    },
 }
 
 pub struct AuthorsSheet {
@@ -61,6 +66,8 @@ pub struct AuthorsSheet {
     selected: BTreeSet<Identity>,
     name: Entity<InputState>,
     email: Entity<InputState>,
+    /// The repository's name, typed to confirm the rewrite.
+    confirm: Entity<InputState>,
     outcome: Arc<Mutex<Option<Result<AuthorReport, String>>>>,
     step: Arc<Mutex<Option<AuthorStep>>>,
     restored: Arc<Mutex<Option<Result<usize, String>>>>,
@@ -82,7 +89,13 @@ impl AuthorsSheet {
     ) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("New name"));
         let email = cx.new(|cx| InputState::new(window, cx).placeholder("New email"));
+        let confirm = cx.new(|cx| InputState::new(window, cx).placeholder("Repository name"));
         let subscriptions = vec![
+            cx.subscribe_in(&confirm, window, |this, _, event, _, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.rewrite(cx),
+                _ => {}
+            }),
             cx.subscribe_in(&name, window, |_, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -107,6 +120,7 @@ impl AuthorsSheet {
             selected: BTreeSet::new(),
             name,
             email,
+            confirm,
             outcome: Arc::new(Mutex::new(None)),
             step: Arc::new(Mutex::new(None)),
             restored: Arc::new(Mutex::new(None)),
@@ -121,6 +135,18 @@ impl AuthorsSheet {
 
     fn repository(&self, cx: &gpui_kit::App) -> Repository {
         self.model.read(cx).repository().clone()
+    }
+
+    fn repository_name(&self, cx: &gpui_kit::App) -> String {
+        self.repository(cx)
+            .root()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn confirmed(&self, cx: &gpui_kit::App) -> bool {
+        self.confirm.read(cx).value().trim() == self.repository_name(cx)
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,7 +245,7 @@ impl AuthorsSheet {
         let Phase::Preview(scan) = &self.phase else {
             return;
         };
-        if !scan.blockers.is_empty() || !scan.found() {
+        if !scan.blockers.is_empty() || !scan.found() || !self.confirmed(cx) {
             return;
         }
         self.phase = Phase::Running;
@@ -335,6 +361,14 @@ impl AuthorsSheet {
         cx.notify();
     }
 
+    /// Asks before restoring `bundle`, coming back to the current step on
+    /// Cancel.
+    pub fn ask_restore(&mut self, bundle: PathBuf, cx: &mut Context<Self>) {
+        let back = Box::new(self.phase.clone());
+        self.phase = Phase::ConfirmRestore { bundle, back };
+        cx.notify();
+    }
+
     /// Restores a backup bundle: the one this rewrite wrote, or one the
     /// user picks.
     pub fn restore(&mut self, bundle: PathBuf, cx: &mut Context<Self>) {
@@ -370,7 +404,7 @@ impl AuthorsSheet {
             if let Ok(Ok(Some(paths))) = prompt.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = this.update(cx, |this, cx| this.restore(path, cx));
+                let _ = this.update(cx, |this, cx| this.ask_restore(path, cx));
             }
         }));
     }
@@ -464,11 +498,7 @@ impl AuthorsSheet {
                             .flex_none()
                             .text_xs()
                             .text_color(c.muted_foreground)
-                            .child(format!(
-                                "{} commit{}",
-                                found.commits,
-                                if found.commits == 1 { "" } else { "s" }
-                            )),
+                            .child(counts(found.commits, found.tags)),
                     ),
             );
         }
@@ -552,6 +582,8 @@ impl AuthorsSheet {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let ready = scan.blockers.is_empty() && scan.found();
+        let name = self.repository_name(cx);
+        let can_rewrite = ready && self.confirmed(cx);
         let to = self.replacement(cx);
         let label = |text: &str| {
             div()
@@ -659,8 +691,19 @@ impl AuthorsSheet {
                             .flex_none()
                             .text_color(c.destructive),
                     )
-                    .child(b.message())
+                    .child(b.authors_message())
             }))
+            .when(ready, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .text_sm()
+                        .child(format!("Type {name} to confirm."))
+                        .child(Input::new(&self.confirm).aria_label("Repository name")),
+                )
+            })
             .child(
                 Confirm::new(
                     "authors",
@@ -672,7 +715,7 @@ impl AuthorsSheet {
                     |this, _, cx| this.rewrite(cx),
                 )
                 .cancel_label("Back")
-                .enabled(ready)
+                .enabled(can_rewrite)
                 .footer(cx),
             )
             .into_any_element()
@@ -763,7 +806,7 @@ impl AuthorsSheet {
                             .variant(ButtonVariant::Outline)
                             .label("Restore Original History")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.restore(backup.clone(), cx);
+                                this.ask_restore(backup.clone(), cx);
                             })),
                     )
                     .child(
@@ -827,6 +870,52 @@ impl AuthorsSheet {
     }
 }
 
+impl AuthorsSheet {
+    fn render_confirm_restore(
+        &self,
+        bundle: &std::path::Path,
+        back: Phase,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let file = bundle
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let restore = bundle.to_path_buf();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(dialog_title("authors.title", cx).child("Restore from Backup?"))
+            .child(dialog_description("authors.restore-description", cx).child(format!(
+                "Every branch, tag and remote branch in {file} goes back to where the backup has it. Commits made on them since the backup are no longer on those branches, though Recover Lost Commits can still find them."
+            )))
+            .child(
+                Confirm::new(
+                    "authors.restore",
+                    "Restore",
+                    move |this: &mut Self, _, cx| {
+                        this.phase = back.clone();
+                        cx.notify();
+                    },
+                    move |this, _, cx| this.restore(restore.clone(), cx),
+                )
+                .footer(cx),
+            )
+            .into_any_element()
+    }
+}
+
+/// "3 commits", "1 tag", or "3 commits · 1 tag".
+fn counts(commits: usize, tags: usize) -> String {
+    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    match (commits, tags) {
+        (_, 0) => plural(commits, "commit"),
+        (0, _) => plural(tags, "tag"),
+        _ => format!("{} · {}", plural(commits, "commit"), plural(tags, "tag")),
+    }
+}
+
 impl Render for AuthorsSheet {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
@@ -869,6 +958,7 @@ impl Render for AuthorsSheet {
             Phase::Preview(scan) => self.render_preview(&scan, cx),
             Phase::Done(report) => self.render_done(&report, cx),
             Phase::Failed(error) => closing("Fixing Authors Failed", error, cx),
+            Phase::ConfirmRestore { bundle, back } => self.render_confirm_restore(&bundle, *back, cx),
             Phase::Restored(count) => closing(
                 "History Restored",
                 format!(
@@ -948,7 +1038,15 @@ mod tests {
             };
             assert_eq!(scan.commits, 1);
             sheet.rewrite(cx);
+            assert!(
+                matches!(sheet.phase(), Phase::Preview(_)),
+                "the rewrite waits for the repository's name"
+            );
         });
+        let confirm = sheet.read_with(cx, |sheet, _| sheet.confirm.clone());
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        confirm.update_in(cx, |input, window, cx| input.set_value(name, window, cx));
+        sheet.update(cx, AuthorsSheet::rewrite);
         cx.run_until_parked();
         assert_eq!(
             git(root, &["log", "-1", "--format=%an <%ae>"]).trim(),
@@ -963,7 +1061,16 @@ mod tests {
             Phase::Done(report) => report.backup.clone(),
             other => panic!("expected done, got {other:?}"),
         });
-        sheet.update(cx, |sheet, cx| sheet.restore(backup, cx));
+        sheet.update(cx, |sheet, cx| {
+            sheet.ask_restore(backup, cx);
+            assert!(matches!(sheet.phase(), Phase::ConfirmRestore { .. }));
+        });
+        sheet.update(cx, |sheet, cx| {
+            let Phase::ConfirmRestore { bundle, .. } = sheet.phase().clone() else {
+                unreachable!()
+            };
+            sheet.restore(bundle, cx);
+        });
         cx.run_until_parked();
         assert_eq!(git(root, &["rev-parse", "HEAD"]), before);
         sheet.update(cx, |sheet, _| {
