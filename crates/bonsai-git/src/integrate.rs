@@ -162,6 +162,18 @@ impl Repository {
         self.integrate(vec!["rebase".into(), onto.into()])
     }
 
+    /// Moves the current branch's commits after `upstream` onto `onto`,
+    /// leaving behind `upstream` and everything before it: for a branch
+    /// started from the wrong place, or one whose base was squash-merged.
+    pub fn rebase_onto(&self, onto: &str, upstream: &str) -> Result<Integration> {
+        self.integrate(vec![
+            "rebase".into(),
+            "--onto".into(),
+            onto.into(),
+            upstream.into(),
+        ])
+    }
+
     /// Applies these commits, oldest first, on the current branch.
     pub fn cherry_pick(&self, commits: &[&str]) -> Result<Integration> {
         let mut args: Vec<OsString> = vec!["cherry-pick".into()];

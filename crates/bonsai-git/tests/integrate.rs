@@ -314,3 +314,28 @@ fn cherry_picks_and_reverts_several_commits() {
     assert!(!root.join("b.txt").exists());
     assert_eq!(subjects(root).len(), 5);
 }
+
+#[test]
+fn moves_a_branchs_own_commits_onto_another_branch() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    // feature was started from topic by mistake; only its last two commits
+    // are its own.
+    run(root, &["switch", "-qc", "topic"]);
+    commit(root, "t.txt", "topic\n", "topic work");
+    run(root, &["switch", "-qc", "feature"]);
+    commit(root, "f.txt", "one\n", "feature one");
+    commit(root, "f.txt", "two\n", "feature two");
+    let topic = run(root, &["rev-parse", "topic"]).trim().to_owned();
+
+    let result = repository.rebase_onto("main", &topic).unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(subjects(root), ["feature two", "feature one", "base"]);
+    assert!(!root.join("t.txt").exists());
+    assert_eq!(
+        run(root, &["branch", "--show-current"]).trim(),
+        "feature",
+        "the branch stays checked out"
+    );
+}

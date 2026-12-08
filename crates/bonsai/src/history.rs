@@ -388,6 +388,28 @@ pub fn unpushed(snapshot: &Snapshot, commits: &[CommitInfo]) -> HashSet<Oid> {
     out
 }
 
+/// Whether `target` is `from` or one of its ancestors among `commits`.
+fn reaches(commits: &[CommitInfo], from: &Oid, target: &Oid) -> bool {
+    let parents: HashMap<&Oid, &[Oid]> = commits
+        .iter()
+        .map(|c| (&c.oid, c.parents.as_slice()))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut stack = vec![from];
+    while let Some(oid) = stack.pop() {
+        if oid == target {
+            return true;
+        }
+        if !seen.insert(oid) {
+            continue;
+        }
+        if let Some(next) = parents.get(oid) {
+            stack.extend(next.iter());
+        }
+    }
+    false
+}
+
 /// The graph row for a commit. Its ref labels are drawn in the row content
 /// (see [`HistoryView::render_row`]), where they can shrink.
 fn graph_row(commit: &CommitInfo, row: &Row) -> GraphRow {
@@ -1476,6 +1498,66 @@ impl HistoryView {
         });
     }
 
+    /// Moves the current branch's commits from `oid` on (`oid` included)
+    /// onto `onto`, leaving behind what came before `oid`.
+    pub fn move_onto(&mut self, oid: Oid, base: Oid, onto: String, cx: &mut Context<Self>) {
+        let name = format!("Move commits from {} onto {onto}", short(&oid));
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.rebase_onto(&onto, base.as_str()).map(drop),
+                cx,
+            );
+        });
+    }
+
+    /// Move Commits from Here onto: a submenu of the other local branches,
+    /// for a commit on the current branch whose parent is loaded or known.
+    fn move_onto_item(
+        &self,
+        commit: &CommitInfo,
+        base: &Oid,
+        cx: &mut Context<Self>,
+    ) -> Option<MenuItem> {
+        let snapshot = self.model.read(cx).snapshot()?;
+        let head = snapshot.branches.iter().find(|b| b.is_head)?.oid.clone();
+        if !reaches(&self.commits, &head, &commit.oid) {
+            return None;
+        }
+        let this = cx.entity().downgrade();
+        let mut targets: Vec<&str> = snapshot
+            .branches
+            .iter()
+            .filter(|b| !b.is_head)
+            .map(|b| b.name.as_str())
+            .collect();
+        targets.sort_unstable();
+        if targets.is_empty() {
+            return None;
+        }
+        let items: Vec<MenuItem> = targets
+            .into_iter()
+            .map(|target| {
+                let oid = commit.oid.clone();
+                let base = base.clone();
+                let onto = target.to_owned();
+                MenuItem::new(
+                    SharedString::from(format!("history.move-onto.{target}")),
+                    target.to_owned(),
+                )
+                .icon(LucideIcon::GitBranch)
+                .on_click(with_this(&this, move |view, cx| {
+                    view.move_onto(oid.clone(), base.clone(), onto.clone(), cx);
+                }))
+            })
+            .collect();
+        Some(
+            MenuItem::submenu("history.move-onto", "Move Commits from Here onto", items)
+                .icon(LucideIcon::GitPullRequestArrow)
+                .description("Moves this and later commits to another branch"),
+        )
+    }
+
     /// Edit Commits and its shortcuts, for a commit that isn't a merge.
     fn edit_items(&self, commit: &CommitInfo, cx: &mut Context<Self>) -> Vec<MenuItem> {
         if commit.parents.len() > 1 {
@@ -1547,6 +1629,12 @@ impl HistoryView {
                         preset: vec![(commit.oid.clone(), RebaseAction::Squash)],
                     })),
             );
+        }
+        if let Some(item) = base
+            .as_ref()
+            .and_then(|base| self.move_onto_item(commit, base, cx))
+        {
+            items.push(item);
         }
         items.push(
             MenuItem::new("history.drop", "Drop…")
@@ -2285,6 +2373,22 @@ mod tests {
             texts(Some(&web)).last().unwrap().1,
             "https://github.com/acme/app/commit/0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn reaches_follows_every_parent() {
+        let commits = [
+            commit("m", &["c", "s"]),
+            commit("s", &["a"]),
+            commit("c", &["a"]),
+            commit("a", &[]),
+            commit("x", &["a"]),
+        ];
+        assert!(reaches(&commits, &Oid::new("m"), &Oid::new("s")));
+        assert!(reaches(&commits, &Oid::new("m"), &Oid::new("a")));
+        assert!(reaches(&commits, &Oid::new("m"), &Oid::new("m")));
+        assert!(!reaches(&commits, &Oid::new("m"), &Oid::new("x")));
+        assert!(!reaches(&commits, &Oid::new("c"), &Oid::new("s")));
     }
 
     #[test]
