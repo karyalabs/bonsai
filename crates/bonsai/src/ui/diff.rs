@@ -80,9 +80,11 @@ pub struct DiffIntent {
 const HUNK_MARKER: &str = "diff.hunk";
 
 /// The whole-hunk ranges for [`DiffView::hunk_action`], with their gutter
-/// markers built once. Cloning it is cheap, so a frame doesn't copy every
-/// range and build every marker again; build it off the main thread when
-/// the diff loads.
+/// markers built once. Cloning it is cheap, so a frame doesn't copy the
+/// ranges or work out the markers' positions again; build it off the main
+/// thread when the diff loads. A frame still clones each marker into the
+/// diff, which indexes them by line, since GPUI Kit's `Diff` takes them by
+/// value.
 #[derive(Clone, Default)]
 pub struct DiffHunks {
     ranges: Arc<[DiffLineRange]>,
