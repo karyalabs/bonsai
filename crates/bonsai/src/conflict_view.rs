@@ -16,6 +16,7 @@ use crate::{
     repository::RepositoryModel,
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
+        input::{Textarea, TextareaState},
         menu::{Menu, MenuItem, MenuState},
         theme::UiTheme,
     },
@@ -46,6 +47,8 @@ pub struct ConflictView {
     menus: Vec<Entity<MenuState>>,
     /// Whether the detail pane shows the resolver instead of the diff.
     shown: bool,
+    /// The conflict being edited by hand, and its text.
+    editing: Option<(usize, Entity<TextareaState>)>,
     load: Option<Task<()>>,
 }
 
@@ -60,6 +63,7 @@ impl ConflictView {
             resolutions: Vec::new(),
             menus: Vec::new(),
             shown: false,
+            editing: None,
             load: None,
         }
     }
@@ -115,6 +119,7 @@ impl ConflictView {
         if !same {
             self.status = Status::Loading;
             self.resolutions.clear();
+            self.editing = None;
         }
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move { repository.read_conflicts(&path) });
@@ -153,6 +158,60 @@ impl ConflictView {
             *slot = resolution;
             cx.notify();
         }
+    }
+
+    fn conflict_at(&self, index: usize) -> Option<&bonsai_git::Conflict> {
+        let Status::Ready(segments) = &self.status else {
+            return None;
+        };
+        segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Conflict(conflict) => Some(conflict),
+                Segment::Common(_) => None,
+            })
+            .nth(index)
+    }
+
+    /// Opens conflict `index` for editing by hand, starting from what it
+    /// resolves to now, or both sides when it isn't resolved yet.
+    pub fn edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conflict) = self.conflict_at(index) else {
+            return;
+        };
+        let current = self
+            .resolutions
+            .get(index)
+            .cloned()
+            .flatten()
+            .unwrap_or(Resolution::Both);
+        let lines = conflict.resolved(&current);
+        let text: String = lines.concat();
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let text = text.strip_suffix('\r').unwrap_or(text).to_owned();
+        let rows = lines.len().clamp(3, 16);
+        let input = cx.new(|cx| TextareaState::new(window, cx).rows(rows));
+        input.update(cx, |input, cx| input.set_value(text, window, cx));
+        gpui_kit::Focusable::focus_handle(input.read(cx), cx).focus(window, cx);
+        self.editing = Some((index, input));
+        cx.notify();
+    }
+
+    /// Uses the edited text for the conflict being edited.
+    pub fn finish_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((index, input)) = self.editing.take() else {
+            return;
+        };
+        let text = input.read(cx).value().to_string();
+        if let Some(resolution) = self.conflict_at(index).map(|c| c.custom(&text)) {
+            self.resolve(index, Some(resolution), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
+        cx.notify();
     }
 
     /// Resolves every conflict left with one side.
@@ -311,6 +370,7 @@ fn resolution_name(resolution: &Resolution, ours: &str, theirs: &str) -> String 
         Resolution::Both => format!("Kept both, {ours} first"),
         Resolution::BothTheirsFirst => format!("Kept both, {theirs} first"),
         Resolution::Neither => "Removed both".to_owned(),
+        Resolution::Custom(_) => "Edited by hand".to_owned(),
     }
 }
 
@@ -470,65 +530,89 @@ impl ConflictView {
                         )
                     }),
             )
-            .child(if resolution.is_some() {
-                div()
-                    .child(
-                        Button::new(("conflict.undo", index))
-                            .variant(ButtonVariant::Ghost)
+            .child(
+                if self.editing.as_ref().is_some_and(|(at, _)| *at == index) {
+                    div().into_any_element()
+                } else if resolution.is_some() {
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .child(
+                            Button::new(("conflict.edit-again", index))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Xs)
+                                .label("Edit…")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.edit(index, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("conflict.undo", index))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Xs)
+                                .child(
+                                    lucide(LucideIcon::Undo2)
+                                        .size(px(12.))
+                                        .text_color(c.foreground),
+                                )
+                                .label("Change")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resolve(index, None, cx);
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    let pick = |id: &'static str, label: String, resolution: Resolution| {
+                        Button::new((id, index))
+                            .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Xs)
-                            .child(
-                                lucide(LucideIcon::Undo2)
-                                    .size(px(12.))
-                                    .text_color(c.foreground),
-                            )
-                            .label("Change")
+                            .label(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.resolve(index, None, cx);
-                            })),
-                    )
-                    .into_any_element()
-            } else {
-                let pick = |id: &'static str, label: String, resolution: Resolution| {
-                    Button::new((id, index))
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Xs)
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.resolve(index, Some(resolution.clone()), cx);
-                        }))
-                };
-                let mut buttons = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(pick(
-                        "conflict.ours",
-                        format!("Use {ours}"),
-                        Resolution::Ours,
-                    ))
-                    .child(pick(
-                        "conflict.theirs",
-                        format!("Use {theirs}"),
-                        Resolution::Theirs,
-                    ))
-                    .child(pick(
-                        "conflict.both",
-                        "Use Both".to_owned(),
-                        Resolution::Both,
-                    ));
-                if let Some(menu) = self.menus.get(index) {
-                    buttons = buttons.child(
-                        Menu::new(menu, "More ways to resolve")
-                            .trigger_style_with(ghost_trigger(theme, ButtonSize::IconXs))
-                            .trigger(
-                                lucide(LucideIcon::Ellipsis)
-                                    .size(px(13.))
-                                    .text_color(c.foreground),
-                            ),
-                    );
-                }
-                buttons.into_any_element()
-            });
+                                this.resolve(index, Some(resolution.clone()), cx);
+                            }))
+                    };
+                    let mut buttons = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(pick(
+                            "conflict.ours",
+                            format!("Use {ours}"),
+                            Resolution::Ours,
+                        ))
+                        .child(pick(
+                            "conflict.theirs",
+                            format!("Use {theirs}"),
+                            Resolution::Theirs,
+                        ))
+                        .child(pick(
+                            "conflict.both",
+                            "Use Both".to_owned(),
+                            Resolution::Both,
+                        ))
+                        .child(
+                            Button::new(("conflict.edit", index))
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Xs)
+                                .label("Edit…")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.edit(index, window, cx);
+                                })),
+                        );
+                    if let Some(menu) = self.menus.get(index) {
+                        buttons = buttons.child(
+                            Menu::new(menu, "More ways to resolve")
+                                .trigger_style_with(ghost_trigger(theme, ButtonSize::IconXs))
+                                .trigger(
+                                    lucide(LucideIcon::Ellipsis)
+                                        .size(px(13.))
+                                        .text_color(c.foreground),
+                                ),
+                        );
+                    }
+                    buttons.into_any_element()
+                },
+            );
         let side = |name: &'static str,
                     label: &str,
                     lines: &[String],
@@ -566,8 +650,49 @@ impl ConflictView {
                 .child(code_block(lines, color, color.opacity(0.08).into(), theme))
                 .into_any_element()
         };
-        let body = match &resolution {
-            Some(resolution) => div()
+        let editing = self
+            .editing
+            .as_ref()
+            .filter(|(at, _)| *at == index)
+            .map(|(_, input)| input.clone());
+        let body = match (&resolution, editing) {
+            (_, Some(input)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(10.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child("Write what this part of the file should say."),
+                )
+                .child(
+                    div()
+                        .font_family(theme.fonts.mono.clone())
+                        .child(Textarea::new(&input).aria_label("Resolved text")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(6.))
+                        .child(
+                            Button::new(("conflict.edit-cancel", index))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))),
+                        )
+                        .child(
+                            Button::new(("conflict.edit-done", index))
+                                .size(ButtonSize::Sm)
+                                .label("Use This Text")
+                                .on_click(cx.listener(|this, _, _, cx| this.finish_edit(cx))),
+                        ),
+                )
+                .into_any_element(),
+            (Some(resolution), None) => div()
                 .py(px(4.))
                 .child(code_block(
                     &conflict.resolved(resolution),
@@ -576,7 +701,7 @@ impl ConflictView {
                     theme,
                 ))
                 .into_any_element(),
-            None => div()
+            (None, None) => div()
                 .flex()
                 .flex_col()
                 .pb(px(6.))

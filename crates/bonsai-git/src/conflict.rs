@@ -37,6 +37,8 @@ pub enum Resolution {
     BothTheirsFirst,
     /// Neither side.
     Neither,
+    /// Lines written by hand, each with its line ending.
+    Custom(Vec<String>),
 }
 
 impl Conflict {
@@ -49,6 +51,7 @@ impl Conflict {
             Resolution::Both => join_lines(&self.ours, &self.theirs),
             Resolution::BothTheirsFirst => join_lines(&self.theirs, &self.ours),
             Resolution::Neither => Vec::new(),
+            Resolution::Custom(lines) => lines.clone(),
         }
     }
 
@@ -101,6 +104,29 @@ fn join_lines(first: &[String], second: &[String]) -> Vec<String> {
     let mut lines = with_ending(first, ending);
     lines.extend(second.iter().cloned());
     lines
+}
+
+impl Conflict {
+    /// `text` as a [`Resolution::Custom`], split into lines that end the way
+    /// the conflict's lines do. A last line without an ending gets one, as
+    /// the lines after the conflict start on a line of their own.
+    #[must_use]
+    pub fn custom(&self, text: &str) -> Resolution {
+        let ending = self
+            .ours
+            .iter()
+            .chain(&self.theirs)
+            .find_map(|l| l.ends_with("\r\n").then_some("\r\n"))
+            .unwrap_or("\n");
+        let lines = text
+            .split_inclusive('\n')
+            .map(|line| {
+                let bare = line.trim_end_matches(['\r', '\n']);
+                format!("{bare}{ending}")
+            })
+            .collect();
+        Resolution::Custom(lines)
+    }
 }
 
 /// What a marker line starts, if it is one: `<`, `|`, `=` or `>`, with the
@@ -333,6 +359,11 @@ mod tests {
             ..Conflict::default()
         };
         assert_eq!(conflict.resolved(&Resolution::Both), ["x\n", "y\n"]);
+        assert_eq!(conflict.resolved(&conflict.custom("a\nb")), ["a\n", "b\n"]);
+        assert_eq!(
+            conflict.resolved(&conflict.custom("")),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
