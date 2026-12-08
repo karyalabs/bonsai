@@ -118,14 +118,19 @@ impl Conflict {
             .chain(&self.theirs)
             .find_map(|l| l.ends_with("\r\n").then_some("\r\n"))
             .unwrap_or("\n");
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let lines = text
             .split_inclusive('\n')
-            .map(|line| {
-                let bare = line.trim_end_matches(['\r', '\n']);
-                format!("{bare}{ending}")
-            })
+            .map(|line| format!("{}{ending}", line.trim_end_matches('\n')))
             .collect();
         Resolution::Custom(lines)
+    }
+
+    /// Whether `text` has a line that reads as a conflict marker, which
+    /// would make the saved file look conflicted again.
+    #[must_use]
+    pub fn has_markers(text: &str) -> bool {
+        text.lines().any(|line| marker_kind(line).is_some())
     }
 }
 
@@ -364,6 +369,19 @@ mod tests {
             conflict.resolved(&conflict.custom("")),
             Vec::<String>::new()
         );
+        // What Edit… shows comes back unchanged, blank lines included.
+        let blank = Conflict {
+            ours: vec!["a\r\n".into(), "\r\n".into()],
+            theirs: vec!["\r\n".into()],
+            ..Conflict::default()
+        };
+        for side in [Resolution::Ours, Resolution::Theirs] {
+            let lines = blank.resolved(&side);
+            assert_eq!(blank.resolved(&blank.custom(&lines.concat())), lines);
+        }
+        assert_eq!(blank.resolved(&blank.custom("x\ny")), ["x\r\n", "y\r\n"]);
+        assert!(Conflict::has_markers("a\n=======\nb"));
+        assert!(!Conflict::has_markers("a == b\n<<<<<< six"));
     }
 
     #[test]

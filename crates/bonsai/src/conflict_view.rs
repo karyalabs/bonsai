@@ -49,6 +49,8 @@ pub struct ConflictView {
     shown: bool,
     /// The conflict being edited by hand, and its text.
     editing: Option<(usize, Entity<TextareaState>)>,
+    /// Why the edited text can't be used yet.
+    edit_error: Option<SharedString>,
     load: Option<Task<()>>,
 }
 
@@ -64,6 +66,7 @@ impl ConflictView {
             menus: Vec::new(),
             shown: false,
             editing: None,
+            edit_error: None,
             load: None,
         }
     }
@@ -135,10 +138,14 @@ impl ConflictView {
                         // Keep choices made before a reread of the same file.
                         if !same || this.resolutions.len() != count {
                             this.resolutions = vec![None; count];
+                            this.editing = None;
                         }
                         this.status = Status::Ready(segments);
                     }
-                    Err(error) => this.status = Status::Failed(error.to_string().into()),
+                    Err(error) => {
+                        this.status = Status::Failed(error.to_string().into());
+                        this.editing = None;
+                    }
                 }
                 this.rebuild_menus(cx);
                 cx.notify();
@@ -176,6 +183,12 @@ impl ConflictView {
     /// Opens conflict `index` for editing by hand, starting from what it
     /// resolves to now, or both sides when it isn't resolved yet.
     pub fn edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.as_ref().is_some_and(|(at, _)| *at != index) {
+            self.finish_edit(cx);
+            if self.editing.is_some() {
+                return;
+            }
+        }
         let Some(conflict) = self.conflict_at(index) else {
             return;
         };
@@ -187,22 +200,33 @@ impl ConflictView {
             .unwrap_or(Resolution::Both);
         let lines = conflict.resolved(&current);
         let text: String = lines.concat();
-        let text = text.strip_suffix('\n').unwrap_or(&text);
-        let text = text.strip_suffix('\r').unwrap_or(text).to_owned();
-        let rows = lines.len().clamp(3, 16);
+        let rows = (lines.len() + 1).clamp(3, 16);
         let input = cx.new(|cx| TextareaState::new(window, cx).rows(rows));
-        input.update(cx, |input, cx| input.set_value(text, window, cx));
-        gpui_kit::Focusable::focus_handle(input.read(cx), cx).focus(window, cx);
+        input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.focus(window, cx);
+        });
         self.editing = Some((index, input));
+        self.edit_error = None;
         cx.notify();
     }
 
-    /// Uses the edited text for the conflict being edited.
+    /// Uses the edited text for the conflict being edited. Text with a
+    /// conflict marker line stays open, with a note why.
     pub fn finish_edit(&mut self, cx: &mut Context<Self>) {
-        let Some((index, input)) = self.editing.take() else {
+        let Some((index, input)) = self.editing.clone() else {
             return;
         };
         let text = input.read(cx).value().to_string();
+        if bonsai_git::Conflict::has_markers(&text) {
+            self.edit_error = Some(
+                "Remove the conflict marker lines (<<<<<<<, ======= or >>>>>>>) first.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.editing = None;
+        self.edit_error = None;
         if let Some(resolution) = self.conflict_at(index).map(|c| c.custom(&text)) {
             self.resolve(index, Some(resolution), cx);
         }
@@ -211,13 +235,15 @@ impl ConflictView {
 
     pub fn cancel_edit(&mut self, cx: &mut Context<Self>) {
         self.editing = None;
+        self.edit_error = None;
         cx.notify();
     }
 
     /// Resolves every conflict left with one side.
     pub fn resolve_rest(&mut self, resolution: &Resolution, cx: &mut Context<Self>) {
-        for slot in &mut self.resolutions {
-            if slot.is_none() {
+        let editing = self.editing.as_ref().map(|(at, _)| *at);
+        for (index, slot) in self.resolutions.iter_mut().enumerate() {
+            if slot.is_none() && Some(index) != editing {
                 *slot = Some(resolution.clone());
             }
         }
@@ -227,6 +253,11 @@ impl ConflictView {
     /// Writes the file with the chosen resolutions. When every conflict has
     /// one, the file is marked resolved too.
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        // An open edit is part of what's saved.
+        self.finish_edit(cx);
+        if self.editing.is_some() {
+            return;
+        }
         let (Some(path), Status::Ready(segments)) = (self.path.clone(), &self.status) else {
             return;
         };
@@ -672,6 +703,9 @@ impl ConflictView {
                         .font_family(theme.fonts.mono.clone())
                         .child(Textarea::new(&input).aria_label("Resolved text")),
                 )
+                .when_some(self.edit_error.clone(), |this, error| {
+                    this.child(div().text_xs().text_color(c.destructive).child(error))
+                })
                 .child(
                     div()
                         .flex()
