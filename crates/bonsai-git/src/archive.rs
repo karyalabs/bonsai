@@ -65,3 +65,35 @@ impl Repository {
         Ok(())
     }
 }
+
+impl Repository {
+    /// Writes every branch and tag, with all their history, to a single
+    /// bundle file at `path`: a backup, or a way to move the repository
+    /// without a server. Clone opens it like a URL. Fails when the
+    /// repository has no branches or tags yet.
+    pub fn save_bundle(&self, path: &Path) -> Result<()> {
+        let git = self.git();
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "bundle".as_ref(),
+            "create".as_ref(),
+            "--quiet".as_ref(),
+            path.as_os_str(),
+        ];
+        // HEAD tells a clone which branch to check out.
+        if !self.head_is_unborn()? {
+            args.push("HEAD".as_ref());
+        }
+        args.extend::<[&std::ffi::OsStr; 2]>(["--branches".as_ref(), "--tags".as_ref()]);
+        git.run(&git.command(args).cwd(self.root()))?;
+        git.run(
+            &git.command([
+                std::ffi::OsStr::new("bundle"),
+                "verify".as_ref(),
+                "--quiet".as_ref(),
+                path.as_os_str(),
+            ])
+            .cwd(self.root()),
+        )?;
+        Ok(())
+    }
+}

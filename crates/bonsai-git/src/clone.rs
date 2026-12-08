@@ -74,7 +74,10 @@ impl CloneProgress {
 #[must_use]
 pub fn clone_name(url: &str) -> Option<String> {
     let trimmed = url.trim().trim_end_matches('/');
-    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let trimmed = trimmed
+        .strip_suffix(".git")
+        .or_else(|| trimmed.strip_suffix(".bundle"))
+        .unwrap_or(trimmed);
     let trimmed = trimmed.trim_end_matches('/');
     let name = trimmed.rsplit(['/', ':', '\\']).next()?;
     (!name.is_empty() && name != "." && name != "..").then(|| name.to_owned())

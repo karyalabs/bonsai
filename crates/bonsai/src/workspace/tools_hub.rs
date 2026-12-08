@@ -193,6 +193,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::FolderTree,
             ),
             tool(
+                "repository.save-bundle",
+                "Save as Bundle",
+                "Every branch and tag in one file, to back up or move the repository without a server.",
+                LucideIcon::Package,
+            ),
+            tool(
                 "repository.settings",
                 "Repository Settings",
                 "Identity, signing, hooks, LFS, sparse checkout and maintenance.",
