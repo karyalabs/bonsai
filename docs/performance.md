@@ -88,6 +88,26 @@ diff of the 50,000-line file 48 ms, and a message search across all history
   `TreeState::expand_folders` rebuilds the visible rows once, not once per
   folder.
 
+## December 2026
+
+Run on 2026-12-08 on the same kind of machine, after the features added
+since November. Every budget still holds. Two new measurements found misses:
+
+| What | Before | After | Budget |
+|---|---|---|---|
+| Read a selection of all 10,000 changes (⌘A, then a render or the context menu) | 953 ms | 17 ms (0.5 ms of it in gpuicn 0.13.26) | 8 ms |
+| Find the unpushed commits (↑ marks) with all history loaded | O(all loaded commits) on every page | 6 µs | 8 ms |
+
+- **Selections are sets.** The Changes list checked each row against every
+  selected id, and built the commit's target lists with `Vec::contains`:
+  10,000 × 10,000 comparisons for a full selection.
+- **Rows are shared, not copied.** Each frame of the Changes list copied all
+  10,000 rows into its row builder, and the tree built a map of copies.
+- **Unpushed commits stop early.** History worked out the ↑ marks by walking
+  the upstream's whole loaded history for every page it appended. It now
+  paints commits in the order Git lists them and stops once nothing left can
+  be unpushed, usually within a few rows.
+
 ## Known limits
 
 - The first History page waits on `git log --topo-order` over every branch

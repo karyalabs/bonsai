@@ -351,25 +351,18 @@ pub fn labels(snapshot: &Snapshot) -> HashMap<Oid, Vec<GraphLabel>> {
 
 /// The commits on local branches that their upstreams don't have yet,
 /// among `commits`: what pushing those branches would send.
+///
+/// `commits` are in Git's topological order (no parent before its
+/// children), so one pass that paints each commit with the tips it is
+/// reachable from finds them. A commit's paint is final when the pass
+/// reaches it, and the pass stops once no commit painted by the branch
+/// alone is left, which is usually within the first few rows rather than
+/// the whole loaded history. A tip that isn't loaded yet comes after every
+/// loaded commit, so none of them is reachable from it.
 #[must_use]
 pub fn unpushed(snapshot: &Snapshot, commits: &[CommitInfo]) -> HashSet<Oid> {
-    let parents: HashMap<&Oid, &[Oid]> = commits
-        .iter()
-        .map(|c| (&c.oid, c.parents.as_slice()))
-        .collect();
-    let walk = |from: &Oid, stop: &HashSet<Oid>| {
-        let mut seen = HashSet::new();
-        let mut stack = vec![from.clone()];
-        while let Some(oid) = stack.pop() {
-            if stop.contains(&oid) || !parents.contains_key(&oid) || !seen.insert(oid.clone()) {
-                continue;
-            }
-            if let Some(next) = parents.get(&oid) {
-                stack.extend(next.iter().cloned());
-            }
-        }
-        seen
-    };
+    const BRANCH: u8 = 1;
+    const UPSTREAM: u8 = 2;
     let mut out = HashSet::new();
     for branch in &snapshot.branches {
         let Some(tracking) = branch.upstream.as_ref().filter(|t| t.ahead > 0 && !t.gone) else {
@@ -382,8 +375,40 @@ pub fn unpushed(snapshot: &Snapshot, commits: &[CommitInfo]) -> HashSet<Oid> {
         else {
             continue;
         };
-        let pushed = walk(&upstream.oid, &HashSet::new());
-        out.extend(walk(&branch.oid, &pushed));
+        // Painted commits the pass hasn't reached, and how many of them
+        // only the branch reaches.
+        let mut paint: HashMap<&Oid, u8> = HashMap::new();
+        paint.insert(&branch.oid, BRANCH);
+        *paint.entry(&upstream.oid).or_default() |= UPSTREAM;
+        let mut branch_only = usize::from(paint[&branch.oid] == BRANCH);
+        let mut found = 0u32;
+        for commit in commits {
+            if branch_only == 0 || found >= tracking.ahead {
+                break;
+            }
+            let Some(flags) = paint.remove(&commit.oid) else {
+                continue;
+            };
+            if flags == BRANCH {
+                branch_only -= 1;
+                found += 1;
+                out.insert(commit.oid.clone());
+            }
+            for parent in &commit.parents {
+                let old = paint.get(parent).copied().unwrap_or(0);
+                let new = old | flags;
+                if old == new {
+                    continue;
+                }
+                if old == BRANCH {
+                    branch_only -= 1;
+                }
+                if new == BRANCH {
+                    branch_only += 1;
+                }
+                paint.insert(parent, new);
+            }
+        }
     }
     out
 }
@@ -504,7 +529,7 @@ pub struct HistoryView {
     keep: Option<String>,
     /// How far a reload pages looking for `keep` before giving up on it.
     keep_depth: usize,
-    labels: HashMap<Oid, Vec<GraphLabel>>,
+    labels: Rc<HashMap<Oid, Vec<GraphLabel>>>,
     search: Search,
     paging: Paging,
     /// Whether the repository is a shallow clone, so the history stops
@@ -704,7 +729,7 @@ impl HistoryView {
             reader: None,
             keep: None,
             keep_depth: 0,
-            labels: HashMap::new(),
+            labels: Rc::default(),
             search: Search::default(),
             paging: Paging::More,
             shallow: false,
@@ -873,7 +898,7 @@ impl HistoryView {
         let snapshot = self.model.read(cx).snapshot();
         self.refs_key = snapshot.map(refs_key);
         if skip == 0 {
-            self.labels = snapshot.map(labels).unwrap_or_default();
+            self.labels = Rc::new(snapshot.map(labels).unwrap_or_default());
         }
         let repository = self.model.read(cx).repository().clone();
         let mut filter = self.search.filter.clone();
@@ -1983,7 +2008,7 @@ impl Render for HistoryView {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let commits = self.commits.clone();
-        let labels: Rc<HashMap<Oid, Vec<GraphLabel>>> = Rc::new(self.labels.clone());
+        let labels = self.labels.clone();
         let ci = self.ci.clone();
         let unpushed = self.unpushed_commits(cx);
         let row_theme = theme.clone();
@@ -2337,6 +2362,83 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, ["b", "c", "m", "s"]);
+    }
+
+    fn tracking_snapshot(tip: &str, upstream: &str, ahead: u32) -> Snapshot {
+        use bonsai_git::{Branch, RemoteBranch, Tracking};
+        Snapshot {
+            head: Head::Branch {
+                name: "main".into(),
+                oid: Some(Oid::new(tip)),
+            },
+            changes: Vec::new(),
+            branches: vec![Branch {
+                name: "main".into(),
+                oid: Oid::new(tip),
+                is_head: true,
+                upstream: Some(Tracking {
+                    name: "origin/main".into(),
+                    gone: false,
+                    ahead,
+                    behind: 1,
+                }),
+            }],
+            remote_branches: vec![RemoteBranch {
+                remote: "origin".into(),
+                name: "main".into(),
+                oid: Oid::new(upstream),
+            }],
+            tags: Vec::new(),
+            remotes: Vec::new(),
+            stashes: Vec::new(),
+            worktrees: Vec::new(),
+            submodules: Vec::new(),
+            operation: None,
+            descriptions: std::collections::BTreeMap::new(),
+            hidden: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    fn sorted(set: HashSet<Oid>) -> Vec<String> {
+        let mut found: Vec<_> = set.into_iter().map(|o| o.as_str().to_owned()).collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn unpushed_skips_what_a_diverged_upstream_has() {
+        // main (l2, l1) and origin/main (r1) both grew from b, and the
+        // upstream merged a side commit s that main merged too.
+        let commits = [
+            commit("r1", &["b", "s"]),
+            commit("l2", &["l1"]),
+            commit("l1", &["b", "s"]),
+            commit("s", &["a"]),
+            commit("b", &["a"]),
+            commit("a", &[]),
+        ];
+        let snapshot = tracking_snapshot("l2", "r1", 2);
+        assert_eq!(sorted(unpushed(&snapshot, &commits)), ["l1", "l2"]);
+    }
+
+    #[test]
+    fn unpushed_counts_every_loaded_commit_before_an_unloaded_upstream() {
+        // origin/main is further down than the loaded page.
+        let commits = [commit("c", &["b"]), commit("b", &["a"])];
+        let snapshot = tracking_snapshot("c", "a", 2);
+        assert_eq!(sorted(unpushed(&snapshot, &commits)), ["b", "c"]);
+    }
+
+    #[test]
+    fn unpushed_in_a_long_history_is_only_the_new_commit() {
+        let mut commits = vec![commit("new", &["c0"])];
+        for i in 0..10_000 {
+            let parent = format!("c{}", i + 1);
+            commits.push(commit(&format!("c{i}"), &[parent.as_str()]));
+        }
+        let snapshot = tracking_snapshot("new", "c0", 1);
+        assert_eq!(sorted(unpushed(&snapshot, &commits)), ["new"]);
     }
 
     #[test]

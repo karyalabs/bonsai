@@ -224,10 +224,13 @@ pub fn tree_nodes(rows: &[ChangeRow]) -> Vec<TreeNode> {
 }
 
 /// Whether the row with `row_id` is `selected_id` or sits in that folder.
-fn covers(selected_id: &str, row_id: &str) -> bool {
-    selected_id == row_id
-        || ((selected_id.ends_with('/') || selected_id.ends_with(':'))
-            && row_id.starts_with(selected_id))
+/// Whether `row_id`, or a folder or group that holds it, is in `selected`:
+fn is_covered(selected: &HashSet<SharedString>, row_id: &str) -> bool {
+    selected.contains(row_id)
+        || row_id
+            .char_indices()
+            .filter(|(_, c)| *c == '/' || *c == ':')
+            .any(|(i, _)| selected.contains(&row_id[..=i]))
 }
 
 /// Every folder id in `nodes`.
@@ -255,17 +258,21 @@ impl Targets {
     #[must_use]
     pub fn from_rows<'a>(rows: impl IntoIterator<Item = &'a ChangeRow>) -> Self {
         let mut targets = Self::default();
+        // Each list once per path, without scanning the list per row, which
+        // took a second for a selection of 10,000 changes.
+        let mut seen: HashSet<(Group, &Path)> = HashSet::new();
         for row in rows {
             let Some(change) = &row.change else { continue };
+            if !seen.insert((row.group, change.path.as_path())) {
+                continue;
+            }
             let list = match row.group {
                 Group::Staged => &mut targets.staged,
                 Group::Unstaged => &mut targets.unstaged,
                 Group::Untracked => &mut targets.untracked,
                 Group::Conflicted => &mut targets.conflicted,
             };
-            if !list.contains(&change.path) {
-                list.push(change.path.clone());
-            }
+            list.push(change.path.clone());
         }
         targets
     }
@@ -334,7 +341,11 @@ impl ChangeRow {
 
 pub struct ChangesView {
     model: Entity<RepositoryModel>,
-    rows: Vec<ChangeRow>,
+    /// Shared with each frame's row builder, which would otherwise copy
+    /// every row (10,000 of them in a large work tree) on every render.
+    rows: Rc<Vec<ChangeRow>>,
+    /// Each row's position in `rows`, by id, for the tree's rows.
+    row_index: Rc<HashMap<SharedString, usize>>,
     list: VirtualListState,
     tree: TreeState,
     /// Shows folders (gpuicn Tree) instead of a flat list per group.
@@ -489,7 +500,8 @@ impl ChangesView {
         });
         let mut this = Self {
             model,
-            rows: Vec::new(),
+            rows: Rc::default(),
+            row_index: Rc::default(),
             list,
             tree,
             tree_mode,
@@ -654,7 +666,13 @@ impl ChangesView {
                 );
             }
         }
-        self.rows = rows;
+        self.row_index = Rc::new(
+            rows.iter()
+                .enumerate()
+                .map(|(i, row)| (row.id.clone(), i))
+                .collect(),
+        );
+        self.rows = Rc::new(rows);
         self.load_counts(cx);
         self.rebuild_menu(cx);
         self.emit_focus(cx);
@@ -687,8 +705,19 @@ impl ChangesView {
                 })
                 .collect()
         };
+        // A set, so selecting all 10,000 changes isn't 10,000 × 10,000
+        // comparisons: each row looks up itself and its folders instead.
+        let folders = selected
+            .iter()
+            .any(|id| id.ends_with('/') || id.ends_with(':'));
+        let selected: HashSet<SharedString> = selected.into_iter().collect();
         self.rows.iter().filter(move |row| {
-            row.change.is_some() && selected.iter().any(|id| covers(id, &row.id))
+            row.change.is_some()
+                && if folders {
+                    is_covered(&selected, &row.id)
+                } else {
+                    selected.contains(&row.id)
+                }
         })
     }
 
@@ -1585,12 +1614,8 @@ impl ChangesView {
 
     fn render_tree(&self, theme: &UiTheme, cx: &mut Context<Self>) -> Tree {
         // Group headings are the tree's top folders and share their ids.
-        let rows: Rc<HashMap<SharedString, ChangeRow>> = Rc::new(
-            self.rows
-                .iter()
-                .map(|row| (row.id.clone(), row.clone()))
-                .collect(),
-        );
+        let rows = self.rows.clone();
+        let index = self.row_index.clone();
         let row_theme = theme.clone();
         let view = cx.entity().downgrade();
         let row_view = view.clone();
@@ -1601,7 +1626,7 @@ impl ChangesView {
             "Changes",
             self.tree.clone(),
             move |row: &TreeRow, _, _| {
-                if let Some(change) = rows.get(&row.id) {
+                if let Some(change) = index.get(&row.id).and_then(|i| rows.get(*i)) {
                     return Self::render_row(
                         change,
                         &row_theme,
@@ -2270,10 +2295,18 @@ mod tests {
             folders,
             ["untracked:", "untracked:src/", "untracked:src/ui/"]
         );
+        let covers = |selected: &str, row: &str| {
+            is_covered(
+                &HashSet::from([SharedString::from(selected.to_owned())]),
+                row,
+            )
+        };
         assert!(covers("untracked:src/", "untracked:src/ui/a.rs"));
         assert!(covers("untracked:", "untracked:README.md"));
         assert!(!covers("untracked:src/", "untracked:srcx/a.rs"));
         assert!(!covers("untracked:src/b.rs", "untracked:src/b.rs.orig"));
+        assert!(!covers("untracked:src", "untracked:src/b.rs"));
+        assert!(covers("untracked:src/b.rs", "untracked:src/b.rs"));
     }
 
     #[test]
