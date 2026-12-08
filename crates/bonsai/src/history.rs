@@ -1523,9 +1523,6 @@ impl HistoryView {
         });
     }
 
-    /// Move Commits from Here onto: a submenu of the other local branches
-    /// and the remote branches they track, for a commit on the current
-    /// branch's own line with no merge after it.
     /// Whether `oid` is on the current branch's own line with no merge
     /// after it, so a rebase from its parent replays exactly it and the
     /// commits after it.
@@ -1549,6 +1546,9 @@ impl HistoryView {
         });
     }
 
+    /// Move Commits from Here onto: a submenu of the other local branches
+    /// and the remote branches they track, for a commit on the current
+    /// branch's own line with no merge after it.
     fn move_onto_item(
         &self,
         commit: &CommitInfo,
@@ -1699,7 +1699,7 @@ impl HistoryView {
             items.push(
                 MenuItem::new("history.sign", "Sign Commits from Here")
                     .icon(LucideIcon::Signature)
-                    .description("Signs this and later commits with your signing key")
+                    .description("Re-creates this and later commits, signed by you")
                     .on_click(with_this(&this, {
                         let oid = commit.oid.clone();
                         move |view, cx| view.sign_from(oid.clone(), cx)

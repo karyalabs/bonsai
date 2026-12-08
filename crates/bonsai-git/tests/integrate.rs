@@ -416,3 +416,31 @@ fn signs_commits_from_one_on() {
         "dirty\n"
     );
 }
+
+#[test]
+fn a_signing_failure_changes_nothing() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    commit(root, "a.txt", "one\n", "one");
+    commit(root, "a.txt", "two\n", "two");
+    for (key, value) in [
+        ("gpg.format", "openpgp"),
+        ("gpg.program", "false"),
+        ("gpg.ssh.program", "false"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    std::fs::write(root.join("a.txt"), "dirty\n").unwrap();
+    let before = run(root, &["rev-parse", "HEAD"]);
+    let first = run(root, &["rev-parse", "HEAD~1"]).trim().to_owned();
+
+    let result = repository.sign_commits_from(&first);
+
+    assert!(matches!(result, Err(bonsai_git::Error::Refused(_))));
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), before);
+    assert_eq!(repository.in_progress(), None);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "dirty\n"
+    );
+}

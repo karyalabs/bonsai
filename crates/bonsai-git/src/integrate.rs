@@ -188,14 +188,56 @@ impl Repository {
     /// # Errors
     /// As [`Repository::move_commits_onto`], or when Git can't sign.
     pub fn sign_commits_from(&self, first: &str) -> Result<Integration> {
+        if self.in_progress().is_some() {
+            return Err(Error::Refused(
+                "Finish or abort the operation in progress first.".to_owned(),
+            ));
+        }
         let parent = self.linear_parent(first, "signed")?;
-        self.integrate(vec![
+        // Sign once before anything moves, so a missing key or a signer
+        // that can't ask for a passphrase fails here. The probe commit is
+        // left dangling.
+        let probe = self.git().run(
+            &self
+                .git()
+                .command([
+                    "commit-tree",
+                    "-S",
+                    "-p",
+                    "HEAD",
+                    "-m",
+                    "probe",
+                    "HEAD^{tree}",
+                ])
+                .cwd(self.root()),
+        );
+        if let Err(error) = probe {
+            return Err(Error::Refused(format!("Git couldn't sign: {error}")));
+        }
+        let result = self.integrate(vec![
             "rebase".into(),
             "--autostash".into(),
             "--force-rebase".into(),
+            "--update-refs".into(),
             "--gpg-sign".into(),
             parent.into(),
-        ])
+        ]);
+        // Re-signing onto the same parent can't conflict, so any stop is a
+        // signing failure: put everything back as it was.
+        let stopped = matches!(
+            result,
+            Ok(Integration::Conflicts) | Err(Error::Failed { .. })
+        );
+        if stopped && self.in_progress() == Some(crate::InProgress::Rebase) {
+            let _ = self
+                .git()
+                .run(&self.git().command(["rebase", "--abort"]).cwd(self.root()));
+            if let Err(error) = result {
+                return Err(Error::Refused(format!("Git couldn't sign: {error}")));
+            }
+            return Err(Error::Refused("Git couldn't sign every commit.".to_owned()));
+        }
+        result
     }
 
     /// The parent of `first`, a commit on the current branch's own line
