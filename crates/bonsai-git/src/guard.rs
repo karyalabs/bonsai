@@ -78,6 +78,9 @@ impl Repository {
             "--no-ext-diff",
             "--no-renames",
             "--diff-filter=ACMR",
+            // `added_lines` strips `b/`, whatever `diff.noprefix` says.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
         ];
         patch.extend(base);
         let diff = self

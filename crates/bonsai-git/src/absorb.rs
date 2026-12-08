@@ -180,6 +180,9 @@ impl Repository {
             "--no-color",
             "--no-ext-diff",
             "--no-renames",
+            // `parse_hunks` reads `+++ b/`, whatever `diff.noprefix` says.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
         ])?;
         let mut assigned = Vec::new();
         for hunk in parse_hunks(&diff) {

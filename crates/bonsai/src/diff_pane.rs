@@ -2,7 +2,7 @@
 //! GPUI Kit's diff, unified or side by side.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -152,14 +152,17 @@ fn versions(target: &DiffTarget) -> (Option<FileVersion>, FileVersion) {
 }
 
 /// The whole-hunk ranges of every file in `patch`, for the gutter buttons.
-/// One pass over the patch, however many files it has.
+/// One pass over the patch, however many files it has. A file whose type
+/// changed is listed twice under one path, and its ranges are added once.
 fn hunk_ranges(patch: &str, files: &[DiffFile]) -> DiffHunks {
     let hunks = PatchHunks::new(patch);
     let side = |side: LineSide| match side {
         LineSide::Old => DiffSide::Original,
         LineSide::New => DiffSide::Modified,
     };
-    DiffHunks::new(files.iter().flat_map(|file| {
+    let mut seen = HashSet::new();
+    let files = files.iter().filter(|file| seen.insert(file.path().clone()));
+    DiffHunks::new(files.flat_map(|file| {
         let file_path = file.path().clone();
         hunks.file(&file_path).iter().map(move |(first, last)| {
             DiffLineRange::new(file_path.clone(), side(first.side), first.line, last.line)
