@@ -1526,6 +1526,29 @@ impl HistoryView {
     /// Move Commits from Here onto: a submenu of the other local branches
     /// and the remote branches they track, for a commit on the current
     /// branch's own line with no merge after it.
+    /// Whether `oid` is on the current branch's own line with no merge
+    /// after it, so a rebase from its parent replays exactly it and the
+    /// commits after it.
+    fn on_own_line(&self, oid: &Oid, cx: &App) -> bool {
+        self.model
+            .read(cx)
+            .snapshot()
+            .and_then(|s| s.branches.iter().find(|b| b.is_head))
+            .is_some_and(|head| on_linear_line(&self.commits, &head.oid, oid))
+    }
+
+    /// Signs `oid` and the commits after it on the current branch.
+    pub fn sign_from(&mut self, oid: Oid, cx: &mut Context<Self>) {
+        let name = format!("Sign commits from {}", short(&oid));
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.sign_commits_from(oid.as_str()).map(drop),
+                cx,
+            );
+        });
+    }
+
     fn move_onto_item(
         &self,
         commit: &CommitInfo,
@@ -1534,7 +1557,7 @@ impl HistoryView {
     ) -> Option<MenuItem> {
         let snapshot = self.model.read(cx).snapshot()?;
         let head = snapshot.branches.iter().find(|b| b.is_head)?;
-        if !on_linear_line(&self.commits, &head.oid, &commit.oid) {
+        if !self.on_own_line(&commit.oid, cx) {
             return None;
         }
         let mut targets: Vec<String> = snapshot
@@ -1671,6 +1694,17 @@ impl HistoryView {
             .and_then(|base| self.move_onto_item(commit, base, cx))
         {
             items.push(item);
+        }
+        if base.is_some() && self.on_own_line(&commit.oid, cx) {
+            items.push(
+                MenuItem::new("history.sign", "Sign Commits from Here")
+                    .icon(LucideIcon::Signature)
+                    .description("Signs this and later commits with your signing key")
+                    .on_click(with_this(&this, {
+                        let oid = commit.oid.clone();
+                        move |view, cx| view.sign_from(oid.clone(), cx)
+                    })),
+            );
         }
         items.push(
             MenuItem::new("history.drop", "Drop…")

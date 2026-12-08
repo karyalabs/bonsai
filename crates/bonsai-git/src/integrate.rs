@@ -171,6 +171,38 @@ impl Repository {
     /// When `first` is the first commit, isn't on the current branch, is a
     /// merge or has a merge after it, or Git fails.
     pub fn move_commits_onto(&self, first: &str, onto: &str) -> Result<Integration> {
+        let parent = self.linear_parent(first, "moved")?;
+        self.integrate(vec![
+            "rebase".into(),
+            "--autostash".into(),
+            "--onto".into(),
+            onto.into(),
+            parent.into(),
+        ])
+    }
+
+    /// Signs `first` and the commits after it on the current branch with
+    /// the signing key Git is set up with, recreating them. Uncommitted
+    /// changes are stashed and put back.
+    ///
+    /// # Errors
+    /// As [`Repository::move_commits_onto`], or when Git can't sign.
+    pub fn sign_commits_from(&self, first: &str) -> Result<Integration> {
+        let parent = self.linear_parent(first, "signed")?;
+        self.integrate(vec![
+            "rebase".into(),
+            "--autostash".into(),
+            "--force-rebase".into(),
+            "--gpg-sign".into(),
+            parent.into(),
+        ])
+    }
+
+    /// The parent of `first`, a commit on the current branch's own line
+    /// with no merge from it up to HEAD, so a rebase from that parent
+    /// replays exactly `first` and the commits after it. `verb` finishes
+    /// "The first commit can't be …".
+    fn linear_parent(&self, first: &str, verb: &str) -> Result<String> {
         let run = |args: &[&str]| self.git().run(&self.git().command(args).cwd(self.root()));
         let first = run(&["rev-parse", "--verify", &format!("{first}^{{commit}}")])?
             .stdout_lossy()
@@ -182,26 +214,16 @@ impl Repository {
             ));
         }
         let Ok(parent) = run(&["rev-parse", "--verify", "-q", &format!("{first}^")]) else {
-            return Err(Error::Refused(
-                "The first commit can't be moved.".to_owned(),
-            ));
+            return Err(Error::Refused(format!("The first commit can't be {verb}.")));
         };
         let parent = parent.stdout_lossy().trim().to_owned();
-        // With no merge from `first` to HEAD, the commits moved are exactly
-        // `first` and the ones after it, and none is flattened.
         let merges = run(&["rev-list", "--merges", &format!("{parent}..HEAD")])?;
         if !merges.stdout.is_empty() {
-            return Err(Error::Refused(
-                "Commits with a merge among them can't be moved.".to_owned(),
-            ));
+            return Err(Error::Refused(format!(
+                "Commits with a merge among them can't be {verb}."
+            )));
         }
-        self.integrate(vec![
-            "rebase".into(),
-            "--autostash".into(),
-            "--onto".into(),
-            onto.into(),
-            parent.into(),
-        ])
+        Ok(parent)
     }
 
     /// Applies these commits, oldest first, on the current branch.
