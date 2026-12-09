@@ -305,6 +305,9 @@ pub struct DiffPane {
     reach: Option<(Oid, CommitReach)>,
     /// The pull requests that hold each commit, shared with History.
     commit_pulls: Option<(Entity<CommitPulls>, Subscription)>,
+    /// Whether lines can be taken out of the shown commit: one on the
+    /// current branch with a single parent. Set as the pane draws.
+    removable: bool,
     /// The note being written, and the commit it is for.
     pub(crate) note_editor: Option<(Oid, Entity<TextareaState>)>,
     /// The repository's site, read each frame, so a commit's lines can be
@@ -448,6 +451,7 @@ impl DiffPane {
             checks_stale: std::collections::HashSet::new(),
             reach: None,
             commit_pulls: None,
+            removable: false,
             note_editor: None,
             web: None,
             notice: None,
@@ -1256,10 +1260,18 @@ impl DiffPane {
             }
             // Resolutions are against a merge Git never wrote down.
             Some(DiffTarget::Commit(_)) if self.maybe_resolutions() => Vec::new(),
-            Some(DiffTarget::Commit(_)) => vec![
-                DiffAction::new("apply", "Apply Lines").icon(LucideIcon::Cherry),
-                DiffAction::new("revert", "Revert Lines").icon(LucideIcon::Undo2),
-            ],
+            Some(DiffTarget::Commit(_)) => {
+                let mut actions = vec![
+                    DiffAction::new("apply", "Apply Lines").icon(LucideIcon::Cherry),
+                    DiffAction::new("revert", "Revert Lines").icon(LucideIcon::Undo2),
+                ];
+                if self.removable {
+                    actions.push(
+                        DiffAction::new("remove", "Remove from Commit").icon(LucideIcon::Scissors),
+                    );
+                }
+                actions
+            }
             // A stash, or a comparison of two commits: bring its lines over.
             Some(DiffTarget::Range { .. }) => {
                 vec![DiffAction::new("apply", "Apply Lines").icon(LucideIcon::Cherry)]
@@ -1343,7 +1355,7 @@ impl DiffPane {
         let mode = match intent.action.as_ref() {
             "stage" => ApplyMode::Stage,
             "unstage" => ApplyMode::Unstage,
-            "discard" | "revert" => ApplyMode::Discard,
+            "discard" | "revert" | "remove" => ApplyMode::Discard,
             "apply" => ApplyMode::Apply,
             _ => return,
         };
@@ -1361,6 +1373,12 @@ impl DiffPane {
             return;
         };
         self.error = None;
+        if intent.action.as_ref() == "remove" {
+            if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
+                self.remove_from_commit(oid, partial, cx);
+            }
+            return;
+        }
         if matches!(intent.action.as_ref(), "revert" | "apply") {
             self.revert(partial, mode, PathBuf::from(range.path().as_ref()), cx);
             return;
@@ -1440,6 +1458,48 @@ impl DiffPane {
     /// revert of just those lines would, or with [`ApplyMode::Apply`] brings
     /// them in, as a cherry-pick of them would. The file is saved first, so
     /// ⌘Z puts it back.
+    /// Whether the shown commit is on the current branch and has one
+    /// parent, so lines can be taken out of it by rewriting the branch.
+    fn commit_on_current_branch(&self, cx: &gpui_kit::App) -> bool {
+        let Some(DiffTarget::Commit(oid)) = &self.target else {
+            return false;
+        };
+        let one_parent = self
+            .details
+            .as_ref()
+            .is_some_and(|details| &details.oid == oid && details.parents.len() == 1);
+        let Some(snapshot) = self.model.read(cx).snapshot() else {
+            return false;
+        };
+        let bonsai_git::Head::Branch { name, .. } = &snapshot.head else {
+            return false;
+        };
+        if snapshot.operation.is_some() {
+            return false;
+        }
+        one_parent
+            && self
+                .reach()
+                .is_some_and(|reach| reach.branches.contains(name))
+    }
+
+    /// Takes the selected lines out of `oid`, rewriting the commits after
+    /// it, and leaves them in the work tree as uncommitted changes.
+    fn remove_from_commit(&mut self, oid: Oid, partial: String, cx: &mut Context<Self>) {
+        let name = format!("Remove lines from {}", oid.short());
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    repository
+                        .remove_from_commit(oid.as_str(), &partial)
+                        .map(drop)
+                },
+                cx,
+            );
+        });
+    }
+
     fn revert(&mut self, partial: String, mode: ApplyMode, path: PathBuf, cx: &mut Context<Self>) {
         let hints = UndoHints {
             backup: vec![path],
@@ -3086,6 +3146,7 @@ impl Render for DiffPane {
                     .read(cx)
                     .snapshot()
                     .and_then(|s| crate::web::repository_web(s, cx));
+                self.removable = self.commit_on_current_branch(cx);
                 let actions = self.line_actions();
                 let view = cx.entity().downgrade();
                 let single = self.target.as_ref().and_then(single_path).is_some();
@@ -3808,7 +3869,11 @@ index 0000000..2222222
             range: Some(DiffLineRange::new("f.txt", DiffSide::Modified, line, line)),
         };
         pane.update_in(cx, |pane, window, cx| {
-            assert_eq!(pane.line_actions().len(), 3, "Apply, Revert Lines and Find");
+            assert_eq!(
+                pane.line_actions().len(),
+                4,
+                "Apply, Revert Lines, Remove from Commit and Find"
+            );
             assert!(pane.hunk_action().is_some());
             pane.act(&intent(4), window, cx);
         });

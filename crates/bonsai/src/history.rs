@@ -2726,7 +2726,13 @@ impl HistoryView {
     /// The loaded commits a push would send, worked out again only when
     /// more commits load or the refs move.
     fn unpushed_commits(&mut self, cx: &App) -> Rc<HashSet<Oid>> {
-        let key = self.refs_key.clone().unwrap_or_default();
+        // The newest loaded commit too: a rewrite can land the new refs
+        // before the new commits, with the same count.
+        let key = format!(
+            "{}\u{1f}{}",
+            self.refs_key.as_deref().unwrap_or_default(),
+            self.commits.first().map_or("", |c| c.oid.as_str())
+        );
         let len = self.commits.len();
         if let Some((l, k, set)) = &self.unpushed
             && *l == len
