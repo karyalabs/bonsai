@@ -124,3 +124,74 @@ fn checks_this_repository_s_paths_whatever_diff_submodule_says() {
         }]
     );
 }
+
+#[test]
+fn warns_about_conflict_markers_left_in_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    config(root, "user.name", "Bonsai");
+    config(root, "user.email", "bonsai@example.com");
+    config(root, "commit.gpgsign", "false");
+    std::fs::write(root.join("app.py"), "print('hi')\n").unwrap();
+    repository.stage_all().unwrap();
+    repository.commit("First", false).unwrap();
+
+    std::fs::write(
+        root.join("app.py"),
+        "print('hi')\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n",
+    )
+    .unwrap();
+    let markers = CommitWarning::ConflictMarkers {
+        path: "app.py".to_owned(),
+        line: 2,
+        count: 3,
+    };
+    assert_eq!(repository.commit_warnings(false).unwrap(), []);
+    assert_eq!(
+        repository.commit_warnings(true).unwrap(),
+        std::slice::from_ref(&markers)
+    );
+    repository.stage(&[PathBuf::from("app.py")]).unwrap();
+    assert_eq!(repository.commit_warnings(false).unwrap(), [markers]);
+}
+
+#[test]
+fn finds_markers_while_a_merge_is_in_progress_and_before_the_first_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    config(root, "user.name", "Bonsai");
+    config(root, "user.email", "bonsai@example.com");
+    config(root, "commit.gpgsign", "false");
+    // No commit yet: committing every tracked change still gets checked.
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    repository.stage_all().unwrap();
+    std::fs::write(
+        root.join("a.txt"),
+        "<<<<<<< HEAD\none\n=======\ntwo\n>>>>>>> x\n",
+    )
+    .unwrap();
+    assert_eq!(repository.commit_warnings(true).unwrap().len(), 1);
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    repository.commit("First", false).unwrap();
+
+    let run = |args: &[&str]| {
+        let output = git().run_unchecked(&git().command(args).cwd(root)).unwrap();
+        output.status.success()
+    };
+    assert!(run(&["checkout", "-q", "-b", "topic"]));
+    std::fs::write(root.join("a.txt"), "topic\n").unwrap();
+    assert!(run(&["commit", "-qam", "Topic"]));
+    assert!(run(&["checkout", "-q", "main"]));
+    std::fs::write(root.join("a.txt"), "main\n").unwrap();
+    assert!(run(&["commit", "-qam", "Main"]));
+    assert!(!run(&["merge", "-q", "topic"]), "conflicts");
+    // Resolved by staging the file with its markers still in.
+    repository.stage(&[PathBuf::from("a.txt")]).unwrap();
+    let warnings = repository.commit_warnings(false).unwrap();
+    assert!(
+        matches!(&warnings[..], [CommitWarning::ConflictMarkers { path, line: 1, count: 3 }] if path == "a.txt"),
+        "{warnings:?}"
+    );
+}
