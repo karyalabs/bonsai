@@ -585,7 +585,7 @@ impl RefsPanel {
     pub fn view_stash(&mut self, stash: &Stash, cx: &mut Context<Self>) {
         cx.emit(RefsEvent::ShowDiff(
             stash_diff(&stash.oid),
-            SharedString::from(stash_heading(&stash.message)),
+            SharedString::from(stash_title(&stash.message).0),
         ));
     }
 
@@ -2367,33 +2367,30 @@ impl RefsPanel {
     }
 }
 
-/// A stash's name in the sidebar, and the branch it was made on: Git's
-/// `On main: notes` reads as `notes`, with `main` beside it.
+/// A stash's name in the sidebar and over its diff, and the branch it was
+/// made on: Git's `On main: notes` reads as `notes`, with `main` beside it
+/// in the sidebar. Git writes `(no branch)` for a stash made on a detached
+/// HEAD, which reads as `detached HEAD`. The diff names only the stash, as
+/// the strip under its title already says where it came from.
 fn stash_title(message: &str) -> (String, Option<String>) {
+    let branch = |branch: &str| {
+        if branch == "(no branch)" {
+            "detached HEAD".to_owned()
+        } else {
+            branch.to_owned()
+        }
+    };
     if let Some(rest) = message.strip_prefix("On ")
-        && let Some((branch, text)) = rest.split_once(": ")
+        && let Some((on, text)) = rest.split_once(": ")
     {
-        return (text.to_owned(), Some(branch.to_owned()));
+        return (text.to_owned(), Some(branch(on)));
     }
     if let Some(rest) = message.strip_prefix("WIP on ")
-        && let Some((branch, _)) = rest.split_once(": ")
+        && let Some((on, _)) = rest.split_once(": ")
     {
-        return ("Untitled stash".to_owned(), Some(branch.to_owned()));
+        return ("Untitled stash".to_owned(), Some(branch(on)));
     }
     (message.to_owned(), None)
-}
-
-/// A stash's heading over its diff: the sidebar's name, not Git's raw
-/// `On main: notes`.
-fn stash_heading(message: &str) -> String {
-    match stash_title(message) {
-        // Git names no branch when the stash was made on a detached HEAD.
-        (title, Some(branch)) if branch == "(no branch)" => {
-            format!("{title} · stashed on a detached HEAD")
-        }
-        (title, Some(branch)) => format!("{title} · stashed on {branch}"),
-        (title, None) => format!("{title} · stash"),
-    }
 }
 
 impl RefsPanel {
@@ -3232,14 +3229,17 @@ mod tests {
             ("Untitled stash".to_owned(), Some("fix/a".to_owned()))
         );
         assert_eq!(stash_title("autostash"), ("autostash".to_owned(), None));
+        // A stash made on a detached HEAD.
         assert_eq!(
-            stash_heading("On main: half-done notes"),
-            "half-done notes · stashed on main"
+            stash_title("WIP on (no branch): 1a2b3c4 Fix it"),
+            (
+                "Untitled stash".to_owned(),
+                Some("detached HEAD".to_owned())
+            )
         );
-        assert_eq!(stash_heading("autostash"), "autostash · stash");
         assert_eq!(
-            stash_heading("WIP on (no branch): 1a2b3c4 Fix it"),
-            "Untitled stash · stashed on a detached HEAD"
+            stash_title("On (no branch): spike"),
+            ("spike".to_owned(), Some("detached HEAD".to_owned()))
         );
     }
 
