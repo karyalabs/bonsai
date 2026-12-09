@@ -72,6 +72,21 @@ impl Blame {
         self.lines.get(index).map(|line| &self.commits[line.commit])
     }
 
+    /// How many commits wrote the lines, counting a commit that gave lines
+    /// from several files once, and leaving out uncommitted lines.
+    #[must_use]
+    pub fn commit_count(&self) -> usize {
+        let mut oids: Vec<&Oid> = self
+            .commits
+            .iter()
+            .filter(|commit| !commit.is_uncommitted())
+            .map(|commit| &commit.oid)
+            .collect();
+        oids.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        oids.dedup();
+        oids.len()
+    }
+
     /// Whether line `index` starts a run of lines from one commit.
     #[must_use]
     pub fn starts_run(&self, index: usize) -> bool {
@@ -102,12 +117,25 @@ impl Blame {
 /// When a line is not in the porcelain format.
 pub fn parse_porcelain(text: &str) -> std::result::Result<Blame, String> {
     let mut blame = Blame::default();
-    let mut index_of: HashMap<String, usize> = HashMap::new();
+    // Git prints a commit's details once. With moves and copies followed,
+    // one commit can give lines from several files: Git then names the
+    // file (and the commit before it) for every run, and each file is its
+    // own entry here. A run that names no file is from the commit's only one.
+    let mut details: HashMap<String, BlameCommit> = HashMap::new();
+    let mut index_of: HashMap<(String, String), usize> = HashMap::new();
+    let mut last_of: HashMap<String, usize> = HashMap::new();
+    // The run being read: its commit, the line's number there, and the
+    // commit before it, until its `filename` line names the entry.
+    let mut header: Option<(String, u32, Option<Previous>)> = None;
     let mut current: Option<(usize, u32)> = None;
     for line in text.split('\n') {
         if let Some(content) = line.strip_prefix('\t') {
-            let (commit, original_line) =
-                current.ok_or_else(|| "a line with no header".to_owned())?;
+            let (commit, original_line) = current
+                .or_else(|| {
+                    let (oid, original_line, _) = header.as_ref()?;
+                    Some((*last_of.get(oid)?, *original_line))
+                })
+                .ok_or_else(|| "a line with no header".to_owned())?;
             blame.lines.push(BlameLine {
                 commit,
                 original_line,
@@ -125,8 +153,9 @@ pub fn parse_porcelain(text: &str) -> std::result::Result<Blame, String> {
                 .next()
                 .and_then(|n| n.parse().ok())
                 .ok_or_else(|| format!("bad header: {line}"))?;
-            let commit = *index_of.entry(key.to_owned()).or_insert_with(|| {
-                blame.commits.push(BlameCommit {
+            details
+                .entry(key.to_owned())
+                .or_insert_with(|| BlameCommit {
                     oid: Oid::new(key),
                     author_name: String::new(),
                     author_email: String::new(),
@@ -136,13 +165,36 @@ pub fn parse_porcelain(text: &str) -> std::result::Result<Blame, String> {
                     previous: None,
                     path: std::path::PathBuf::new(),
                 });
-                blame.commits.len() - 1
-            });
-            current = Some((commit, original_line));
+            header = Some((key.to_owned(), original_line, None));
+            current = None;
             continue;
         }
-        let Some((commit, _)) = current else { continue };
-        let commit = &mut blame.commits[commit];
+        let Some((oid, original_line, previous)) = &mut header else {
+            continue;
+        };
+        if key == "filename" {
+            let commit = *index_of
+                .entry((oid.clone(), value.to_owned()))
+                .or_insert_with(|| {
+                    let mut commit = details[oid.as_str()].clone();
+                    commit.path = crate::patch::unquote(value).into();
+                    commit.previous = previous.take();
+                    blame.commits.push(commit);
+                    blame.commits.len() - 1
+                });
+            last_of.insert(oid.clone(), commit);
+            current = Some((commit, *original_line));
+            continue;
+        }
+        if key == "previous" {
+            *previous = value
+                .split_once(' ')
+                .map(|(oid, path)| (Oid::new(oid), crate::patch::unquote(path).into()));
+            continue;
+        }
+        let Some(commit) = details.get_mut(oid.as_str()) else {
+            continue;
+        };
         match key {
             "author" => value.clone_into(&mut commit.author_name),
             "author-mail" => {
@@ -154,18 +206,57 @@ pub fn parse_porcelain(text: &str) -> std::result::Result<Blame, String> {
             "author-time" => commit.author_time = value.parse().unwrap_or(0),
             "summary" => value.clone_into(&mut commit.summary),
             "boundary" => commit.boundary = true,
-            "filename" if commit.path.as_os_str().is_empty() => {
-                commit.path = crate::patch::unquote(value).into();
-            }
-            "previous" => {
-                commit.previous = value
-                    .split_once(' ')
-                    .map(|(oid, path)| (Oid::new(oid), crate::patch::unquote(path).into()));
-            }
             _ => {}
         }
     }
     Ok(blame)
+}
+
+/// The commit before a blamed one and the file's path there.
+type Previous = (Oid, std::path::PathBuf);
+
+/// How far blame looks for where a line came from when it was moved or
+/// copied rather than written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BlameMoves {
+    /// Credit the commit that put the line where it is now (Git's default).
+    #[default]
+    Off,
+    /// Look past lines moved or copied within the file (`-M`).
+    WithinFile,
+    /// Also look in the other files of the commit, and of the commit that
+    /// created the file (`-C -C`), so code split out of another file keeps
+    /// its author.
+    AcrossFiles,
+}
+
+impl BlameMoves {
+    /// A stable name, for settings and toggles.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::WithinFile => "file",
+            Self::AcrossFiles => "files",
+        }
+    }
+
+    #[must_use]
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "file" => Self::WithinFile,
+            "files" => Self::AcrossFiles,
+            _ => Self::Off,
+        }
+    }
+
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Off => &[],
+            Self::WithinFile => &["-M"],
+            Self::AcrossFiles => &["-C", "-C"],
+        }
+    }
 }
 
 impl Repository {
@@ -175,7 +266,22 @@ impl Repository {
     /// # Errors
     /// When Git fails, for example because `rev` has no such file.
     pub fn blame(&self, path: &Path, rev: Option<&str>) -> Result<Blame> {
+        self.blame_following(path, rev, BlameMoves::Off)
+    }
+
+    /// Blames `path` like [`Repository::blame`], looking past lines that
+    /// were moved or copied as far as `moves` says.
+    ///
+    /// # Errors
+    /// When Git fails, for example because `rev` has no such file.
+    pub fn blame_following(
+        &self,
+        path: &Path,
+        rev: Option<&str>,
+        moves: BlameMoves,
+    ) -> Result<Blame> {
         let mut args = vec!["blame".to_owned(), "--porcelain".to_owned()];
+        args.extend(moves.args().iter().map(|&arg| arg.to_owned()));
         // Git reads `blame.ignoreRevsFile` itself; the conventional file
         // GitHub and GitLab honour is used when that isn't set.
         let configured = self

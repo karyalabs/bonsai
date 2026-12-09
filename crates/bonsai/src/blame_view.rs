@@ -6,7 +6,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use bonsai_git::{Blame, BlameCommit, LineRange, Oid};
+use bonsai_git::{Blame, BlameCommit, BlameMoves, LineRange, Oid};
 use bonsai_providers::WebRepository;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -22,6 +22,7 @@ use crate::{
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         theme::{ThemeMode, UiTheme},
+        toggle_group::{ToggleGroup, ToggleGroupItem},
         tooltip::text_tooltip,
     },
 };
@@ -31,13 +32,15 @@ const ROW: f32 = 20.;
 /// The annotation column: avatar, author, date and summary.
 const ANNOTATION: f32 = 280.;
 
-/// Which link button a run's annotation shows.
-#[derive(Clone, Copy)]
+/// What a run's annotation shows besides the commit.
 struct Links {
     /// The repository has a site to link to.
     web: bool,
     /// This run's link was just copied.
     copied: bool,
+    /// The file the lines were moved or copied from, when Blame follows
+    /// moved lines and they came from another file.
+    moved_from: Option<String>,
 }
 
 pub enum BlameEvent {
@@ -75,6 +78,8 @@ pub struct BlameView {
     web: Option<WebRepository>,
     /// The run whose link was just copied, by its first line.
     copied: Option<usize>,
+    /// How far to look for where moved or copied lines came from.
+    moves: BlameMoves,
 }
 
 impl EventEmitter<BlameEvent> for BlameView {}
@@ -99,6 +104,7 @@ impl BlameView {
             generation: 0,
             web: None,
             copied: None,
+            moves: crate::settings::get(cx).blame_moves,
         };
         view.load(cx);
         view
@@ -111,10 +117,10 @@ impl BlameView {
         self.status = BlameStatus::Loading;
         self.hovered = None;
         let repository = self.model.read(cx).repository().clone();
-        let (path, rev) = (self.path.clone(), self.rev.clone());
+        let (path, rev, moves) = (self.path.clone(), self.rev.clone(), self.moves);
         let task = cx.background_spawn(async move {
             repository
-                .blame(&path, rev.as_ref().map(Oid::as_str))
+                .blame_following(&path, rev.as_ref().map(Oid::as_str), moves)
                 .map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
@@ -204,6 +210,22 @@ impl BlameView {
         self.load(cx);
     }
 
+    /// Looks for where moved or copied lines came from as far as `moves`
+    /// says, remembering it for the next blame, and blames again.
+    pub fn set_moves(&mut self, moves: BlameMoves, cx: &mut Context<Self>) {
+        if self.moves == moves {
+            return;
+        }
+        self.moves = moves;
+        let _ = crate::settings::update(cx, |settings| settings.blame_moves = moves);
+        self.load(cx);
+    }
+
+    #[must_use]
+    pub fn moves(&self) -> BlameMoves {
+        self.moves
+    }
+
     /// Names the header button that closes Blame, "Show Diff" by default.
     #[must_use]
     pub fn close_label(mut self, label: &'static str) -> Self {
@@ -282,14 +304,7 @@ impl BlameView {
                         .child(format!(
                             "· {}, {}, {}",
                             plural(self.blame.lines.len(), "line"),
-                            plural(
-                                self.blame
-                                    .commits
-                                    .iter()
-                                    .filter(|commit| !commit.is_uncommitted())
-                                    .count(),
-                                "commit"
-                            ),
+                            plural(self.blame.commit_count(), "commit"),
                             plural(authors, "author")
                         )),
                 )
@@ -324,6 +339,39 @@ impl BlameView {
                 },
             )
             .child(div().flex_1())
+            .child(
+                div()
+                    .id("blame.moves.label")
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .child("Moved lines")
+                    .tooltip(|_, cx| {
+                        text_tooltip(
+                            "When code was moved or copied, credit the commit that first wrote it rather than the one that moved it. Across Files also looks in the other files each commit changed, which takes longer.".into(),
+                            cx,
+                        )
+                    }),
+            )
+            .child(
+                ToggleGroup::new("blame.moves")
+                    .aria_label("Moved lines")
+                    .segmented(true)
+                    .value([self.moves.key()])
+                    .item(ToggleGroupItem::new("blame.moves.off", "off").child("Off"))
+                    .item(ToggleGroupItem::new("blame.moves.file", "file").child("In File"))
+                    .item(
+                        ToggleGroupItem::new("blame.moves.files", "files").child("Across Files"),
+                    )
+                    .on_change({
+                        let view = cx.entity().downgrade();
+                        move |values, _, cx| {
+                            if let Some(value) = values.first() {
+                                let moves = BlameMoves::from_key(value);
+                                let _ = view.update(cx, |view, cx| view.set_moves(moves, cx));
+                            }
+                        }
+                    }),
+            )
             .when(!self.trail.is_empty(), |this| {
                 this.child(
                     Button::new("blame.back")
@@ -359,7 +407,12 @@ impl BlameView {
                 let line = &blame.lines[index];
                 let commit = &blame.commits[line.commit];
                 let first = blame.starts_run(index);
-                let hovered = self.hovered == Some(line.commit);
+                // Every run of the commit lights up, whichever file it
+                // gave the lines from.
+                let hovered = self
+                    .hovered
+                    .and_then(|hovered| blame.commits.get(hovered))
+                    .is_some_and(|hovered| hovered.oid == commit.oid);
                 // Newer lines get a stronger bar, so recent work stands out.
                 let heat = if commit.is_uncommitted() {
                     1.
@@ -412,6 +465,10 @@ impl BlameView {
                                     Links {
                                         web: self.web.is_some(),
                                         copied: self.copied == Some(index),
+                                        moved_from: (self.moves != BlameMoves::Off
+                                            && !commit.path.as_os_str().is_empty()
+                                            && commit.path != self.path)
+                                            .then(|| commit.path.to_string_lossy().into_owned()),
                                     },
                                     dark,
                                     &theme,
@@ -475,8 +532,12 @@ impl BlameView {
         }
         let when = ago(UNIX_EPOCH + Duration::from_secs(commit.author_time.max(0).unsigned_abs()));
         let oid = commit.oid.clone();
+        let from = links
+            .moved_from
+            .as_ref()
+            .map_or_default(|path| format!("\nMoved here from {path}"));
         let tip = format!(
-            "{}\n{} <{}>, {}\nClick to show the commit in History",
+            "{}\n{} <{}>, {}{from}\nClick to show the commit in History",
             commit.summary, commit.author_name, commit.author_email, when
         );
         div()
@@ -522,6 +583,20 @@ impl BlameView {
                     .text_color(c.muted_foreground)
                     .child(short_ago(&when)),
             )
+            .when_some(links.moved_from.clone(), |this, path| {
+                let tip = format!("Moved here from {path}");
+                this.child(
+                    div()
+                        .id(SharedString::from(format!("blame.moved.{line}")))
+                        .flex_none()
+                        .tooltip(move |_, cx| text_tooltip(tip.clone().into(), cx))
+                        .child(
+                            lucide(LucideIcon::FileSymlink)
+                                .size(px(12.))
+                                .text_color(c.primary),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id(SharedString::from(format!(
@@ -774,6 +849,56 @@ mod view_tests {
         view.read_with(cx, |view, _| {
             assert_eq!(view.rev(), None);
             assert_eq!(view.blame().lines[1].text, "TWO");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn follows_lines_moved_from_another_file(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |name: &str, args: &[&str]| {
+            let user = format!("user.name={name}");
+            let mut full = vec!["-c", &user, "-c", "user.email=dev@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        let helper = "fn checksum_of_every_record(records: &[Record]) -> u64 {\n    records.iter().map(|record| record.checksum_value()).sum()\n}\n";
+        std::fs::write(dir.path().join("store.rs"), format!("// store\n{helper}")).unwrap();
+        std::fs::write(dir.path().join("checksum.rs"), "// checksums\n").unwrap();
+        run("Ada", &["add", "."]);
+        run("Ada", &["commit", "-qm", "Start"]);
+        std::fs::write(dir.path().join("store.rs"), "// store\n").unwrap();
+        std::fs::write(
+            dir.path().join("checksum.rs"),
+            format!("// checksums\n{helper}"),
+        )
+        .unwrap();
+        run("Grace", &["commit", "-qam", "Move checksums"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let view = cx.new(|cx| BlameView::new(&model, "checksum.rs".into(), None, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.moves(), BlameMoves::Off);
+            assert_eq!(view.blame().commit_of(1).unwrap().author_name, "Grace");
+        });
+
+        view.update(cx, |view, cx| view.set_moves(BlameMoves::AcrossFiles, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.blame().commit_of(1).unwrap().author_name, "Ada");
+            assert_eq!(view.blame().commit_count(), 1, "one commit, two files");
+            // The lines' history starts where they were written.
+            let range = view.run_lines(1).unwrap();
+            assert_eq!(range.path, std::path::Path::new("store.rs"));
+            assert_eq!((range.start, range.end), (2, 4));
+            assert_eq!(
+                crate::settings::get(cx).blame_moves,
+                BlameMoves::AcrossFiles,
+                "remembered for the next blame"
+            );
         });
     }
 }
