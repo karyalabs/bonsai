@@ -197,7 +197,7 @@ pub fn parse_search(text: &str) -> Search {
         return search;
     }
     let mut words = Vec::new();
-    let mut tokens = search_tokens(text).into_iter();
+    let mut tokens = search_tokens(text).into_iter().peekable();
     while let Some(token) = tokens.next() {
         let Some((key, value)) = token.split_once(':').filter(|(key, _)| {
             matches!(
@@ -221,8 +221,24 @@ pub fn parse_search(text: &str) -> Search {
             "author" => search.filter.author = Some(value),
             "committer" => search.filter.committer = Some(value),
             "path" => search.filter.path = Some(PathBuf::from(value)),
-            "since" | "after" => search.filter.since = Some(git_date(&value)),
-            _ => search.filter.until = Some(git_date(&value)),
+            "since" | "after" | "until" | "before" => {
+                // `since:2 weeks` reads the unit after the number.
+                let value = match tokens.peek() {
+                    Some(unit)
+                        if value.chars().all(|c| c.is_ascii_digit()) && is_date_unit(unit) =>
+                    {
+                        let unit = tokens.next().unwrap_or_default();
+                        format!("{value} {unit} ago")
+                    }
+                    _ => git_date(&value),
+                };
+                if matches!(key, "since" | "after") {
+                    search.filter.since = Some(value);
+                } else {
+                    search.filter.until = Some(value);
+                }
+            }
+            _ => {}
         }
     }
     if !words.is_empty() {
@@ -347,6 +363,13 @@ fn search_tokens(text: &str) -> Vec<String> {
 
 /// `3d`, `2w`, `6m` or `1y` as Git reads it (`3 days ago`); anything else
 /// as written, for Git to read.
+/// Whether `word` is a unit of time Git reads in dates, such as `weeks`.
+fn is_date_unit(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    let word = word.strip_suffix('s').unwrap_or(&word);
+    matches!(word, "minute" | "hour" | "day" | "week" | "month" | "year")
+}
+
 fn git_date(text: &str) -> String {
     let unit = match text.chars().last() {
         Some('h') => "hours",
@@ -1114,7 +1137,11 @@ impl HistoryView {
                 id: c.oid.clone(),
                 // A merged branch's commits aren't listed, so its line
                 // would never end.
-                parents: if self.first_parent {
+                // Git doesn't rewrite parents past the merges it leaves
+                // out, so lines through them would never end: no lines.
+                parents: if self.no_merges {
+                    Vec::new()
+                } else if self.first_parent {
                     c.parents.iter().take(1).cloned().collect()
                 } else {
                     c.parents.clone()
@@ -2819,7 +2846,7 @@ impl Render for HistoryView {
         let len = commits.len();
         let empty = if self.paging == Paging::Loading {
             "Reading the history…"
-        } else if self.search.filter.is_empty() {
+        } else if self.search.filter.is_empty() && !self.no_merges {
             "No commits yet."
         } else {
             "No commits match."
@@ -3386,6 +3413,14 @@ mod tests {
         assert_eq!(
             parse_search("author: Grace").filter.author.as_deref(),
             Some("Grace")
+        );
+        assert_eq!(
+            parse_search("until:3 months crash").filter,
+            LogFilter {
+                until: Some("3 months ago".into()),
+                message: Some("crash".into()),
+                ..LogFilter::default()
+            }
         );
         assert_eq!(
             parse_search("committer:lin until:2026-01-31")

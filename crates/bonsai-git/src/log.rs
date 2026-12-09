@@ -292,9 +292,8 @@ impl Repository {
             args.push(format!("--author={author}"));
         }
         if let Some(committer) = &filter.committer {
-            if filter.author.is_none() {
-                args.push("--use-mailmap".to_owned());
-            }
+            // Matched against the names as recorded: the mailmap only
+            // reaches committers Git also maps as authors.
             args.push(format!("--committer={committer}"));
         }
         if filter.no_merges {
