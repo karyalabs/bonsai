@@ -143,6 +143,9 @@ _Avoid_: Init (the Git command), template repository
 Finding text inside the tracked files, in the work tree or at a chosen
 commit, from the Files view (`git grep`). A query in lowercase matches any
 case; one with a capital letter matches exactly. Binary files are skipped.
+It can match whole words only, or read the query as a regular expression
+(Perl's syntax where Git has PCRE, else POSIX extended with `\d`, `\w`
+and `\s` read as Perl reads them).
 _Avoid_: Find in files, filter (Files' filter matches names)
 
 **Branch description**:

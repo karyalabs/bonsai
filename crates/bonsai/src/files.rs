@@ -80,34 +80,68 @@ fn result_rows(results: &GrepResults) -> Vec<ResultRow> {
     rows
 }
 
-/// Where `query` matches in `text`, as the search matches: ignoring case
-/// when the query has no capitals, and only whole words when asked. A
-/// pattern Rust's regex can't read highlights nothing.
-fn match_ranges(text: &str, query: &GrepQuery) -> Vec<std::ops::Range<usize>> {
-    if query.text.is_empty() {
-        return Vec::new();
-    }
-    let pattern = if query.regex {
-        query.text.clone()
-    } else {
-        regex::escape(&query.text)
-    };
-    let Ok(found) = regex::RegexBuilder::new(&pattern)
-        .case_insensitive(query.ignores_case())
-        .build()
-    else {
-        return Vec::new();
-    };
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    found
-        .find_iter(text)
-        .map(|found| found.range())
-        .filter(|range| !range.is_empty())
-        .filter(|range| {
-            !query.whole_word
-                || (!word(text[..range.start].chars().next_back())
-                    && !word(text[range.end..].chars().next()))
+/// Finds where a search's query matches in a result line, as the search
+/// matched it: ignoring case when the query has no capitals, and only
+/// whole words when asked. Built once per search.
+struct Highlighter {
+    found: regex::Regex,
+    whole_word: bool,
+}
+
+impl Highlighter {
+    /// `None` for an empty query, or a pattern Rust's regex can't read
+    /// (such as a backreference), which then highlights nothing.
+    fn new(query: &GrepQuery) -> Option<Self> {
+        if query.text.is_empty() {
+            return None;
+        }
+        let pattern = if query.regex {
+            query.text.clone()
+        } else {
+            regex::escape(&query.text)
+        };
+        let found = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(query.ignores_case())
+            .build()
+            .ok()?;
+        Some(Self {
+            found,
+            whole_word: query.whole_word,
         })
+    }
+
+    fn ranges(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        // Git's word characters are ASCII.
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        self.found
+            .find_iter(text)
+            .map(|found| found.range())
+            .filter(|range| !range.is_empty())
+            .filter(|range| {
+                !self.whole_word
+                    || (!word(text[..range.start].chars().next_back())
+                        && !word(text[range.end..].chars().next()))
+            })
+            .collect()
+    }
+}
+
+/// Where `query` matches in `text`, as [`Highlighter`] finds it.
+#[cfg(test)]
+fn match_ranges(text: &str, query: &GrepQuery) -> Vec<std::ops::Range<usize>> {
+    Highlighter::new(query).map_or_default(|highlighter| highlighter.ranges(text))
+}
+
+/// `ranges` in `text` moved to the same text without its first `skipped`
+/// bytes, leaving out what falls in them.
+fn after_skipping(
+    ranges: Vec<std::ops::Range<usize>>,
+    skipped: usize,
+) -> Vec<std::ops::Range<usize>> {
+    ranges
+        .into_iter()
+        .filter(|range| range.end > skipped)
+        .map(|range| range.start.max(skipped) - skipped..range.end - skipped)
         .collect()
 }
 
@@ -184,6 +218,8 @@ pub struct FilesView {
     /// The search only matches whole words.
     search_whole_word: bool,
     search: Option<SearchStatus>,
+    /// Marks where the shown results' query matches.
+    search_highlighter: Option<Arc<Highlighter>>,
     search_generation: u64,
     results_scroll: UniformListScrollHandle,
     /// The line a search result points at, highlighted in the viewer.
@@ -448,6 +484,7 @@ impl FilesView {
             search_regex: false,
             search_whole_word: false,
             search: None,
+            search_highlighter: None,
             search_generation: 0,
             results_scroll: UniformListScrollHandle::new(),
             goto_line: None,
@@ -666,6 +703,24 @@ impl FilesView {
         }
     }
 
+    /// Searches once typing pauses, so a half-typed pattern neither
+    /// starts a search nor shows an error.
+    fn run_search_soon(&mut self, cx: &mut Context<Self>) {
+        self.search_generation += 1;
+        let generation = self.search_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_generation == generation {
+                    this.run_search(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Searches the files' contents for the text in the box.
     pub fn run_search(&mut self, cx: &mut Context<Self>) {
         self.search_generation += 1;
@@ -677,6 +732,7 @@ impl FilesView {
             return;
         }
         self.search = Some(SearchStatus::Searching);
+        let highlighter = Highlighter::new(&query).map(Arc::new);
         let repository = self.model.read(cx).repository().clone();
         let rev = self.revision.as_ref().map(|r| r.spec.clone());
         let task = cx
@@ -687,6 +743,7 @@ impl FilesView {
                 if this.search_generation != generation {
                     return;
                 }
+                this.search_highlighter = highlighter;
                 this.search = Some(match result {
                     Ok(results) => SearchStatus::Done(Arc::new(results)),
                     Err(error) => SearchStatus::Failed(error.to_string().into()),
@@ -728,7 +785,7 @@ impl FilesView {
         let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 if this.search_contents {
-                    this.run_search(cx);
+                    this.run_search_soon(cx);
                 } else {
                     let text = input.read(cx).value().to_string();
                     this.set_filter(&text, cx);
@@ -1249,6 +1306,8 @@ impl FilesView {
                 return note(
                     if self.search_regex {
                         "No line matches this pattern.".into()
+                    } else if self.search_whole_word {
+                        "No file contains this as a whole word.".into()
                     } else {
                         "No file contains this text.".into()
                     },
@@ -1258,7 +1317,7 @@ impl FilesView {
             Some(SearchStatus::Done(results)) => results.clone(),
         };
         let rows = Arc::new(result_rows(&results));
-        let query = self.grep_query(cx);
+        let highlighter = self.search_highlighter.clone();
         let mono = theme.fonts.mono.clone();
         let muted = c.muted_foreground;
         let hover = c.accent;
@@ -1324,10 +1383,16 @@ impl FilesView {
                     ResultRow::Hit(hit) => {
                         let hit = results.hits[hit].clone();
                         let text = hit.text.trim_start().to_owned();
-                        let highlights: Vec<_> = match_ranges(&text, &query)
-                            .into_iter()
-                            .map(|range| (range, found))
-                            .collect();
+                        // Matched on the whole line, so anchors and
+                        // leading spaces count as Git counted them.
+                        let matched = highlighter
+                            .as_ref()
+                            .map_or_default(|highlighter| highlighter.ranges(&hit.text));
+                        let highlights: Vec<_> =
+                            after_skipping(matched, hit.text.len() - text.len())
+                                .into_iter()
+                                .map(|range| (range, found))
+                                .collect();
                         let is_selected =
                             selected.as_ref() == Some(&hit.path) && goto == Some(hit.line);
                         let view = view.clone();
@@ -2046,6 +2111,21 @@ mod tests {
             ..text("todo")
         };
         assert_eq!(match_ranges("mastodon todo_x todo.", &word), vec![(16..20)]);
+        assert_eq!(
+            match_ranges("étodo", &word),
+            vec![(2..6)],
+            "ASCII words, as Git"
+        );
+        assert_eq!(
+            match_ranges("(ab)(ab)", &regex(r"(ab)\1")),
+            Vec::<std::ops::Range<usize>>::new(),
+            "backreferences only search"
+        );
+        // Matched before the indent is trimmed: `^` holds, and what starts
+        // in the indent is clipped.
+        let line = "    foo bar";
+        let ranges = match_ranges(line, &regex(r"^\s+foo|bar"));
+        assert_eq!(after_skipping(ranges, 4), [0..3, 4..7]);
     }
 
     #[test]

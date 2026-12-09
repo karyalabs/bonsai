@@ -145,6 +145,8 @@ pub struct Git {
     /// Extra environment for every command.
     env: Vec<(OsString, OsString)>,
     log: Option<Arc<dyn CommandLog>>,
+    /// Whether `git grep --perl-regexp` works, once asked.
+    perl_regex: Arc<std::sync::OnceLock<bool>>,
 }
 
 impl std::fmt::Debug for Git {
@@ -190,6 +192,28 @@ impl Git {
             askpass: None,
             env: Vec::new(),
             log: None,
+            perl_regex: Arc::default(),
+        })
+    }
+
+    /// Whether this Git was built with PCRE, so `git grep --perl-regexp`
+    /// works; asked once, in `cwd`, which must be in a repository.
+    pub(crate) fn supports_perl_regex(&self, cwd: &Path) -> bool {
+        *self.perl_regex.get_or_init(|| {
+            let probe = self.command([
+                "grep",
+                "--cached",
+                "--perl-regexp",
+                "--quiet",
+                "-e",
+                "x",
+                "--",
+                "bonsai-probe-matches-no-file",
+            ]);
+            self.run_unchecked(&probe.cwd(cwd)).is_ok_and(|output| {
+                // 1: nothing matched, so the pattern was read.
+                output.status.code() == Some(1)
+            })
         })
     }
 
