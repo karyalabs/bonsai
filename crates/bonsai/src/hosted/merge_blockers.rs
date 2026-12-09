@@ -68,7 +68,9 @@ impl HostedView {
     /// an edit or a refresh. Only once it has been asked about, while it
     /// is still the one shown; a burst of changes asks once.
     pub(super) fn refresh_readiness(&mut self, number: u64, cx: &mut Context<Self>) {
-        if !self.readiness.contains_key(&number) {
+        // A late answer about another pull request mustn't cancel the shown
+        // one's pending ask.
+        if self.selected != Some(number) || !self.readiness.contains_key(&number) {
             return;
         }
         self.readiness_refresh = Some(cx.spawn(async move |this, cx| {
