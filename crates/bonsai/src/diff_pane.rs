@@ -10,8 +10,8 @@ use std::{
 
 use bonsai_git::{
     ApplyMode, CommitDetails, CommitReach, DiffOptions, DiffOutput, DiffTarget, FileVersion,
-    LfsPointer, LinePosition, LineSide, Oid, SignatureStatus, SubmoduleCommit, SubmoduleMove,
-    Whitespace, format_bytes, hunk_changes, parse_lfs_patch, parse_submodule_patch, partial_patch,
+    LfsPointer, LinePosition, LineSide, Oid, PatchHunks, SignatureStatus, SubmoduleCommit,
+    SubmoduleMove, Whitespace, format_bytes, parse_lfs_patch, parse_submodule_patch, partial_patch,
 };
 use bonsai_providers::WebRepository;
 use gpui_icons::{LucideIcon, lucide};
@@ -34,7 +34,7 @@ use crate::{
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         dialog::{DialogHandle, dialog},
-        diff::{DiffAction, DiffHunkSeparator, DiffIntent, DiffView},
+        diff::{DiffAction, DiffHunkSeparator, DiffHunks, DiffIntent, DiffView},
         menu::{Menu, MenuItem, MenuState},
         textarea::{Textarea, TextareaState},
         theme::UiTheme,
@@ -152,23 +152,20 @@ fn versions(target: &DiffTarget) -> (Option<FileVersion>, FileVersion) {
 }
 
 /// The whole-hunk ranges of every file in `patch`, for the gutter buttons.
-fn hunk_ranges(patch: &str, files: &[DiffFile]) -> Vec<DiffLineRange> {
+/// One pass over the patch, however many files it has.
+fn hunk_ranges(patch: &str, files: &[DiffFile]) -> DiffHunks {
+    let hunks = PatchHunks::new(patch);
     let side = |side: LineSide| match side {
         LineSide::Old => DiffSide::Original,
         LineSide::New => DiffSide::Modified,
     };
-    files
-        .iter()
-        .flat_map(|file| {
-            let file_path = file.path().clone();
-            hunk_changes(patch, &file_path)
-                .into_iter()
-                .map(move |(first, last)| {
-                    DiffLineRange::new(file_path.clone(), side(first.side), first.line, last.line)
-                        .with_end_side(side(last.side))
-                })
+    DiffHunks::new(files.iter().flat_map(|file| {
+        let file_path = file.path().clone();
+        hunks.file(&file_path).iter().map(move |(first, last)| {
+            DiffLineRange::new(file_path.clone(), side(first.side), first.line, last.line)
+                .with_end_side(side(last.side))
         })
-        .collect()
+    }))
 }
 
 /// A small icon button for the diff toolbar; `active` marks a toggle that is on.
@@ -236,7 +233,7 @@ pub struct DiffPane {
     /// Why the last line action could not run.
     error: Option<SharedString>,
     /// The first and last changed line of every hunk on screen.
-    hunks: Vec<DiffLineRange>,
+    hunks: DiffHunks,
     /// The shown image's two sides, instead of a binary patch.
     preview: Option<ImagePreview>,
     /// The commits a submodule moved across, instead of its one-line patch.
@@ -336,7 +333,7 @@ impl DiffPane {
             discard: DialogHandle::new(false),
             pending_discard: None,
             error: None,
-            hunks: Vec::new(),
+            hunks: DiffHunks::default(),
             preview: None,
             submodule: None,
             lfs: None,
@@ -574,7 +571,8 @@ impl DiffPane {
                             Self::load_preview(&preview_repository, &preview_target, &files);
                         let submodule = Self::load_submodule(&preview_repository, &files, &patch);
                         let lfs = LfsDiff::read(&files, &patch);
-                        (files, patch, (preview, submodule, lfs))
+                        let hunks = hunk_ranges(&patch, &files);
+                        (files, patch, (preview, submodule, lfs, hunks))
                     })
                 })
         });
@@ -587,7 +585,7 @@ impl DiffPane {
                 }
                 this.details = details;
                 this.patch = None;
-                this.hunks.clear();
+                this.hunks = DiffHunks::default();
                 this.preview = None;
                 this.submodule = None;
                 this.lfs = None;
@@ -597,8 +595,8 @@ impl DiffPane {
                             .update(cx, |state, cx| state.set_files(Vec::new(), cx));
                         PaneStatus::Empty
                     }
-                    Ok(Ok((files, patch, (preview, submodule, lfs)))) => {
-                        this.hunks = hunk_ranges(&patch, &files);
+                    Ok(Ok((files, patch, (preview, submodule, lfs, hunks)))) => {
+                        this.hunks = hunks;
                         this.patch = Some(patch);
                         this.preview = preview;
                         this.submodule = submodule;
@@ -808,7 +806,7 @@ impl DiffPane {
 
     #[must_use]
     pub fn hunks(&self) -> &[DiffLineRange] {
-        &self.hunks
+        self.hunks.ranges()
     }
 
     fn set_full_file(&mut self, full: bool, cx: &mut Context<Self>) {
