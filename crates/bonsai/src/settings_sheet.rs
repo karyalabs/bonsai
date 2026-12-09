@@ -50,8 +50,21 @@ impl EventEmitter<SettingsEvent> for SettingsSheet {}
 fn detect(path: &str) -> Result<SharedString, SharedString> {
     let configured = (!path.is_empty()).then(|| std::path::Path::new(path));
     Git::locate(configured)
-        .map(|git| format!("Git {} at {}", git.version(), git.program().display()).into())
+        .map(|git| git_found(git.version(), git.program()).into())
         .map_err(|error| error.to_string().into())
+}
+
+/// Where the Git in use came from: a bare program name such as `git` was
+/// found on `PATH`, which reads better than "at git".
+fn git_found(version: impl std::fmt::Display, program: &std::path::Path) -> String {
+    if program
+        .parent()
+        .is_some_and(|dir| !dir.as_os_str().is_empty())
+    {
+        format!("Git {version} at {}", program.display())
+    } else {
+        format!("Git {version}, found on PATH")
+    }
 }
 
 impl SettingsSheet {
@@ -772,6 +785,19 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     use super::*;
+
+    #[test]
+    fn git_found_says_path_for_a_bare_name() {
+        let path = std::path::Path::new;
+        assert_eq!(
+            git_found("2.43.0", path("git")),
+            "Git 2.43.0, found on PATH"
+        );
+        assert_eq!(
+            git_found("2.43.0", path("/opt/homebrew/bin/git")),
+            "Git 2.43.0 at /opt/homebrew/bin/git"
+        );
+    }
 
     #[gpui_kit::test]
     fn changes_apply_and_save(cx: &mut TestAppContext) {

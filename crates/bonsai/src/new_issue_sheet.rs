@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    accounts::{Accounts, provider},
+    accounts::{Accounts, account_provider},
     hosted::Target,
     templates::{self, Template},
     ui::{
@@ -179,11 +179,7 @@ impl NewIssueSheet {
             body: self.body.read(cx).value().trim().to_owned(),
         };
         let connected = &self.target.connected;
-        let provider = provider(
-            connected.account.kind,
-            &connected.account.host,
-            self.client.clone(),
-        );
+        let provider = account_provider(&connected.account, self.client.clone());
         let api = connected.api_token(&token);
         let full_name = self.target.full_name.clone();
         self.phase = Phase::Creating;

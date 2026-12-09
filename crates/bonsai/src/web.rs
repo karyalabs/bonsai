@@ -28,7 +28,7 @@ fn web_with_hosts(url: &str, hosts: &[(String, ProviderKind)]) -> Option<WebRepo
     WebRepository::from_remote(url, kind)
 }
 
-/// The site of `remote`, if its URL points at GitHub, GitLab, Bitbucket or Gitea.
+/// The site of `remote`, if its URL points at GitHub, GitLab, Bitbucket, Gitea or Azure DevOps.
 #[must_use]
 pub fn remote_web(snapshot: &Snapshot, remote: &str, cx: &App) -> Option<WebRepository> {
     let url = snapshot

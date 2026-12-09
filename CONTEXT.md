@@ -227,8 +227,13 @@ latest moves it to the newest commit on its remote, a change to commit.
 _Avoid_: Nested repository, dependency
 
 **Provider**:
-A Git hosting service Bonsai speaks to over its API: GitHub, GitLab or
-Bitbucket. A remote on any other server is a plain remote with no provider.
+A Git hosting service Bonsai speaks to over its API: GitHub, GitLab,
+Bitbucket, Gitea or Azure DevOps. A remote on any other server is a plain
+remote with no provider. An Azure DevOps repository is named
+`organization/project/repository`, and its account remembers the
+organization it lists repositories from. Its Issues are the project's
+Azure Boards work items, and `#12` there names work item 12. Bitbucket
+has no issue tracker, so Bonsai offers no New Issue for it.
 _Avoid_: Host, integration, forge
 
 **Account**:

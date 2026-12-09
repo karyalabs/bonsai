@@ -13,7 +13,9 @@ use gpui_kit::{
 };
 
 use crate::{
-    accounts::{Accounts, Connected, SignInMethod, default_host, provider},
+    accounts::{
+        Accounts, Connected, SignInMethod, account_provider, default_host, provider, provider_host,
+    },
     existing_sign_in::{Finder, Found},
     ssh_keys::{self, SshKey},
     ui::{
@@ -257,11 +259,7 @@ impl AccountsSheet {
             cx.notify();
             return;
         };
-        let provider = provider(
-            connected.account.kind,
-            &connected.account.host,
-            self.client.clone(),
-        );
+        let provider = account_provider(&connected.account, self.client.clone());
         let api = connected.api_token(&token);
         let title = format!("Bonsai on {}", ssh_keys::machine_name());
         let public = key.public.clone();
@@ -346,11 +344,7 @@ impl AccountsSheet {
             return;
         };
         self.statuses.insert(key.clone(), Status::Checking);
-        let provider = provider(
-            connected.account.kind,
-            &connected.account.host,
-            self.client.clone(),
-        );
+        let provider = account_provider(&connected.account, self.client.clone());
         let api = connected.api_token(&token);
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.current_user(&api).await;
@@ -428,6 +422,14 @@ impl AccountsSheet {
             .trim_start_matches("https://")
             .trim_end_matches('/')
             .to_owned();
+        if self.kind == ProviderKind::AzureDevOps {
+            // `dev.azure.com/{organization}`, however it was typed.
+            return format!(
+                "{}/{}",
+                bonsai_providers::azure::HOST,
+                bonsai_providers::azure::organization(&host).unwrap_or_default()
+            );
+        }
         if host.is_empty() {
             default_host(self.kind).to_owned()
         } else {
@@ -442,7 +444,11 @@ impl AccountsSheet {
     #[must_use]
     pub fn can_sign_in(&self, cx: &gpui_kit::App) -> bool {
         self.token.is_some()
-            && (self.kind != ProviderKind::Bitbucket || self.email_value(cx).contains('@'))
+            && match self.kind {
+                ProviderKind::Bitbucket => self.email_value(cx).contains('@'),
+                ProviderKind::AzureDevOps => !self.host_value(cx).ends_with('/'),
+                _ => true,
+            }
     }
 
     /// Checks the pasted token with the provider and saves the account.
@@ -633,6 +639,14 @@ impl AccountsSheet {
                 "https://id.atlassian.com/manage-profile/security/api-tokens".to_owned(),
                 "Choose Create API token with scopes, then allow reading and writing repositories.",
             ),
+            ProviderKind::AzureDevOps => (
+                if host.ends_with('/') {
+                    format!("https://{host}")
+                } else {
+                    format!("https://{host}/_usersSettings/tokens")
+                },
+                "Choose New Token, then give it Code (Read & write) and Build (Read & execute).",
+            ),
         }
     }
 
@@ -644,6 +658,7 @@ impl AccountsSheet {
             ProviderKind::GitLab,
             ProviderKind::Bitbucket,
             ProviderKind::Gitea,
+            ProviderKind::AzureDevOps,
         ] {
             cards = cards.child(self.render_provider(kind, &theme, cx));
         }
@@ -706,6 +721,11 @@ impl AccountsSheet {
                 "GT",
                 gpui_kit::rgb(0x0060_9926),
                 "Codeberg, or your own Gitea or Forgejo",
+            ),
+            ProviderKind::AzureDevOps => (
+                "AZ",
+                gpui_kit::rgb(0x0000_78d4),
+                "An organization on dev.azure.com",
             ),
         };
         // GitHub's near-black mark would vanish on a dark card.
@@ -836,7 +856,7 @@ impl AccountsSheet {
             .clone()
             .unwrap_or_else(|| account.username.clone());
         let kind = account.kind;
-        let host = account.host.clone();
+        let host = provider_host(account);
         div()
             .flex()
             .items_center()
@@ -883,7 +903,7 @@ impl AccountsSheet {
                             .whitespace_nowrap()
                             .child(lucide(icon).size(px(11.)).flex_none().text_color(color))
                             .child(div().text_color(color).child(status))
-                            .child(format!("· {}", account.host)),
+                            .child(format!("· {}", provider_host(account))),
                     ),
             )
             .when(needs_sign_in, |this| {
@@ -1097,7 +1117,11 @@ impl AccountsSheet {
         let mut hosts: Vec<String> = accounts
             .iter()
             .filter(|connected| connected.account.kind != ProviderKind::Bitbucket)
-            .map(|connected| connected.account.host.clone())
+            .map(|connected| match connected.account.kind {
+                // Azure DevOps serves Git over SSH from its own host.
+                ProviderKind::AzureDevOps => "ssh.dev.azure.com".to_owned(),
+                _ => connected.account.host.clone(),
+            })
             .collect();
         if accounts
             .iter()
@@ -1226,8 +1250,8 @@ impl AccountsSheet {
         let c = &theme.colors;
         let account = &connected.account;
         let upload = self.upload(&key.fingerprint, &connected.key()).cloned();
-        let can_add = provider(account.kind, &account.host, self.client.clone()).can_add_ssh_key();
-        let page = ssh_keys::keys_page(account.kind, &account.host);
+        let can_add = account_provider(account, self.client.clone()).can_add_ssh_key();
+        let page = ssh_keys::keys_page(account.kind, &provider_host(account));
         let (note, color) = match &upload {
             Some(KeyUpload::Adding) => ("Adding…".to_owned(), c.muted_foreground),
             Some(KeyUpload::Added(KeyUse::SignIn)) => ("Added".to_owned(), c.success),
@@ -1373,8 +1397,25 @@ impl AccountsSheet {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(div().text_xs().text_color(c.muted_foreground).child("Host"))
-                .child(Input::new(&self.host).aria_label("Host"))
+                .child(div().text_xs().text_color(c.muted_foreground).child(
+                    if kind == ProviderKind::AzureDevOps {
+                        "Organization URL"
+                    } else {
+                        "Host"
+                    },
+                ))
+                .child(
+                    Input::new(&self.host).aria_label(if kind == ProviderKind::AzureDevOps {
+                        "Organization URL"
+                    } else {
+                        "Host"
+                    }),
+                )
+                .when(kind == ProviderKind::AzureDevOps, |this| {
+                    this.child(div().text_xs().text_color(c.muted_foreground).child(
+                        "Type your organization after dev.azure.com/, as in its web address.",
+                    ))
+                })
         };
         let create = div()
             .flex()

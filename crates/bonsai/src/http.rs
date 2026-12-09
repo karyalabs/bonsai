@@ -4,7 +4,8 @@
 //! tokens never appear in the process list.
 
 use std::{
-    io::Write as _,
+    io::{Read as _, Write as _},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -45,15 +46,80 @@ fn quote(value: &str) -> String {
     out
 }
 
-fn config(request: &Request) -> Result<String, String> {
-    let body = std::str::from_utf8(&request.body)
-        .map_err(|_| "Request bodies must be text.".to_owned())?;
+/// A request body curl reads from a file because it can't go inline, such
+/// as a release asset. The file is removed when this drops.
+struct BodyFile(PathBuf);
+
+impl BodyFile {
+    fn write(bytes: &[u8]) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "bonsai-upload-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options
+            .open(&path)
+            .map_err(|e| format!("Bonsai could not stage the upload: {e}"))?;
+        let file_path = Self(path);
+        file.write_all(bytes)
+            .map_err(|e| format!("Bonsai could not stage the upload: {e}"))?;
+        Ok(file_path)
+    }
+}
+
+impl Drop for BodyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The longest body sent inline in curl's config; curl caps a config line.
+const INLINE_BODY: usize = 64 * 1024;
+
+/// The body as text for the config file, when it is text curl can take
+/// inline. A body starting with `@` is never inline: curl would read it as
+/// the name of a local file to send instead.
+fn text_body(body: &[u8]) -> Option<&str> {
+    if body.len() > INLINE_BODY || body.first() == Some(&b'@') {
+        return None;
+    }
+    std::str::from_utf8(body)
+        .ok()
+        .filter(|text| !text.contains('\0'))
+}
+
+/// Seconds a request may take: a minute, and more for large uploads at
+/// 50 KB/s at least.
+fn max_time(body: &[u8]) -> usize {
+    60 + body.len() / 50_000
+}
+
+/// Config lines every request has. The URL and any output path are taken
+/// as they are: no `[1-3]` or `{a,b}` ranges in the one, no `#1` in the
+/// other. And a redirect from HTTPS never downgrades to plain HTTP.
+fn literal_and_secure(url: &str) -> Vec<String> {
+    let mut lines = vec!["globoff".to_owned()];
+    if url.starts_with("https://") {
+        lines.push("proto-redir = \"=https\"".to_owned());
+    }
+    lines
+}
+
+/// curl's config, and the file holding a binary body, which must outlive
+/// the request.
+fn config(request: &Request) -> Result<(String, Option<BodyFile>), String> {
     let mut lines = vec![
         format!("url = {}", quote(&request.url)),
         "silent".to_owned(),
         "show-error".to_owned(),
         "include".to_owned(),
-        "max-time = 60".to_owned(),
+        format!("max-time = {}", max_time(&request.body)),
         // Follow redirects, such as Bitbucket's diffs. curl drops the
         // Authorization header if a redirect leaves the host.
         "location".to_owned(),
@@ -62,6 +128,8 @@ fn config(request: &Request) -> Result<String, String> {
         // No Expect: 100-continue round trip.
         "header = \"Expect:\"".to_owned(),
     ];
+    lines.extend(literal_and_secure(&request.url));
+    let mut file = None;
     match request.method {
         Method::Get => {}
         Method::Delete => lines.push("request = \"DELETE\"".to_owned()),
@@ -72,14 +140,52 @@ fn config(request: &Request) -> Result<String, String> {
                 _ => "POST",
             };
             lines.push(format!("request = \"{verb}\""));
-            lines.push(format!("data-binary = {}", quote(body)));
+            if let Some(body) = text_body(&request.body) {
+                lines.push(format!("data-binary = {}", quote(body)));
+            } else {
+                let staged = BodyFile::write(&request.body)?;
+                let path = staged.0.to_string_lossy().into_owned();
+                lines.push(format!("data-binary = {}", quote(&format!("@{path}"))));
+                file = Some(staged);
+            }
         }
     }
     for (name, value) in &request.headers {
         lines.push(format!("header = {}", quote(&format!("{name}: {value}"))));
     }
+    Ok((lines.join("\n") + "\n", file))
+}
+
+/// The config for a download: the body goes to `dest`, curl prints only the
+/// final status, and there's no overall time limit, only one on stalls.
+fn download_config(request: &Request, dest: &Path) -> Result<String, String> {
+    let dest = dest.to_str().ok_or("The download's path must be text.")?;
+    let mut lines = vec![
+        format!("url = {}", quote(&request.url)),
+        "silent".to_owned(),
+        "show-error".to_owned(),
+        format!("output = {}", quote(dest)),
+        "write-out = \"%{http_code}\"".to_owned(),
+        "connect-timeout = 30".to_owned(),
+        // Give up when under 1 byte a second for a minute.
+        "speed-limit = 1".to_owned(),
+        "speed-time = 60".to_owned(),
+        // Follow the redirect to the file's storage, such as GitHub's to
+        // blob storage. curl sends the Authorization header only to the
+        // first host, never to the one it's redirected to.
+        "location".to_owned(),
+        "max-redirs = 5".to_owned(),
+        "proto = \"=https,http\"".to_owned(),
+    ];
+    lines.extend(literal_and_secure(&request.url));
+    for (name, value) in &request.headers {
+        lines.push(format!("header = {}", quote(&format!("{name}: {value}"))));
+    }
     Ok(lines.join("\n") + "\n")
 }
+
+/// The most of a refused download's body that is kept as the error.
+const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 
 /// Splits curl's `--include` output into the final response.
 fn parse(output: &[u8]) -> Result<Response, String> {
@@ -117,9 +223,65 @@ fn parse(output: &[u8]) -> Result<Response, String> {
     }
 }
 
+/// Where a download is written until it finishes: next to `dest`, so the
+/// rename that puts it in place doesn't cross volumes.
+fn partial(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".download");
+    dest.with_file_name(name)
+}
+
 impl CurlClient {
+    /// Streams a GET's body to `dest` through a partial file, which is
+    /// removed if the transfer fails or the server refuses.
+    fn download_blocking(&self, request: &Request, dest: &Path) -> Result<Response, String> {
+        let part = partial(dest);
+        let result = self
+            .run(&download_config(request, &part)?)
+            .and_then(|stdout| {
+                String::from_utf8_lossy(&stdout)
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| "The response had no status.".to_owned())
+            });
+        let status = match result {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(error);
+            }
+        };
+        if (200..300).contains(&status) {
+            std::fs::rename(&part, dest).map_err(|e| {
+                let _ = std::fs::remove_file(&part);
+                e.to_string()
+            })?;
+            return Ok(Response {
+                status,
+                headers: Vec::new(),
+                body: Vec::new(),
+            });
+        }
+        // The server's error, which is small, for the provider to read.
+        let mut body = Vec::new();
+        if let Ok(file) = std::fs::File::open(&part) {
+            let _ = file.take(ERROR_BODY_LIMIT).read_to_end(&mut body);
+        }
+        let _ = std::fs::remove_file(&part);
+        Ok(Response {
+            status,
+            headers: Vec::new(),
+            body,
+        })
+    }
+
     fn send_blocking(&self, request: &Request) -> Result<Response, String> {
-        let config = config(request)?;
+        let (config, _body_file) = config(request)?;
+        parse(&self.run(&config)?)
+    }
+
+    /// Runs curl with a config file on stdin, and returns what it printed.
+    fn run(&self, config: &str) -> Result<Vec<u8>, String> {
         let mut child = Command::new(&self.program)
             .args(["--disable", "--config", "-"])
             .stdin(Stdio::piped())
@@ -144,7 +306,7 @@ impl CurlClient {
                 message
             });
         }
-        parse(&output.stdout)
+        Ok(output.stdout)
     }
 }
 
@@ -158,6 +320,23 @@ impl HttpClient for CurlClient {
         Box::pin(async move {
             rx.await
                 .unwrap_or_else(|_| Err("The request stopped.".to_owned()))
+        })
+    }
+
+    fn download<'a>(
+        &'a self,
+        request: Request,
+        dest: &'a Path,
+    ) -> BoxFuture<'a, Result<Response, String>> {
+        let (tx, rx) = oneshot::channel();
+        let client = self.clone();
+        let dest = dest.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(client.download_blocking(&request, &dest));
+        });
+        Box::pin(async move {
+            rx.await
+                .unwrap_or_else(|_| Err("The download stopped.".to_owned()))
         })
     }
 }
@@ -284,6 +463,59 @@ mod tests {
     }
 
     #[test]
+    fn sends_binary_bodies_from_a_file_it_then_removes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let mut stream = stream;
+            stream
+                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            body
+        });
+        let bytes = vec![0u8, 159, 146, 150, b'"', b'\n', 255];
+        let request = Request::post(format!("http://127.0.0.1:{port}/assets"), bytes.clone())
+            .header("Content-Type", "application/octet-stream");
+        let (_, staged) = config(&request).unwrap();
+        let staged_path = staged.as_ref().unwrap().0.clone();
+        assert_eq!(std::fs::read(&staged_path).unwrap(), bytes);
+        drop(staged);
+        assert!(!staged_path.exists());
+        let response = futures::executor::block_on(CurlClient::default().send(request)).unwrap();
+        assert_eq!(response.status, 201);
+        assert_eq!(server.join().unwrap(), bytes);
+    }
+
+    #[test]
+    fn never_lets_a_body_name_a_local_file() {
+        // curl reads `data-binary = "@path"` as a file to send, so a text
+        // asset starting with `@` must be staged like a binary one.
+        assert_eq!(text_body(b"{\"a\":1}"), Some("{\"a\":1}"));
+        assert_eq!(text_body(b"@/etc/passwd"), None);
+        assert_eq!(text_body(&vec![b'a'; INLINE_BODY + 1]), None);
+        let request = Request::post("http://127.0.0.1:1/assets", "@/etc/passwd");
+        let (config, staged) = config(&request).unwrap();
+        let staged = staged.unwrap();
+        assert_eq!(std::fs::read(&staged.0).unwrap(), b"@/etc/passwd");
+        assert!(!config.contains("@/etc/passwd"));
+    }
+
+    #[test]
     fn follows_redirects_on_the_same_host() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -318,6 +550,115 @@ mod tests {
         let seen = server.join().unwrap();
         assert!(seen[1][0].starts_with("GET /diff/x"));
         assert!(seen[1].iter().any(|h| h == "Authorization: Bearer t"));
+    }
+
+    /// Answers one request with `reply`, and returns its request lines.
+    fn serve_once(listener: TcpListener, reply: String) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                head.push(line.trim().to_owned());
+            }
+            let mut stream = stream;
+            stream.write_all(reply.as_bytes()).unwrap();
+            head
+        })
+    }
+
+    #[test]
+    fn downloads_to_disk_without_sending_the_token_to_another_host() {
+        let api = TcpListener::bind("127.0.0.1:0").unwrap();
+        let storage = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api.local_addr().unwrap().port();
+        let storage_port = storage.local_addr().unwrap().port();
+        // `localhost` is another host name than `127.0.0.1`, as blob
+        // storage is to the API.
+        let api_seen = serve_once(
+            api,
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{storage_port}/blob/a.zip?sig=x\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+        let storage_seen = serve_once(
+            storage,
+            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nPK\x03\x04zip".to_owned(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("coverage.zip");
+        let request = Request::get(format!(
+            "http://127.0.0.1:{api_port}/actions/artifacts/7/zip"
+        ))
+        .header("Authorization", "Bearer secret-token");
+        let response =
+            futures::executor::block_on(CurlClient::default().download(request, &dest)).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"PK\x03\x04zip");
+        assert!(!partial(&dest).exists());
+        let api_seen = api_seen.join().unwrap();
+        assert!(
+            api_seen
+                .iter()
+                .any(|h| h == "Authorization: Bearer secret-token")
+        );
+        let storage_seen = storage_seen.join().unwrap();
+        assert!(storage_seen[0].starts_with("GET /blob/a.zip?sig=x"));
+        assert!(
+            !storage_seen
+                .iter()
+                .any(|h| h.to_ascii_lowercase().starts_with("authorization")),
+            "{storage_seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_download_takes_its_url_and_path_literally_and_stays_on_https() {
+        let request = Request::get("https://api.example/a/[1-3]/zip").header("X", "a\"\nb");
+        let config = download_config(&request, Path::new("/tmp/#1 \"x\".zip.download")).unwrap();
+        assert!(config.contains("\ngloboff\n"), "{config}");
+        assert!(config.contains("\nproto-redir = \"=https\"\n"), "{config}");
+        assert!(config.contains("output = \"/tmp/#1 \\\"x\\\".zip.download\"\n"));
+        assert!(config.contains("header = \"X: a\\\"\\nb\"\n"), "{config}");
+        let plain = download_config(&Request::get("http://127.0.0.1/zip"), Path::new("/tmp/a"));
+        assert!(!plain.unwrap().contains("proto-redir"));
+    }
+
+    #[test]
+    fn a_request_takes_its_url_literally_and_stays_on_https() {
+        let (secure, _) = config(&Request::get("https://api.example/a/[1-3]?q={a,b}")).unwrap();
+        assert!(secure.contains("\ngloboff\n"), "{secure}");
+        assert!(secure.contains("\nproto-redir = \"=https\"\n"), "{secure}");
+        let (plain, _) = config(&Request::get("http://127.0.0.1/a")).unwrap();
+        assert!(plain.contains("\ngloboff\n"), "{plain}");
+        assert!(!plain.contains("proto-redir"));
+    }
+
+    #[test]
+    fn a_refused_download_leaves_no_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve_once(
+            listener,
+            "HTTP/1.1 410 Gone\r\nContent-Length: 20\r\n\r\n{\"message\":\"Gone\"}  ".to_owned(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("old.zip");
+        let response = futures::executor::block_on(
+            CurlClient::default()
+                .download(Request::get(format!("http://127.0.0.1:{port}/zip")), &dest),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status, 410);
+        assert!(String::from_utf8_lossy(&response.body).contains("Gone"));
+        assert!(!dest.exists());
+        assert!(!partial(&dest).exists());
     }
 
     #[test]

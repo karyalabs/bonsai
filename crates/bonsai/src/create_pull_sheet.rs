@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    accounts::{Accounts, provider},
+    accounts::{Accounts, account_provider},
     hosted::Target,
     repository::{RepositoryEvent, RepositoryModel},
     templates::{self, Template},
@@ -461,11 +461,7 @@ impl CreatePullSheet {
             draft: self.draft,
         };
         let connected = &self.target.connected;
-        let provider = provider(
-            connected.account.kind,
-            &connected.account.host,
-            self.client.clone(),
-        );
+        let provider = account_provider(&connected.account, self.client.clone());
         let api = connected.api_token(&token);
         let full_name = self.target.full_name.clone();
         self.phase = Phase::Creating;

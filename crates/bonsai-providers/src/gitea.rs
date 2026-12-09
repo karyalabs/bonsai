@@ -5,13 +5,14 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, DraftComment,
-    Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
-    ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
-    NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
-    count_lines, draft_title, github::next_link, percent_encode,
+    Account, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment,
+    DraftComment, Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue,
+    ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod,
+    Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification,
+    NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
+    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, Request, Response, Result,
+    StateFilter, TimelineEvent, Verdict, Workflow, count_lines, draft_title, github::next_link,
+    multipart_file, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -587,6 +588,68 @@ impl<C: HttpClient> Provider for Gitea<C> {
             let url = format!("{}/releases/{id}", self.repo_url(full_name)?);
             self.send(Request::delete(url), Some(token)).await?;
             Ok(())
+        })
+    }
+
+    fn update_release<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        release: &'a Release,
+        edit: &'a ReleaseEdit,
+    ) -> BoxFuture<'a, Result<Release>> {
+        Box::pin(async move {
+            let id = release
+                .id
+                .ok_or_else(|| Error::Rejected("This release has no id to edit it by.".into()))?;
+            let body = json!({
+                "name": edit.name,
+                "body": edit.body,
+                "draft": edit.draft,
+                "prerelease": edit.prerelease,
+            });
+            let response = self
+                .send_json(
+                    Request::patch,
+                    token,
+                    format!("{}/releases/{id}", self.repo_url(full_name)?),
+                    &body,
+                )
+                .await?;
+            let release: ReleaseBody = self.parse(&response.body)?;
+            Ok(release.into())
+        })
+    }
+
+    fn can_upload_release_assets(&self) -> bool {
+        true
+    }
+
+    fn upload_release_asset<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        release: &'a Release,
+        file: AssetUpload,
+    ) -> BoxFuture<'a, Result<ReleaseAsset>> {
+        Box::pin(async move {
+            let id = release.id.ok_or_else(|| {
+                Error::Rejected("This release has no id to attach files to.".into())
+            })?;
+            let url = format!(
+                "{}/releases/{id}/assets?name={}",
+                self.repo_url(full_name)?,
+                percent_encode(&file.name)
+            );
+            let (content_type, body) =
+                multipart_file("attachment", &file.name, &file.content_type, &file.bytes);
+            let response = self
+                .send(
+                    Request::post(url, body).header("Content-Type", content_type),
+                    Some(token),
+                )
+                .await?;
+            Ok(self.parse::<ReleaseAssetBody>(&response.body)?.into())
         })
     }
 
@@ -2167,16 +2230,19 @@ impl From<ReleaseBody> for Release {
             prerelease: release.prerelease,
             published_at: release.published_at.or(release.created_at),
             author: release.author.map(|author| author.login),
-            assets: release
-                .assets
-                .into_iter()
-                .map(|asset| ReleaseAsset {
-                    name: asset.name,
-                    url: asset.browser_download_url,
-                    size: asset.size,
-                    downloads: asset.download_count,
-                })
-                .collect(),
+            assets: release.assets.into_iter().map(ReleaseAsset::from).collect(),
+            upload_url: None,
+        }
+    }
+}
+
+impl From<ReleaseAssetBody> for ReleaseAsset {
+    fn from(asset: ReleaseAssetBody) -> Self {
+        Self {
+            name: asset.name,
+            url: asset.browser_download_url,
+            size: asset.size,
+            downloads: asset.download_count,
         }
     }
 }

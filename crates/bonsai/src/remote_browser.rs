@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    accounts::{Accounts, Connected, provider},
+    accounts::{Accounts, Connected, account_provider},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         checkbox::Checkbox,
@@ -222,12 +222,7 @@ impl RemoteBrowser {
     /// across repositories.
     fn can_list_pulls(&self) -> bool {
         self.account().is_some_and(|connected| {
-            provider(
-                connected.account.kind,
-                &connected.account.host,
-                self.client.clone(),
-            )
-            .can_list_involved()
+            account_provider(&connected.account, self.client.clone()).can_list_involved()
         })
     }
 
@@ -235,12 +230,7 @@ impl RemoteBrowser {
     /// requests that ask it for a review: Bitbucket can't.
     fn can_list_review_requests(&self) -> bool {
         self.account().is_some_and(|connected| {
-            provider(
-                connected.account.kind,
-                &connected.account.host,
-                self.client.clone(),
-            )
-            .can_list_review_requests()
+            account_provider(&connected.account, self.client.clone()).can_list_review_requests()
         })
     }
 
@@ -309,11 +299,7 @@ impl RemoteBrowser {
         };
         self.loading = true;
         let api = connected.api_token(&token);
-        let provider = provider(
-            connected.account.kind,
-            &connected.account.host,
-            self.client.clone(),
-        );
+        let provider = account_provider(&connected.account, self.client.clone());
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.involved_pull_requests(&api, involvement).await;
             let _ = this.update(cx, |this, cx| {
@@ -358,11 +344,7 @@ impl RemoteBrowser {
         };
         self.loading = true;
         let api = connected.api_token(&token);
-        let provider = provider(
-            connected.account.kind,
-            &connected.account.host,
-            self.client.clone(),
-        );
+        let provider = account_provider(&connected.account, self.client.clone());
         let query = RepositoryQuery {
             search: self.search.read(cx).value().trim().to_owned(),
             cursor,
@@ -609,7 +591,7 @@ impl Render for RemoteBrowser {
                     div()
                         .text_sm()
                         .text_color(c.muted_foreground)
-                        .child("Connect GitHub, GitLab, Bitbucket or Gitea to see your repositories here and clone them in one click."),
+                        .child("Connect GitHub, GitLab, Bitbucket, Gitea or Azure DevOps to see your repositories here and clone them in one click."),
                 )
                 .into_any_element();
         }
