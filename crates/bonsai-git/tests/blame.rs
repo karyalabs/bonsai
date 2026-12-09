@@ -454,3 +454,45 @@ fn follows_a_removed_line_through_a_merge_and_a_rename() {
         }
     );
 }
+
+#[test]
+fn ignoring_whitespace_passes_over_reindenting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("a.rs"), "fn a() {\nrun();\n}\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Write a");
+    let start = {
+        let g = git();
+        g.run(&g.command(["rev-parse", "HEAD"]).cwd(&root))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    std::fs::write(root.join("a.rs"), "fn a() {\n    run();\n}\n").unwrap();
+    commit(&root, "Grace", "grace@example.com", "Reindent");
+
+    let path = Path::new("a.rs");
+    let author = |ignore| {
+        let blame = repository
+            .blame_with(path, None, BlameMoves::Off, ignore)
+            .unwrap();
+        blame.commit_of(1).unwrap().author_name.clone()
+    };
+    assert_eq!(author(false), "Grace");
+    assert_eq!(author(true), "Ada");
+    // Where the line went: changed by the reindent, unless spacing is
+    // ignored, when it's still there.
+    assert!(matches!(
+        repository.line_fate_with(path, &start, 2, false).unwrap(),
+        bonsai_git::LineFate::RemovedIn { .. }
+    ));
+    assert_eq!(
+        repository.line_fate_with(path, &start, 2, true).unwrap(),
+        bonsai_git::LineFate::StillThere {
+            line: 2,
+            path: path.to_path_buf()
+        }
+    );
+}

@@ -73,6 +73,8 @@ pub struct Settings {
     pub custom_commands: Vec<crate::custom_commands::CustomCommand>,
     /// How far Blame looks for where moved or copied lines came from.
     pub blame_moves: bonsai_git::BlameMoves,
+    /// Blame passes over commits that only changed a line's spacing.
+    pub blame_ignore_whitespace: bool,
     /// How diffs line up old and new lines.
     pub diff_algorithm: bonsai_git::DiffAlgorithm,
     /// Diffs show the whole function around each change.
@@ -104,6 +106,7 @@ impl Default for Settings {
             skipped_update: None,
             custom_commands: Vec::new(),
             blame_moves: bonsai_git::BlameMoves::Off,
+            blame_ignore_whitespace: false,
             diff_algorithm: bonsai_git::DiffAlgorithm::Default,
             diff_function_context: false,
             diff_mark_moved: true,

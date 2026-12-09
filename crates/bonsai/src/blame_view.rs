@@ -21,6 +21,7 @@ use crate::{
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
+        switch::Switch,
         theme::{ThemeMode, UiTheme},
         toggle_group::{ToggleGroup, ToggleGroupItem},
         tooltip::text_tooltip,
@@ -82,6 +83,8 @@ pub struct BlameView {
     copied: Option<usize>,
     /// How far to look for where moved or copied lines came from.
     moves: BlameMoves,
+    /// Passes over commits that only changed a line's spacing (`-w`).
+    ignore_whitespace: bool,
     /// Reloads when the commits blame skips change.
     _skips: gpui_kit::Subscription,
     /// The line under the pointer, for its own actions.
@@ -126,6 +129,7 @@ impl BlameView {
             web: None,
             copied: None,
             moves: crate::settings::get(cx).blame_moves,
+            ignore_whitespace: crate::settings::get(cx).blame_ignore_whitespace,
             hovered_line: None,
             fate: None,
             fate_head: None,
@@ -164,9 +168,15 @@ impl BlameView {
         self.fate_task = None;
         let repository = self.model.read(cx).repository().clone();
         let (path, rev, moves) = (self.path.clone(), self.rev.clone(), self.moves);
+        let ignore_whitespace = self.ignore_whitespace;
         let task = cx.background_spawn(async move {
             repository
-                .blame_following(&path, rev.as_ref().map(Oid::as_str), moves)
+                .blame_with(
+                    &path,
+                    rev.as_ref().map(Oid::as_str),
+                    moves,
+                    ignore_whitespace,
+                )
                 .map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
@@ -262,9 +272,10 @@ impl BlameView {
         let generation = self.generation;
         let repository = self.model.read(cx).repository().clone();
         let path = self.path.clone();
+        let ignore_whitespace = self.ignore_whitespace;
         let task = cx.background_spawn(async move {
             repository
-                .line_fate(&path, rev.as_str(), line)
+                .line_fate_with(&path, rev.as_str(), line, ignore_whitespace)
                 .map_err(|e| e.to_string())
         });
         self.fate_task = Some(cx.spawn(async move |this, cx| {
@@ -405,6 +416,24 @@ impl BlameView {
         self.moves
     }
 
+    /// Passes over commits that only changed spacing, or stops passing
+    /// over them, remembering it for the next blame, and blames again.
+    pub fn set_ignore_whitespace(&mut self, ignore: bool, cx: &mut Context<Self>) {
+        if self.ignore_whitespace == ignore {
+            return;
+        }
+        self.ignore_whitespace = ignore;
+        let _ = crate::settings::update(cx, |settings| {
+            settings.blame_ignore_whitespace = ignore;
+        });
+        self.load(cx);
+    }
+
+    #[must_use]
+    pub fn ignores_whitespace(&self) -> bool {
+        self.ignore_whitespace
+    }
+
     /// Names the header button that closes Blame, "Show Diff" by default.
     #[must_use]
     pub fn close_label(mut self, label: &'static str) -> Self {
@@ -454,11 +483,15 @@ impl BlameView {
             names.dedup();
             names.len()
         };
+        // Wraps in a narrow pane, so its controls stay in view.
         div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(8.))
-            .h(px(40.))
+            .gap_x(px(8.))
+            .gap_y(px(6.))
+            .min_h(px(40.))
+            .py(px(6.))
             .px(px(12.))
             .border_b_1()
             .border_color(c.border)
@@ -526,6 +559,30 @@ impl BlameView {
                 )
             })
             .child(div().flex_1())
+            .child(
+                div()
+                    .id("blame.whitespace")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .tooltip(|_, cx| {
+                        text_tooltip(
+                            "Credit the commit that wrote each line, not one that only reindented it or changed its spacing.".into(),
+                            cx,
+                        )
+                    })
+                    .child("Ignore whitespace")
+                    .child(
+                        Switch::new("blame.ignore-whitespace")
+                            .checked(self.ignore_whitespace)
+                            .aria_label("Ignore whitespace")
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.set_ignore_whitespace(*checked, cx);
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .id("blame.moves.label")
