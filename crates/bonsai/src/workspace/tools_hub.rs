@@ -123,6 +123,18 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 "Back up every local branch and tag in one file, or move the repository without a server.",
                 LucideIcon::Package,
             ),
+            tool(
+                "repository.save-bundle-since",
+                "Save New Commits as Bundle",
+                "Only what's new since the last bundle, small enough to send often.",
+                LucideIcon::PackagePlus,
+            ),
+            tool(
+                "repository.fetch-bundle",
+                "Fetch from Bundle",
+                "Bring in a bundle's branches and tags, as from a remote named bundle.",
+                LucideIcon::PackageOpen,
+            ),
         ],
     ),
     (

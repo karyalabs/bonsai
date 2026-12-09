@@ -156,7 +156,13 @@ impl Repository {
         let output = self.git().run(
             &self
                 .git()
-                .command(["log", "--all", "--max-count=1000", "--format=%aN%x1f%aE"])
+                .command([
+                    "log",
+                    "--exclude=refs/bonsai/*",
+                    "--all",
+                    "--max-count=1000",
+                    "--format=%aN%x1f%aE",
+                ])
                 .cwd(self.root()),
         )?;
         let mut authors: Vec<(String, String)> = Vec::new();

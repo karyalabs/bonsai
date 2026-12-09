@@ -360,7 +360,13 @@ impl Repository {
         }
 
         // Every blob with the first path Git found it at.
-        let objects = self.git_out(["rev-list", "--objects", "--exclude=refs/stash", "--all"])?;
+        let objects = self.git_out([
+            "rev-list",
+            "--objects",
+            "--exclude=refs/stash",
+            "--exclude=refs/bonsai/*",
+            "--all",
+        ])?;
         let mut paths: HashMap<&[u8], &[u8]> = HashMap::new();
         for line in objects.split(|&b| b == b'\n') {
             if let Some(space) = line.iter().position(|&b| b == b' ') {
