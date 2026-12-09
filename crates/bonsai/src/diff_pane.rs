@@ -52,6 +52,9 @@ use crate::{
 /// the commit again when it finishes.
 pub const NOTE_OPERATION: &str = "Note on ";
 
+/// Long word diffs stop here, with a note, rather than lay out every line.
+const MAX_WORD_LINES: usize = 5000;
+
 /// A Git LFS file's pointer on each side of a diff.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LfsDiff {
@@ -298,6 +301,12 @@ pub struct DiffPane {
     converted: Vec<(PathBuf, String)>,
     /// Shows converted files as stored instead.
     show_raw: bool,
+    /// Shows the words that changed, in flowing lines, instead of the
+    /// line diff: for prose, whose re-wrapped paragraphs otherwise show
+    /// every line removed and added again.
+    show_words: bool,
+    /// The word diff while `show_words` is on.
+    words: Option<Result<Vec<bonsai_git::WordFile>, SharedString>>,
     /// The commits a submodule moved across, instead of its one-line patch.
     submodule: Option<SubmoduleMove>,
     /// A Git LFS file's pointers, instead of their text.
@@ -468,6 +477,8 @@ impl DiffPane {
             show_ending_lines: false,
             converted: Vec::new(),
             show_raw: false,
+            show_words: false,
+            words: None,
             submodule: None,
             lfs: None,
             wrap: false,
@@ -752,6 +763,8 @@ impl DiffPane {
         self.stash_time = None;
         self.show_ending_lines = false;
         self.show_raw = false;
+        // The last file's words would show under this one's title.
+        self.words = None;
         self.target = target;
         self.title = title;
         self.rebuild_more(cx);
@@ -799,6 +812,10 @@ impl DiffPane {
             },
             ..DiffOptions::default()
         };
+        let word_options = self.show_words.then(|| DiffOptions {
+            word_diff: true,
+            ..options.clone()
+        });
         let details_target = target.clone();
         let details_repository = repository.clone();
         let details = cx.background_spawn(async move {
@@ -815,6 +832,11 @@ impl DiffPane {
                 _ => (None, None),
             }
         });
+        if let Some(word_options) = word_options {
+            self.load_words(&repository, target.clone(), word_options, generation, cx);
+        } else {
+            self.words = None;
+        }
         let preview_repository = repository.clone();
         let preview_target = target.clone();
         let loaded_remerge = options.remerge;
@@ -940,6 +962,62 @@ impl DiffPane {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Reads the word diff for Show Changed Words, beside the line diff
+    /// that the rest of the pane still uses.
+    fn load_words(
+        &mut self,
+        repository: &bonsai_git::Repository,
+        target: DiffTarget,
+        options: DiffOptions,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let repository = repository.clone();
+        let task = cx.background_spawn(async move {
+            match repository.diff(&target, options) {
+                Ok(DiffOutput::Patch(text)) => Ok(bonsai_git::parse_word_diff(&text)),
+                Ok(DiffOutput::TooLarge { .. }) => Err(SharedString::from(
+                    "This diff is too large to show as words.",
+                )),
+                Err(error) => Err(SharedString::from(error.to_string())),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let words = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation == generation && this.show_words {
+                    this.words = Some(words);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the changed words are on screen: on, and the diff isn't
+    /// shown some other way (a preview, a submodule's commits, LFS
+    /// pointers, a mode or line-ending note).
+    fn showing_words(&self) -> bool {
+        self.show_words
+            && self.status == PaneStatus::Ready
+            && self.preview.is_none()
+            && self.submodule.is_none()
+            && self.lfs.is_none()
+            && !self.mode_change.as_ref().is_some_and(|(_, only)| *only)
+            && self.endings_only.is_none()
+    }
+
+    /// Shows the changed words instead of the line diff, or stops.
+    pub fn set_show_words(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_words != show {
+            self.show_words = show;
+            self.words = None;
+            self.load(false, cx);
+        }
+        self.rebuild_more(cx);
         cx.notify();
     }
 
@@ -1274,6 +1352,16 @@ impl DiffPane {
                 .checked(mark_moved)
                 .on_click(move |_, _, cx| {
                     let _ = pane.update(cx, |pane, cx| pane.set_mark_moved(!mark_moved, cx));
+                }),
+        );
+        let show_words = self.show_words;
+        let pane = cx.entity().downgrade();
+        items.push(
+            MenuItem::new("diff.more.words", "Show Changed Words")
+                .description("For prose, even when lines re-wrap")
+                .checked(show_words)
+                .on_click(move |_, _, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.set_show_words(!show_words, cx));
                 }),
         );
         items.push(MenuItem::separator());
@@ -2852,6 +2940,9 @@ impl DiffPane {
                 })
         });
         let diff_tools = self.status == PaneStatus::Ready && !self.has_preview();
+        // Change navigation, the whole file, wrapping and the layout work
+        // on the line diff only.
+        let line_tools = diff_tools && !self.showing_words();
         let separator = || div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(c.border);
         let whitespace_hidden = self.whitespace != Whitespace::Show;
         let tools = div()
@@ -2859,7 +2950,7 @@ impl DiffPane {
             .flex_shrink_0()
             .items_center()
             .gap(px(2.))
-            .when(diff_tools, |this| {
+            .when(line_tools, |this| {
                 this.child(
                     tool_button(
                         "diff.previous",
@@ -2945,7 +3036,7 @@ impl DiffPane {
                     })),
                 )
             })
-            .when(diff_tools, |this| {
+            .when(line_tools, |this| {
                 let unified = mode != DiffMode::Split;
                 this.child(separator())
                     .child(
@@ -3354,6 +3445,163 @@ impl DiffPane {
             ))
     }
 
+    /// Show Changed Words: each line in full, removed words struck
+    /// through and added ones tinted, numbered as in the new text.
+    fn render_words(&self, theme: &UiTheme) -> gpui_kit::AnyElement {
+        use bonsai_git::WordKind;
+        let c = &theme.colors;
+        let files = match &self.words {
+            None => {
+                return div()
+                    .p(px(16.))
+                    .text_sm()
+                    .text_color(c.muted_foreground)
+                    .child("Finding the changed words…")
+                    .into_any_element();
+            }
+            Some(Err(error)) => {
+                return Self::render_message(
+                    LucideIcon::FileDiff,
+                    "Couldn't show the changed words",
+                    Some(error.to_string()),
+                    theme,
+                )
+                .into_any_element();
+            }
+            Some(Ok(files)) => files,
+        };
+        let removed = gpui_kit::HighlightStyle {
+            color: Some(gpui_kit::Hsla::from(c.destructive)),
+            background_color: Some(gpui_kit::Hsla::from(c.destructive).opacity(0.12)),
+            strikethrough: Some(gpui_kit::StrikethroughStyle {
+                thickness: px(1.),
+                color: Some(gpui_kit::Hsla::from(c.destructive)),
+            }),
+            ..gpui_kit::HighlightStyle::default()
+        };
+        let added = gpui_kit::HighlightStyle {
+            background_color: Some(gpui_kit::Hsla::from(c.success).opacity(0.22)),
+            ..gpui_kit::HighlightStyle::default()
+        };
+        if !files
+            .iter()
+            .flat_map(|f| &f.hunks)
+            .flat_map(|h| &h.lines)
+            .any(bonsai_git::WordLine::changed)
+            && !files.iter().any(|f| f.binary)
+        {
+            return Self::render_message(
+                LucideIcon::FileDiff,
+                "No words changed",
+                Some("Only spacing, line breaks or the file's name or mode changed.".to_owned()),
+                theme,
+            )
+            .into_any_element();
+        }
+        let several = files.len() > 1;
+        let mut shown = 0usize;
+        let mut truncated = false;
+        let mut column = div()
+            .id("diff.words")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py(px(8.))
+            .font_family(theme.fonts.mono.clone())
+            .text_sm();
+        'files: for file in files {
+            if several {
+                column = column.child(
+                    div()
+                        .px(px(12.))
+                        .pt(px(10.))
+                        .pb(px(4.))
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(c.muted_foreground)
+                        .child(file.path.clone()),
+                );
+            }
+            let note = if file.binary {
+                Some("A binary file: no words to compare.")
+            } else if file.hunks.is_empty() {
+                Some("No words changed: renamed, or only its mode changed.")
+            } else {
+                None
+            };
+            if let Some(note) = note {
+                column = column.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(4.))
+                        .text_color(c.muted_foreground)
+                        .child(note),
+                );
+                continue;
+            }
+            for (index, hunk) in file.hunks.iter().enumerate() {
+                if index > 0 {
+                    column = column.child(div().mx(px(12.)).my(px(6.)).h(px(1.)).bg(c.border));
+                }
+                for (line, number) in hunk.lines.iter().zip(hunk.new_numbers()) {
+                    if shown == MAX_WORD_LINES {
+                        truncated = true;
+                        break 'files;
+                    }
+                    shown += 1;
+                    let mut text = String::new();
+                    let mut highlights = Vec::new();
+                    for (kind, run) in &line.runs {
+                        let start = text.len();
+                        text.push_str(run);
+                        match kind {
+                            WordKind::Same => {}
+                            WordKind::Removed => highlights.push((start..text.len(), removed)),
+                            WordKind::Added => highlights.push((start..text.len(), added)),
+                        }
+                    }
+                    column = column.child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .min_w_0()
+                            .when(line.changed(), |row| row.bg(c.muted.opacity(0.5)))
+                            .child(
+                                div()
+                                    .w(px(48.))
+                                    .flex_none()
+                                    .pr(px(10.))
+                                    .text_right()
+                                    .text_color(c.muted_foreground)
+                                    .child(number.map_or_default(|n| n.to_string())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .pr(px(12.))
+                                    .whitespace_normal()
+                                    .child(
+                                        gpui_kit::StyledText::new(text).with_highlights(highlights),
+                                    ),
+                            ),
+                    );
+                }
+            }
+        }
+        if truncated {
+            column = column.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .text_color(c.muted_foreground)
+                    .child(format!("Showing the first {MAX_WORD_LINES} lines.")),
+            );
+        }
+        column.into_any_element()
+    }
+
     fn render_message(
         icon: LucideIcon,
         title: &str,
@@ -3597,6 +3845,15 @@ impl Render for DiffPane {
                 Self::render_preview(self.preview.as_ref().expect("checked above"), &theme)
                     .into_any_element()
             }
+            PaneStatus::Ready if self.show_words => {
+                // Links to the host, as the line diff sets them.
+                self.web = self
+                    .model
+                    .read(cx)
+                    .snapshot()
+                    .and_then(|s| crate::web::repository_web(s, cx));
+                self.render_words(&theme).into_any_element()
+            }
             PaneStatus::Ready => {
                 self.web = self
                     .model
@@ -3719,6 +3976,48 @@ impl Render for DiffPane {
                     )
                 },
             )
+            .when(self.showing_words(), |this| {
+                this.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_sm()
+                        .text_color(c.muted_foreground)
+                        .child(
+                            lucide(LucideIcon::WholeWord)
+                                .size(px(14.))
+                                .flex_none()
+                                .text_color(c.muted_foreground),
+                        )
+                        .child(div().flex_1().min_w_0().child(
+                            if matches!(
+                                self.target,
+                                Some(
+                                    DiffTarget::Unstaged(_)
+                                        | DiffTarget::Staged(_)
+                                        | DiffTarget::Untracked(_)
+                                )
+                            ) {
+                                "Showing changed words. Stage and discard lines \
+                                             from the line view."
+                            } else {
+                                "Showing changed words."
+                            },
+                        ))
+                        .child(
+                            Button::new("diff.words.off")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Show Lines")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_show_words(false, cx);
+                                })),
+                        ),
+                )
+            })
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(
                     div()
@@ -4170,6 +4469,62 @@ index 0000000..2222222
                 "remembered for every diff"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn shows_the_changed_words_of_a_rewrapped_paragraph(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        let path = dir.path().join("a.md");
+        std::fs::write(&path, "Prune in late winter, before the buds\nopen.\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        std::fs::write(&path, "Prune in late winter,\nbefore the buds break.\n").unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["a.md".into()])),
+                "a.md".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| assert!(pane.words.is_none()));
+
+        pane.update(cx, |pane, cx| pane.set_show_words(true, cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            let Some(Ok(files)) = &pane.words else {
+                panic!("{:?}", pane.words);
+            };
+            let changed: Vec<(bonsai_git::WordKind, String)> = files[0].hunks[0]
+                .lines
+                .iter()
+                .flat_map(|line| line.runs.clone())
+                .filter(|(kind, _)| *kind != bonsai_git::WordKind::Same)
+                .collect();
+            // Only the swapped word, though both lines changed.
+            assert_eq!(
+                changed,
+                [
+                    (bonsai_git::WordKind::Removed, "open".to_owned()),
+                    (bonsai_git::WordKind::Added, "break".to_owned()),
+                ]
+            );
+        });
+
+        // Turning it off drops them.
+        pane.update(cx, |pane, cx| pane.set_show_words(false, cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| assert!(pane.words.is_none()));
     }
 
     #[gpui_kit::test]

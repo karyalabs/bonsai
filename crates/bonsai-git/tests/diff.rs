@@ -506,3 +506,68 @@ fn names_files_shown_through_a_text_converter_and_can_show_them_raw() {
     };
     assert!(raw.contains("GIT binary patch"), "{raw}");
 }
+
+#[test]
+fn word_diffs_show_changed_words_in_a_rewrapped_paragraph() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(
+        root.join("keep.txt"),
+        "Bonsai is a git client for the Mac that\nmakes history easy to read.\n",
+    )
+    .unwrap();
+    run(&root, &["commit", "-qam", "prose"]);
+    std::fs::write(
+        root.join("keep.txt"),
+        "Bonsai is a native git client for macOS\nthat makes history easy to read.\n",
+    )
+    .unwrap();
+    let options = DiffOptions {
+        word_diff: true,
+        ..DiffOptions::default()
+    };
+    let DiffOutput::Patch(text) = repository
+        .diff(&DiffTarget::Unstaged(vec!["keep.txt".into()]), options)
+        .unwrap()
+    else {
+        panic!("too large");
+    };
+    let files = bonsai_git::parse_word_diff(&text);
+    assert_eq!(files.len(), 1);
+    let lines = &files[0].hunks[0].lines;
+    // "that" moved to the next line, unchanged: only the words that
+    // changed are marked.
+    let changed: Vec<String> = lines
+        .iter()
+        .flat_map(|l| &l.runs)
+        .filter(|(kind, _)| *kind != bonsai_git::WordKind::Same)
+        .map(|(_, text)| text.clone())
+        .collect();
+    assert_eq!(changed, ["native", "the Mac", "macOS"]);
+    assert!(!lines[1].changed());
+}
+
+#[test]
+fn word_diffs_keep_accented_letters_and_dashes_whole() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(root.join("keep.txt"), "Le café — bien noté\n").unwrap();
+    run(&root, &["commit", "-qam", "accents"]);
+    std::fs::write(root.join("keep.txt"), "Le cafè — très noté\n").unwrap();
+    let options = DiffOptions {
+        word_diff: true,
+        ..DiffOptions::default()
+    };
+    let DiffOutput::Patch(text) = repository
+        .diff(&DiffTarget::Unstaged(vec!["keep.txt".into()]), options)
+        .unwrap()
+    else {
+        panic!("too large");
+    };
+    assert!(!text.contains('\u{fffd}'), "{text}");
+    let changed: Vec<String> = bonsai_git::parse_word_diff(&text)[0].hunks[0].lines[0]
+        .runs
+        .iter()
+        .filter(|(kind, _)| *kind != bonsai_git::WordKind::Same)
+        .map(|(_, text)| text.clone())
+        .collect();
+    assert_eq!(changed, ["café", "cafè", "bien", "très"]);
+}

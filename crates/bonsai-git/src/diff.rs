@@ -115,6 +115,9 @@ pub struct DiffOptions {
     /// Shows files that have a text converter (a `diff` attribute whose
     /// driver sets `textconv`) as they are stored, not converted.
     pub no_textconv: bool,
+    /// Changes as words within lines (`--word-diff=porcelain`): read it
+    /// with [`crate::parse_word_diff`], not as a patch.
+    pub word_diff: bool,
 }
 
 impl DiffOptions {
@@ -140,6 +143,7 @@ impl Default for DiffOptions {
             ignore_matching: None,
             max_bytes: Some(4 * 1024 * 1024),
             no_textconv: false,
+            word_diff: false,
         }
     }
 }
@@ -435,6 +439,10 @@ impl Repository {
             if options.no_textconv {
                 push(args, &["--no-textconv"]);
             }
+            if options.word_diff {
+                push(args, &["--word-diff=porcelain"]);
+                args.push(word_regex_arg());
+            }
             if let Some(algorithm) = options.algorithm.arg() {
                 push(args, &[algorithm]);
             }
@@ -672,6 +680,25 @@ impl Repository {
             unstaged: read(false)?,
         })
     }
+}
+
+/// Words (letters, digits, `_`, and any multi-byte character) and single
+/// punctuation marks, so "garden." to "garden or allotment." adds two
+/// words rather than swapping one. The multi-byte part is spelled in raw
+/// bytes: Git runs in whatever locale the app has, and in the C locale
+/// `[^[:space:]]` alone would split "é" into two halves of nothing.
+#[cfg(unix)]
+fn word_regex_arg() -> OsString {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut arg = b"--word-diff-regex=([[:alnum:]_]|[".to_vec();
+    arg.extend_from_slice(&[0xc0, b'-', 0xff, b']', b'[', 0x80, b'-', 0xbf]);
+    arg.extend_from_slice(b"]+)+|[^[:space:]]");
+    OsString::from_vec(arg)
+}
+
+#[cfg(not(unix))]
+fn word_regex_arg() -> OsString {
+    OsString::from("--word-diff-regex=[[:alnum:]_]+|[^[:space:]]")
 }
 
 #[cfg(unix)]
