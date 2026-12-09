@@ -85,6 +85,7 @@ fn github_lists_pull_requests_and_issues() {
         &ItemQuery {
             state: StateFilter::Closed,
             cursor: None,
+            search: None,
         },
     ))
     .unwrap();
@@ -152,6 +153,7 @@ fn gitlab_reads_merge_requests_with_closed_and_merged_together() {
         &ItemQuery {
             state: StateFilter::Closed,
             cursor: None,
+            search: None,
         },
     ))
     .unwrap();
@@ -201,6 +203,7 @@ fn bitbucket_reads_pull_requests_and_has_no_issues() {
         &ItemQuery {
             state: StateFilter::Closed,
             cursor: None,
+            search: None,
         },
     ))
     .unwrap();
@@ -1198,6 +1201,7 @@ fn assigns_pull_requests_and_issues() {
     let query = ItemQuery {
         state: StateFilter::Open,
         cursor: None,
+        search: None,
     };
     let page = block_on(github.issues("t", "ada/engine", &query)).unwrap();
     assert_eq!(page.items[0].assignees, ["linus"]);
@@ -1706,6 +1710,7 @@ fn puts_items_in_milestones() {
     let query = ItemQuery {
         state: StateFilter::Open,
         cursor: None,
+        search: None,
     };
     let page = block_on(github.issues("t", "ada/engine", &query)).unwrap();
     let one = Milestone {

@@ -126,6 +126,7 @@ fn lists_pull_requests_and_issues() {
         &ItemQuery {
             state: StateFilter::All,
             cursor: None,
+            search: None,
         },
     ))
     .unwrap()

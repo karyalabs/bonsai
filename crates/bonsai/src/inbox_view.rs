@@ -1,6 +1,7 @@
 //! The Inbox view: the account's unread notifications for the hosted
 //! repository (to-dos on GitLab), with buttons to open each one in Bonsai
-//! or a browser and to mark it read.
+//! or a browser and to mark it read; or, scoped Everywhere, every connected
+//! account's notifications in every repository ([`GlobalInboxView`]).
 
 use std::time::{Duration, Instant};
 
@@ -13,12 +14,15 @@ use gpui_kit::{
 };
 
 use crate::{
+    global_inbox::GlobalInbox,
+    global_inbox_view::GlobalInboxView,
     hosted::{HostedEnv, read_session},
     releases_view::when,
     repository::{RepositoryEvent, RepositoryModel},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         theme::UiTheme,
+        toggle_group::{ToggleGroup, ToggleGroupItem},
     },
 };
 
@@ -32,6 +36,16 @@ enum Status {
     /// Why the inbox can't be shown here.
     Unavailable(SharedString),
     Failed(SharedString),
+}
+
+/// Which notifications the Inbox lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InboxScope {
+    /// The open repository's.
+    #[default]
+    Repository,
+    /// Every connected account's, in every repository.
+    Everywhere,
 }
 
 /// What the Inbox asks the workspace to do.
@@ -57,6 +71,9 @@ pub struct InboxView {
     read_at: Option<Instant>,
     task: Option<Task<()>>,
     mark_tasks: Vec<Task<()>>,
+    scope: InboxScope,
+    /// The Everywhere list, when the app reads every account's inbox.
+    everywhere: Option<(Entity<GlobalInboxView>, Subscription)>,
     _events: Subscription,
 }
 
@@ -86,6 +103,8 @@ impl InboxView {
             read_at: None,
             task: None,
             mark_tasks: Vec::new(),
+            scope: InboxScope::default(),
+            everywhere: None,
             _events: events,
         }
     }
@@ -102,6 +121,60 @@ impl InboxView {
         self.notifications.len()
     }
 
+    /// Lists every account's notifications with `view` when scoped
+    /// Everywhere.
+    pub fn set_everywhere(&mut self, view: Entity<GlobalInboxView>, cx: &mut Context<Self>) {
+        let observe = cx.observe(&view, |_, _, cx| cx.notify());
+        self.everywhere = Some((view, observe));
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn everywhere(&self) -> Option<&Entity<GlobalInboxView>> {
+        self.everywhere.as_ref().map(|(view, _)| view)
+    }
+
+    /// The scope asked for. A repository with no inbox Bonsai can read
+    /// shows Everywhere instead, when there is one.
+    #[must_use]
+    pub fn scope(&self) -> InboxScope {
+        match self.status {
+            Status::Unavailable(_) if self.everywhere.is_some() => InboxScope::Everywhere,
+            _ => self.scope,
+        }
+    }
+
+    pub fn set_scope(&mut self, scope: InboxScope, cx: &mut Context<Self>) {
+        self.scope = scope;
+        if scope == InboxScope::Everywhere
+            && let Some(view) = self.everywhere()
+        {
+            let inbox = view.read(cx).inbox().clone();
+            inbox.update(cx, GlobalInbox::tick);
+        }
+        cx.notify();
+    }
+
+    /// How many unread notifications the current scope lists.
+    #[must_use]
+    pub fn unread_in_scope(&self, cx: &App) -> usize {
+        match (self.scope(), self.everywhere()) {
+            (InboxScope::Everywhere, Some(view)) => view.read(cx).inbox().read(cx).unread(),
+            _ => self.unread(),
+        }
+    }
+
+    /// Reads again: the repository's list, or every account's.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        match (self.scope(), self.everywhere()) {
+            (InboxScope::Everywhere, Some(view)) => {
+                let inbox = view.read(cx).inbox().clone();
+                inbox.update(cx, GlobalInbox::refresh);
+            }
+            _ => self.load(cx),
+        }
+    }
+
     /// Reads the list again when `force` is set or the last read is stale,
     /// quietly: only a host Bonsai is signed in to is asked.
     pub fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
@@ -109,15 +182,12 @@ impl InboxView {
         if self.task.is_some() || (fresh && !force) {
             return;
         }
-        let Some(env) = &self.env else {
+        if self.env.is_none() {
             return;
-        };
-        let Some((_, _, provider)) = read_session(self.model.read(cx).snapshot(), env) else {
-            return;
-        };
-        if provider.can_list_notifications() {
-            self.load(cx);
         }
+        // A repository with no inbox only records why, which shows
+        // Everywhere in its place.
+        self.load(cx);
     }
 
     #[must_use]
@@ -143,22 +213,22 @@ impl InboxView {
             .as_ref()
             .and_then(|env| read_session(self.model.read(cx).snapshot(), env));
         let Some((full_name, api, provider)) = session else {
-            self.status = Status::Unavailable(
+            self.set_unavailable(
                 "Connect an account for this repository's host in Accounts to see your notifications."
                     .into(),
+                cx,
             );
-            cx.notify();
             return;
         };
         if !provider.can_list_notifications() {
-            self.status = Status::Unavailable(
+            self.set_unavailable(
                 format!(
                     "{} has no notifications Bonsai can read yet.",
                     provider.kind().name()
                 )
                 .into(),
+                cx,
             );
-            cx.notify();
             return;
         }
         if self.notifications.is_empty() {
@@ -185,6 +255,16 @@ impl InboxView {
         cx.notify();
     }
 
+    /// Records why there's no inbox here, redrawing only if that's news:
+    /// it's checked again on every change to the repository.
+    fn set_unavailable(&mut self, why: SharedString, cx: &mut Context<Self>) {
+        let status = Status::Unavailable(why);
+        if self.status != status {
+            self.status = status;
+            cx.notify();
+        }
+    }
+
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.selected.as_deref() == Some(id) {
             return;
@@ -207,7 +287,7 @@ impl InboxView {
             .env
             .as_ref()
             .and_then(|env| read_session(self.model.read(cx).snapshot(), env));
-        let Some((_, api, provider)) = session else {
+        let Some((full_name, api, provider)) = session else {
             return;
         };
         self.marking.extend(ids.iter().cloned());
@@ -227,6 +307,9 @@ impl InboxView {
             }
             let _ = this.update(cx, |this, cx| {
                 this.marking.retain(|id| !ids.contains(id));
+                if let Some(inbox) = crate::global_inbox::get(cx) {
+                    inbox.update(cx, |inbox, cx| inbox.forget(&full_name, &done, cx));
+                }
                 this.finish_marking(&done, failure, cx);
             });
         });
@@ -258,8 +341,13 @@ impl InboxView {
         cx.notify();
     }
 
-    /// Marks every listed notification read.
+    /// Marks every listed notification read: the repository's, or every
+    /// account's.
     pub fn mark_all_read(&mut self, cx: &mut Context<Self>) {
+        if let (InboxScope::Everywhere, Some(view)) = (self.scope(), self.everywhere().cloned()) {
+            view.update(cx, GlobalInboxView::mark_all_read);
+            return;
+        }
         let ids = self.notifications.iter().map(|n| n.id.clone()).collect();
         self.mark_read(ids, cx);
     }
@@ -310,6 +398,15 @@ impl InboxView {
 
     /// The selected notification, with what can be done with it.
     pub fn render_detail(view: &Entity<Self>, cx: &mut App) -> AnyElement {
+        let everywhere = {
+            let this = view.read(cx);
+            (this.scope() == InboxScope::Everywhere)
+                .then(|| this.everywhere().cloned())
+                .flatten()
+        };
+        if let Some(everywhere) = everywhere {
+            return GlobalInboxView::render_detail(&everywhere, cx);
+        }
         let entity = view.clone();
         view.update(cx, |this, cx| {
             let theme = UiTheme::read(cx).clone();
@@ -449,7 +546,7 @@ impl InboxView {
     }
 }
 
-fn subject_icon(subject: NotificationSubject) -> LucideIcon {
+pub(crate) fn subject_icon(subject: NotificationSubject) -> LucideIcon {
     match subject {
         NotificationSubject::PullRequest => LucideIcon::GitPullRequest,
         NotificationSubject::Issue => LucideIcon::CircleDot,
@@ -460,7 +557,7 @@ fn subject_icon(subject: NotificationSubject) -> LucideIcon {
 }
 
 /// What a notification is about, such as `Pull request #42`.
-fn subject_text(notification: &Notification) -> String {
+pub(crate) fn subject_text(notification: &Notification) -> String {
     let kind = match notification.subject {
         NotificationSubject::PullRequest => "Pull request",
         NotificationSubject::Issue => "Issue",
@@ -478,7 +575,14 @@ impl Render for InboxView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
+        let scope = self.scope();
+        let everywhere = (scope == InboxScope::Everywhere)
+            .then(|| self.everywhere().cloned())
+            .flatten();
         let body = match &self.status {
+            _ if everywhere.is_some() => everywhere
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Status::Loading if self.notifications.is_empty() => Self::placeholder(
                 LucideIcon::Inbox,
                 "Reading your inbox…",
@@ -587,8 +691,46 @@ impl Render for InboxView {
                 list.into_any_element()
             }
         };
-        let count = self.notifications.len();
-        let can_mark = count > 0 && self.marking.is_empty();
+        let (count, can_mark, loading) = match &everywhere {
+            Some(view) => {
+                let inbox = view.read(cx).inbox().read(cx);
+                (inbox.unread(), inbox.unread() > 0, false)
+            }
+            None => (
+                self.notifications.len(),
+                !self.notifications.is_empty() && self.marking.is_empty(),
+                self.task.is_some(),
+            ),
+        };
+        let repository_available = !matches!(self.status, Status::Unavailable(_));
+        let entity = cx.entity();
+        let toggle = self.everywhere.is_some().then(|| {
+            let value = match scope {
+                InboxScope::Repository => "repository",
+                InboxScope::Everywhere => "everywhere",
+            };
+            ToggleGroup::new("inbox.scope")
+                .aria_label("Show notifications from")
+                .segmented(true)
+                .value([SharedString::from(value)])
+                .item(
+                    ToggleGroupItem::new("inbox.scope.repository", "repository")
+                        .disabled(!repository_available)
+                        .child("This Repository"),
+                )
+                .item(
+                    ToggleGroupItem::new("inbox.scope.everywhere", "everywhere")
+                        .child("Everywhere"),
+                )
+                .on_change(move |values, _, cx| {
+                    let scope = match values.first().map(SharedString::as_ref) {
+                        Some("repository") => InboxScope::Repository,
+                        Some("everywhere") => InboxScope::Everywhere,
+                        _ => return,
+                    };
+                    entity.update(cx, |this, cx| this.set_scope(scope, cx));
+                })
+        });
         let toolbar = div()
             .flex()
             .items_center()
@@ -621,8 +763,8 @@ impl Render for InboxView {
                             .size(px(14.))
                             .text_color(c.foreground),
                     )
-                    .disabled(self.task.is_some())
-                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+                    .disabled(loading)
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
             .child(
                 Button::new("inbox.read-all")
@@ -642,6 +784,18 @@ impl Render for InboxView {
             .flex()
             .flex_col()
             .child(toolbar)
+            .when_some(toggle, |this, toggle| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(c.border)
+                        .child(toggle),
+                )
+            })
             .child(div().flex_1().min_h_0().child(body))
     }
 }

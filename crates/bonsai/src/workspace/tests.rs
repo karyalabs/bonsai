@@ -1220,6 +1220,7 @@ mod hosted {
         create_pull_sheet::Phase as CreatePhase,
         hosted::{HostedEnv, HostedView, Involves},
         inbox_view::InboxView,
+        job_log::LineKind,
         session::Session,
     };
 
@@ -1968,6 +1969,129 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn searches_the_host_from_the_filter(cx: &mut TestAppContext) {
+        use crate::hosted::SearchStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let loaded = pull(2, "crash-guard", "ada/engine", false).replace("Pull 2", "Crash guard");
+        // The search finds #2 again, which is loaded, and #12, an old
+        // merged pull request that isn't, matched in its description.
+        let found = r#"{"total_count":2,"incomplete_results":false,"items":[
+ {"repository_url":"https://api.github.com/repos/ada/engine","html_url":"https://github.com/ada/engine/pull/2","number":2,
+  "title":"Crash guard","user":{"login":"grace"},"labels":[],"state":"open","comments":0,"created_at":"2026-11-10T09:00:00Z",
+  "updated_at":"2026-11-12T09:00:00Z","pull_request":{"merged_at":null},"body":""},
+ {"repository_url":"https://api.github.com/repos/ada/engine","html_url":"https://github.com/ada/engine/pull/12","number":12,
+  "title":"Guard start-up","user":{"login":"grace"},"labels":[],"state":"closed","comments":3,"created_at":"2023-02-01T09:00:00Z",
+  "updated_at":"2023-02-03T09:00:00Z","pull_request":{"merged_at":"2023-02-03T09:00:00Z"},"body":"Fixes the crash on start."}
+]}"#;
+        let full = pull(12, "fix/crash", "ada/engine", false)
+            .replace(r#""state":"open""#, r#""state":"closed""#)
+            .replace(
+                r#""merged_at":null"#,
+                r#""merged_at":"2023-02-03T09:00:00Z""#,
+            )
+            .replace("Pull 12", "Guard start-up");
+        let client = Canned(vec![
+            ("/search/issues", found.to_owned()),
+            ("/repos/ada/engine/pulls/12", full),
+            (
+                "/repos/ada/engine/pulls?",
+                format!("[{},{loaded}]", pull(3, "docs", "ada/engine", false)),
+            ),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| {
+            view.set_filter(bonsai_providers::StateFilter::All, cx);
+        });
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.shown().iter().map(|i| i.number).collect::<Vec<_>>()
+            })
+        };
+        let status = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| view.search_status().clone())
+        };
+        assert_eq!(shown(cx), [3, 2]);
+
+        // The loaded match shows at once; the host is asked once typing
+        // pauses.
+        view.update(cx, |view, cx| view.set_query("crash", cx));
+        assert_eq!(shown(cx), [2]);
+        assert_eq!(status(cx), SearchStatus::Searching);
+        cx.run_until_parked();
+        assert_eq!(status(cx), SearchStatus::Searching);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        cx.run_until_parked();
+        assert_eq!(shown(cx), [2, 12]);
+        assert_eq!(status(cx), SearchStatus::Found(1));
+        view.read_with(cx, |view, _| {
+            assert!(view.found_on_host(12) && !view.found_on_host(2));
+            assert_eq!(view.items().iter().filter(|i| i.number == 2).count(), 1);
+            let old = view.items().iter().find(|i| i.number == 12).unwrap();
+            assert_eq!(old.state, ItemState::Merged);
+            assert_eq!(old.pull.as_ref().unwrap().head, "");
+        });
+
+        // Opening it reads its branches.
+        view.update(cx, |view, cx| {
+            view.select(12, cx);
+            view.load_conversation(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let pull = view.selected().unwrap().pull.clone().unwrap();
+            assert_eq!(
+                (pull.head.as_str(), pull.base.as_str()),
+                ("fix/crash", "main")
+            );
+        });
+
+        // Clearing the filter drops what the search found, but the one
+        // shown stays.
+        view.update(cx, |view, cx| view.set_query("", cx));
+        assert_eq!(shown(cx), [3, 2, 12]);
+        assert_eq!(status(cx), SearchStatus::Idle);
+        view.update(cx, |view, cx| {
+            view.select(3, cx);
+            view.set_query("docs", cx);
+        });
+        assert_eq!(shown(cx), [3]);
+        view.update(cx, |view, cx| view.set_query("", cx));
+        assert_eq!(shown(cx), [3, 2]);
+    }
+
+    #[gpui_kit::test]
     fn asks_someone_to_review_a_pull_request(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -2217,7 +2341,7 @@ mod hosted {
         cx.dispatch_action(commands::ShowRuns);
         cx.run_until_parked();
         let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
-        view.read_with(cx, |view, _| {
+        view.read_with(cx, |view, cx| {
             assert_eq!(view.runs().len(), 2);
             assert_eq!(view.selected().unwrap().title, "Fix the build");
             let jobs: Vec<_> = view
@@ -2227,19 +2351,37 @@ mod hosted {
                 .map(|j| j.name.as_str())
                 .collect();
             assert_eq!(jobs, ["core", "macos"]);
-            // The failed job's log opens on its own, cleaned up.
+            // The failed job's log opens on its own, cleaned up, at its
+            // first error.
             let (job, log) = view.open_log().unwrap();
             assert_eq!(job, "22");
-            let lines: Vec<(&str, bool)> = log
-                .unwrap()
-                .lines
-                .iter()
-                .map(|line| (line.text.as_str(), line.error))
-                .collect();
+            let viewer = log.unwrap().read(cx);
+            let log = viewer.log();
+            let lines: Vec<(&str, LineKind)> =
+                (0..log.len()).map(|i| (log.line(i), log.kind(i))).collect();
             assert_eq!(
                 lines,
-                [("▸ Run cargo test", false), ("error: 1 test failed", true)]
+                [
+                    ("Run cargo test", LineKind::Group),
+                    ("error: 1 test failed", LineKind::Error)
+                ]
             );
+            assert_eq!(viewer.target(), Some(1));
+            assert_eq!(viewer.error_position(), (Some(0), 1));
+        });
+        // Find searches the whole log and counts its matches.
+        let viewer = view.read_with(cx, |view, _| view.open_log().unwrap().1.unwrap().clone());
+        assert!(view.update_in(cx, crate::runs_view::RunsView::find_in_log));
+        viewer.update(cx, |viewer, cx| viewer.search("test".into(), cx));
+        cx.run_until_parked();
+        viewer.read_with(cx, |viewer, _| {
+            // From the error it was at.
+            assert_eq!(viewer.match_position(), Some((Some(1), 2)));
+        });
+        viewer.update(cx, |viewer, cx| viewer.go_to_match(true, cx));
+        viewer.read_with(cx, |viewer, _| {
+            assert_eq!(viewer.match_position(), Some((Some(0), 2)));
+            assert_eq!(viewer.target(), Some(0));
         });
         view.read_with(cx, |view, _| {
             let artifacts: Vec<_> = view
@@ -2491,6 +2633,95 @@ mod hosted {
             assert_eq!(inbox.notifications(), []);
             assert!(inbox.selected().is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    fn opens_notifications_from_every_repository(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+
+        use crate::{global_inbox::GlobalInbox, inbox_view::InboxScope};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let engine = root.join("engine");
+        let notes = root.join("notes");
+        for path in [&engine, &notes] {
+            Repository::init(&Git::locate(None).unwrap(), path, Some("main")).unwrap();
+            git(path, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        }
+        git(
+            &engine,
+            &["remote", "add", "origin", "git@github.com:ada/engine.git"],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let inbox_json = r#"[
+  {"id":"31","reason":"review_requested","updated_at":"2026-12-08T10:00:00Z",
+   "repository":{"full_name":"ada/engine","html_url":"https://github.com/ada/engine"},
+   "subject":{"title":"Add the sync bar","url":"https://api.github.com/repos/ada/engine/pulls/42","type":"PullRequest"}},
+  {"id":"32","reason":"mention","updated_at":"2026-12-07T10:00:00Z",
+   "repository":{"full_name":"kernel/graph","html_url":"https://github.com/kernel/graph"},
+   "subject":{"title":"Crash on open","url":"https://api.github.com/repos/kernel/graph/issues/7","type":"Issue"}}
+]"#;
+        let env = HostedEnv {
+            accounts_path: accounts_path(&root),
+            store,
+            client: Arc::new(Canned(vec![
+                ("/notifications/threads/", String::new()),
+                ("api.github.com/notifications?", inbox_json.to_owned()),
+                ("/repos/ada/engine/notifications", "[]".to_owned()),
+            ])),
+        };
+        let global = cx.update(|cx| {
+            let env = env.clone();
+            let inbox = cx.new(|_| GlobalInbox::new(env, Arc::new(std::time::Instant::now)));
+            crate::global_inbox::set(inbox.clone(), cx);
+            inbox
+        });
+        global.update(cx, GlobalInbox::tick);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(env, cx);
+            workspace.open_path(&engine, true, cx).unwrap();
+            workspace.open_path(&notes, true, cx).unwrap();
+            workspace.scan_inbox_clones(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(global.read_with(cx, |inbox, _| inbox.unread()), 2);
+
+        // A repository with no host lists every account's notifications.
+        cx.dispatch_action(commands::ShowInbox);
+        cx.run_until_parked();
+        let inbox = workspace.read_with(cx, |w, _| w.inbox_view()).unwrap();
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.scope(), InboxScope::Everywhere);
+        });
+        let everywhere = workspace.read_with(cx, |w, _| w.everywhere_view()).unwrap();
+        let item = |id: &str| ("github.com/ada".to_owned(), id.to_owned());
+        everywhere.read_with(cx, |view, cx| {
+            let inbox = view.inbox().read(cx);
+            let pull = inbox.find("github.com/ada", "31").unwrap();
+            let issue = inbox.find("github.com/ada", "32").unwrap();
+            assert_eq!(view.local_path(pull), Some(&engine));
+            assert_eq!(view.local_path(issue), None);
+            assert_eq!(view.selected_id(), Some(&item("31")));
+        });
+
+        // One that isn't cloned here only shows what can be done.
+        everywhere.update(cx, |view, cx| view.open(&item("32"), cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.section(), Section::Inbox);
+        });
+
+        // One that is opens its tab at the pull request, read.
+        everywhere.update(cx, |view, cx| view.open(&item("31"), cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.section(), Section::PullRequests);
+            let tab = &workspace.tabs[workspace.active];
+            assert_eq!(tab.model.read(cx).repository().root(), engine.as_path());
+        });
+        assert_eq!(global.read_with(cx, |inbox, _| inbox.unread()), 1);
     }
 
     #[gpui_kit::test]

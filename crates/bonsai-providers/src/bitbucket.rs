@@ -656,6 +656,28 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 first.push_str("&state=");
                 first.push_str(state);
             }
+            if let Some(search) = &query.search {
+                // Bitbucket's pull requests have no labels or milestones,
+                // so nothing matches a search for them.
+                let Some(q) = crate::search::bbql_query(search) else {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next: None,
+                    });
+                };
+                if !q.is_empty() {
+                    // The states go in the query too: a `q` stands in
+                    // for the default state, so it can't be left to
+                    // the `state` parameters alone.
+                    let states = states
+                        .iter()
+                        .map(|state| format!("state = \"{state}\""))
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    first.push_str("&q=");
+                    first.push_str(&percent_encode(&format!("({states}) AND {q}")));
+                }
+            }
             let url = page_url(first, query.cursor.as_ref())?;
             let response = self.send(Request::get(url), Some(token)).await?;
             let page: Values<Pull> = parse(&response.body)?;
@@ -668,6 +690,10 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 next: page.next,
             })
         })
+    }
+
+    fn searches_items(&self, kind: ItemKind) -> bool {
+        kind == ItemKind::PullRequest
     }
 
     /// Bitbucket Cloud took its issue tracker and the API for it away

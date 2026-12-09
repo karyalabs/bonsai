@@ -55,9 +55,10 @@ use crate::{
     create_pull_sheet::{CreatePullEvent, CreatePullSheet},
     diff_pane::{DiffPane, DiffPaneEvent},
     files::{FilesEvent, FilesView, Revision},
+    global_inbox_view::{GlobalInboxEvent, GlobalInboxView},
     history::{EditCommits, HistoryEvent, HistoryView},
     hosted::{HostedEnv, HostedEvent, HostedKind, HostedView},
-    inbox_view::{InboxEvent, InboxView},
+    inbox_view::{InboxEvent, InboxScope, InboxView},
     insights_view::{InsightsEvent, InsightsView},
     new_issue_sheet::{NewIssueEvent, NewIssueSheet},
     publish_sheet::{PublishEvent, PublishSheet},
@@ -267,6 +268,11 @@ pub struct Workspace {
     /// Accounts and HTTP for pull requests and issues; built when first
     /// needed unless a test set them.
     hosted_env: Option<HostedEnv>,
+    /// Every account's inbox: the Inbox's Everywhere list, and the card on
+    /// Welcome. Only when the app reads them (not in most tests).
+    everywhere: Option<(Entity<GlobalInboxView>, Subscription)>,
+    welcome_inbox: Option<(Entity<GlobalInboxView>, Subscription)>,
+    global_inbox_events: Vec<Subscription>,
     /// A sheet a view asked for, opened on the next render.
     sheet_request: Option<SheetRequest>,
     /// Shows the welcome screen in place of the active tab (New Tab).
@@ -377,6 +383,9 @@ impl Workspace {
             release_handle: DialogHandle::new(false),
             release: None,
             hosted_env: None,
+            everywhere: None,
+            welcome_inbox: None,
+            global_inbox_events: Vec::new(),
             sheet_request: None,
             welcome: false,
             message: None,
@@ -405,6 +414,7 @@ impl Workspace {
             window_save: None,
             window_bounds: None,
         };
+        this.connect_global_inbox(window, cx);
         for path in &session.tabs {
             // A repository that moved or was deleted is dropped quietly.
             let _ = this.open_path(path, false, cx);
@@ -550,8 +560,12 @@ impl Workspace {
             });
             cx.observe(&branch_pull, |_, _, cx| cx.notify()).detach();
             let inbox_env = self.hosted_env();
+            let everywhere = self.everywhere_view();
             let inbox = cx.new(|cx| {
                 let mut inbox = InboxView::new(model.clone(), cx);
+                if let Some(view) = everywhere {
+                    inbox.set_everywhere(view, cx);
+                }
                 inbox.set_hosted_env(inbox_env, cx);
                 inbox
             });
@@ -2601,6 +2615,149 @@ impl Workspace {
         self.remote_browser.as_ref().map(|(browser, _)| browser)
     }
 
+    /// Shows the app's inbox of every account, when there is one: in each
+    /// tab's Inbox (Everywhere) and on Welcome. Tells it when the window
+    /// comes to the front or leaves, and shows what a system notification
+    /// asks for.
+    pub fn connect_global_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inbox) = crate::global_inbox::get(cx) else {
+            return;
+        };
+        let view = |compact: bool, window: &mut Window, cx: &mut Context<Self>| {
+            let view = cx.new(|cx| {
+                let mut view = GlobalInboxView::new(inbox.clone(), cx);
+                view.set_compact(compact);
+                view
+            });
+            let events = cx.subscribe_in(&view, window, Self::on_global_inbox_event);
+            (view, events)
+        };
+        let everywhere = view(false, window, cx);
+        let welcome = view(true, window, cx);
+        for tab in &self.tabs {
+            let view = everywhere.0.clone();
+            tab.inbox
+                .update(cx, |inbox, cx| inbox.set_everywhere(view, cx));
+        }
+        self.everywhere = Some(everywhere);
+        self.welcome_inbox = Some(welcome);
+        self.global_inbox_events = vec![
+            cx.observe_in(&inbox, window, |this, inbox, window, cx| {
+                if window.is_window_active()
+                    && let Some(item) = inbox.update(cx, |inbox, _| inbox.take_pending_open())
+                {
+                    this.show_everywhere(item, cx);
+                }
+                cx.notify();
+            }),
+            cx.observe_window_activation(window, move |_, window, cx| {
+                let active = window.is_window_active();
+                if let Some(inbox) = crate::global_inbox::get(cx) {
+                    inbox.update(cx, |inbox, cx| inbox.set_active(active, cx));
+                }
+            }),
+        ];
+    }
+
+    /// The Inbox's Everywhere list, if the app reads every account's inbox.
+    #[must_use]
+    pub fn everywhere_view(&self) -> Option<Entity<GlobalInboxView>> {
+        self.everywhere.as_ref().map(|(view, _)| view.clone())
+    }
+
+    /// The Welcome screen's inbox card.
+    #[must_use]
+    pub fn welcome_inbox(&self) -> Option<Entity<GlobalInboxView>> {
+        self.welcome_inbox.as_ref().map(|(view, _)| view.clone())
+    }
+
+    /// Opens the Inbox scoped Everywhere, at `item` (an account and a
+    /// notification id). With no repository open, the item opens directly.
+    pub fn show_everywhere(&mut self, item: crate::global_inbox::ItemId, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() || self.welcome {
+            if let Some(view) = self.welcome_inbox() {
+                view.update(cx, |view, cx| view.open(&item, cx));
+            }
+            return;
+        }
+        if let Some(view) = self.everywhere_view() {
+            view.update(cx, |view, cx| view.select(item, cx));
+        }
+        if let Some(inbox) = self.inbox_view() {
+            inbox.update(cx, |inbox, cx| inbox.set_scope(InboxScope::Everywhere, cx));
+        }
+        self.set_section(Section::Inbox, cx);
+    }
+
+    /// The repositories the inbox can find clones among: pinned, recent and
+    /// open ones.
+    fn known_repositories(&self, cx: &gpui_kit::App) -> Vec<PathBuf> {
+        self.session
+            .pinned
+            .iter()
+            .chain(&self.session.recents)
+            .cloned()
+            .chain(
+                self.tabs
+                    .iter()
+                    .map(|tab| tab.model.read(cx).repository().root().to_path_buf()),
+            )
+            .collect()
+    }
+
+    /// Keeps the inbox's list of local clones current.
+    fn scan_inbox_clones(&self, cx: &mut Context<Self>) {
+        let paths = self.known_repositories(cx);
+        for view in [self.everywhere_view(), self.welcome_inbox()]
+            .into_iter()
+            .flatten()
+        {
+            let paths = paths.clone();
+            view.update(cx, |view, cx| view.set_local_paths(paths, cx));
+        }
+    }
+
+    fn on_global_inbox_event(
+        &mut self,
+        _: &Entity<GlobalInboxView>,
+        event: &GlobalInboxEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            GlobalInboxEvent::Open {
+                path,
+                subject,
+                number,
+            } => {
+                self.welcome = false;
+                if !path.exists() {
+                    // Says it moved.
+                    self.open_recent(path, cx);
+                    return;
+                }
+                if let Err(error) = self.open_path(path, true, cx) {
+                    self.message = Some(error);
+                    cx.notify();
+                    return;
+                }
+                let section = match subject {
+                    bonsai_providers::NotificationSubject::PullRequest => Section::PullRequests,
+                    bonsai_providers::NotificationSubject::Issue => Section::Issues,
+                    _ => Section::Changes,
+                };
+                match number {
+                    Some(number) if section != Section::Changes => {
+                        self.show_hosted_item(section, *number, cx);
+                    }
+                    _ => self.set_section(Section::Changes, cx),
+                }
+            }
+            GlobalInboxEvent::Clone(url) => self.show_clone(Some(url), window, cx),
+        }
+        cx.notify();
+    }
+
     /// Opens Publish for the active repository.
     pub fn show_publish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let accounts = Accounts::load(
@@ -4000,9 +4157,12 @@ impl Workspace {
                 None,
                 cx,
             ));
+        let hosted = host.is_some();
         if let Some(host) = host {
             {
-                let unread = self.inbox_view().map_or(0, |inbox| inbox.read(cx).unread());
+                let unread = self
+                    .inbox_view()
+                    .map_or(0, |inbox| inbox.read(cx).unread_in_scope(cx));
                 sidebar = sidebar
                     .child(
                         div()
@@ -4061,6 +4221,21 @@ impl Workspace {
                 None,
                 cx,
             ));
+        // Without a hosted remote, the Inbox lists every account's.
+        if !hosted
+            && let Some(view) = self.everywhere_view()
+            && view.read(cx).inbox().read(cx).has_accounts()
+        {
+            let unread = view.read(cx).inbox().read(cx).unread();
+            sidebar = sidebar.child(self.nav_item(
+                "workspace.section.inbox",
+                "Inbox",
+                LucideIcon::Inbox,
+                Section::Inbox,
+                (unread > 0).then(|| unread.to_string()),
+                cx,
+            ));
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             sidebar = sidebar.child(div().h(px(6.))).child(tab.refs.clone());
         }
@@ -4174,7 +4349,7 @@ impl Workspace {
                             .child(feature(LucideIcon::CircleDot, "Issues", "Browse, file and close issues next to the code."))
                             .child(feature(LucideIcon::Workflow, "CI runs", "See why a build failed, rerun or cancel it."))
                             .child(feature(LucideIcon::Package, "Releases", "Publish a release from a tag, with notes and files."))
-                            .child(feature(LucideIcon::Inbox, "Inbox", "Your notifications for this repository, marked read as you go.")),
+                            .child(feature(LucideIcon::Inbox, "Inbox", "Your notifications for this repository or from every account, marked read as you go.")),
                     )
                     .child(
                         div().flex().child(
@@ -4722,6 +4897,11 @@ impl Workspace {
                     })
                     .child(actions)
                     .when_some(
+                        self.welcome_inbox()
+                            .filter(|view| view.read(cx).inbox().read(cx).has_accounts()),
+                        gpui_kit::ParentElement::child,
+                    )
+                    .when_some(
                         self.remote_browser().cloned(),
                         gpui_kit::ParentElement::child,
                     )
@@ -5154,6 +5334,9 @@ impl Render for Workspace {
         if model.is_none() {
             self.load_recent_summaries(cx);
         }
+        if model.is_none() || self.section == Section::Inbox {
+            self.scan_inbox_clones(cx);
+        }
         let body = match model {
             None => self.render_welcome(cx).into_any_element(),
             Some(model) => {
@@ -5164,7 +5347,16 @@ impl Render for Workspace {
                 // state fills the window instead.
                 let clean = self.section == Section::Changes
                     && snapshot.is_some_and(|s| s.changes.is_empty() && s.operation.is_none());
-                let needed = self.account_needed(snapshot);
+                // Everywhere needs no account for this repository's host.
+                let everywhere = self.section == Section::Inbox
+                    && self
+                        .inbox_view()
+                        .is_some_and(|inbox| inbox.read(cx).scope() == InboxScope::Everywhere);
+                let needed = if everywhere {
+                    None
+                } else {
+                    self.account_needed(snapshot)
+                };
                 let signed_out = needed.is_some();
                 let loaded = snapshot.is_some();
                 let activity = (matches!(self.section, Section::Activity | Section::Tools)
@@ -5238,6 +5430,26 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    // ⌘F finds in an open CI job log, wherever the focus is,
+                    // before a list takes the letter to select by name.
+                    let keys = &event.keystroke;
+                    if this.section == Section::Runs
+                        && keys.key == "f"
+                        && keys.modifiers.secondary(cx)
+                        && !keys.modifiers.shift
+                        && !keys.modifiers.alt
+                        // Not from a dialog over the view, such as the
+                        // command palette.
+                        && !window.context_stack().iter().any(|c| c.contains("Dialog"))
+                        && let Some(runs) = this.runs_view()
+                        && runs.update(cx, |runs, cx| runs.find_in_log(window, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::on_open))
             .on_action(cx.listener(Self::on_new))
             .on_action(cx.listener(Self::on_clone))

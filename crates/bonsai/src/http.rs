@@ -215,7 +215,7 @@ fn config(request: &Request) -> Result<(String, Option<BodyFile>), String> {
         "silent".to_owned(),
         "show-error".to_owned(),
         "include".to_owned(),
-        format!("max-time = {}", max_time(body_len)),
+        "connect-timeout = 30".to_owned(),
         // Follow redirects, such as Bitbucket's diffs. curl drops the
         // Authorization header if a redirect leaves the host.
         "location".to_owned(),
@@ -230,8 +230,15 @@ fn config(request: &Request) -> Result<(String, Option<BodyFile>), String> {
         Method::Get | Method::Delete if request.file.is_some() => {
             return Err("Only a POST, PUT or PATCH sends a file.".to_owned());
         }
-        Method::Get => {}
+        // A GET can be a large body, such as a CI job's log: an hour at
+        // most, but give up when under 1 byte a second for a minute.
+        Method::Get => lines.extend([
+            "max-time = 3600".to_owned(),
+            "speed-limit = 1".to_owned(),
+            "speed-time = 60".to_owned(),
+        ]),
         Method::Delete if request.body.is_empty() => {
+            lines.push(format!("max-time = {}", max_time(body_len)));
             lines.push("request = \"DELETE\"".to_owned());
         }
         // A DELETE can carry a body too, such as the reaction Gitea takes
@@ -243,6 +250,7 @@ fn config(request: &Request) -> Result<(String, Option<BodyFile>), String> {
                 Method::Delete => "DELETE",
                 _ => "POST",
             };
+            lines.push(format!("max-time = {}", max_time(body_len)));
             lines.push(format!("request = \"{verb}\""));
             if let Some(file) = &request.file {
                 lines.extend(file_lines(file, &request.url)?);

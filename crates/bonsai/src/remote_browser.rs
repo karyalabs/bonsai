@@ -78,7 +78,7 @@ pub fn repository_key(url: &str) -> Option<String> {
 }
 
 /// The remote URLs of local repositories, by [`repository_key`].
-fn local_clones(paths: &[PathBuf]) -> HashMap<String, PathBuf> {
+pub(crate) fn local_clones(paths: &[PathBuf]) -> HashMap<String, PathBuf> {
     let mut found = HashMap::new();
     for path in paths {
         let Ok(output) = std::process::Command::new("git")

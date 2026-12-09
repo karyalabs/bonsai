@@ -11,6 +11,7 @@ mod http;
 mod oauth;
 mod readiness;
 mod remote_url;
+mod search;
 mod types;
 mod web_links;
 
@@ -26,6 +27,7 @@ pub use http::{
 pub use oauth::{Pkce, Tokens};
 pub use readiness::{Bypass, ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
 pub use remote_url::hosted_repository;
+pub use search::ItemSearch;
 /// Azure DevOps helpers for the app: its host, an account's organization
 /// or a server's collection, where it lives,
 /// and a repository's web page.
@@ -37,9 +39,9 @@ pub use types::{
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
     FileViews, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
     Label, LastReview, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest,
-    NewRelease, NewRepository, Notification, NotificationSubject, Page, Person, Provider,
-    ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, RepositoryScope, Result, StateFilter, TimelineEvent,
-    Verdict, Workflow, commit_title, count_lines, draft_title, reaction_emoji,
+    NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person,
+    Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset,
+    ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Result, StateFilter,
+    TimelineEvent, Verdict, Workflow, commit_title, count_lines, draft_title, reaction_emoji,
 };
 pub use web_links::WebRepository;
