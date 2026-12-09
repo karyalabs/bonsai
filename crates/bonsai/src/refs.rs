@@ -2796,7 +2796,10 @@ impl RefsPanel {
             });
             let missing = worktree_missing(worktree);
             let (icon, trailing) = if missing {
-                (LucideIcon::TriangleExclamationPoint, Some("missing".to_owned()))
+                (
+                    LucideIcon::TriangleExclamationPoint,
+                    Some("missing".to_owned()),
+                )
             } else if worktree.locked.is_some() {
                 (LucideIcon::Lock, (!usual).then_some(folder))
             } else {
