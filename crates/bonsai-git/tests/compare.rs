@@ -37,6 +37,16 @@ fn compares_commits_and_changes_on_each_side() {
     run(root, &["checkout", "-q", "main"]);
     commit(root, "main.rs", "fn main() {}\n", "Add main");
 
+    // A commit is in its own history and its descendants', not a
+    // sibling's, as a reviewed commit isn't after a force-push.
+    let feature = run(root, &["rev-parse", "feature"]);
+    let main = run(root, &["rev-parse", "main"]);
+    assert!(repository.is_ancestor(&start, &feature));
+    assert!(repository.is_ancestor(&feature, &feature));
+    assert!(!repository.is_ancestor(&feature, &start));
+    assert!(!repository.is_ancestor(&main, &feature));
+    assert!(!repository.is_ancestor(&"0".repeat(40), &feature));
+
     let comparison = repository.compare("main", "feature", 2).unwrap();
     assert_eq!(
         comparison.head_oid.as_str(),

@@ -1,6 +1,6 @@
 //! Cloning a repository from a URL, with progress and cancellation.
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use crate::{CancelToken, Error, Git, Repository, Result};
 
@@ -83,8 +83,15 @@ pub fn clone_name(url: &str) -> Option<String> {
     (!name.is_empty() && name != "." && name != "..").then(|| name.to_owned())
 }
 
+/// `ext::<command>` URLs run a shell command. Git refuses them unless the
+/// user's config allows them; a URL in the Clone sheet can come from a
+/// hosting service and is checked without being confirmed, so it never may.
+const NO_EXT_TRANSPORT: &str = "protocol.ext.allow=never";
+
 /// Choices for [`Repository::clone_with`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+// Independent switches, one per `git clone` flag.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CloneOptions {
     /// Only the latest commit of each branch (`--depth=1`), for big
     /// repositories. [`Repository::fetch_full_history`] fills in the rest.
@@ -95,26 +102,111 @@ pub struct CloneOptions {
     /// (`--filter=blob:none`); Git downloads older versions when something
     /// reads them. Servers that don't support it send everything.
     pub files_on_demand: bool,
+    /// The branch or tag to check out (`--branch`), instead of the remote's
+    /// default branch.
+    pub branch: Option<String>,
+    /// Only the checked-out branch's history and remote branch
+    /// (`--single-branch`).
+    pub single_branch: bool,
 }
 
 impl CloneOptions {
-    fn args(self) -> Vec<&'static str> {
+    fn args(&self) -> Vec<String> {
         let mut args = Vec::new();
+        if let Some(branch) = &self.branch {
+            args.push(format!("--branch={branch}"));
+        }
+        if self.single_branch {
+            args.push("--single-branch".to_owned());
+        }
         if self.shallow {
-            // Shallow clones fetch one branch unless told otherwise, and
-            // Bonsai shows every branch.
-            args.extend(["--depth=1", "--no-single-branch"]);
+            args.push("--depth=1".to_owned());
+            if !self.single_branch {
+                // Shallow clones fetch one branch unless told otherwise, and
+                // Bonsai shows every branch.
+                args.push("--no-single-branch".to_owned());
+            }
         }
         if self.files_on_demand {
-            args.push("--filter=blob:none");
+            args.push("--filter=blob:none".to_owned());
         }
         if self.submodules {
-            args.push("--recurse-submodules");
+            args.push("--recurse-submodules".to_owned());
             if self.shallow {
-                args.push("--shallow-submodules");
+                args.push("--shallow-submodules".to_owned());
             }
         }
         args
+    }
+}
+
+/// What a repository offers before it is cloned, from
+/// `git ls-remote --symref`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteRefs {
+    /// The branch the remote's `HEAD` points to, which a clone checks out.
+    /// `None` for an empty repository or a server that doesn't say.
+    pub default_branch: Option<String>,
+    /// Branch names, sorted.
+    pub branches: Vec<String>,
+    /// Tag names, sorted.
+    pub tags: Vec<String>,
+}
+
+impl RemoteRefs {
+    /// How long [`Self::list`] waits for the server.
+    pub const TIMEOUT: Duration = Duration::from_secs(15);
+
+    /// Parses `git ls-remote --symref` output: `ref: refs/heads/main\tHEAD`
+    /// for the default branch, then `<oid>\t<ref>` lines. Peeled tags
+    /// (`^{}`) and other refs are skipped.
+    #[must_use]
+    pub fn parse(output: &str) -> Self {
+        let mut refs = Self::default();
+        for line in output.lines() {
+            let Some((target, name)) = line.split_once('\t') else {
+                continue;
+            };
+            if let Some(symref) = target.strip_prefix("ref: ") {
+                if name == "HEAD" {
+                    refs.default_branch = symref.strip_prefix("refs/heads/").map(str::to_owned);
+                }
+            } else if let Some(branch) = name.strip_prefix("refs/heads/") {
+                refs.branches.push(branch.to_owned());
+            } else if let Some(tag) = name.strip_prefix("refs/tags/")
+                && !tag.ends_with("^{}")
+            {
+                refs.tags.push(tag.to_owned());
+            }
+        }
+        refs.branches.sort();
+        refs.branches.dedup();
+        refs.tags.sort();
+        refs.tags.dedup();
+        refs
+    }
+
+    /// Asks the server at `url` for its branches and tags without cloning,
+    /// failing with [`Error::TimedOut`] after [`Self::TIMEOUT`]. Git never
+    /// prompts in a terminal; credentials come from askpass as for a clone.
+    pub fn list(git: &Git, url: &str, cancel: Option<CancelToken>) -> Result<Self> {
+        let mut command = git
+            .command([
+                "-c",
+                NO_EXT_TRANSPORT,
+                "ls-remote",
+                "--symref",
+                "--",
+                url,
+                "HEAD",
+                "refs/heads/*",
+                "refs/tags/*",
+            ])
+            .timeout(Self::TIMEOUT);
+        if let Some(cancel) = cancel {
+            command = command.cancel(cancel);
+        }
+        Ok(Self::parse(&git.run(&command)?.stdout_lossy()))
     }
 }
 
@@ -151,14 +243,25 @@ impl Repository {
         let existed = destination.exists();
         // A bundle file holds whole history and no LFS contents: depth and
         // filters don't apply, and checkout must keep LFS pointers as they
-        // are instead of failing to download them.
+        // are instead of failing to download them. The branch choice still
+        // applies.
         let bundle = Path::new(url).is_file();
-        let mut args: Vec<std::ffi::OsString> = vec!["clone".into(), "--progress".into()];
-        if !bundle {
-            args.extend(options.args().into_iter().map(Into::into));
-        } else if options.submodules {
-            args.push("--recurse-submodules".into());
-        }
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "-c".into(),
+            NO_EXT_TRANSPORT.into(),
+            "clone".into(),
+            "--progress".into(),
+        ];
+        let options = if bundle {
+            CloneOptions {
+                shallow: false,
+                files_on_demand: false,
+                ..options
+            }
+        } else {
+            options
+        };
+        args.extend(options.args().into_iter().map(Into::into));
         args.extend([
             "--".into(),
             url.to_owned().into(),
@@ -254,6 +357,72 @@ mod tests {
         assert_eq!(CloneProgress::parse("fatal: repository not found"), None);
         let resolving = CloneProgress::parse("Resolving deltas: 100% (5/5), done.").unwrap();
         assert!((resolving.overall().unwrap() - 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_ls_remote_symref_output() {
+        let output = "ref: refs/heads/trunk\tHEAD\n\
+            6c06ee767ae914d6621670aaafdde5d523542802\tHEAD\n\
+            8f2a5a792728a717b3b03a3a909cde3caaa4b160\trefs/heads/release/2.0\n\
+            8f2a5a792728a717b3b03a3a909cde3caaa4b160\trefs/heads/develop\n\
+            6c06ee767ae914d6621670aaafdde5d523542802\trefs/heads/trunk\n\
+            6c06ee767ae914d6621670aaafdde5d523542802\trefs/remotes/origin/HEAD\n\
+            8f2a5a792728a717b3b03a3a909cde3caaa4b160\trefs/tags/v1.0\n\
+            50904a172cdea2ede955895d056487ad23a1a6a4\trefs/tags/v1.1\n\
+            8f2a5a792728a717b3b03a3a909cde3caaa4b160\trefs/tags/v1.1^{}\n";
+        assert_eq!(
+            RemoteRefs::parse(output),
+            RemoteRefs {
+                default_branch: Some("trunk".into()),
+                branches: vec!["develop".into(), "release/2.0".into(), "trunk".into()],
+                tags: vec!["v1.0".into(), "v1.1".into()],
+            }
+        );
+        // An empty repository, and a server that doesn't report HEAD's target.
+        assert_eq!(RemoteRefs::parse(""), RemoteRefs::default());
+        assert_eq!(
+            RemoteRefs::parse("6c06ee767ae914d6621670aaafdde5d523542802\trefs/heads/main\n"),
+            RemoteRefs {
+                default_branch: None,
+                branches: vec!["main".into()],
+                tags: Vec::new(),
+            }
+        );
+        // HEAD pointing at something other than a branch isn't a default branch.
+        assert_eq!(
+            RemoteRefs::parse("ref: refs/tags/v1\tHEAD\n").default_branch,
+            None
+        );
+    }
+
+    #[test]
+    fn clone_options_choose_a_branch_and_single_branch() {
+        let args = |options: CloneOptions| options.args();
+        assert_eq!(args(CloneOptions::default()), Vec::<String>::new());
+        assert_eq!(
+            args(CloneOptions {
+                branch: Some("develop".into()),
+                single_branch: true,
+                ..CloneOptions::default()
+            }),
+            ["--branch=develop", "--single-branch"]
+        );
+        // Shallow keeps every branch unless only one was asked for.
+        assert_eq!(
+            args(CloneOptions {
+                shallow: true,
+                ..CloneOptions::default()
+            }),
+            ["--depth=1", "--no-single-branch"]
+        );
+        assert_eq!(
+            args(CloneOptions {
+                shallow: true,
+                single_branch: true,
+                ..CloneOptions::default()
+            }),
+            ["--single-branch", "--depth=1"]
+        );
     }
 
     #[test]

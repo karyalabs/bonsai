@@ -3,7 +3,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bonsai_git::{CancelToken, CloneOptions, CloneProgress, Error, Git, RemoteFailure, Repository};
+use bonsai_git::{
+    CancelToken, CloneOptions, CloneProgress, Error, Git, RemoteFailure, RemoteRefs, Repository,
+};
 
 fn git() -> Git {
     Git::locate(None).expect("git is installed")
@@ -263,4 +265,77 @@ fn refuses_to_bundle_missing_history() {
         Err(Error::Refused(_))
     ));
     assert!(!bundle.exists());
+}
+
+#[test]
+fn lists_a_remotes_branches_and_clones_one_of_them_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source(dir.path());
+    run(&source, &["branch", "side", "HEAD~5"]);
+    run(&source, &["tag", "v1"]);
+    let url = format!("file://{}", source.display());
+
+    let refs = RemoteRefs::list(&git(), &url, None).unwrap();
+    assert_eq!(refs.default_branch.as_deref(), Some("main"));
+    assert_eq!(refs.branches, ["main", "side"]);
+    assert_eq!(refs.tags, ["v1"]);
+
+    let options = CloneOptions {
+        branch: Some("side".into()),
+        single_branch: true,
+        ..CloneOptions::default()
+    };
+    let repository = Repository::clone_with(
+        &git(),
+        &url,
+        &dir.path().join("clone"),
+        options,
+        |_| {},
+        None,
+    )
+    .unwrap();
+    let snapshot = repository.snapshot().unwrap();
+    assert!(
+        matches!(&snapshot.head, bonsai_git::Head::Branch { name, .. } if name == "side"),
+        "{:?}",
+        snapshot.head
+    );
+    let remote: Vec<_> = snapshot
+        .remote_branches
+        .iter()
+        .map(|b| b.name.as_str())
+        .filter(|name| *name != "HEAD")
+        .collect();
+    assert_eq!(remote, ["side"]);
+}
+
+#[test]
+fn listing_a_missing_repository_says_it_was_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = RemoteRefs::list(
+        &git(),
+        &dir.path().join("missing").display().to_string(),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.remote_failure(),
+        Some(RemoteFailure::NotFound),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_ext_url_never_runs_its_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let url = format!("ext::sh -c touch% {}", marker.display());
+    // Even when the user's configuration allows the transport.
+    let git = git()
+        .with_env("GIT_CONFIG_COUNT", "1")
+        .with_env("GIT_CONFIG_KEY_0", "protocol.ext.allow")
+        .with_env("GIT_CONFIG_VALUE_0", "always");
+    assert!(RemoteRefs::list(&git, &url, None).is_err());
+    assert!(Repository::clone_from(&git, &url, &dir.path().join("clone"), |_| {}, None).is_err());
+    assert!(!marker.exists());
 }

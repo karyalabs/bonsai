@@ -614,6 +614,107 @@ fn clones_from_a_url_and_opens_the_result(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn clone_checks_the_url_and_clones_the_chosen_branch_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = repository(dir.path(), "source");
+    let git = Git::locate(None).unwrap();
+    for args in [
+        vec![
+            "-c",
+            "user.name=B",
+            "-c",
+            "user.email=b@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "first",
+        ],
+        vec!["branch", "side"],
+        vec!["tag", "v1"],
+    ] {
+        git.run(&git.command(args).cwd(&source)).unwrap();
+    }
+    let default = git
+        .run(&git.command(["branch", "--show-current"]).cwd(&source))
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_owned();
+    let parent = dir.path().join("clones");
+    std::fs::create_dir(&parent).unwrap();
+    let session = Session {
+        clone_parent: Some(parent.clone()),
+        ..Session::default()
+    };
+    let (workspace, cx) = setup(cx, session, None);
+    cx.dispatch_action(commands::CloneRepository);
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.clone_dialog().cloned().unwrap()
+    });
+
+    // A missing repository says so.
+    let missing = format!("file://{}", dir.path().join("missing").display());
+    cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.set_url(&missing, window, cx)));
+    let wait = |cx: &mut gpui_kit::VisualTestContext,
+                done: &dyn Fn(&super::clone::CloneDialog) -> bool| {
+        for _ in 0..300 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            if dialog.read_with(cx, |dialog, _| done(dialog)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the check never finished");
+    };
+    wait(cx, &|dialog| dialog.check_error().is_some());
+    let error = dialog.read_with(cx, |dialog, _| dialog.check_error().cloned().unwrap());
+    assert!(error.contains("not found"), "{error}");
+
+    let url = format!("file://{}", source.display());
+    cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.set_url(&url, window, cx)));
+    wait(cx, &|dialog| dialog.remote_refs().is_some());
+    let refs = dialog.read_with(cx, |dialog, _| dialog.remote_refs().cloned().unwrap());
+    assert_eq!(refs.default_branch.as_deref(), Some(default.as_str()));
+    assert!(refs.branches.contains(&"side".to_owned()));
+    assert_eq!(refs.tags, ["v1"]);
+
+    cx.update(|window, cx| {
+        dialog.update(cx, |dialog, cx| {
+            dialog.choose_branch("side", window, cx);
+            dialog.set_options(
+                bonsai_git::CloneOptions {
+                    single_branch: true,
+                    ..bonsai_git::CloneOptions::default()
+                },
+                cx,
+            );
+        });
+    });
+    dialog.update(cx, super::clone::CloneDialog::start);
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if workspace.read_with(cx, |workspace, _| workspace.tab_titles().len()) == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let clone = parent.join("source");
+    let current = git
+        .run(&git.command(["branch", "--show-current"]).cwd(&clone))
+        .unwrap()
+        .stdout_lossy();
+    assert_eq!(current.trim(), "side");
+    let remotes = git
+        .run(&git.command(["branch", "-r"]).cwd(&clone))
+        .unwrap()
+        .stdout_lossy();
+    assert_eq!(remotes.trim(), "origin/side");
+}
+
+#[gpui_kit::test]
 fn writes_a_note_on_a_commit(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let root = repository(dir.path(), "mill");
@@ -3907,6 +4008,148 @@ mod hosted {
         let sent = client.sent.lock().unwrap();
         assert_eq!(sent[sent.len() - 2].1["state"], "closed");
         assert_eq!(sent[sent.len() - 1].1["state"], "open");
+    }
+
+    #[gpui_kit::test]
+    fn syncs_viewed_files_with_github_and_compares_since_the_last_review(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "--allow-empty", "-m", "Reviewed"]);
+        let reviewed = git(&local, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(&local, &["commit", "--allow-empty", "-m", "Pushed since"]);
+        let head = git(&local, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let pull = pull(7, "feature/sync", "ada/engine", false).replace("abc7", &head);
+        let client = Arc::new(Routes {
+            routes: vec![
+                (Method::Get, "/pulls?", format!("[{pull}]")),
+                (Method::Get, "/issues/7/comments", "[]".into()),
+                (Method::Get, "/pulls/7/comments", "[]".into()),
+                (
+                    Method::Get,
+                    "/pulls/7/reviews",
+                    format!(
+                        r#"[{{"id":1,"user":{{"login":"ada"}},"state":"COMMENTED","commit_id":"{reviewed}"}},{{"id":2,"user":{{"login":"grace"}},"state":"APPROVED","commit_id":"{head}"}}]"#
+                    ),
+                ),
+                (
+                    Method::Get,
+                    "/pulls/7/files",
+                    r#"[{"filename":"src/sync.rs","status":"modified","additions":2,"deletions":1,"patch":"@@ -1,2 +1,3 @@\n-old\n+new\n+more"},
+                        {"filename":"src/bar.rs","status":"modified","additions":1,"deletions":0,"patch":"@@ -1 +1,2 @@\n a\n+b"},
+                        {"filename":"README.md","status":"modified","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-a\n+b"}]"#
+                        .into(),
+                ),
+                // One answer for every GraphQL request: the viewed files, and
+                // the mutations, which read only their own field.
+                (
+                    Method::Post,
+                    "/graphql",
+                    r#"{"data":{"repository":{"pullRequest":{"id":"PR_7","files":{"nodes":[{"path":"src/sync.rs","viewerViewedState":"VIEWED"},{"path":"src/bar.rs","viewerViewedState":"UNVIEWED"},{"path":"README.md","viewerViewedState":"DISMISSED"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}},"markFileAsViewed":{"clientMutationId":null},"unmarkFileAsViewed":{"clientMutationId":null}}}"#.into(),
+                ),
+            ],
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.show_files(true, cx));
+        cx.run_until_parked();
+        let files = view.read_with(cx, |view, _| {
+            let Some(crate::hosted::Files::Loaded(files)) = view.files(7) else {
+                panic!("files load");
+            };
+            files.clone()
+        });
+        let [sync, bar, readme] = files.as_slice() else {
+            panic!("three files");
+        };
+        view.read_with(cx, |view, _| {
+            assert!(view.viewed_on_host(7));
+            assert!(view.is_viewed(7, sync), "as GitHub has it");
+            assert!(!view.is_viewed(7, bar));
+            assert!(!view.is_viewed(7, readme));
+            assert!(view.changed_since_viewed(7, readme));
+            assert_eq!(
+                view.since_last_review(7),
+                Some((reviewed.clone(), head.clone())),
+                "ada's own review, not grace's newer one"
+            );
+        });
+
+        // Marking a file sends it to GitHub, and keeps nothing here.
+        let before = client.sent.lock().unwrap().len();
+        view.update(cx, |view, cx| view.set_viewed(7, bar, true, cx));
+        assert!(view.read_with(cx, |view, _| view.is_viewed(7, bar)));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.set_viewed(7, sync, false, cx));
+        cx.run_until_parked();
+        let sent = client.sent.lock().unwrap()[before..].to_vec();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].0.ends_with("/graphql"));
+        assert!(
+            sent[0].1["query"]
+                .as_str()
+                .unwrap()
+                .contains("markFileAsViewed(")
+        );
+        assert_eq!(sent[0].1["variables"]["id"], "PR_7");
+        assert_eq!(sent[0].1["variables"]["path"], "src/bar.rs");
+        assert!(
+            sent[1].1["query"]
+                .as_str()
+                .unwrap()
+                .contains("unmarkFileAsViewed(")
+        );
+        view.read_with(cx, |view, _| {
+            assert!(view.is_viewed(7, bar));
+            assert!(!view.is_viewed(7, sync));
+            assert_eq!(view.viewed_error(7), None);
+        });
+        assert!(
+            !root.join("viewed-files.json").exists(),
+            "GitHub keeps them, not Bonsai"
+        );
+
+        // Changes since the last review open in Compare.
+        view.update(cx, |view, cx| {
+            let (base, head) = view.since_last_review(7).unwrap();
+            view.compare_since_review(base, head, cx);
+        });
+        cx.run_until_parked();
+        let compare = workspace
+            .read_with(cx, |w, _| w.compare_view())
+            .expect("Compare opens");
+        compare.read_with(cx, |compare, _| {
+            assert_eq!(compare.base(), Some(&reviewed[..12]));
+            assert_eq!(compare.head(), Some(&head[..12]));
+        });
     }
 
     #[gpui_kit::test]
