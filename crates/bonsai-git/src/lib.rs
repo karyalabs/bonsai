@@ -50,6 +50,7 @@ mod snapshot;
 mod sparse;
 mod stash;
 mod submodules;
+mod subtree;
 mod suggestion;
 mod sync;
 mod undo;
@@ -129,6 +130,9 @@ pub use stash::{StashContents, StashOptions, stash_diff, stash_prefix, stash_tit
 pub use submodules::{
     Submodule, SubmoduleCommit, SubmoduleMove, SubmoduleState, parse_submodule_patch,
     parse_submodule_status,
+};
+pub use subtree::{
+    Subtree, SubtreeAction, parse_subtree_dirs, subtree_folder_for, subtree_prefix_problem,
 };
 pub use sync::{Progress, PullMode, PushRequest, RewrittenBranch, SyncFailure, TagSync};
 pub use undo::{FileBackup, HeadRef, RefState, Undo, UndoReset, UndoStep, plan_undo};

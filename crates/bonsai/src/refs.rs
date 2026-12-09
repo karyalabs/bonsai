@@ -131,6 +131,8 @@ pub enum RefDialog {
     Integrate {
         revision: String,
     },
+    /// Add a subtree, or pull or push one.
+    Subtrees,
     /// Merge several branches into the current one in one merge commit.
     MergeSeveral {
         /// The branches to choose from, local ones first.
@@ -243,7 +245,28 @@ struct Inputs {
     message: Entity<TextareaState>,
     stash_message: Entity<InputState>,
     folder: Entity<InputState>,
+    /// Subtrees: the other repository, its branch and the folder here.
+    subtree_repository: Entity<InputState>,
+    subtree_branch: Entity<InputState>,
+    subtree_folder: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What the Subtrees dialog does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubtreeChoice {
+    action: bonsai_git::SubtreeAction,
+    /// Fold the other repository's history into one commit.
+    squash: bool,
+}
+
+impl Default for SubtreeChoice {
+    fn default() -> Self {
+        Self {
+            action: bonsai_git::SubtreeAction::Add,
+            squash: true,
+        }
+    }
 }
 
 /// A merge to try again: the revisions and how to merge them.
@@ -265,6 +288,10 @@ pub struct RefsPanel {
     checkout_new: bool,
     /// How the Integrate dialog brings a dropped branch in.
     integrate_mode: IntegrateMode,
+    /// What Subtrees does, and how.
+    subtree: SubtreeChoice,
+    /// The subtrees here, once read.
+    subtrees: Option<Result<Vec<bonsai_git::Subtree>, String>>,
     /// The branches ticked in Merge Branches, in the order ticked.
     merge_chosen: Vec<String>,
     /// A merge Git refused because the histories share no commit, for
@@ -416,6 +443,8 @@ impl RefsPanel {
             checkout_new: true,
             integrate_mode: IntegrateMode::Merge,
             merge_chosen: Vec::new(),
+            subtree: SubtreeChoice::default(),
+            subtrees: None,
             unrelated: Arc::default(),
             branch_merges: None,
             tag_sync: None,
@@ -465,7 +494,107 @@ impl RefsPanel {
         self.counting_merges = None;
         self.load_branch_merges(cx);
         self.load_tag_sync(cx);
+        self.load_subtrees(cx);
         cx.notify();
+    }
+
+    /// Reads the subtrees for an open Subtrees dialog.
+    fn load_subtrees(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.dialog, Some(RefDialog::Subtrees)) {
+            return;
+        }
+        self.subtrees = None;
+        self.subtree.action = bonsai_git::SubtreeAction::Add;
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move {
+                    if repository.has_subtree() {
+                        repository.subtrees().map_err(|error| error.to_string())
+                    } else {
+                        Err("This Git has no git subtree. Install Git from git-scm.com or Homebrew, which include it.".to_owned())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.subtrees = Some(found);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fills Subtrees in from a subtree found here, to pull or push it.
+    pub fn pick_subtree(
+        &mut self,
+        subtree: &bonsai_git::Subtree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.subtree.action == bonsai_git::SubtreeAction::Add {
+            self.subtree.action = bonsai_git::SubtreeAction::Pull;
+        }
+        if let Some(inputs) = &self.inputs {
+            for (input, value) in [
+                (&inputs.subtree_folder, Some(subtree.prefix.clone())),
+                (&inputs.subtree_repository, subtree.repository.clone()),
+                (&inputs.subtree_branch, subtree.branch.clone()),
+            ] {
+                input.update(cx, |input, cx| {
+                    input.set_value(value.unwrap_or_default(), window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_subtree_action(
+        &mut self,
+        action: bonsai_git::SubtreeAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.subtree.action = action;
+        cx.notify();
+    }
+
+    /// The repository, branch and folder Subtrees would use: the folder
+    /// named after the repository when Add leaves it empty.
+    fn subtree_fields(&self, cx: &gpui_kit::App) -> (String, String, String) {
+        let Some(inputs) = &self.inputs else {
+            return Default::default();
+        };
+        let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let repository = read(&inputs.subtree_repository);
+        let mut folder = read(&inputs.subtree_folder).trim_matches('/').to_owned();
+        if folder.is_empty() && self.subtree.action == bonsai_git::SubtreeAction::Add {
+            folder = bonsai_git::subtree_folder_for(&repository);
+        }
+        (repository, read(&inputs.subtree_branch), folder)
+    }
+
+    /// Why Subtrees can't run yet, if it can't; empty when a field is
+    /// just not filled in yet.
+    fn subtree_problem(&self, cx: &gpui_kit::App) -> Option<String> {
+        if let Some(Err(error)) = &self.subtrees {
+            return Some(error.clone());
+        }
+        let (repository, branch, folder) = self.subtree_fields(cx);
+        if repository.is_empty() || branch.is_empty() {
+            return Some(String::new());
+        }
+        if let Some(problem) = bonsai_git::subtree_prefix_problem(&folder) {
+            return Some(problem.to_owned());
+        }
+        let root = self.model.read(cx).repository().root().join(&folder);
+        match self.subtree.action {
+            bonsai_git::SubtreeAction::Add if root.exists() => {
+                Some(format!("{folder} already exists. Choose a new folder."))
+            }
+            bonsai_git::SubtreeAction::Pull | bonsai_git::SubtreeAction::Push if !root.is_dir() => {
+                Some(format!("There is no folder {folder}."))
+            }
+            _ => None,
+        }
     }
 
     /// Asks the remote of an open Sync Tags dialog which tags differ.
@@ -1253,6 +1382,9 @@ impl RefsPanel {
             }
             Some(RefDialog::AddWorktree { .. }) => self.worktree_problem(cx).is_none(),
             Some(RefDialog::MergeSeveral { .. }) => !self.merge_chosen.is_empty(),
+            Some(RefDialog::Subtrees) => {
+                matches!(self.subtrees, Some(Ok(_))) && self.subtree_problem(cx).is_none()
+            }
             Some(RefDialog::AddSubmodule) => self.submodule_problem(cx).is_none(),
             Some(RefDialog::SyncTags { remote }) => {
                 matches!(self.loaded_tag_sync(remote), Some(Ok(sync)) if !sync.only_here.is_empty() || !sync.only_there.is_empty())
@@ -1520,6 +1652,32 @@ impl RefsPanel {
                 cx,
             ),
             RefDialog::ResetHard { target } => self.reset(target, ResetMode::Hard, cx),
+            RefDialog::Subtrees => {
+                let (repository, branch, folder) = self.subtree_fields(cx);
+                let (action, squash) = (self.subtree.action, self.subtree.squash);
+                let name = match action {
+                    bonsai_git::SubtreeAction::Add => format!("Add subtree {folder}"),
+                    bonsai_git::SubtreeAction::Pull => format!("Pull subtree {folder}"),
+                    bonsai_git::SubtreeAction::Push => format!("Push subtree {folder}"),
+                };
+                self.model.update(cx, |model, cx| {
+                    model.run_network(
+                        name,
+                        move |git, progress, cancel| {
+                            git.subtree(
+                                action,
+                                &folder,
+                                &repository,
+                                &branch,
+                                squash,
+                                Some(progress),
+                                Some(cancel),
+                            )
+                        },
+                        cx,
+                    );
+                });
+            }
             RefDialog::MergeSeveral { candidates } => {
                 // In the list's order, so the merge commit's parents read
                 // as the sidebar does.
@@ -1656,8 +1814,14 @@ impl RefsPanel {
             }) => (branch.clone(), String::new()),
             _ => (String::new(), String::new()),
         };
-        let folder = inputs.folder.clone();
-        folder.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        for input in [
+            &inputs.folder,
+            &inputs.subtree_repository,
+            &inputs.subtree_branch,
+            &inputs.subtree_folder,
+        ] {
+            input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        }
         let edit_url = matches!(
             self.dialog,
             Some(RefDialog::EditRemoteUrl { .. } | RefDialog::AddSubmodule)
@@ -1738,22 +1902,39 @@ impl RefsPanel {
         let folder = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Folder (optional; defaults to the path below)")
         });
-        let subscriptions = [&name, &url, &stash_message, &folder]
-            .into_iter()
-            .map(|input| {
-                cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.confirm(window, cx),
-                    InputEvent::Change => cx.notify(),
-                    _ => {}
-                })
+        let subtree_repository = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Repository: a URL, or a remote such as origin")
+        });
+        let subtree_branch =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Branch, such as main"));
+        let subtree_folder = cx.new(|cx| InputState::new(window, cx).placeholder("Folder"));
+        let subscriptions = [
+            &name,
+            &url,
+            &stash_message,
+            &folder,
+            &subtree_repository,
+            &subtree_branch,
+            &subtree_folder,
+        ]
+        .into_iter()
+        .map(|input| {
+            cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.confirm(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
             })
-            .collect();
+        })
+        .collect();
         self.inputs = Some(Inputs {
             name,
             url,
             message,
             stash_message,
             folder,
+            subtree_repository,
+            subtree_branch,
+            subtree_folder,
             _subscriptions: subscriptions,
         });
     }
@@ -2316,6 +2497,154 @@ impl RefsPanel {
         Some((hint, self.keep_merges))
     }
 
+    /// The Subtrees dialog's body: what to do, the subtrees here, and the
+    /// fields.
+    fn render_subtrees(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::Div {
+        use bonsai_git::SubtreeAction as A;
+        let c = &theme.colors;
+        let key = |action| match action {
+            A::Add => "add",
+            A::Pull => "pull",
+            A::Push => "push",
+        };
+        let view = cx.entity().downgrade();
+        let actions = ToggleGroup::new("refs.subtree.action")
+            .aria_label("What to do")
+            .segmented(true)
+            .value([key(self.subtree.action)])
+            .item(ToggleGroupItem::new("refs.subtree.add", "add").child("Add"))
+            .item(ToggleGroupItem::new("refs.subtree.pull", "pull").child("Pull"))
+            .item(ToggleGroupItem::new("refs.subtree.push", "push").child("Push"))
+            .on_change(move |values, _, cx| {
+                let action = match values.first().map(SharedString::as_ref) {
+                    Some("pull") => A::Pull,
+                    Some("push") => A::Push,
+                    _ => A::Add,
+                };
+                let _ = view.update(cx, |view, cx| view.set_subtree_action(action, cx));
+            });
+        let found: Vec<bonsai_git::Subtree> = match &self.subtrees {
+            Some(Ok(found)) => found.clone(),
+            _ => Vec::new(),
+        };
+        let rows = found.into_iter().enumerate().map(|(i, subtree)| {
+            let from = match (&subtree.repository, &subtree.branch) {
+                (Some(repository), Some(branch)) => format!("{repository} · {branch}"),
+                (Some(repository), None) => repository.clone(),
+                _ => "Added outside Bonsai: name its repository below".to_owned(),
+            };
+            div()
+                .id(SharedString::from(format!("refs.subtree.found.{i}")))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|style| style.bg(c.muted))
+                .child(
+                    lucide(LucideIcon::FolderGit2)
+                        .size(px(14.))
+                        .flex_none()
+                        .text_color(c.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .font_family(theme.fonts.mono.clone())
+                        .child(subtree.prefix.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(from),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_subtree(&subtree, window, cx);
+                }))
+        });
+        let inputs = self.inputs.as_ref().map(|i| {
+            (
+                i.subtree_repository.clone(),
+                i.subtree_branch.clone(),
+                i.subtree_folder.clone(),
+            )
+        });
+        let (repository, _, folder) = self.subtree_fields(cx);
+        let typed_folder = self
+            .inputs
+            .as_ref()
+            .is_some_and(|i| !i.subtree_folder.read(cx).value().trim().is_empty());
+        let hint = (self.subtree.action == A::Add && !typed_folder && !repository.is_empty())
+            .then(|| format!("Goes in {folder}"));
+        let problem = self.subtree_problem(cx).filter(|p| !p.is_empty());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().flex().child(actions))
+            .when(
+                matches!(&self.subtrees, Some(Ok(found)) if !found.is_empty()),
+                |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child("Subtrees here"),
+                            )
+                            .child(
+                                div()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(c.border)
+                                    .p(px(2.))
+                                    .children(rows),
+                            ),
+                    )
+                },
+            )
+            .when_some(inputs, |this, (repository, branch, folder)| {
+                this.child(Input::new(&repository).aria_label("Repository"))
+                    .child(Input::new(&branch).aria_label("Branch"))
+                    .child(Input::new(&folder).aria_label("Folder"))
+            })
+            .when_some(hint, |this, hint| {
+                this.child(div().text_xs().text_color(c.muted_foreground).child(hint))
+            })
+            .when(self.subtree.action != A::Push, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_sm()
+                        .child(
+                            Checkbox::new("refs.subtree.squash")
+                                .checked(self.subtree.squash)
+                                .aria_label("Squash its history into one commit")
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.subtree.squash = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                        .child("Squash its history into one commit"),
+                )
+            })
+            .when_some(problem, |this, problem| {
+                this.child(div().text_xs().text_color(c.destructive).child(problem))
+            })
+    }
+
     fn render_dialog(
         &mut self,
         window: &mut Window,
@@ -2525,6 +2854,29 @@ impl RefsPanel {
                 "Remove",
                 true,
             ),
+            RefDialog::Subtrees => match self.subtree.action {
+                bonsai_git::SubtreeAction::Add => (
+                    "Add Subtree".to_owned(),
+                    "Brings another repository's files into a folder here, with its history merged in, as one commit. Unlike a submodule, everyone who clones gets the files."
+                        .to_owned(),
+                    "Add Subtree",
+                    false,
+                ),
+                bonsai_git::SubtreeAction::Pull => (
+                    "Pull Subtree".to_owned(),
+                    "Merges what is new in the other repository's branch into the folder, as one commit."
+                        .to_owned(),
+                    "Pull",
+                    false,
+                ),
+                bonsai_git::SubtreeAction::Push => (
+                    "Push Subtree".to_owned(),
+                    "Sends the commits here that changed the folder to a branch of the other repository, as commits of their own. Pushing to a new branch keeps theirs untouched."
+                        .to_owned(),
+                    "Push",
+                    false,
+                ),
+            },
             RefDialog::MergeSeveral { .. } => (
                 format!("Merge Branches into {current}"),
                 "Every branch you choose comes in through one merge commit, with each as a parent. If they conflict, nothing changes, and you can merge them one at a time instead."
@@ -2834,6 +3186,9 @@ impl RefsPanel {
                         .text_color(c.muted_foreground)
                         .children(paths),
                 )
+            })
+            .when(matches!(open, RefDialog::Subtrees), |this| {
+                this.child(self.render_subtrees(&theme, cx))
             })
             .when_some(
                 match &open {
@@ -4692,6 +5047,89 @@ mod tests {
             "vendor-lib"
         );
         assert_eq!(submodule_folder("../shared/"), "shared");
+    }
+
+    #[gpui_kit::test]
+    fn adds_and_pulls_a_subtree(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let g = Git::locate(None).unwrap();
+        let mut repositories = Vec::new();
+        for name in ["kit", "app"] {
+            let root = base.join(name);
+            std::fs::create_dir(&root).unwrap();
+            repositories.push(Repository::init(&g, &root, Some("main")).unwrap());
+            for (key, value) in [
+                ("user.name", "Ada Lovelace"),
+                ("user.email", "ada@example.com"),
+                ("commit.gpgsign", "false"),
+            ] {
+                git(&root, &["config", key, value]);
+            }
+            std::fs::write(root.join(format!("{name}.txt")), name).unwrap();
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-qm", "base"]);
+        }
+        let (app, kit) = (base.join("app"), base.join("kit"));
+        let repository = repositories.pop().unwrap();
+        if !repository.has_subtree() {
+            return;
+        }
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| panel.show(RefDialog::Subtrees, cx));
+        cx.run_until_parked();
+        let (repository, branch) = panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.subtrees, Some(Ok(Vec::new())));
+            assert!(!panel.can_confirm(cx));
+            let inputs = panel.inputs.as_ref().unwrap();
+            (
+                inputs.subtree_repository.clone(),
+                inputs.subtree_branch.clone(),
+            )
+        });
+        repository.update_in(cx, |input, window, cx| {
+            input.set_value(kit.to_string_lossy().into_owned(), window, cx);
+        });
+        branch.update_in(cx, |input, window, cx| input.set_value("main", window, cx));
+        panel.read_with(cx, |panel, cx| {
+            // The folder defaults to the repository's name.
+            assert_eq!(panel.subtree_fields(cx).2, "kit");
+            assert!(panel.can_confirm(cx));
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(app.join("kit/kit.txt")).unwrap(),
+            "kit"
+        );
+
+        // It's listed next time, and picking it sets up a pull.
+        std::fs::write(kit.join("kit.txt"), "kit 2").unwrap();
+        git(&kit, &["commit", "-qam", "Two"]);
+        panel.update(cx, |panel, cx| panel.show(RefDialog::Subtrees, cx));
+        cx.run_until_parked();
+        let found = panel.read_with(cx, |panel, _| match &panel.subtrees {
+            Some(Ok(found)) => found.clone(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(found.len(), 1);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.pick_subtree(&found[0], window, cx);
+        });
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.subtree.action, bonsai_git::SubtreeAction::Pull);
+            assert!(panel.can_confirm(cx));
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(app.join("kit/kit.txt")).unwrap(),
+            "kit 2"
+        );
     }
 
     #[gpui_kit::test]

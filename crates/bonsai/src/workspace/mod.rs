@@ -1380,6 +1380,13 @@ impl Workspace {
             .update(cx, |refs, cx| refs.show(RefDialog::SyncTags { remote }, cx));
     }
 
+    fn on_subtrees(&mut self, _: &commands::Subtrees, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active).filter(|_| !self.welcome) {
+            tab.refs
+                .update(cx, |refs, cx| refs.show(RefDialog::Subtrees, cx));
+        }
+    }
+
     fn on_add_submodule(
         &mut self,
         _: &commands::AddSubmodule,
@@ -5264,6 +5271,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_split_folder))
             .on_action(cx.listener(Self::on_show_last_pull))
             .on_action(cx.listener(Self::on_sync_tags))
+            .on_action(cx.listener(Self::on_subtrees))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_commit_and_push))
