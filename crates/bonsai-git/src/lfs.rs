@@ -428,6 +428,94 @@ impl Repository {
         Ok(())
     }
 
+    /// Each blob's size, and its LFS pointer when it is one, read in one
+    /// go; `None` for a blob Git doesn't have, such as a work-tree side of
+    /// a diff, or a name that isn't a blob's.
+    #[must_use]
+    pub fn blobs_lfs_pointers(&self, oids: &[&str]) -> Vec<Option<(u64, Option<LfsPointer>)>> {
+        let valid = |oid: &str| !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut input = String::new();
+        for oid in oids.iter().filter(|oid| valid(oid)) {
+            let _ = writeln!(input, "{oid}");
+        }
+        let output = if input.is_empty() {
+            Vec::new()
+        } else {
+            self.git()
+                .run_unchecked(
+                    &self
+                        .git()
+                        .command(["cat-file", "--batch"])
+                        .cwd(self.root())
+                        .stdin(input.into_bytes()),
+                )
+                .map_or_default(|output| output.stdout)
+        };
+        let mut rest = output.as_slice();
+        oids.iter()
+            .map(|oid| {
+                if !valid(oid) {
+                    return None;
+                }
+                let end = rest.iter().position(|&b| b == b'\n')?;
+                let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+                let mut parts = header.split(' ');
+                let (Some(_), Some(kind)) = (parts.next(), parts.next()) else {
+                    rest = &rest[end + 1..];
+                    return None;
+                };
+                let Some(size) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+                    // `<oid> missing` or `ambiguous`: no body follows.
+                    rest = &rest[end + 1..];
+                    return None;
+                };
+                let body = rest.get(end + 1..end + 1 + size).unwrap_or_default();
+                rest = rest.get(end + 2 + size..).unwrap_or_default();
+                if kind != "blob" {
+                    return None;
+                }
+                let pointer = (1..1024)
+                    .contains(&size)
+                    .then(|| parse_lfs_pointer(&String::from_utf8_lossy(body)))
+                    .flatten();
+                Some((size as u64, pointer))
+            })
+            .collect()
+    }
+
+    /// The LFS pointer Git LFS would make for `path` in the work tree,
+    /// without storing it; `None` unless `.gitattributes` stores it with
+    /// Git LFS.
+    #[must_use]
+    pub fn lfs_pointer_for_file(&self, path: &Path) -> Option<LfsPointer> {
+        let attribute = self
+            .lfs_git([
+                std::ffi::OsString::from("check-attr"),
+                "filter".into(),
+                "--".into(),
+                path.as_os_str().to_owned(),
+            ])
+            .ok()?
+            .stdout_lossy();
+        if !attribute.trim_end().ends_with(": filter: lfs") {
+            return None;
+        }
+        let mut file = std::ffi::OsString::from("--file=");
+        file.push(self.root().join(path));
+        let output = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command([std::ffi::OsString::from("lfs"), "pointer".into(), file])
+                    .cwd(self.root()),
+            )
+            .ok()?;
+        let text = output.stdout_lossy();
+        let start = text.find("version ")?;
+        parse_lfs_pointer(&text[start..])
+    }
+
     /// Downloads the LFS files the checked-out commit needs.
     pub fn lfs_pull(&self) -> Result<()> {
         self.require_lfs()?;
