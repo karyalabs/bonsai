@@ -404,7 +404,7 @@ impl Repository {
         Ok(())
     }
 
-    fn network(
+    pub(crate) fn network(
         &self,
         args: Vec<OsString>,
         progress: Option<Progress>,

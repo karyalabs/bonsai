@@ -169,6 +169,12 @@ pub enum RefDialog {
         root: String,
         earlier: String,
     },
+    /// Push every branch and tag to `target`, such as a new host, plus the
+    /// branches only `from` has.
+    CopyToRemote {
+        target: String,
+        from: Option<String>,
+    },
     /// Merge several branches into the current one in one merge commit.
     MergeSeveral {
         /// The branches to choose from, local ones first.
@@ -760,6 +766,11 @@ pub struct RefsPanel {
     subtrees: Option<Result<Vec<bonsai_git::Subtree>, String>>,
     /// Check Tag's findings, once read.
     tag_check: Option<Result<bonsai_git::TagCheck, String>>,
+    /// Copy Everything's choices and what it would push, once listed.
+    copy_remote_only: bool,
+    copy_tags: bool,
+    copy_plan: Option<Result<bonsai_git::CopyPlan, String>>,
+    copy_plan_load: u64,
     /// What Join Histories would change, once worked out.
     join_plan: Option<Result<bonsai_git::JoinPlan, String>>,
     /// Where the remote's tag points, for an open Replace on Remote.
@@ -938,6 +949,10 @@ impl RefsPanel {
             subtrees: None,
             tag_check: None,
             join_plan: None,
+            copy_remote_only: true,
+            copy_tags: true,
+            copy_plan: None,
+            copy_plan_load: 0,
             remote_tag: None,
             unrelated: Arc::default(),
             branch_merges: None,
@@ -987,6 +1002,8 @@ impl RefsPanel {
         self.stash_options.only_staged = false;
         self.merge_options = bonsai_git::MergeOptions::default();
         self.merge_options_open = false;
+        self.copy_remote_only = true;
+        self.copy_tags = true;
         self.dialog = Some(dialog);
         self.open_requested = true;
         self.new_history = NewHistory::Continue;
@@ -998,6 +1015,7 @@ impl RefsPanel {
         self.load_subtrees(cx);
         self.load_tag_check(cx);
         self.load_join_plan(cx);
+        self.load_copy_plan(cx);
         self.load_remote_tag(cx);
         cx.notify();
     }
@@ -1030,6 +1048,47 @@ impl RefsPanel {
             });
         })
         .detach();
+    }
+
+    /// Lists what an open Copy Everything would push.
+    fn load_copy_plan(&mut self, cx: &mut Context<Self>) {
+        let Some(RefDialog::CopyToRemote { target, from }) = self.dialog.clone() else {
+            return;
+        };
+        self.copy_plan = None;
+        self.copy_plan_load += 1;
+        let load = self.copy_plan_load;
+        let from = from.filter(|_| self.copy_remote_only);
+        let tags = self.copy_tags;
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn({
+                    let (target, from) = (target.clone(), from.clone());
+                    async move {
+                        repository
+                            .copy_plan(&target, from.as_deref(), tags)
+                            .map_err(|error| error.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copy_plan_load == load
+                    && matches!(&this.dialog, Some(RefDialog::CopyToRemote { target: t, .. }) if *t == target)
+                {
+                    this.copy_plan = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_copy_choice(&mut self, remote_only: bool, tags: bool, cx: &mut Context<Self>) {
+        self.copy_remote_only = remote_only;
+        self.copy_tags = tags;
+        self.load_copy_plan(cx);
+        cx.notify();
     }
 
     /// Works out what an open Join Histories would change.
@@ -2191,6 +2250,10 @@ impl RefsPanel {
                 matches!(&self.tag_check, Some(Ok(check)) if check.commit.is_some())
             }
             Some(RefDialog::JoinHistories { .. }) => matches!(self.join_plan, Some(Ok(_))),
+            Some(RefDialog::CopyToRemote { .. }) => matches!(
+                &self.copy_plan,
+                Some(Ok(plan)) if plan.branch_count() + plan.tags.len() > 0
+            ),
             Some(RefDialog::ReplaceRemoteTag { .. }) => {
                 matches!(&self.remote_tag, Some(Ok(tag)) if tag.theirs.as_deref() != Some(tag.ours.as_str()))
             }
@@ -2528,6 +2591,27 @@ impl RefsPanel {
                 cx,
             ),
             RefDialog::ResetHard { target } => self.reset(target, ResetMode::Hard, cx),
+            RefDialog::CopyToRemote { target, from } => {
+                let from = from.filter(|_| self.copy_remote_only);
+                let tags = self.copy_tags;
+                self.model.update(cx, |model, cx| {
+                    model.run_network(
+                        format!("Copy everything to {target}"),
+                        move |repository, progress, cancel| {
+                            repository
+                                .copy_to_remote(
+                                    &target,
+                                    from.as_deref(),
+                                    tags,
+                                    Some(progress),
+                                    Some(cancel),
+                                )
+                                .map(drop)
+                        },
+                        cx,
+                    );
+                });
+            }
             RefDialog::JoinHistories { root, earlier } => self.run(
                 format!(
                     "Join history to {}",
@@ -3278,6 +3362,21 @@ impl RefsPanel {
             .and_then(|r| r.fetch_url.clone())
             .unwrap_or_default();
         let more_push_urls = found.as_ref().map_or(0, |r| r.more_push_urls);
+        // Copy Everything also brings the branches only another remote has:
+        // origin's, or the first other remote's.
+        let copy_from = self.snapshot(cx).and_then(|s| {
+            let others: Vec<&str> = s
+                .remotes
+                .iter()
+                .map(|r| r.name.as_str())
+                .filter(|r| *r != remote)
+                .collect();
+            others
+                .iter()
+                .find(|r| **r == "origin")
+                .or_else(|| others.first())
+                .map(|r| (*r).to_owned())
+        });
         // With two or more remotes, pushes can go to one (a fork) while
         // each branch still pulls from its upstream.
         let (several, is_push_default) = self.snapshot(cx).map_or((false, false), |s| {
@@ -3349,6 +3448,19 @@ impl RefsPanel {
                         });
                     }
                 })),
+            MenuItem::new(
+                "refs.remote.copy-all",
+                format!("Copy Everything to {name}…"),
+            )
+            .icon(LucideIcon::CopyPlus)
+            .description("Every branch and tag, as when moving to a new host")
+            .on_click(show(
+                &this,
+                RefDialog::CopyToRemote {
+                    target: name.clone(),
+                    from: copy_from,
+                },
+            )),
             MenuItem::separator(),
             MenuItem::new("refs.remote.edit-url", "Edit URLs…")
                 .icon(LucideIcon::Link)
@@ -4431,6 +4543,20 @@ impl RefsPanel {
                 "Remove",
                 true,
             ),
+            RefDialog::CopyToRemote { target, from } => (
+                format!("Copy Everything to {target}"),
+                match &self.copy_plan {
+                    None => "Listing what to copy…".to_owned(),
+                    Some(Err(error)) => error.clone(),
+                    Some(Ok(plan)) => copy_description(
+                        target,
+                        from.as_deref().filter(|_| self.copy_remote_only),
+                        plan,
+                    ),
+                },
+                "Copy Everything",
+                false,
+            ),
             RefDialog::JoinHistories { earlier, .. } => (
                 format!(
                     "Join this history to {}?",
@@ -5006,6 +5132,56 @@ impl RefsPanel {
                 gpui_kit::ParentElement::child,
             )
             .when_some(
+                match &open {
+                    RefDialog::CopyToRemote { from, .. } => Some(from.clone()),
+                    _ => None,
+                },
+                |this, from| {
+                    let (remote_only, tags) = (self.copy_remote_only, self.copy_tags);
+                    // `branches` names the remote-only branches row; the
+                    // other is Tags.
+                    let row = |id: &'static str, label: String, checked: bool, branches: bool| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_sm()
+                            .child(
+                                Checkbox::new(id)
+                                    .checked(checked)
+                                    .aria_label(label.clone())
+                                    .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                                        if branches {
+                                            this.set_copy_choice(*checked, this.copy_tags, cx);
+                                        } else {
+                                            this.set_copy_choice(
+                                                this.copy_remote_only,
+                                                *checked,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                            .child(label)
+                    };
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .when_some(from, |this, from| {
+                                this.child(row(
+                                    "refs.dialog.copy.remote-only",
+                                    format!("Branches only on {from}"),
+                                    remote_only,
+                                    true,
+                                ))
+                            })
+                            .child(row("refs.dialog.copy.tags", "Tags".to_owned(), tags, false)),
+                    )
+                },
+            )
+            .when_some(
                 self.keep_merges_choice(&open, &current),
                 |this, (hint, kept)| {
                     this.child(
@@ -5064,6 +5240,53 @@ impl RefsPanel {
             true
         })
     }
+}
+
+/// What Copy Everything will push, from its plan.
+fn copy_description(target: &str, from: Option<&str>, plan: &bonsai_git::CopyPlan) -> String {
+    use std::fmt::Write as _;
+    let count = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    let mut text = if plan.tags.is_empty() {
+        format!(
+            "Pushes {} to {target}, as when moving to a new host.",
+            count(plan.branch_count(), "branch", "branches")
+        )
+    } else {
+        format!(
+            "Pushes {} and {} to {target}, as when moving to a new host.",
+            count(plan.branch_count(), "branch", "branches"),
+            count(plan.tags.len(), "tag", "tags"),
+        )
+    };
+    if let Some(from) = from {
+        let _ = write!(text, " {from} is fetched first, so the copy is up to date");
+        if plan.remote_only.is_empty() {
+            text.push('.');
+        } else {
+            let _ = write!(
+                text,
+                ", and its {} not checked out here come along too.",
+                count(plan.remote_only.len(), "branch", "branches")
+            );
+        }
+    }
+    if !plan.notes.is_empty() {
+        text.push_str(" Notes go too.");
+    }
+    if plan.lfs {
+        text.push_str(" Git LFS files go too.");
+    }
+    let _ = write!(
+        text,
+        " Nothing on {target} is deleted or forced: a branch or tag that differs there is left as it is, and named once the rest is copied."
+    );
+    text
 }
 
 /// What Join Histories will do, from its plan: which branches move, what
@@ -7275,6 +7498,55 @@ mod tests {
                 bonsai_git::SignatureStatus::Unsigned
             );
             assert!(panel.can_confirm(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn lists_what_copy_everything_pushes(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("work");
+        let new = dir.path().canonicalize().unwrap().join("new.git");
+        let g = Git::locate(None).unwrap();
+        let repository = Repository::init(&g, &root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada Lovelace"),
+            ("user.email", "ada@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "One"]);
+        git(&root, &["tag", "v1"]);
+        git(&root, &["init", "-q", "--bare", new.to_str().unwrap()]);
+        git(&root, &["remote", "add", "new", new.to_str().unwrap()]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| {
+            panel.show(
+                RefDialog::CopyToRemote {
+                    target: "new".into(),
+                    from: None,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            let plan = panel.copy_plan.clone().unwrap().unwrap();
+            assert_eq!((plan.branch_count(), plan.tags.len()), (1, 1));
+            assert!(
+                copy_description("new", None, &plan)
+                    .starts_with("Pushes 1 branch and 1 tag to new")
+            );
+            assert!(panel.can_confirm(cx));
+            panel.set_copy_choice(true, false, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.copy_plan.clone().unwrap().unwrap().tags.len(), 0);
         });
     }
 

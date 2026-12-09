@@ -34,6 +34,7 @@ mod line_endings;
 mod log;
 mod maintenance;
 mod merge_preview;
+mod mirror;
 mod moved;
 mod patch;
 mod path;
@@ -116,6 +117,7 @@ pub use log::{
 };
 pub use maintenance::{ObjectCheck, PathIndex, StorageStats, parse_count_objects, parse_fsck};
 pub use merge_preview::{MergePreview, REBASE_PREVIEW_SINCE, RebasePreview, RebaseStop};
+pub use mirror::CopyPlan;
 pub use moved::{MovedLines, moved_lines};
 pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, partial_patch};
 pub use pick_onto::{PICK_ONTO_SINCE, PickedOnto, RebasedElsewhere};
