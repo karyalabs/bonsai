@@ -4319,6 +4319,7 @@ mod hosted {
                     old_path: None,
                     old_line: None,
                     new_line: Some(2),
+                    start: None,
                 }),
                 cx,
             );
@@ -4370,12 +4371,13 @@ mod hosted {
                     old_path: None,
                     old_line: None,
                     new_line: Some(2),
+                    start: None,
                 }),
                 cx,
             );
         });
         assert_eq!(
-            view.read_with(cx, |view, _| view.target_line_text()),
+            view.read_with(cx, |view, _| view.target_lines_text()),
             Some("more".to_owned())
         );
         line_composer.update_in(cx, |input, window, cx| {
@@ -4394,6 +4396,7 @@ mod hosted {
                     old_path: None,
                     old_line: None,
                     new_line: Some(3),
+                    start: None,
                 }),
                 cx,
             );
@@ -4405,6 +4408,30 @@ mod hosted {
         view.read_with(cx, |view, _| {
             assert_eq!(view.drafts(7).len(), 1);
             assert_eq!(view.drafts(7)[0].body, "Name this");
+        });
+        // Picking rows 1 to 3 (`-old` to `+more`) comments on them all,
+        // but a suggestion can't start on a removed line.
+        view.update(cx, |view, cx| view.select_lines("src/sync.rs", 3, 1, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_rows(7, "src/sync.rs"), Some((1, 3)));
+            assert_eq!(view.target_lines_text(), None);
+        });
+        // From the first added line, a suggestion replaces both.
+        view.update(cx, |view, cx| view.select_lines("src/sync.rs", 2, 3, cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.target_lines_text()),
+            Some("new\nmore".to_owned())
+        );
+        line_composer.update_in(cx, |input, window, cx| input.set_value("", window, cx));
+        view.update_in(cx, HostedView::insert_suggestion);
+        assert_eq!(
+            line_composer.read_with(cx, |input, _| input.value().to_string()),
+            "```suggestion\nnew\nmore\n```"
+        );
+        view.update_in(cx, HostedView::add_to_review);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.drafts(7).len(), 2);
+            assert_eq!(view.selected_rows(7, "src/sync.rs"), None);
         });
         let before = client.sent.lock().unwrap().len();
         view.update_in(cx, |view, window, cx| view.submit_review(None, window, cx));
@@ -4420,6 +4447,9 @@ mod hosted {
         let review = &reviews[0].1;
         assert_eq!(review["event"], "COMMENT");
         assert_eq!(review["comments"][0]["line"], 3);
+        assert_eq!(review["comments"][1]["start_line"], 1);
+        assert_eq!(review["comments"][1]["start_side"], "RIGHT");
+        assert_eq!(review["comments"][1]["line"], 2);
         assert_eq!(review["comments"][0]["body"], "Name this");
         view.update(cx, |view, cx| view.show_files(false, cx));
         let composer = view

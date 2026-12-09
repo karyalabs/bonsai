@@ -283,6 +283,15 @@ pauses, searches the host for more of the same state (every host but Azure
 DevOps pull requests, which filter only what is loaded).
 _Avoid_: PR (in UI text), merge request (except on GitLab)
 
+**Line comment**:
+A review comment on a pull request's diff, under the line it's on. On
+GitHub, GitLab and Azure DevOps one can cover several lines of one hunk
+("lines 12–18"): drag across them, Shift-click the last, or right-click
+them for Comment on Lines; Suggest then starts a suggested change from
+all of them. Gitea, Forgejo and Bitbucket take one line, since their APIs
+don't say how to send more.
+_Avoid_: Inline comment, annotation (that's CI's)
+
 **Merge blocker**:
 One reason the host gives that a pull request can't be merged yet:
 conflicts, a branch behind a base that must be up to date, required checks
