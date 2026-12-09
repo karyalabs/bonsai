@@ -95,6 +95,9 @@ pub struct DiffOptions {
     pub algorithm: DiffAlgorithm,
     /// Lines of context around each change.
     pub context: u32,
+    /// Shows the whole function around each change (`--function-context`),
+    /// finding functions with Git's own patterns for common languages.
+    pub function_context: bool,
     /// Patches larger than this are not returned; `None` loads any size.
     pub max_bytes: Option<usize>,
 }
@@ -105,10 +108,45 @@ impl Default for DiffOptions {
             whitespace: Whitespace::Show,
             algorithm: DiffAlgorithm::Default,
             context: 3,
+            function_context: false,
             max_bytes: Some(4 * 1024 * 1024),
         }
     }
 }
+
+/// Git's built-in function patterns (`diff=<driver>`) for common file
+/// types, which `--function-context` uses to find where functions begin.
+const FUNCTION_DRIVERS: &str = "\
+*.c diff=cpp
+*.h diff=cpp
+*.cc diff=cpp
+*.cpp diff=cpp
+*.cxx diff=cpp
+*.hh diff=cpp
+*.hpp diff=cpp
+*.m diff=objc
+*.mm diff=objc
+*.cs diff=csharp
+*.css diff=css
+*.ex diff=elixir
+*.exs diff=elixir
+*.go diff=golang
+*.html diff=html
+*.htm diff=html
+*.java diff=java
+*.kt diff=kotlin
+*.kts diff=kotlin
+*.md diff=markdown
+*.pl diff=perl
+*.pm diff=perl
+*.php diff=php
+*.py diff=python
+*.rb diff=ruby
+*.rs diff=rust
+*.sh diff=bash
+*.bash diff=bash
+*.tex diff=tex
+";
 
 /// A loaded diff.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,9 +192,68 @@ impl Repository {
         Ok(output.status.success().then_some(output.stdout))
     }
 
+    /// An attributes file that names Git's built-in function patterns for
+    /// common languages, so `--function-context` finds functions such as
+    /// indented methods, followed by the user's own global attributes,
+    /// which win. A repository's `.gitattributes` still wins over both.
+    /// `None` when it can't be written.
+    fn function_attributes(&self) -> Option<std::path::PathBuf> {
+        use std::hash::{Hash as _, Hasher as _};
+        let configured = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["config", "--path", "--get", "core.attributesFile"])
+                    .cwd(self.root()),
+            )
+            .ok()
+            .map(|output| output.record.stdout.trim().to_owned())
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let base = std::env::var_os("XDG_CONFIG_HOME")
+                    .filter(|dir| !dir.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|home| std::path::PathBuf::from(home).join(".config"))
+                    })?;
+                Some(base.join("git").join("attributes"))
+            });
+        let own = configured
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        let text = format!("{FUNCTION_DRIVERS}\n{own}\n");
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        let path = std::env::temp_dir().join(format!(
+            "bonsai-function-context-{:016x}.gitattributes",
+            hasher.finish()
+        ));
+        if !path.is_file() {
+            // Written aside and moved in place, so a reader never sees
+            // half of it.
+            static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let partial = path.with_extension(format!("{}-{write}.tmp", std::process::id()));
+            std::fs::write(&partial, &text).ok()?;
+            std::fs::rename(&partial, &path).ok()?;
+        }
+        Some(path)
+    }
+
     /// Builds the patch for `target`.
     pub fn diff(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
         let mut args: Vec<OsString> = Vec::new();
+        if options.function_context
+            && let Some(attributes) = self.function_attributes()
+        {
+            args.push("-c".into());
+            let mut setting = OsString::from("core.attributesFile=");
+            setting.push(attributes.as_os_str());
+            args.push(setting);
+        }
         let push = |args: &mut Vec<OsString>, values: &[&str]| {
             args.extend(values.iter().map(OsString::from));
         };
@@ -178,6 +275,9 @@ impl Repository {
                 ],
             );
             args.push(format!("--unified={}", options.context).into());
+            if options.function_context {
+                push(args, &["--function-context"]);
+            }
             if let Some(algorithm) = options.algorithm.arg() {
                 push(args, &[algorithm]);
             }

@@ -230,3 +230,76 @@ fn lines_up_with_the_chosen_algorithm_and_still_stages() {
     assert_eq!(run(&root, &["diff", "--name-only"]), "");
     assert_eq!(run(&root, &["diff", "--cached", "--name-only"]), "frob.c\n");
 }
+
+fn three_methods(changed: &str) -> String {
+    let mut text = String::from("struct Counter;\n\nimpl Counter {\n");
+    for name in ["first", "second", "third"] {
+        text.push_str(&format!("    fn {name}(&self) -> u32 {{\n"));
+        for i in 0..8 {
+            text.push_str(&format!("        let v{i} = {i};\n"));
+        }
+        let value = if name == "second" { changed } else { "1" };
+        text.push_str(&format!("        {value}\n    }}\n\n"));
+    }
+    text.push_str("}\n");
+    text
+}
+
+fn whole_functions(repository: &Repository) -> String {
+    let options = DiffOptions {
+        function_context: true,
+        ..DiffOptions::default()
+    };
+    match repository
+        .diff(&DiffTarget::Unstaged(Vec::new()), options)
+        .unwrap()
+    {
+        DiffOutput::Patch(patch) => patch,
+        DiffOutput::TooLarge { bytes } => panic!("unexpectedly large: {bytes}"),
+    }
+}
+
+#[test]
+fn shows_the_whole_function_around_a_change() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(root.join("count.rs"), three_methods("1")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "count"]);
+    std::fs::write(root.join("count.rs"), three_methods("2")).unwrap();
+
+    let short = patch(&repository, &DiffTarget::Unstaged(Vec::new()));
+    assert!(!short.contains(" fn second(&self)"), "{short}");
+
+    // Indented methods only start a function with Rust's own pattern,
+    // which Bonsai brings along; git alone would show the whole file.
+    let whole = whole_functions(&repository);
+    assert!(whole.contains(" fn second(&self)"), "{whole}");
+    assert!(whole.contains("-        1\n+        2"), "{whole}");
+    // Only that method's body, not its neighbours'.
+    assert_eq!(whole.matches("let v0 = 0;").count(), 1, "{whole}");
+}
+
+#[test]
+fn whole_functions_keep_the_users_own_attributes() {
+    let (_dir, root, repository) = fixture();
+    // The person says their .txt files are Rust; Bonsai's list comes
+    // first, so theirs wins.
+    let attributes = root.join("..").join("attributes");
+    std::fs::write(&attributes, "*.txt diff=rust\n").unwrap();
+    run(
+        &root,
+        &[
+            "config",
+            "core.attributesFile",
+            attributes.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(root.join("count.txt"), three_methods("1")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "count"]);
+    std::fs::write(root.join("count.txt"), three_methods("2")).unwrap();
+
+    let whole = whole_functions(&repository);
+    assert!(whole.contains(" fn second(&self)"), "{whole}");
+    assert_eq!(whole.matches("let v0 = 0;").count(), 1, "{whole}");
+}

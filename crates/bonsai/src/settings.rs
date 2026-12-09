@@ -74,6 +74,8 @@ pub struct Settings {
     pub blame_moves: bonsai_git::BlameMoves,
     /// How diffs line up old and new lines.
     pub diff_algorithm: bonsai_git::DiffAlgorithm,
+    /// Diffs show the whole function around each change.
+    pub diff_function_context: bool,
 }
 
 impl Default for Settings {
@@ -92,6 +94,7 @@ impl Default for Settings {
             custom_commands: Vec::new(),
             blame_moves: bonsai_git::BlameMoves::Off,
             diff_algorithm: bonsai_git::DiffAlgorithm::Default,
+            diff_function_context: false,
         }
     }
 }
