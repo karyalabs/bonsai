@@ -1963,8 +1963,12 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 "{}/deployments?status=blocked&order_by=id&sort=desc&per_page=100",
                 self.project_url(full_name)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let deployments: Vec<BlockedDeployment> = self.parse(&response.body)?;
+            // Every page: a busy project keeps more than a hundred blocked
+            // deployments of older pipelines above this one's.
+            let mut deployments: Vec<BlockedDeployment> = Vec::new();
+            for response in self.pages(token, url).await? {
+                deployments.extend(self.parse::<Vec<BlockedDeployment>>(&response.body)?);
+            }
             Ok(deployments
                 .into_iter()
                 .filter(|d| {
@@ -1994,8 +1998,13 @@ impl<C: HttpClient> Provider for GitLab<C> {
         comment: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            for approval in approvals {
-                let id: u64 = approval.id.parse().map_err(|_| Error::NotFound)?;
+            // Every id is checked before any is sent, so a bad one doesn't
+            // leave some decided and some not.
+            let ids = approvals
+                .iter()
+                .map(|a| a.id.parse::<u64>().map_err(|_| Error::NotFound))
+                .collect::<Result<Vec<u64>>>()?;
+            for id in ids {
                 let url = format!("{}/deployments/{id}/approval", self.project_url(full_name));
                 let mut body = json!({ "status": if approve { "approved" } else { "rejected" } });
                 if !comment.trim().is_empty() {

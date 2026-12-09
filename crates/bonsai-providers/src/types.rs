@@ -2389,6 +2389,13 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Whether [`Provider::deletes_branch_on_merge`] answers for the
+    /// repository, the same for each of its pull requests, so it's asked
+    /// once: GitHub's and Gitea's settings are the repository's.
+    fn branch_setting_is_repository_wide(&self) -> bool {
+        false
+    }
+
     /// Whether a merge that doesn't ask to delete the branch keeps it.
     /// GitHub's repository setting (`delete_branch_on_merge`) deletes it
     /// whatever the merge asks.

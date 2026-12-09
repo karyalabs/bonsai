@@ -1726,6 +1726,11 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .value
                 .into_iter()
                 .filter(|a| a.status.as_deref().is_none_or(|s| s == "pending"))
+                // Only this run's: an approval that names another run is
+                // never offered here.
+                .filter(|a| a.run().is_none_or(|owner| owner == run))
+                // And only one the timeline listed.
+                .filter(|a| waiting.iter().any(|(id, _)| id.eq_ignore_ascii_case(&a.id)))
                 .map(|a| PendingApproval {
                     environment: waiting
                         .iter()
@@ -2606,6 +2611,17 @@ struct Approval {
     permissions: Option<String>,
     #[serde(default)]
     steps: Vec<ApprovalStep>,
+    /// The pipeline it is for, whose `owner` is the run, where Azure
+    /// says.
+    #[serde(default)]
+    pipeline: Option<serde_json::Value>,
+}
+
+impl Approval {
+    /// The id of the run it holds up, where Azure says.
+    fn run(&self) -> Option<u64> {
+        self.pipeline.as_ref()?.pointer("/owner/id")?.as_u64()
+    }
 }
 
 #[derive(Deserialize)]

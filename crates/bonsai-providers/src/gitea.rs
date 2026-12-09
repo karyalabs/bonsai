@@ -1428,6 +1428,10 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn branch_setting_is_repository_wide(&self) -> bool {
+        true
+    }
+
     fn merge_readiness<'a>(
         &'a self,
         token: &'a str,

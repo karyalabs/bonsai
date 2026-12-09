@@ -290,17 +290,31 @@ impl HostedView {
         let Ok((target, api, provider)) = self.session() else {
             return;
         };
+        let keeps_when_asked = provider.keeps_branch_when_asked();
+        let repository_wide = provider.branch_setting_is_repository_wide();
+        if repository_wide && let Some(setting) = self.repository_setting {
+            self.branch_settings.insert(number, setting);
+            return;
+        }
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let deletes = provider
+            let read = provider
                 .deletes_branch_on_merge(&api, &target.full_name, number)
-                .await
-                .ok()
-                .flatten();
-            let setting = BranchSetting {
-                deletes,
-                keeps_when_asked: provider.keeps_branch_when_asked(),
-            };
+                .await;
             let _ = this.update(cx, |this, cx| {
+                // Another repository is shown by now: its pull requests
+                // share these numbers.
+                if this.availability != Availability::Ready(target) {
+                    return;
+                }
+                let answered = read.is_ok();
+                let setting = BranchSetting {
+                    deletes: read.ok().flatten(),
+                    keeps_when_asked,
+                };
+                // Not an answer that failed, so it's asked again.
+                if repository_wide && answered {
+                    this.repository_setting = Some(setting);
+                }
                 this.branch_settings.insert(number, setting);
                 cx.notify();
             });

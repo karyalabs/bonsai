@@ -227,3 +227,94 @@ fn gitea_forgejo_and_bitbucket_have_no_deployment_approvals() {
             .is_err()
     );
 }
+
+#[test]
+fn gitlab_finds_a_blocked_deployment_past_the_first_hundred() {
+    let project = "https://gitlab.com/api/v4/projects/team%2Fengine";
+    let first = format!("{project}/deployments?status=blocked&order_by=id&sort=desc&per_page=100");
+    let second = format!("{first}&page=2");
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &first,
+            recorded::with_header(
+                json(
+                    200,
+                    r#"[{"id":90,"status":"blocked","environment":{"name":"production"},
+   "deployable":{"pipeline":{"id":777}}}]"#,
+                ),
+                "link",
+                &format!("<{second}>; rel=\"next\""),
+            ),
+        ),
+        (
+            Method::Get,
+            &second,
+            json(
+                200,
+                r#"[{"id":42,"status":"blocked","environment":{"name":"staging"},
+   "deployable":{"pipeline":{"id":500}}}]"#,
+            ),
+        ),
+    ]);
+    let gitlab = GitLab::new(&client);
+    let approvals = block_on(gitlab.pending_approvals("t", "team/engine", 500)).unwrap();
+    // Only pipeline 500's, never the newer pipeline's production one.
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].id, "42");
+    assert_eq!(approvals[0].environment, "staging");
+    assert!(client.finished());
+}
+
+#[test]
+fn azure_never_offers_an_approval_that_names_another_run() {
+    let project = "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis";
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &format!("{project}/build/builds/300/timeline?api-version=7.1"),
+            json(
+                200,
+                r#"{"records":[
+  {"id":"s2","type":"Stage","name":"Deploy","state":"pending"},
+  {"id":"a1","parentId":"s2","type":"Checkpoint.Approval","state":"inProgress"},
+  {"id":"a2","parentId":"s2","type":"Checkpoint.Approval","state":"inProgress"}]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &format!(
+                "{project}/pipelines/approvals?approvalIds=a1,a2&$expand=steps,permissions&api-version=7.1"
+            ),
+            json(
+                200,
+                r#"{"count":3,"value":[
+  {"id":"a1","status":"pending","pipeline":{"id":"5","name":"app","owner":{"id":300,"name":"20261202.1"}}},
+  {"id":"a2","status":"pending","pipeline":{"id":"5","name":"app","owner":{"id":299,"name":"20261201.4"}}},
+  {"id":"zz","status":"pending"}]}"#,
+            ),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let approvals =
+        block_on(azure.pending_approvals("pat", "fabrikam/Fiber Cloud/app", 300)).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].id, "a1");
+    assert!(client.finished());
+}
+
+#[test]
+fn github_sends_nothing_for_an_id_that_isnt_an_environments() {
+    let client = Recorded::new(Vec::new());
+    let github = GitHub::new(&client);
+    let approval = |id: &str| bonsai_providers::PendingApproval {
+        id: id.into(),
+        environment: "production".into(),
+        can_approve: Some(true),
+        reviewers: Vec::new(),
+    };
+    let mixed = [approval("7"), approval("not-a-number")];
+    assert!(block_on(github.review_deployments("t", "ada/engine", 12, &mixed, true, "")).is_err());
+    assert!(block_on(github.review_deployments("t", "ada/engine", 12, &[], true, "")).is_err());
+    assert_eq!(client.requests().len(), 0);
+}

@@ -611,6 +611,8 @@ impl RunsView {
         }
         self.selected = Some(id);
         self.notice = None;
+        // A comment written for another run's deployment isn't this one's.
+        self.approval_comment = None;
         self.load_jobs(cx);
         cx.notify();
     }
@@ -685,9 +687,13 @@ impl RunsView {
             .filter(|a| a.can_approve != Some(false))
             .cloned()
             .collect();
-        if approvals.is_empty() {
+        // One decision at a time: a second click while one is being sent
+        // mustn't send it again.
+        if approvals.is_empty() || self.acting || self.reviewing.is_some() {
             return;
         }
+        // What is being read was read before this decision.
+        self.approvals_task = None;
         let gitlab = self.kind == Some(ProviderKind::GitLab);
         let done = match (approve, gitlab) {
             // GitLab leaves a manual deploy job waiting for its Run.
@@ -695,7 +701,6 @@ impl RunsView {
             (true, false) => "Approved. The deployment starts in a moment.",
             (false, _) => "Rejected. The run won't deploy there.",
         };
-        self.reviewing = Some(approve);
         self.act(
             move |provider, api, full_name, id| {
                 Box::pin(async move {
@@ -707,6 +712,10 @@ impl RunsView {
             done,
             cx,
         );
+        // Only when it was sent: without an account nothing is.
+        if self.acting {
+            self.reviewing = Some(approve);
+        }
     }
 
     /// Reads a run's artifacts, unless they're read and the run is done.
@@ -1041,12 +1050,23 @@ impl RunsView {
                 match result {
                     Ok(()) => {
                         if reviewed {
+                            // Decided: nothing read before it is shown
+                            // again, and its comment isn't sent twice.
                             this.approvals = None;
+                            this.approvals_task = None;
+                            this.approval_comment = None;
                         }
                         this.notice = Some((true, done.into()));
                         this.load(cx);
                     }
-                    Err(error) => this.notice = Some((false, error.to_string().into())),
+                    Err(error) => {
+                        this.notice = Some((false, error.to_string().into()));
+                        // Some of them may have been decided, or someone
+                        // else decided meanwhile: read what still waits.
+                        if reviewed && this.selected == Some(id) {
+                            this.load_approvals(id, cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -1504,10 +1524,22 @@ fn render_approvals(
     reviewers.dedup();
     let can_decide = approvals.iter().any(|a| a.can_approve != Some(false));
     let unknown = approvals.iter().all(|a| a.can_approve.is_none());
-    let note = if !can_decide {
-        Some("You aren't one of the reviewers for this deployment.")
+    // Approve and Reject decide only those this account may: say which,
+    // when that isn't all of them.
+    let mut mine: Vec<&str> = approvals
+        .iter()
+        .filter(|a| a.can_approve != Some(false))
+        .map(|a| a.environment.as_str())
+        .filter(|e| !e.is_empty())
+        .collect();
+    mine.dedup();
+    let partly = can_decide && approvals.iter().any(|a| a.can_approve == Some(false));
+    let note: Option<SharedString> = if !can_decide {
+        Some("You aren't one of the reviewers for this deployment.".into())
+    } else if partly && !mine.is_empty() {
+        Some(format!("You decide only: {}.", mine.join(", ")).into())
     } else if unknown {
-        Some("The host checks whether you may approve when you decide.")
+        Some("The host checks whether you may approve when you decide.".into())
     } else {
         None
     };

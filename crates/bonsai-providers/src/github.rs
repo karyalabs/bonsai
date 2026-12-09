@@ -2115,7 +2115,15 @@ impl<C: HttpClient> Provider for GitHub<C> {
         comment: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let ids: Vec<u64> = approvals.iter().filter_map(|a| a.id.parse().ok()).collect();
+            // Never a different set than the one shown: an id that isn't
+            // an environment's stops it.
+            let ids = approvals
+                .iter()
+                .map(|a| a.id.parse::<u64>().map_err(|_| Error::NotFound))
+                .collect::<Result<Vec<u64>>>()?;
+            if ids.is_empty() {
+                return Err(Error::NotFound);
+            }
             let url = format!(
                 "{}/actions/runs/{run}/pending_deployments",
                 self.repo_url(full_name)?
@@ -2407,6 +2415,10 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 .get("delete_branch_on_merge")
                 .and_then(serde_json::Value::as_bool))
         })
+    }
+
+    fn branch_setting_is_repository_wide(&self) -> bool {
+        true
     }
 
     /// The merge API can't override the repository's setting.

@@ -919,6 +919,10 @@ pub struct HostedView {
     /// What each pull request's host does with its branch by its own
     /// setting, once read.
     branch_settings: std::collections::HashMap<u64, merge_options::BranchSetting>,
+    /// The repository's own setting, once read, on a host where it is the
+    /// repository's and not each pull request's: read once, not per pull
+    /// request.
+    repository_setting: Option<merge_options::BranchSetting>,
     /// The branch that merged while checked out here.
     merged_here: Option<MergedHere>,
     /// The switch away from a merged branch, after which Clean Up
@@ -1607,6 +1611,7 @@ impl HostedView {
             merge_message: None,
             delete_choice: None,
             branch_settings: std::collections::HashMap::new(),
+            repository_setting: None,
             merged_here: None,
             clean_up_after: None,
             base_menu,
@@ -1747,6 +1752,9 @@ impl HostedView {
             self.merge_message = None;
             self.merged_here = None;
             self.base_menu_for = None;
+            self.delete_choice = None;
+            self.branch_settings.clear();
+            self.repository_setting = None;
             self.reload(cx);
         } else if let Some(number) = self.selected {
             // Shown again: its merge may have moved on meanwhile.
