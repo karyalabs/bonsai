@@ -573,7 +573,7 @@ impl Render for RebaseSheet {
                         )
                         .child(Input::new(&self.run).aria_label("Command to run after each commit"))
                         .child(div().text_xs().text_color(c.muted_foreground).child(
-                            "If it fails, the rebase stops at that commit so you can look into it.",
+                            "If it fails, the rebase stops at that commit so you can look into it. Uncommitted changes are set aside until it finishes.",
                         )),
                 );
                 if self.lined_up > 0 {

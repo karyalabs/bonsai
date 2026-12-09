@@ -333,7 +333,34 @@ fn tests_each_commit_and_stops_where_the_command_fails() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("four"), "{error}");
+    assert!(error.contains("failed on"), "{error}");
     assert_eq!(f.repository.in_progress(), Some(InProgress::Rebase));
+    assert!(f.repository.rebase_stopped_on_command());
+    f.run(&["rebase", "--abort"]);
+    assert_eq!(f.run(&["rev-parse", "HEAD"]), head);
+
+    // The command's own output comes along, and Git's variables don't leak.
+    let error = f
+        .repository
+        .rebase_interactive_running(
+            Some(&base),
+            &steps,
+            Some("echo dir=${GIT_DIR:-none}; echo boom >&2; false"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("boom"), "{error}");
+    assert!(error.contains("dir=none"), "{error}");
+    f.run(&["rebase", "--abort"]);
+
+    // A command that changes files stops with its own explanation.
+    let error = f
+        .repository
+        .rebase_interactive_running(Some(&base), &steps, Some("echo x >> one.txt"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("changed files"), "{error}");
+    f.run(&["reset", "--hard"]);
     f.run(&["rebase", "--abort"]);
     assert_eq!(f.run(&["rev-parse", "HEAD"]), head);
 }
