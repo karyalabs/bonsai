@@ -1814,8 +1814,14 @@ impl RefsPanel {
             }) => (branch.clone(), String::new()),
             _ => (String::new(), String::new()),
         };
-        let folder = inputs.folder.clone();
-        folder.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        for input in [
+            &inputs.folder,
+            &inputs.subtree_repository,
+            &inputs.subtree_branch,
+            &inputs.subtree_folder,
+        ] {
+            input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        }
         let edit_url = matches!(
             self.dialog,
             Some(RefDialog::EditRemoteUrl { .. } | RefDialog::AddSubmodule)

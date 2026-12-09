@@ -87,6 +87,24 @@ fn adds_pulls_and_pushes_a_subtree() {
         .unwrap_err();
     assert!(refused.to_string().contains("already exists"), "{refused}");
 
+    for branch in ["+main", "main:other", "-f", "bad..name"] {
+        let refused = repository
+            .subtree(
+                SubtreeAction::Push,
+                "vendor/lib",
+                url,
+                branch,
+                false,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("isn't one Git can use"),
+            "{branch}"
+        );
+    }
+
     // New work in lib comes in with Pull.
     commit(
         &lib,
@@ -152,7 +170,9 @@ fn adds_pulls_and_pushes_a_subtree() {
 fn reads_subtree_folders_and_checks_new_ones() {
     let log = "Add 'vendor/lib/' from commit 'abc'\n\ngit-subtree-dir: vendor/lib\ngit-subtree-mainline: 1\ngit-subtree-split: 2\n\nSquashed 'tools/' changes\n\ngit-subtree-dir: tools\ngit-subtree-split: 3\nMerge\ngit-subtree-dir: vendor/lib/\n";
     assert_eq!(bonsai_git::parse_subtree_dirs(log), ["vendor/lib", "tools"]);
-    for bad in ["", "/", "../out", "a/../b", ".git/x", "a//b", "a\nb"] {
+    for bad in [
+        "", "/", "../out", "a/../b", ".git/x", "a//b", "a\nb", "-x", "-",
+    ] {
         assert!(bonsai_git::subtree_prefix_problem(bad).is_some(), "{bad:?}");
     }
     assert_eq!(bonsai_git::subtree_prefix_problem("vendor/lib/"), None);

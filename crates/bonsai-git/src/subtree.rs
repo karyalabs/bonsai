@@ -64,6 +64,10 @@ pub fn subtree_prefix_problem(prefix: &str) -> Option<&'static str> {
     if prefix.chars().any(char::is_control) {
         return Some("The folder can't hold a line break.");
     }
+    // Git would read it as an option and stop halfway through an add.
+    if prefix.starts_with('-') {
+        return Some("The folder's name can't start with a dash.");
+    }
     None
 }
 
@@ -156,9 +160,14 @@ impl Repository {
                 "Name the repository and the branch to use.".to_owned(),
             ));
         }
+        // A leading + would make a push a force push, and a : would push
+        // somewhere else.
         if [repository, branch]
             .iter()
             .any(|value| value.starts_with('-') || value.chars().any(char::is_control))
+            || branch.starts_with('+')
+            || branch.contains(':')
+            || !crate::is_valid_ref_name(branch)
         {
             return Err(Error::Refused(
                 "The repository or branch name isn't one Git can use.".to_owned(),
