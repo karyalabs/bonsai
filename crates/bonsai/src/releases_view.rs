@@ -989,22 +989,28 @@ impl Render for ReleasesView {
             .px(px(12.))
             .border_b_1()
             .border_color(c.border)
-            .gap(px(6.))
-            .items_baseline()
+            // The title and the count share a baseline, and together sit
+            // in the middle of the bar, as CI runs' do.
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Releases"),
-            )
-            .when(!self.releases.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(c.muted_foreground)
-                        .child(format!("· {}", self.releases.len())),
-                )
-            });
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Releases"),
+                    )
+                    .when(!self.releases.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child(format!("· {}", self.releases.len())),
+                        )
+                    }),
+            );
         div()
             .size_full()
             .flex()
