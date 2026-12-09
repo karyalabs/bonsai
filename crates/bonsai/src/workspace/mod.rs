@@ -673,10 +673,16 @@ impl Workspace {
                             cx.notify();
                             return;
                         }
-                        HistoryEvent::Bisect(oid, verdict, goal) => {
+                        HistoryEvent::Bisect(oid, verdict, goal, scope) => {
                             if let Some(tab) = this.tabs.iter().find(|t| t.model == history_model) {
                                 tab.bisect.update(cx, |bar, cx| {
-                                    bar.mark_commit(oid.clone(), *verdict, *goal, cx);
+                                    bar.mark_commit(
+                                        oid.clone(),
+                                        *verdict,
+                                        *goal,
+                                        scope.clone(),
+                                        cx,
+                                    );
                                 });
                             }
                             return;
@@ -1369,6 +1375,7 @@ impl Workspace {
                     head,
                     bonsai_git::BisectVerdict::Bad,
                     bonsai_git::BisectGoal::Bug,
+                    bonsai_git::BisectScope::default(),
                     cx,
                 );
             });

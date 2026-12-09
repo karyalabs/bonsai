@@ -123,6 +123,7 @@ impl BisectBar {
         oid: Oid,
         verdict: BisectVerdict,
         goal: BisectGoal,
+        scope: bonsai_git::BisectScope,
         cx: &mut Context<Self>,
     ) {
         let (good, bad) = labels(goal);
@@ -140,7 +141,7 @@ impl BisectBar {
                 name,
                 move |repository| {
                     repository
-                        .bisect_mark_commit(oid.as_str(), verdict, goal)
+                        .bisect_mark_commit_in(oid.as_str(), verdict, goal, &scope)
                         .map(drop)
                 },
                 cx,
@@ -277,8 +278,12 @@ impl Render for BisectBar {
         } else {
             let steps = state.steps_left();
             let headline = format!(
-                "Bisecting · about {steps} step{} left",
-                if steps == 1 { "" } else { "s" }
+                "Bisecting · about {steps} step{} left{}",
+                if steps == 1 { "" } else { "s" },
+                state
+                    .scope
+                    .describe()
+                    .map_or_default(|note| format!(" · {note}"))
             );
             let detail = match &state.current {
                 Some(current) => div()
@@ -466,8 +471,20 @@ mod tests {
         bar.read_with(cx, |bar, _| assert!(bar.state().is_none()));
 
         bar.update(cx, |bar, cx| {
-            bar.mark_commit(commits[7].clone(), BisectVerdict::Bad, BisectGoal::Bug, cx);
-            bar.mark_commit(commits[0].clone(), BisectVerdict::Good, BisectGoal::Bug, cx);
+            bar.mark_commit(
+                commits[7].clone(),
+                BisectVerdict::Bad,
+                BisectGoal::Bug,
+                bonsai_git::BisectScope::default(),
+                cx,
+            );
+            bar.mark_commit(
+                commits[0].clone(),
+                BisectVerdict::Good,
+                BisectGoal::Bug,
+                bonsai_git::BisectScope::default(),
+                cx,
+            );
         });
         cx.run_until_parked();
         for _ in 0..4 {

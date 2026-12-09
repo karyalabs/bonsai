@@ -64,6 +64,40 @@ impl BisectVerdict {
     }
 }
 
+/// Which commits a new bisect considers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BisectScope {
+    /// Only the branch's own line: each merge stands for the branch it
+    /// brought in (`--first-parent`), so a bisect blames a merge rather
+    /// than a commit on a merged branch.
+    pub first_parent: bool,
+    /// Only commits that changed these paths.
+    pub paths: Vec<std::path::PathBuf>,
+}
+
+impl BisectScope {
+    /// The scope in a few words, such as "first parents only, in src/";
+    /// `None` for every commit.
+    #[must_use]
+    pub fn describe(&self) -> Option<String> {
+        let paths = match self.paths.as_slice() {
+            [] => None,
+            [one] => Some(format!("changing {}", one.display())),
+            [one, rest @ ..] => Some(format!(
+                "changing {} and {} more",
+                one.display(),
+                rest.len()
+            )),
+        };
+        match (self.first_parent, paths) {
+            (false, None) => None,
+            (true, None) => Some("First parents only".to_owned()),
+            (false, Some(paths)) => Some(format!("Only commits {paths}")),
+            (true, Some(paths)) => Some(format!("First parents only, {paths}")),
+        }
+    }
+}
+
 /// A commit named in a bisect, with its summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BisectCommit {
@@ -87,6 +121,8 @@ pub struct BisectState {
     /// once found.
     pub found: Option<BisectCommit>,
     pub goal: BisectGoal,
+    /// Which commits the bisect considers, as it was started.
+    pub scope: BisectScope,
 }
 
 impl BisectState {
@@ -135,20 +171,20 @@ impl Repository {
         Ok(())
     }
 
-    fn bisect_start_empty(&self, goal: BisectGoal) -> Result<()> {
+    fn bisect_start_empty(&self, goal: BisectGoal, scope: &BisectScope) -> Result<()> {
         self.refuse_if_busy()?;
-        match goal {
-            BisectGoal::Bug => self.bisect_git(["bisect", "start"])?,
-            BisectGoal::Fix => {
-                let (old, new) = goal.terms();
-                self.bisect_git([
-                    "bisect".to_owned(),
-                    "start".to_owned(),
-                    format!("--term-old={old}"),
-                    format!("--term-new={new}"),
-                ])?
-            }
-        };
+        let mut args: Vec<OsString> = vec!["bisect".into(), "start".into()];
+        if goal == BisectGoal::Fix {
+            let (old, new) = goal.terms();
+            args.push(format!("--term-old={old}").into());
+            args.push(format!("--term-new={new}").into());
+        }
+        if scope.first_parent {
+            args.push("--first-parent".into());
+        }
+        args.push("--".into());
+        args.extend(scope.paths.iter().map(|p| p.as_os_str().to_owned()));
+        self.bisect_git(args)?;
         Ok(())
     }
 
@@ -171,6 +207,29 @@ impl Repository {
                 old: "good".to_owned(),
                 new: "bad".to_owned(),
             },
+        }
+    }
+
+    /// The scope of the bisect in progress: Git keeps `--first-parent` as
+    /// `BISECT_FIRST_PARENT` and the paths, shell-quoted, in `BISECT_NAMES`.
+    fn bisect_scope(&self) -> BisectScope {
+        let file = |name: &str| {
+            self.bisect_git(["rev-parse", "--git-path", name])
+                .ok()
+                .map(|path| self.root().join(path.trim()))
+        };
+        let first_parent = file("BISECT_FIRST_PARENT").is_some_and(|path| path.exists());
+        let names = file("BISECT_NAMES")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        BisectScope {
+            first_parent,
+            // Git keeps the `--` it was given, too.
+            paths: unquote_names(&names)
+                .into_iter()
+                .filter(|name| name != "--")
+                .map(std::path::PathBuf::from)
+                .collect(),
         }
     }
 
@@ -205,6 +264,18 @@ impl Repository {
         verdict: BisectVerdict,
         goal: BisectGoal,
     ) -> Result<BisectState> {
+        self.bisect_mark_commit_in(oid, verdict, goal, &BisectScope::default())
+    }
+
+    /// [`Self::bisect_mark_commit`], a new bisect considering only the
+    /// commits `scope` allows. A bisect in progress keeps its own scope.
+    pub fn bisect_mark_commit_in(
+        &self,
+        oid: &str,
+        verdict: BisectVerdict,
+        goal: BisectGoal,
+        scope: &BisectScope,
+    ) -> Result<BisectState> {
         if self.in_progress() == Some(InProgress::Bisect) {
             let running = self.bisect_terms().goal();
             if running != goal {
@@ -217,7 +288,7 @@ impl Repository {
                 )));
             }
         } else {
-            self.bisect_start_empty(goal)?;
+            self.bisect_start_empty(goal, scope)?;
         }
         let terms = self.bisect_terms();
         self.bisect_git(["bisect", verdict.command(&terms), oid])?;
@@ -278,6 +349,7 @@ impl Repository {
         let (old, new) = (terms.old.as_str(), terms.new.as_str());
         let mut state = BisectState {
             goal: terms.goal(),
+            scope: self.bisect_scope(),
             ..BisectState::default()
         };
         for line in refs.lines() {
@@ -321,12 +393,74 @@ impl Repository {
                 "--count".to_owned(),
                 bad.as_str().to_owned(),
             ];
+            if state.scope.first_parent {
+                args.push("--first-parent".to_owned());
+            }
             if !state.good.is_empty() {
                 args.push("--not".to_owned());
                 args.extend(state.good.iter().map(|g| g.as_str().to_owned()));
             }
+            args.push("--".to_owned());
+            args.extend(
+                state
+                    .scope
+                    .paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            );
             state.candidates = self.bisect_git(args)?.trim().parse().unwrap_or_default();
         }
         Ok(Some(state))
+    }
+}
+
+/// The words of `BISECT_NAMES`: each in single quotes, a quote inside
+/// written `'\''`, and words apart by spaces.
+fn unquote_names(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+                started = true;
+            }
+            '\\' if !quoted => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+#[cfg(test)]
+mod quoting_tests {
+    use super::unquote_names;
+
+    #[test]
+    fn reads_shell_quoted_names() {
+        assert_eq!(unquote_names(""), Vec::<String>::new());
+        assert_eq!(
+            unquote_names(" 'src/a b.rs' 'it'\\''s'\n"),
+            ["src/a b.rs", "it's"]
+        );
     }
 }
