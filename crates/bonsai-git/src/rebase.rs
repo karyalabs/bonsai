@@ -138,14 +138,25 @@ pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<Strin
         source,
     };
     let mut todo = String::new();
-    let mut pending: Option<String> = None;
+    let git_path = quote(&git.to_string_lossy());
+    // An amend runs only when its pick made a commit: one skipped after a
+    // conflict, or one that ended up empty, leaves HEAD where it was before
+    // the pick, and amending then would rewrite the commit before it.
+    let unless_unchanged = |index: usize| {
+        format!(
+            "test \"$({git_path} rev-parse HEAD)\" = \"$(cat {})\" || ",
+            quote(&dir.join(format!("head-{index}")).to_string_lossy())
+        )
+    };
+    let mut pending: Option<(usize, String)> = None;
     let mut started = false;
-    let flush = |todo: &mut String, pending: &mut Option<String>| {
-        if let Some(file) = pending.take() {
+    let mut group_start = 0;
+    let flush = |todo: &mut String, pending: &mut Option<(usize, String)>| {
+        if let Some((index, file)) = pending.take() {
             let _ = writeln!(
                 todo,
-                "exec {} commit --amend --allow-empty --no-verify --cleanup=strip -q -F {}",
-                quote(&git.to_string_lossy()),
+                "exec {}{git_path} commit --amend --allow-empty --no-verify --cleanup=strip -q -F {}",
+                unless_unchanged(index),
                 quote(&file)
             );
         }
@@ -177,19 +188,44 @@ pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<Strin
         } else {
             "pick"
         };
-        let _ = writeln!(todo, "{word} {}", step.oid);
-        if let Some(author) = step.new_author.as_deref().filter(|_| !step.action.joins()) {
+        let author = step.new_author.as_deref().filter(|_| !step.action.joins());
+        if author.is_some_and(|author| author.chars().any(char::is_control)) {
+            return Err(Error::Refused(format!(
+                "The new author of \u{201c}{}\u{201d} has a line break or control character.",
+                step.summary()
+            )));
+        }
+        let rewrites_group = || {
+            steps[index + 1..]
+                .iter()
+                .filter(|later| later.action != RebaseAction::Drop)
+                .take_while(|later| later.action.joins())
+                .chain(std::iter::once(step))
+                .any(|member| member.new_message.is_some())
+        };
+        if !step.action.joins() {
+            group_start = index;
+        }
+        if !step.action.joins() && (author.is_some() || rewrites_group()) {
             let _ = writeln!(
                 todo,
-                "exec {} commit --amend --allow-empty --no-verify --no-edit -q --author={}",
-                quote(&git.to_string_lossy()),
+                "exec {git_path} rev-parse HEAD > {}",
+                quote(&dir.join(format!("head-{index}")).to_string_lossy())
+            );
+        }
+        let _ = writeln!(todo, "{word} {}", step.oid);
+        if let Some(author) = author {
+            let _ = writeln!(
+                todo,
+                "exec {}{git_path} -c core.hooksPath=/dev/null commit --amend --allow-empty --no-verify --no-edit --cleanup=verbatim -q --author={}",
+                unless_unchanged(index),
                 quote(author)
             );
         }
         if let Some(message) = &step.new_message {
             let file = dir.join(format!("message-{index}"));
             std::fs::write(&file, message).map_err(io)?;
-            pending = Some(file.to_string_lossy().into_owned());
+            pending = Some((group_start, file.to_string_lossy().into_owned()));
         }
     }
     flush(&mut todo, &mut pending);
@@ -492,20 +528,34 @@ mod tests {
         ];
         let todo = rebase_todo(Path::new("/usr/bin/git"), &steps, dir.path()).unwrap();
         let lines: Vec<&str> = todo.lines().collect();
-        assert_eq!(lines[0], "pick a");
-        assert_eq!(lines[1], "fixup b");
+        assert!(lines[0].starts_with("exec '/usr/bin/git' rev-parse HEAD > "));
+        assert!(lines[0].ends_with("head-0'"));
+        assert_eq!(lines[1], "pick a");
+        assert_eq!(lines[2], "fixup b");
         // Dropping changes nothing, so the reword can follow it.
-        assert_eq!(lines[2], "drop c");
-        assert!(lines[3].starts_with("exec '/usr/bin/git' commit --amend"));
-        assert!(lines[3].ends_with("message-0'"));
-        assert_eq!(lines[4], "pick d");
-        assert_eq!(lines[5], "squash e");
-        assert!(lines[6].ends_with("message-4'"));
-        assert_eq!(lines.len(), 7);
+        assert_eq!(lines[3], "drop c");
+        assert!(lines[4].starts_with("exec test \"$('/usr/bin/git' rev-parse HEAD)\""));
+        assert!(lines[4].contains("head-0')\" || '/usr/bin/git' commit --amend"));
+        assert!(lines[4].ends_with("message-0'"));
+        // The squash's message rewrites the group that starts at d.
+        assert!(lines[5].ends_with("head-3'"));
+        assert_eq!(lines[6], "pick d");
+        assert_eq!(lines[7], "squash e");
+        assert!(lines[8].contains("head-3')"));
+        assert!(lines[8].ends_with("message-4'"));
+        assert_eq!(lines.len(), 9);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("message-0")).unwrap(),
             "New A"
         );
+    }
+
+    #[test]
+    fn refuses_an_author_with_a_line_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut changed = step(RebaseAction::Pick, "a", None);
+        changed.new_author = Some("A <a@example.com>\nexec rm -rf /".into());
+        assert!(rebase_todo(Path::new("git"), &[changed], dir.path()).is_err());
     }
 
     #[test]

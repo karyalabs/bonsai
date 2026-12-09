@@ -174,7 +174,9 @@ impl RebaseSheet {
             let text = self.message.read(cx).value().to_string();
             step.new_message = (text.trim() != step.message.trim()).then_some(text);
             let author = self.author.read(cx).value().trim().to_owned();
-            step.new_author = (author != step.author).then_some(author);
+            // An empty field keeps the original author.
+            step.new_author =
+                (!author.is_empty() && author != step.author.trim()).then_some(author);
         }
     }
 
@@ -568,6 +570,22 @@ impl Render for RebaseSheet {
     }
 }
 
+/// Whether `text` reads as `Name <email>`: a name, then an email with an
+/// @ inside angle brackets, as Git's --author takes it.
+fn is_identity(text: &str) -> bool {
+    let Some((name, rest)) = text.split_once('<') else {
+        return false;
+    };
+    let Some(email) = rest.strip_suffix('>') else {
+        return false;
+    };
+    !name.trim().is_empty()
+        && email.contains('@')
+        && !email.contains(['<', '>'])
+        && !name.contains('>')
+        && !text.chars().any(char::is_control)
+}
+
 #[cfg(test)]
 mod tests {
     use bonsai_git::{Git, Repository};
@@ -726,26 +744,6 @@ mod tests {
         );
         assert!(root.join("login-fix").exists());
     }
-}
-
-/// Whether `text` reads as `Name <email>`: a name, then an email with an
-/// @ inside angle brackets, as Git's --author takes it.
-fn is_identity(text: &str) -> bool {
-    let Some((name, rest)) = text.split_once('<') else {
-        return false;
-    };
-    let Some(email) = rest.strip_suffix('>') else {
-        return false;
-    };
-    !name.trim().is_empty()
-        && email.contains('@')
-        && !email.contains(['<', '>'])
-        && !name.contains('>')
-}
-
-#[cfg(test)]
-mod identity_tests {
-    use super::is_identity;
 
     #[test]
     fn reads_name_and_email() {
@@ -754,5 +752,6 @@ mod identity_tests {
         assert!(!is_identity("<ada@example.com>"));
         assert!(!is_identity("Ada <ada>"));
         assert!(!is_identity("Ada <ada@example.com> x"));
+        assert!(!is_identity("Ada\n <ada@example.com>"));
     }
 }
