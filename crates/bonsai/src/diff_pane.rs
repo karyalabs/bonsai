@@ -944,7 +944,7 @@ impl DiffPane {
                     }),
             );
             items.push(
-                MenuItem::new("diff.more.reveal", "Reveal in Finder")
+                MenuItem::new("diff.more.reveal", "Show in Finder")
                     .icon(LucideIcon::FolderOpen)
                     .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
             );

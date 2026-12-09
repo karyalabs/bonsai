@@ -159,25 +159,43 @@ impl RemoteRefs {
 
     /// Parses `git ls-remote --symref` output: `ref: refs/heads/main\tHEAD`
     /// for the default branch, then `<oid>\t<ref>` lines. Peeled tags
-    /// (`^{}`) and other refs are skipped.
+    /// (`^{}`) and other refs are skipped. A bundle names no branch for
+    /// `HEAD`, only its commit, so the branch at that commit stands in, as
+    /// `git clone` guesses it: `main` or `master` first when several are.
     #[must_use]
     pub fn parse(output: &str) -> Self {
         let mut refs = Self::default();
+        let mut head = None;
+        let mut tips = Vec::new();
+        let mut symref = false;
         for line in output.lines() {
             let Some((target, name)) = line.split_once('\t') else {
                 continue;
             };
-            if let Some(symref) = target.strip_prefix("ref: ") {
+            if let Some(target) = target.strip_prefix("ref: ") {
                 if name == "HEAD" {
-                    refs.default_branch = symref.strip_prefix("refs/heads/").map(str::to_owned);
+                    symref = true;
+                    refs.default_branch = target.strip_prefix("refs/heads/").map(str::to_owned);
                 }
+            } else if name == "HEAD" {
+                head = Some(target);
             } else if let Some(branch) = name.strip_prefix("refs/heads/") {
+                tips.push((target, branch));
                 refs.branches.push(branch.to_owned());
             } else if let Some(tag) = name.strip_prefix("refs/tags/")
                 && !tag.ends_with("^{}")
             {
                 refs.tags.push(tag.to_owned());
             }
+        }
+        if !symref && let Some(head) = head {
+            let mut at_head: Vec<&str> = tips
+                .iter()
+                .filter(|(tip, _)| *tip == head)
+                .map(|(_, branch)| *branch)
+                .collect();
+            at_head.sort_by_key(|branch| (!matches!(*branch, "main" | "master"), *branch));
+            refs.default_branch = at_head.first().map(|branch| (*branch).to_owned());
         }
         refs.branches.sort();
         refs.branches.dedup();
@@ -387,6 +405,15 @@ mod tests {
                 branches: vec!["main".into()],
                 tags: Vec::new(),
             }
+        );
+        // A bundle gives HEAD's commit alone: the branch there stands in.
+        let bundle = "8f2a5a792728a717b3b03a3a909cde3caaa4b160\tHEAD\n\
+            6c06ee767ae914d6621670aaafdde5d523542802\trefs/heads/develop\n\
+            8f2a5a792728a717b3b03a3a909cde3caaa4b160\trefs/heads/feature\n\
+            8f2a5a792728a717b3b03a3a909cde3caaa4b160\trefs/heads/main\n";
+        assert_eq!(
+            RemoteRefs::parse(bundle).default_branch.as_deref(),
+            Some("main")
         );
         // HEAD pointing at something other than a branch isn't a default branch.
         assert_eq!(

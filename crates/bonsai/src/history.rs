@@ -474,24 +474,26 @@ pub fn unpushed(snapshot: &Snapshot, commits: &[CommitInfo]) -> HashSet<Oid> {
 /// a rebase of `target^..head` replays. History lists a commit before its
 /// parents, so the walk only looks ahead.
 fn on_linear_line(commits: &[CommitInfo], head: &Oid, target: &Oid) -> bool {
-    let Some(mut at) = commits.iter().position(|c| c.oid == *head) else {
-        return false;
-    };
+    commits_from(commits, head, target).is_some()
+}
+
+/// How many commits a rebase from `target`'s parent replays: `target` and
+/// those after it up to `head`. `None` unless `target` is on `head`'s own
+/// line with no merge between them (see [`on_linear_line`]).
+fn commits_from(commits: &[CommitInfo], head: &Oid, target: &Oid) -> Option<usize> {
+    let mut at = commits.iter().position(|c| c.oid == *head)?;
+    let mut count = 1;
     loop {
         let commit = &commits[at];
         if commit.parents.len() > 1 {
-            return false;
+            return None;
         }
         if commit.oid == *target {
-            return true;
+            return Some(count);
         }
-        let Some(parent) = commit.parents.first() else {
-            return false;
-        };
-        let Some(next) = commits[at + 1..].iter().position(|c| c.oid == *parent) else {
-            return false;
-        };
-        at += 1 + next;
+        let parent = commit.parents.first()?;
+        at += 1 + commits[at + 1..].iter().position(|c| c.oid == *parent)?;
+        count += 1;
     }
 }
 
@@ -587,9 +589,8 @@ fn ref_pill(label: &GraphLabel, theme: &UiTheme) -> gpui_kit::AnyElement {
         .into_any_element()
 }
 
-/// A menu item's work on the refs panel or on this view.
+/// A menu item's work on the refs panel.
 type RefsAction = Box<dyn Fn(&mut RefsPanel, &mut Context<RefsPanel>)>;
-type ViewAction = Box<dyn Fn(&mut HistoryView, &mut Context<HistoryView>)>;
 
 /// The operation name for [`HistoryView::fetch_full_history`], which
 /// History and the diff pane watch for to reload.
@@ -1504,11 +1505,6 @@ impl HistoryView {
         self.cherry_pick_with(vec![oid], CherryPick::default(), cx);
     }
 
-    /// Cherry-picks `oids` onto the current branch, oldest first.
-    pub fn cherry_pick_all(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
-        self.cherry_pick_with(oids, CherryPick::default(), cx);
-    }
-
     /// Cherry-picks `oids` (newest first, as History lists them) onto the
     /// current branch, oldest first, as `options` say. A single merge
     /// brings in what it merged, as one commit.
@@ -1542,52 +1538,62 @@ impl HistoryView {
         });
     }
 
-    /// Cherry-pick's other ways, for `oids`: note the original in the
-    /// message, or apply the changes without committing.
-    fn cherry_pick_options(
+    /// The Cherry-pick submenu, for `oids`: onto the current branch as
+    /// they are, noting the original in the message, or applying the
+    /// changes without committing. `onto` is the first row's hint, for a
+    /// merge, which brings in what it merged.
+    fn cherry_pick_menu(
         &self,
         id: &'static str,
+        label: String,
         oids: &[Oid],
-        disabled: bool,
+        current: &str,
+        onto: Option<&'static str>,
         cx: &Context<Self>,
     ) -> MenuItem {
         let this = cx.entity().downgrade();
-        let option = |id: &'static str, label: &'static str, text: &'static str, options| {
+        let option = |id: &'static str, label: String, options| {
             let this = this.clone();
             let oids = oids.to_vec();
-            MenuItem::new(id, label)
-                .description(text)
-                .on_click(move |_, _, cx| {
-                    let oids = oids.clone();
-                    let _ = this.update(cx, |view, cx| view.cherry_pick_with(oids, options, cx));
-                })
+            MenuItem::new(id, label).on_click(move |_, _, cx| {
+                let oids = oids.clone();
+                let _ = this.update(cx, |view, cx| view.cherry_pick_with(oids, options, cx));
+            })
         };
+        let first = option(
+            "history.cherry-pick.onto",
+            format!("Onto {current}"),
+            CherryPick::default(),
+        );
         MenuItem::submenu(
             id,
-            "Cherry-pick with Options",
+            label,
             vec![
+                match onto {
+                    Some(text) => first.description(text),
+                    None => first,
+                },
                 option(
                     "history.cherry-pick.record",
-                    "Note the Original in the Message",
-                    "Adds \u{201c}cherry picked from commit\u{201d} and its hash",
+                    "Note the Original in the Message".to_owned(),
                     CherryPick {
                         record_origin: true,
                         ..CherryPick::default()
                     },
-                ),
+                )
+                .description("Adds \u{201c}cherry picked from commit\u{201d} and its hash"),
                 option(
                     "history.cherry-pick.no-commit",
-                    "Apply Changes without Committing",
-                    "Stages them in Changes, to edit before you commit",
+                    "Apply Changes without Committing".to_owned(),
                     CherryPick {
                         no_commit: true,
                         ..CherryPick::default()
                     },
-                ),
+                )
+                .description("Stages them in Changes, to edit before you commit"),
             ],
         )
         .icon(LucideIcon::Cherry)
-        .disabled(disabled)
     }
 
     /// Reverts `oids`, newest first.
@@ -1660,17 +1666,15 @@ impl HistoryView {
         if let Some(current) = self.current_branch(cx) {
             items.extend([
                 MenuItem::separator(),
-                MenuItem::new(
+                self.cherry_pick_menu(
                     "history.cherry-pick-all",
-                    format!("Cherry-pick {count} Commits onto {current}"),
+                    format!("Cherry-pick {count} Commits"),
+                    &oids,
+                    &current,
+                    None,
+                    cx,
                 )
-                .icon(LucideIcon::Cherry)
-                .disabled(has_merge)
-                .on_click(with_this(&this, {
-                    let oids = oids.clone();
-                    move |view, cx| view.cherry_pick_all(oids.clone(), cx)
-                })),
-                self.cherry_pick_options("history.cherry-pick-all.options", &oids, has_merge, cx),
+                .disabled(has_merge),
                 MenuItem::new("history.squash-all", format!("Squash {count} Commits…"))
                     .icon(LucideIcon::Combine)
                     .disabled(squash.is_none())
@@ -1855,7 +1859,12 @@ impl HistoryView {
     /// `onto` (a full ref name), leaving behind what came before `oid`.
     pub fn move_onto(&mut self, oid: Oid, onto: String, cx: &mut Context<Self>) {
         let label = short_ref(&onto).to_owned();
-        let name = format!("Move commits from {} onto {label}", short(&oid));
+        let name = match self.line_from(&oid, cx) {
+            Some((branch, count)) => {
+                format!("Move {} from {branch} onto {label}", commit_count(count))
+            }
+            None => format!("Move commits from {} onto {label}", short(&oid)),
+        };
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
@@ -1863,6 +1872,16 @@ impl HistoryView {
                 cx,
             );
         });
+    }
+
+    /// The current branch's name and how many of its commits a rebase from
+    /// `oid`'s parent replays, so a finished operation can say "2 commits
+    /// on main" instead of a hash.
+    fn line_from(&self, oid: &Oid, cx: &App) -> Option<(String, usize)> {
+        let snapshot = self.model.read(cx).snapshot()?;
+        let head = snapshot.branches.iter().find(|b| b.is_head)?;
+        let count = commits_from(&self.commits, &head.oid, oid)?;
+        Some((head.name.clone(), count))
     }
 
     /// Whether `oid` is on the current branch's own line with no merge
@@ -1878,7 +1897,10 @@ impl HistoryView {
 
     /// Signs `oid` and the commits after it on the current branch.
     pub fn sign_from(&mut self, oid: Oid, cx: &mut Context<Self>) {
-        let name = format!("Sign commits from {}", short(&oid));
+        let name = match self.line_from(&oid, cx) {
+            Some((branch, count)) => format!("Sign {} on {branch}", commit_count(count)),
+            None => format!("Sign commits from {}", short(&oid)),
+        };
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
@@ -1959,10 +1981,11 @@ impl HistoryView {
         )
     }
 
-    /// Edit Commits and its shortcuts, for a commit that isn't a merge.
-    fn edit_items(&self, commit: &CommitInfo, cx: &mut Context<Self>) -> Vec<MenuItem> {
+    /// The Rewrite submenu: Edit Commits and its shortcuts, for a commit
+    /// that isn't a merge. Every row has a hint, so rows are one height.
+    fn rewrite_menu(&self, commit: &CommitInfo, cx: &mut Context<Self>) -> Option<MenuItem> {
         if commit.parents.len() > 1 {
-            return Vec::new();
+            return None;
         }
         let this = cx.entity().downgrade();
         let base = commit.parents.first().cloned();
@@ -1987,9 +2010,9 @@ impl HistoryView {
                 .map(|c| c.parents.first().cloned())
         });
         let mut items = vec![
-            MenuItem::separator(),
             MenuItem::new("history.edit", "Edit Commits from Here…")
                 .icon(LucideIcon::ListChecks)
+                .description("Reorder, reword, squash or drop this and later commits")
                 .on_click(edit(EditCommits {
                     base: base.clone(),
                     preset: Vec::new(),
@@ -2001,12 +2024,14 @@ impl HistoryView {
                 .on_click(edit(preset(RebaseAction::Reword))),
             MenuItem::new("history.amend", "Amend with Staged Changes")
                 .icon(LucideIcon::GitCommitVertical)
+                .description("Adds what's staged to this commit")
                 .on_click(with_this(&this, {
                     let oid = commit.oid.clone();
                     move |view, cx| view.amend(oid.clone(), cx)
                 })),
             MenuItem::new("history.fixup", "Commit Staged as Fixup")
                 .icon(LucideIcon::Bandage)
+                .description("A commit marked to fold into this one later")
                 .on_click(with_this(&this, {
                     let oid = commit.oid.clone();
                     move |view, cx| view.fixup(oid.clone(), cx)
@@ -2016,6 +2041,7 @@ impl HistoryView {
             items.push(
                 MenuItem::new("history.split", "Split Commit")
                     .icon(LucideIcon::Split)
+                    .description("Undoes it, to commit its changes again in parts")
                     .on_click(with_this(&this, {
                         let oid = commit.oid.clone();
                         move |view, cx| view.split(oid.clone(), cx)
@@ -2026,6 +2052,7 @@ impl HistoryView {
             items.push(
                 MenuItem::new("history.squash", "Squash into Parent…")
                     .icon(LucideIcon::Combine)
+                    .description("Joins it with the commit before it")
                     .on_click(edit(EditCommits {
                         base: grandparent,
                         preset: vec![(commit.oid.clone(), RebaseAction::Squash)],
@@ -2050,7 +2077,7 @@ impl HistoryView {
                     })),
             );
         }
-        items.push(
+        items.extend([
             MenuItem::new("history.test", "Test Commits from Here…")
                 .icon(LucideIcon::FlaskConical)
                 .description("Runs a command on this and each later commit")
@@ -2059,13 +2086,13 @@ impl HistoryView {
                     preset: Vec::new(),
                     test: true,
                 })),
-        );
-        items.push(
+            MenuItem::separator(),
             MenuItem::new("history.drop", "Drop…")
                 .icon(LucideIcon::Trash)
+                .description("Takes it out of the branch")
                 .on_click(edit(preset(RebaseAction::Drop))),
-        );
-        items
+        ]);
+        Some(MenuItem::submenu("history.rewrite", "Rewrite", items).icon(LucideIcon::PencilRuler))
     }
 
     fn rebuild_menu(&mut self, cx: &mut Context<Self>) {
@@ -2122,40 +2149,34 @@ impl HistoryView {
                         });
                     }
                 }),
-            MenuItem::new("history.copy", "Copy Hash")
-                .icon(LucideIcon::Copy)
-                .on_click({
-                    let hash = hash.clone();
-                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()))
-                }),
             MenuItem::submenu(
                 "history.copy-more",
                 "Copy",
                 copy_items(&commit, web.as_ref(), &this),
             )
-            .icon(LucideIcon::ClipboardList),
-            MenuItem::new("history.copy-patch", "Copy as Patch")
-                .icon(LucideIcon::ClipboardCopy)
-                .on_click(with_this(&this, {
-                    let oid = oid.clone();
-                    move |view, cx| view.copy_patch(oid.clone(), cx)
-                })),
-            MenuItem::new("history.save-patch", "Save as Patch…")
-                .icon(LucideIcon::FileDown)
-                .on_click(with_this(&this, {
-                    let oid = oid.clone();
-                    let summary = commit.summary.clone();
-                    move |view, cx| view.save_patch(oid.clone(), &summary, cx)
-                })),
-            MenuItem::new("history.export", "Export Files…")
-                .icon(LucideIcon::FileArchive)
-                .on_click(with_this(&this, {
-                    let oid = oid.clone();
-                    move |view, cx| {
-                        let model = view.model.clone();
-                        export_files(&model, oid.as_str().to_owned(), &short(&oid), cx);
-                    }
-                })),
+            .icon(LucideIcon::Copy),
+            MenuItem::submenu(
+                "history.export-more",
+                "Export",
+                vec![
+                    MenuItem::new("history.save-patch", "Save as Patch…").on_click(with_this(
+                        &this,
+                        {
+                            let oid = oid.clone();
+                            let summary = commit.summary.clone();
+                            move |view, cx| view.save_patch(oid.clone(), &summary, cx)
+                        },
+                    )),
+                    MenuItem::new("history.export", "Export Files…").on_click(with_this(&this, {
+                        let oid = oid.clone();
+                        move |view, cx| {
+                            let model = view.model.clone();
+                            export_files(&model, oid.as_str().to_owned(), &short(&oid), cx);
+                        }
+                    })),
+                ],
+            )
+            .icon(LucideIcon::FileDown),
             MenuItem::separator(),
             MenuItem::new("history.checkout", "Check Out (Detached)")
                 .icon(LucideIcon::GitCommitHorizontal)
@@ -2226,16 +2247,6 @@ impl HistoryView {
         );
         if let Some(current) = self.current_branch(cx) {
             let merge = commit.parents.len() > 1;
-            // A merge's items say what they take: the changes it merged in.
-            let for_merge = |item: MenuItem, text: &'static str| {
-                if merge { item.description(text) } else { item }
-            };
-            let with_view = |f: ViewAction| {
-                let this = this.clone();
-                move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
-                    let _ = this.update(cx, |view, cx| f(view, cx));
-                }
-            };
             let reset = |id: &'static str, label: &'static str, mode: ResetMode| {
                 let hash = hash.clone();
                 MenuItem::new(id, label).on_click(refs_do(Box::new(move |refs, cx| {
@@ -2244,32 +2255,22 @@ impl HistoryView {
             };
             items.extend([
                 MenuItem::separator(),
-                for_merge(
-                    MenuItem::new("history.cherry-pick", format!("Cherry-pick onto {current}"))
-                        .icon(LucideIcon::Cherry),
-                    "Brings in what the merge did, as one commit",
-                )
-                .on_click(with_view({
-                    let oid = oid.clone();
-                    Box::new(move |view, cx| view.cherry_pick(oid.clone(), cx))
-                })),
-                self.cherry_pick_options(
-                    "history.cherry-pick.options",
+                self.cherry_pick_menu(
+                    "history.cherry-pick",
+                    "Cherry-pick".to_owned(),
                     std::slice::from_ref(&oid),
-                    false,
+                    &current,
+                    merge.then_some("Brings in what the merge did, as one commit"),
                     cx,
                 ),
-                for_merge(
-                    MenuItem::new(
-                        "history.revert",
-                        if merge { "Revert Merge" } else { "Revert" },
-                    )
-                    .icon(LucideIcon::Undo2),
-                    "Undoes what the merge brought in",
+                MenuItem::new(
+                    "history.revert",
+                    if merge { "Revert Merge" } else { "Revert" },
                 )
-                .on_click(with_view({
+                .icon(LucideIcon::Undo2)
+                .on_click(with_this(&this, {
                     let oid = oid.clone();
-                    Box::new(move |view, cx| view.revert(oid.clone(), cx))
+                    move |view, cx| view.revert(oid.clone(), cx)
                 })),
                 MenuItem::submenu(
                     "history.reset",
@@ -2302,7 +2303,9 @@ impl HistoryView {
                 )
                 .icon(LucideIcon::RotateCcw),
             ]);
-            items.extend(self.edit_items(&commit, cx));
+            if let Some(rewrite) = self.rewrite_menu(&commit, cx) {
+                items.extend([MenuItem::separator(), rewrite]);
+            }
         }
         if let Some(web) = web {
             let url = web.commit(&hash);
@@ -2462,6 +2465,15 @@ impl HistoryView {
                     .child(short(&commit.oid)),
             )
             .into_any_element()
+    }
+}
+
+/// "1 commit" or "3 commits".
+fn commit_count(count: usize) -> String {
+    if count == 1 {
+        "1 commit".to_owned()
+    } else {
+        format!("{count} commits")
     }
 }
 
@@ -2725,16 +2737,23 @@ fn copy_items(
     web: Option<&bonsai_providers::WebRepository>,
     this: &gpui_kit::WeakEntity<HistoryView>,
 ) -> Vec<MenuItem> {
-    let mut items: Vec<MenuItem> = copy_texts(commit, web)
-        .into_iter()
-        .map(|(id, label, text)| {
-            MenuItem::new(id, label)
-                .description(text.clone())
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                })
-        })
-        .collect();
+    let hash = commit.oid.as_str().to_owned();
+    let mut items = vec![
+        MenuItem::new("history.copy", "Hash").on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
+        }),
+    ];
+    items.extend(
+        copy_texts(commit, web)
+            .into_iter()
+            .map(|(id, label, text)| {
+                MenuItem::new(id, label)
+                    .description(text.clone())
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    })
+            }),
+    );
     for (id, label, what) in [
         ("history.copy.message", "Full Message", CopyFromGit::Message),
         (
@@ -2749,6 +2768,12 @@ fn copy_items(
             let _ = this.update(cx, |view, cx| view.copy_from_git(oid.clone(), what, cx));
         }));
     }
+    items.push(
+        MenuItem::new("history.copy-patch", "As Patch").on_click(with_this(this, {
+            let oid = commit.oid.clone();
+            move |view, cx| view.copy_patch(oid.clone(), cx)
+        })),
+    );
     items
 }
 
@@ -2819,6 +2844,8 @@ mod tests {
         assert!(!on_linear_line(&commits, &oid("t"), &oid("s")));
         assert!(on_linear_line(&commits, &oid("c"), &oid("a")));
         assert!(!on_linear_line(&commits, &oid("s"), &oid("c")));
+        assert_eq!(commits_from(&commits, &oid("t"), &oid("t")), Some(1));
+        assert_eq!(commits_from(&commits, &oid("c"), &oid("a")), Some(2));
         assert_eq!(short_ref("refs/remotes/origin/main"), "origin/main");
     }
 

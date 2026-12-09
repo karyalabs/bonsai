@@ -19,7 +19,7 @@ use gpui_kit::{
 
 use crate::{
     confirm::Confirm,
-    purge_sheet::{callout, pill, rewritten_by_remote, short_ref, stat, stepper},
+    purge_sheet::{callout, noun, pill, refs_noun, rewritten_by_remote, short_ref, stat, stepper},
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonVariant},
@@ -634,9 +634,17 @@ impl AuthorsSheet {
                     div()
                         .flex()
                         .gap(px(8.))
-                        .child(stat(scan.commits, "commits to change", &theme))
-                        .child(stat(scan.tags, "tags to change", &theme))
-                        .child(stat(scan.refs.len(), "branches and tags", &theme)),
+                        .child(stat(
+                            scan.commits,
+                            noun(scan.commits, "commit to change", "commits to change"),
+                            &theme,
+                        ))
+                        .child(stat(
+                            scan.tags,
+                            noun(scan.tags, "tag to change", "tags to change"),
+                            &theme,
+                        ))
+                        .child(stat(scan.refs.len(), refs_noun(&scan.refs), &theme)),
                 )
                 .child(
                     div()

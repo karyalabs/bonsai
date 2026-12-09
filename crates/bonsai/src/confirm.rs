@@ -1,11 +1,15 @@
 //! The one way Bonsai asks before an action it can't undo (#31): a dialog
 //! that says what will happen, with Cancel first and the action in red.
 
-use gpui_kit::{App, ClickEvent, Context, Div, ParentElement as _, SharedString, Stateful, Window};
+use gpui_kit::{
+    App, ClickEvent, Context, Div, ParentElement as _, SharedString, Stateful, Styled as _, Window,
+    prelude::FluentBuilder as _,
+};
 
 use crate::ui::{
-    button::{Button, ButtonVariant},
+    button::{Button, ButtonSize, ButtonVariant},
     dialog::{dialog_description, dialog_footer, dialog_popup, dialog_title},
+    theme::UiTheme,
 };
 
 type Handler<V> = Box<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
@@ -98,7 +102,8 @@ impl<V: 'static> Confirm<V> {
                         on_cancel(this, window, cx);
                     })),
             )
-            .child(
+            .child({
+                let theme = UiTheme::read(cx).clone();
                 Button::new(SharedString::from(format!("{id}.confirm")))
                     .variant(if destructive {
                         ButtonVariant::Destructive
@@ -106,10 +111,28 @@ impl<V: 'static> Confirm<V> {
                         ButtonVariant::Default
                     })
                     .label(action)
-                    .disabled(!enabled)
+                    // Not ready yet: a destructive action is plainly grey, so
+                    // it can't be taken for its own pale red when live.
+                    .when(!enabled, |button| {
+                        button.style_with(move |button| {
+                            if destructive {
+                                crate::ui::inactive_outline(
+                                    button,
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Default,
+                                    &theme,
+                                )
+                                .bg(theme.colors.muted)
+                            } else {
+                                crate::ui::inactive_primary(button, ButtonSize::Default, &theme)
+                            }
+                        })
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        on_action(this, window, cx);
-                    })),
-            )
+                        if enabled {
+                            on_action(this, window, cx);
+                        }
+                    }))
+            })
     }
 }

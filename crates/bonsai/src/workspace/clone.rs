@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use crate::ui::{
-    button::{Button, ButtonVariant},
+    button::{Button, ButtonSize, ButtonVariant},
     checkbox::Checkbox,
     combobox::combobox,
     dialog::{dialog_description, dialog_footer, dialog_title},
@@ -25,6 +25,7 @@ use crate::ui::{
     progress::Progress,
     select::{SelectItem, SelectState},
     theme::UiTheme,
+    tooltip::text_tooltip,
 };
 
 /// How long the URL must stay unchanged before it's checked.
@@ -56,7 +57,12 @@ enum Check {
     Idle,
     Checking,
     Found(RemoteRefs),
-    Failed(SharedString),
+    /// Why the URL couldn't be checked, and whether that's because nothing
+    /// is there, which a clone can't fix, rather than, say, the network.
+    Failed {
+        message: SharedString,
+        missing: bool,
+    },
 }
 
 enum Message {
@@ -193,19 +199,27 @@ impl CloneDialog {
             let result = cx
                 .background_spawn({
                     let cancel = cancel.clone();
+                    let url = url.clone();
                     async move { RemoteRefs::list(&git, &url, Some(cancel)) }
                 })
                 .await;
             if cancel.is_cancelled() {
                 return;
             }
+            let url_text = url;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.check = match result {
                     Ok(refs) => {
                         this.offer_branches(&refs, window, cx);
                         Check::Found(refs)
                     }
-                    Err(error) => Check::Failed(check_failure(&error).into()),
+                    Err(error) => {
+                        let (message, missing) = check_failure(&url_text, &error);
+                        Check::Failed {
+                            message: message.into(),
+                            missing,
+                        }
+                    }
                 };
                 cx.notify();
             });
@@ -254,7 +268,7 @@ impl CloneDialog {
     #[must_use]
     pub fn check_error(&self) -> Option<&SharedString> {
         match &self.check {
-            Check::Failed(message) => Some(message),
+            Check::Failed { message, .. } => Some(message),
             _ => None,
         }
     }
@@ -273,6 +287,25 @@ impl CloneDialog {
         };
         let chosen = self.branch.read(cx).value()?;
         (refs.default_branch.as_deref() != Some(chosen.as_ref())).then(|| chosen.to_string())
+    }
+
+    /// Why Clone can't start yet even with a valid form: the URL is still
+    /// being checked, or nothing is there. A failure for another reason,
+    /// such as the network, leaves Clone to try anyway.
+    fn check_blocker(&self, cx: &gpui_kit::App) -> Option<&'static str> {
+        if self.url.read(cx).value().trim().is_empty() {
+            return None;
+        }
+        match &self.check {
+            Check::Idle | Check::Checking => Some("Checking the repository…"),
+            Check::Failed { missing: true, .. } => Some("Enter a repository URL Bonsai can reach"),
+            Check::Found(_) | Check::Failed { .. } => None,
+        }
+    }
+
+    /// Whether a branch or tag is chosen, which "This branch only" needs.
+    fn branch_chosen(&self, cx: &gpui_kit::App) -> bool {
+        matches!(self.check, Check::Found(_)) && self.branch.read(cx).value().is_some()
     }
 
     /// Clone only recent history, and whether to bring submodules.
@@ -318,6 +351,11 @@ impl CloneDialog {
         let Ok(destination) = self.destination(cx) else {
             return;
         };
+        // Not while the URL is being checked or nothing is there. A clone
+        // asked for before the check begins goes ahead, as Git would.
+        if !matches!(self.check, Check::Idle) && self.check_blocker(cx).is_some() {
+            return;
+        }
         let url = self.url.read(cx).value().trim().to_owned();
         let cancel = CancelToken::new();
         self.phase = Phase::Running {
@@ -330,6 +368,7 @@ impl CloneDialog {
         let git = self.git.clone();
         let options = CloneOptions {
             branch: self.chosen_branch(cx),
+            single_branch: self.options.single_branch && self.branch_chosen(cx),
             ..self.options.clone()
         };
         cx.background_spawn(async move {
@@ -446,6 +485,9 @@ impl Render for CloneDialog {
         let c = &theme.colors;
         let running = self.is_running();
         let validity = self.destination(cx);
+        let blocker = self.check_blocker(cx);
+        let branch_chosen = self.branch_chosen(cx);
+        let has_refs = matches!(&self.check, Check::Found(refs) if !refs.branches.is_empty() || !refs.tags.is_empty());
         let field_label = |text: &'static str| {
             div()
                 .text_sm()
@@ -498,7 +540,7 @@ impl Render for CloneDialog {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(field_label("URL"))
+                    .child(field_label("URL or bundle file"))
                     .child(
                         div()
                             .flex()
@@ -522,23 +564,24 @@ impl Render for CloneDialog {
                     )
                     .when_some(self.check_status(&theme), gpui_kit::ParentElement::child),
             )
-            .when(
-                matches!(&self.check, Check::Found(refs) if !refs.branches.is_empty() || !refs.tags.is_empty()),
-                |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(field_label("Branch"))
-                            .child(
-                                combobox(&self.branch)
-                                    .aria_label("Branch or tag to check out")
-                                    .placeholder("Search branches and tags…")
-                                    .disabled(running),
-                            ),
-                    )
-                },
+            // Always there, so the sheet keeps its height as the URL is
+            // checked; it opens once there's something to choose.
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field_label("Branch or tag"))
+                    .child(
+                        combobox(&self.branch)
+                            .aria_label("Branch or tag to check out")
+                            .placeholder(match &self.check {
+                                Check::Found(_) if has_refs => "Search branches and tags…",
+                                Check::Found(_) => "The repository has no branches yet",
+                                _ => "Enter a URL to choose a branch",
+                            })
+                            .disabled(running || !has_refs),
+                    ),
             )
             .child(
                 div()
@@ -590,9 +633,10 @@ impl Render for CloneDialog {
                         c.muted_foreground,
                     ))
                     .child(option_row(
+                        // Means nothing until there's a branch to keep.
                         Checkbox::new("clone.single-branch")
-                            .checked(self.options.single_branch)
-                            .disabled(running)
+                            .checked(self.options.single_branch && branch_chosen)
+                            .disabled(running || !branch_chosen)
                             .aria_label("This branch only")
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.options.single_branch = *checked;
@@ -601,7 +645,8 @@ impl Render for CloneDialog {
                         "This branch only",
                         "Skips the other branches, for a smaller clone.",
                         c.muted_foreground,
-                    ))
+                    )
+                    .when(!branch_chosen, |row| row.text_color(c.muted_foreground)))
                     .child(option_row(
                         Checkbox::new("clone.files-on-demand")
                             .checked(self.options.files_on_demand)
@@ -660,12 +705,33 @@ impl Render for CloneDialog {
                                 }
                             })),
                     )
-                    .child(
-                        Button::new("clone.start")
-                            .label(if running { "Cloning…" } else { "Clone" })
-                            .disabled(running || validity.is_err())
-                            .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
-                    ),
+                    .child({
+                        let button_theme = theme.clone();
+                        // Why Clone can't start, if it can't: the form first,
+                        // then the URL's check.
+                        let reason = validity.as_ref().err().copied().or(blocker);
+                        let inactive = !running && reason.is_some();
+                        div()
+                            .id("clone.start.tip")
+                            .when_some(reason.filter(|_| inactive), |this, reason| {
+                                this.tooltip(move |_, cx| text_tooltip(reason.into(), cx))
+                            })
+                            .child(
+                                Button::new("clone.start")
+                                    .label(if running { "Cloning…" } else { "Clone" })
+                                    .disabled(running)
+                                    .when(inactive, |button| {
+                                        button.style_with(move |button| {
+                                            crate::ui::inactive_primary(
+                                                button,
+                                                ButtonSize::Default,
+                                                &button_theme,
+                                            )
+                                        })
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+                            )
+                    }),
             )
     }
 }
@@ -686,7 +752,9 @@ impl CloneDialog {
                 c.success,
                 found_summary(refs).into(),
             ),
-            Check::Failed(message) => (LucideIcon::CircleAlert, c.destructive, message.clone()),
+            Check::Failed { message, .. } => {
+                (LucideIcon::CircleAlert, c.destructive, message.clone())
+            }
         };
         Some(
             div()
@@ -695,7 +763,7 @@ impl CloneDialog {
                 .items_start()
                 .gap(px(6.))
                 .text_xs()
-                .text_color(if matches!(self.check, Check::Failed(_)) {
+                .text_color(if matches!(self.check, Check::Failed { .. }) {
                     c.destructive
                 } else {
                     c.muted_foreground
@@ -728,13 +796,20 @@ fn found_summary(refs: &RemoteRefs) -> String {
     }
 }
 
-/// One sentence on why the URL couldn't be checked; Git's own message when
-/// the cause isn't recognized.
-fn check_failure(error: &Error) -> String {
-    if let Some(failure) = error.remote_failure() {
-        return failure.message().to_owned();
+/// One sentence on why `url` couldn't be checked, Git's own message when the
+/// cause isn't recognized, and whether nothing is there: a missing local
+/// path or bundle, or a server's "not found".
+fn check_failure(url: &str, error: &Error) -> (String, bool) {
+    if is_local(url) {
+        return ("No repository at that path.".to_owned(), true);
     }
-    match error {
+    if let Some(failure) = error.remote_failure() {
+        return (
+            failure.message().to_owned(),
+            failure == bonsai_git::RemoteFailure::NotFound,
+        );
+    }
+    let message = match error {
         Error::TimedOut(_) => format!(
             "The server didn't answer within {} seconds. Check the URL and your connection.",
             RemoteRefs::TIMEOUT.as_secs()
@@ -751,7 +826,20 @@ fn check_failure(error: &Error) -> String {
             .find(|line| !line.is_empty())
             .map_or_else(|| error.to_string(), str::to_owned),
         _ => error.to_string(),
-    }
+    };
+    (message, false)
+}
+
+/// Whether `url` names a path on this computer (a folder or a bundle file)
+/// rather than a server, so a failure means nothing is there.
+fn is_local(url: &str) -> bool {
+    url.starts_with("file://")
+        || url.starts_with('/')
+        || url.starts_with('~')
+        || url.starts_with("./")
+        || url.starts_with("../")
+        || url.ends_with(".bundle")
+        || url.as_bytes().get(1..3) == Some(b":\\")
 }
 
 /// A checkbox with a label and a quieter line explaining it.
@@ -760,7 +848,7 @@ fn option_row(
     label: &'static str,
     detail: &'static str,
     muted: gpui_kit::Rgba,
-) -> impl IntoElement {
+) -> gpui_kit::Div {
     div()
         .flex()
         .items_start()

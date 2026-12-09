@@ -28,3 +28,24 @@ pub fn inactive_primary<
         .bg(c.primary.opacity(0.16))
         .text_color(c.accent_foreground)
 }
+
+/// Styles an outline or ghost button that can't act yet, such as Save
+/// Progress while a conflict is being edited: muted label, plain border, no
+/// hover change and the default cursor, at full opacity like
+/// [`inactive_primary`]. The caller gives it a tooltip that says why.
+pub fn inactive_outline<
+    T: gpui_kit::Styled + gpui_kit::InteractiveElement + gpui_kit::prelude::FluentBuilder,
+>(
+    base: T,
+    variant: button::ButtonVariant,
+    size: button::ButtonSize,
+    theme: &theme::UiTheme,
+) -> T {
+    let c = &theme.colors;
+    let outline = !matches!(variant, button::ButtonVariant::Ghost);
+    button::style_button(base, true, variant, size, theme)
+        .opacity(1.)
+        .cursor_default()
+        .text_color(c.muted_foreground)
+        .when(outline, |this| this.border_color(c.border))
+}

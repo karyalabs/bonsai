@@ -54,8 +54,10 @@ pub struct RebaseSheet {
     /// The step whose message is open in the editor.
     editing: Option<usize>,
     message: Entity<TextareaState>,
-    /// The reworded commit's author, as `Name <email>`.
-    author: Entity<InputState>,
+    /// The reworded commit's author name and email, in two fields so the
+    /// angle brackets of `Name <email>` can't be mistyped.
+    author_name: Entity<InputState>,
+    author_email: Entity<InputState>,
     /// A shell command to run after each commit, such as `cargo test`.
     run: Entity<InputState>,
     /// Put the cursor in `run` once the commits load, to test them.
@@ -118,7 +120,8 @@ impl RebaseSheet {
         })
         .detach();
         let message = cx.new(|cx| TextareaState::new(window, cx).rows(4));
-        let author = cx.new(|cx| InputState::new(window, cx).placeholder("Name <email>"));
+        let author_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        let author_email = cx.new(|cx| InputState::new(window, cx).placeholder("name@example.com"));
         let run = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional, such as cargo test or npm run build")
         });
@@ -128,13 +131,15 @@ impl RebaseSheet {
             }
         })
         .detach();
-        cx.subscribe(&author, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.sync_message(cx);
-                cx.notify();
-            }
-        })
-        .detach();
+        for field in [&author_name, &author_email] {
+            cx.subscribe(field, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.sync_message(cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         cx.subscribe(&message, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.sync_message(cx);
@@ -150,7 +155,8 @@ impl RebaseSheet {
             original: Vec::new(),
             editing: None,
             message,
-            author,
+            author_name,
+            author_email,
             run,
             focus_run: false,
             preset,
@@ -191,8 +197,10 @@ impl RebaseSheet {
         if let Some(step) = self.editing.and_then(|i| self.steps.get_mut(i)) {
             let text = self.message.read(cx).value().to_string();
             step.new_message = (text.trim() != step.message.trim()).then_some(text);
-            let author = self.author.read(cx).value().trim().to_owned();
-            // An empty field keeps the original author.
+            let name = self.author_name.read(cx).value().trim().to_owned();
+            let email = self.author_email.read(cx).value().trim().to_owned();
+            // Empty fields keep the original author.
+            let author = join_identity(&name, &email);
             step.new_author =
                 (!author.is_empty() && author != step.author.trim()).then_some(author);
         }
@@ -212,8 +220,11 @@ impl RebaseSheet {
             .clone()
             .unwrap_or_else(|| step.author.clone());
         self.editing = Some(index);
-        self.author
-            .update(cx, |input, cx| input.set_value(author, window, cx));
+        let (name, email) = split_identity(&author);
+        self.author_name
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        self.author_email
+            .update(cx, |input, cx| input.set_value(email, window, cx));
         self.message.update(cx, |input, cx| {
             input.set_value(text, window, cx);
             input.focus(window, cx);
@@ -261,7 +272,9 @@ impl RebaseSheet {
                     .iter()
                     .filter_map(|s| s.new_author.as_deref())
                     .find(|a| !is_identity(a))
-                    .map(|_| "An author looks like Name <name@example.com>.".to_owned())
+                    .map(|_| {
+                        "An author needs a name and an email, such as name@example.com.".to_owned()
+                    })
             })
     }
 
@@ -460,6 +473,23 @@ impl Render for RebaseSheet {
         self.sync_message(cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
+        // Labelled like Fix Authors' fields.
+        let author_field = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(c.muted_foreground)
+                        .child(label),
+                )
+                .child(Input::new(input).aria_label(label))
+        };
         let mut body = div()
             .flex()
             .flex_col()
@@ -530,11 +560,11 @@ impl Render for RebaseSheet {
                             .child(Textarea::new(&self.message).aria_label("Commit message"))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c.muted_foreground)
-                                    .child("Author"),
-                            )
-                            .child(Input::new(&self.author).aria_label("Commit author")),
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(author_field("Author name", &self.author_name))
+                                    .child(author_field("Author email", &self.author_email)),
+                            ),
                     );
                 }
                 let kept = self
@@ -636,6 +666,28 @@ impl Render for RebaseSheet {
     }
 }
 
+/// `Name <email>` from its parts, as Git's --author takes it; empty when
+/// both are.
+fn join_identity(name: &str, email: &str) -> String {
+    if name.is_empty() && email.is_empty() {
+        String::new()
+    } else {
+        format!("{name} <{email}>")
+    }
+}
+
+/// The name and email of `Name <email>`; the whole text as the name when it
+/// has no email.
+fn split_identity(text: &str) -> (String, String) {
+    match text.split_once('<') {
+        Some((name, rest)) => (
+            name.trim().to_owned(),
+            rest.trim_end().trim_end_matches('>').trim().to_owned(),
+        ),
+        None => (text.trim().to_owned(), String::new()),
+    }
+}
+
 /// Whether `text` reads as `Name <email>`: a name, then an email with an
 /// @ inside angle brackets, as Git's --author takes it.
 fn is_identity(text: &str) -> bool {
@@ -655,6 +707,21 @@ fn is_identity(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use bonsai_git::{Git, Repository};
+
+    #[test]
+    fn an_author_splits_into_name_and_email_and_back() {
+        let (name, email) = super::split_identity("Sam Okafor <sam@example.com>");
+        assert_eq!(
+            (name.as_str(), email.as_str()),
+            ("Sam Okafor", "sam@example.com")
+        );
+        assert_eq!(
+            super::join_identity(&name, &email),
+            "Sam Okafor <sam@example.com>"
+        );
+        assert_eq!(super::join_identity("", ""), "");
+        assert!(!super::is_identity(&super::join_identity("Sam", "")));
+    }
     use gpui_kit::TestAppContext;
 
     use super::*;
