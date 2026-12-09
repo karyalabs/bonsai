@@ -394,6 +394,70 @@ impl Default for SubtreeChoice {
 /// A merge to try again: the revisions and how to merge them.
 type RefusedMerge = (Vec<String>, MergeMode);
 
+type MenuBuilder = std::rc::Rc<dyn Fn(&mut RefsPanel, &mut Context<RefsPanel>) -> Vec<MenuItem>>;
+
+/// A merge preview being worked out, or worked out, for one revision.
+struct MergePreviewState {
+    revision: String,
+    generation: u64,
+    result: Option<Result<bonsai_git::MergePreview, String>>,
+}
+
+/// What merging a revision into the current branch would meet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MergeOutlook {
+    Checking,
+    Clean,
+    Conflicts(Vec<String>),
+}
+
+impl MergeOutlook {
+    /// The note under Merge and Squash Merge.
+    fn merge_note(&self) -> String {
+        match self {
+            Self::Checking => "Checking for conflicts…".to_owned(),
+            Self::Clean => "Merges cleanly".to_owned(),
+            Self::Conflicts(files) => format!("Conflicts in {}", file_list(files)),
+        }
+    }
+
+    /// The note under Rebase: only a warning, since a rebase replays
+    /// commits one at a time and can stop where a merge wouldn't.
+    fn rebase_note(&self) -> Option<String> {
+        match self {
+            Self::Conflicts(files) => {
+                Some(format!("May stop for conflicts in {}", file_list(files)))
+            }
+            Self::Checking | Self::Clean => None,
+        }
+    }
+}
+
+/// `item` with `note` under its label, if there is one.
+fn with_note(item: MenuItem, note: Option<String>) -> MenuItem {
+    match note {
+        Some(note) => item.description(note),
+        None => item,
+    }
+}
+
+/// Up to two file names, then how many more.
+fn file_list(files: &[String]) -> String {
+    let name = |path: &String| {
+        Path::new(path)
+            .file_name()
+            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned())
+    };
+    match files {
+        [] => String::new(),
+        [one] => name(one),
+        [one, two] => format!("{} and {}", name(one), name(two)),
+        [one, two, rest @ ..] => {
+            format!("{}, {} and {} more", name(one), name(two), rest.len())
+        }
+    }
+}
+
 pub struct RefsPanel {
     model: Entity<RepositoryModel>,
     menu: Entity<MenuState>,
@@ -412,6 +476,14 @@ pub struct RefsPanel {
     new_history: NewHistory,
     /// How the Integrate dialog brings a dropped branch in.
     integrate_mode: IntegrateMode,
+    /// What merging a revision into the current branch would meet, for
+    /// the menu and the Integrate dialog.
+    merge_preview: Option<MergePreviewState>,
+    /// Bumped each time the context menu gets new items, so a late
+    /// preview only refreshes the menu it was asked for.
+    menu_generation: std::cell::Cell<u64>,
+    /// Rebuilds the open context menu once its merge preview lands.
+    menu_refresh: Option<(u64, MenuBuilder)>,
     /// What Subtrees does, and how.
     subtree: SubtreeChoice,
     /// The subtrees here, once read.
@@ -569,6 +641,9 @@ impl RefsPanel {
             checkout_new: true,
             new_history: NewHistory::Continue,
             integrate_mode: IntegrateMode::Merge,
+            merge_preview: None,
+            menu_generation: std::cell::Cell::new(0),
+            menu_refresh: None,
             merge_chosen: Vec::new(),
             subtree: SubtreeChoice::default(),
             subtrees: None,
@@ -848,6 +923,7 @@ impl RefsPanel {
     pub fn drop_branch(&mut self, dragged: &str, target: &str, cx: &mut Context<Self>) {
         if let Some(revision) = self.integrate_target(dragged, target, cx) {
             self.integrate_mode = IntegrateMode::Merge;
+            self.load_merge_preview(revision.clone(), cx);
             self.show(RefDialog::Integrate { revision }, cx);
         }
     }
@@ -1424,6 +1500,7 @@ impl RefsPanel {
         }
         let this = cx.entity().downgrade();
         let rev = revision.to_owned();
+        let outlook = self.merge_outlook(revision);
         let reset = vec![
             MenuItem::new("refs.reset.soft", "Soft: keep changes staged").on_click(with(&this, {
                 let rev = rev.clone();
@@ -1460,17 +1537,23 @@ impl RefsPanel {
                         });
                     }
                 }),
-            MenuItem::new("refs.merge", format!("Merge {rev} into {current}"))
-                .icon(LucideIcon::GitMerge)
-                .on_click(with(&this, {
-                    let rev = rev.clone();
-                    move |view, _, cx| view.merge(rev.clone(), cx)
-                })),
-            MenuItem::new(
-                "refs.squash-merge",
-                format!("Squash Merge {rev} into {current}"),
+            with_note(
+                MenuItem::new("refs.merge", format!("Merge {rev} into {current}"))
+                    .icon(LucideIcon::GitMerge),
+                outlook.as_ref().map(MergeOutlook::merge_note),
             )
-            .icon(LucideIcon::Combine)
+            .on_click(with(&this, {
+                let rev = rev.clone();
+                move |view, _, cx| view.merge(rev.clone(), cx)
+            })),
+            with_note(
+                MenuItem::new(
+                    "refs.squash-merge",
+                    format!("Squash Merge {rev} into {current}"),
+                )
+                .icon(LucideIcon::Combine),
+                outlook.as_ref().map(MergeOutlook::merge_note),
+            )
             .on_click(with(&this, {
                 let rev = rev.clone();
                 move |view, _, cx| view.squash_merge(rev.clone(), cx)
@@ -1485,12 +1568,15 @@ impl RefsPanel {
                 let rev = rev.clone();
                 move |view, _, cx| view.merge_several(Some(rev.clone()), cx)
             })),
-            MenuItem::new("refs.rebase", format!("Rebase {current} onto {rev}"))
-                .icon(LucideIcon::GitPullRequestArrow)
-                .on_click(with(&this, {
-                    let rev = rev.clone();
-                    move |view, _, cx| view.rebase(rev.clone(), None, cx)
-                })),
+            with_note(
+                MenuItem::new("refs.rebase", format!("Rebase {current} onto {rev}"))
+                    .icon(LucideIcon::GitPullRequestArrow),
+                outlook.as_ref().and_then(MergeOutlook::rebase_note),
+            )
+            .on_click(with(&this, {
+                let rev = rev.clone();
+                move |view, _, cx| view.rebase(rev.clone(), None, cx)
+            })),
             MenuItem::submenu("refs.reset", format!("Reset {current} to {rev}"), reset)
                 .icon(LucideIcon::RotateCcw),
         ]
@@ -2644,7 +2730,98 @@ impl RefsPanel {
     }
 
     fn set_menu(&self, items: Vec<MenuItem>, cx: &mut Context<Self>) {
+        self.menu_generation.set(self.menu_generation.get() + 1);
         self.menu.update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Shows the menu `build` makes for `revision`, then works out what
+    /// merging it would meet and shows the menu again with that.
+    fn set_ref_menu(
+        &mut self,
+        revision: String,
+        build: impl Fn(&mut Self, &mut Context<Self>) -> Vec<MenuItem> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let items = build(self, cx);
+        self.set_menu(items, cx);
+        if self
+            .current_branch(cx)
+            .is_none_or(|current| current == revision)
+        {
+            self.menu_refresh = None;
+            return;
+        }
+        self.menu_refresh = Some((self.menu_generation.get(), std::rc::Rc::new(build)));
+        self.load_merge_preview(revision, cx);
+    }
+
+    /// Works out, with `git merge-tree`, whether merging `revision` into
+    /// the current branch would conflict. Nothing is written.
+    fn load_merge_preview(&mut self, revision: String, cx: &mut Context<Self>) {
+        let generation = self.merge_preview.as_ref().map_or(0, |p| p.generation) + 1;
+        self.merge_preview = Some(MergePreviewState {
+            revision: revision.clone(),
+            generation,
+            result: None,
+        });
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move {
+            repository
+                .merge_preview("HEAD", &revision)
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(preview) = this
+                    .merge_preview
+                    .as_mut()
+                    .filter(|p| p.generation == generation)
+                else {
+                    return;
+                };
+                preview.result = Some(result);
+                if let Some((asked, build)) = this.menu_refresh.clone()
+                    && asked == this.menu_generation.get()
+                {
+                    let items = build(this, cx);
+                    this.set_menu(items, cx);
+                    this.menu_refresh = Some((this.menu_generation.get(), build));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The Integrate dialog's line on what bringing the revision in would
+    /// meet, and whether it warns of conflicts.
+    fn integrate_note(&self, open: &RefDialog) -> Option<(String, bool)> {
+        let RefDialog::Integrate { revision } = open else {
+            return None;
+        };
+        let outlook = self.merge_outlook(revision)?;
+        let conflicts = matches!(outlook, MergeOutlook::Conflicts(_));
+        let note = match self.integrate_mode {
+            IntegrateMode::Rebase => outlook.rebase_note()?,
+            IntegrateMode::Merge | IntegrateMode::SquashMerge => outlook.merge_note(),
+        };
+        Some((note, conflicts))
+    }
+
+    /// What the merge preview says about `revision`: `None` while it's
+    /// worked out, or when Git can't tell (such as before 2.38).
+    fn merge_outlook(&self, revision: &str) -> Option<MergeOutlook> {
+        let preview = self
+            .merge_preview
+            .as_ref()
+            .filter(|p| p.revision == revision)?;
+        match &preview.result {
+            None => Some(MergeOutlook::Checking),
+            Some(Ok(preview)) if preview.conflicts.is_empty() => Some(MergeOutlook::Clean),
+            Some(Ok(preview)) => Some(MergeOutlook::Conflicts(preview.conflicts.clone())),
+            Some(Err(_)) => None,
+        }
     }
 
     /// For a rebase in the Integrate dialog onto a revision whose merges
@@ -3521,6 +3698,31 @@ impl RefsPanel {
                     }
                 })))
             })
+            .when_some(self.integrate_note(&open), |this, (note, conflicts)| {
+                this.child(
+                    div()
+                        .id("refs.dialog.merge-outlook")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_sm()
+                        .text_color(if conflicts {
+                            c.warning
+                        } else {
+                            c.muted_foreground
+                        })
+                        .child(
+                            lucide(if conflicts {
+                                LucideIcon::TriangleAlert
+                            } else {
+                                LucideIcon::GitMerge
+                            })
+                            .size(px(14.))
+                            .flex_none(),
+                        )
+                        .child(note),
+                )
+            })
             .when_some(
                 self.keep_merges_choice(&open, &current),
                 |this, (hint, kept)| {
@@ -4174,12 +4376,20 @@ impl Render for RefsPanel {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _, _, cx| {
-                                let items = this.ref_menu(cx, |this, snapshot, cx| {
-                                    let branch =
-                                        snapshot.branches.iter().find(|b| b.name == menu_name)?;
-                                    Some(this.local_menu(branch, snapshot, cx))
-                                });
-                                this.set_menu(items, cx);
+                                let name = menu_name.clone();
+                                this.set_ref_menu(
+                                    menu_name.clone(),
+                                    move |this, cx| {
+                                        this.ref_menu(cx, |this, snapshot, cx| {
+                                            let branch = snapshot
+                                                .branches
+                                                .iter()
+                                                .find(|b| b.name == name)?;
+                                            Some(this.local_menu(branch, snapshot, cx))
+                                        })
+                                    },
+                                    cx,
+                                );
                             }),
                         ),
                 );
@@ -4291,8 +4501,12 @@ impl Render for RefsPanel {
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, _, _, cx| {
-                                    let items = this.remote_menu(&r, &b, cx);
-                                    this.set_menu(items, cx);
+                                    let (r, b) = (r.clone(), b.clone());
+                                    this.set_ref_menu(
+                                        format!("{r}/{b}"),
+                                        move |this, cx| this.remote_menu(&r, &b, cx),
+                                        cx,
+                                    );
                                 }),
                             ),
                     );
@@ -4328,10 +4542,16 @@ impl Render for RefsPanel {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _, _, cx| {
-                                let items = this.ref_menu(cx, |this, snapshot, cx| {
-                                    Some(this.tag_menu(&name, snapshot, cx))
-                                });
-                                this.set_menu(items, cx);
+                                let tag = name.clone();
+                                this.set_ref_menu(
+                                    name.clone(),
+                                    move |this, cx| {
+                                        this.ref_menu(cx, |this, snapshot, cx| {
+                                            Some(this.tag_menu(&tag, snapshot, cx))
+                                        })
+                                    },
+                                    cx,
+                                );
                             }),
                         ),
                 );
@@ -4864,6 +5084,81 @@ mod tests {
         model.read_with(cx, |model, _| {
             assert_eq!(model.snapshot().unwrap().changes.len(), 0);
         });
+    }
+
+    #[gpui_kit::test]
+    fn previews_whether_a_merge_would_conflict(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["switch", "-qc", "clash"]);
+        std::fs::write(root.join("a.txt"), "theirs\n").unwrap();
+        git(root, &["commit", "-qam", "clash"]);
+        git(root, &["switch", "-qc", "calm", "main"]);
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "calm"]);
+        git(root, &["switch", "-q", "main"]);
+        std::fs::write(root.join("a.txt"), "mine\n").unwrap();
+        git(root, &["commit", "-qam", "mine"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| panel.drop_branch("clash", "main", cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.merge_outlook("clash"), Some(MergeOutlook::Checking));
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let outlook = panel.merge_outlook("clash").unwrap();
+            assert_eq!(outlook, MergeOutlook::Conflicts(vec!["a.txt".into()]));
+            assert_eq!(outlook.merge_note(), "Conflicts in a.txt");
+            let open = panel.dialog().unwrap().clone();
+            assert_eq!(
+                panel.integrate_note(&open),
+                Some(("Conflicts in a.txt".to_owned(), true))
+            );
+        });
+        panel.update(cx, |panel, cx| {
+            panel.set_integrate_mode(IntegrateMode::Rebase, cx);
+        });
+        panel.read_with(cx, |panel, _| {
+            let open = panel.dialog().unwrap().clone();
+            assert_eq!(
+                panel.integrate_note(&open),
+                Some(("May stop for conflicts in a.txt".to_owned(), true))
+            );
+        });
+
+        // The menu shows the preview once it lands.
+        panel.update(cx, |panel, cx| {
+            panel.set_ref_menu(
+                "calm".into(),
+                |this, cx| this.integrate_items("calm", cx),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.merge_outlook("calm"), Some(MergeOutlook::Clean));
+        });
+        assert_eq!(
+            file_list(&["a/x.rs".into(), "y.rs".into(), "z.rs".into(), "w.rs".into()]),
+            "x.rs, y.rs and 2 more"
+        );
     }
 
     #[gpui_kit::test]
