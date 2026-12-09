@@ -236,6 +236,18 @@ pub const SEARCH_FILTERS: [(&str, &str); 5] = [
 /// Filters that take the whole field, so they only work at its start.
 const WHOLE_FIELD_FILTERS: [&str; 2] = ["code:", "changed:"];
 
+/// `text` as an extended regular expression that matches it literally.
+fn escape_pattern(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len());
+    for c in text.chars() {
+        if r".^$*+?()[]{}|\".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
 /// The search field's `text` with the filter `prefix` added at its end,
 /// after a space when needed. A filter still waiting for its value at the
 /// end (`author:` picked before `path:`) is dropped first, as the parser
@@ -246,17 +258,17 @@ const WHOLE_FIELD_FILTERS: [&str; 2] = ["code:", "changed:"];
 #[must_use]
 pub fn add_search_filter(text: &str, prefix: &str) -> String {
     if WHOLE_FIELD_FILTERS.contains(&prefix) {
-        let mut rest = text.trim();
+        let rest = text.trim();
         if rest.starts_with(prefix) {
             return rest.to_owned();
         }
-        // Switching between the two keeps the text searched for.
-        if let Some(other) = WHOLE_FIELD_FILTERS
-            .iter()
-            .find_map(|f| rest.strip_prefix(f))
-        {
-            rest = other.trim();
-            return format!("{prefix}{rest}");
+        // Switching between the two keeps the text searched for; text
+        // searched for as code becomes a pattern matching it.
+        if let Some(code) = rest.strip_prefix("code:") {
+            return format!("{prefix}{}", escape_pattern(code.trim()));
+        }
+        if let Some(other) = rest.strip_prefix("changed:") {
+            return format!("{prefix}{}", other.trim());
         }
         let search = parse_search(rest);
         let words = if search.hash.is_some() {
@@ -3166,6 +3178,10 @@ mod tests {
             assert_eq!(add_search_filter("abc1234", "code:"), "code:abc1234");
             assert_eq!(add_search_filter("crash", "changed:"), "changed:crash");
             assert_eq!(add_search_filter("code:retry", "changed:"), "changed:retry");
+            assert_eq!(
+                add_search_filter("code:retry(3)", "changed:"),
+                "changed:retry\\(3\\)"
+            );
             assert_eq!(add_search_filter("changed:a|b", "code:"), "code:a|b");
             assert_eq!(
                 parse_search("changed: retry\\(3 ")

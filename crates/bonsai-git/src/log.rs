@@ -289,17 +289,18 @@ impl Repository {
         }
         if let Some(pattern) = &filter.changed {
             // A streamed log reports a broken pattern only once read, as
-            // Git's own words, so try it on one commit first.
+            // Git's own words, so compile it first: a diff of nothing
+            // still compiles the pattern, whatever HEAD is.
             if let Err(error) = self.git().run(
                 &self
                     .git()
                     .command([
-                        "log",
-                        "-1",
-                        "--no-walk",
-                        "--format=",
+                        "diff",
+                        "--no-index",
+                        "--quiet",
                         &format!("-G{pattern}"),
-                        "HEAD",
+                        "/dev/null",
+                        "/dev/null",
                     ])
                     .cwd(self.root()),
             ) {

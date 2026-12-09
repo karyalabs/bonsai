@@ -244,6 +244,16 @@ fn finds_commits_whose_changed_lines_match_a_pattern() {
     // An edit that keeps one `retry(` counts, which `code:` would miss.
     assert_eq!(search(r"retry\([0-9]\)").unwrap(), ["Retry more", "Start"]);
     assert_eq!(search("notes|nothing").unwrap(), ["Add notes"]);
+    // Checked whatever HEAD is, here a merge, which -G doesn't diff.
+    run(root, &["checkout", "-qb", "side", "HEAD~1"]);
+    std::fs::write(root.join("side.rs"), "side\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "Side"]);
+    run(root, &["checkout", "-q", "main"]);
+    run(
+        root,
+        &["merge", "-q", "--no-ff", "-m", "Merge side", "side"],
+    );
     let error = search("(").unwrap_err().to_string();
     assert!(error.starts_with("That pattern isn't a valid"), "{error}");
 }
