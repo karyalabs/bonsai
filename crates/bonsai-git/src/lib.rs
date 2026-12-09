@@ -59,7 +59,7 @@ mod worktrees;
 
 pub use absorb::{AbsorbPlan, AbsorbTarget};
 pub use archive::{archive_format, archive_name};
-pub use bisect::{BisectCommit, BisectState, BisectVerdict};
+pub use bisect::{BisectCommit, BisectGoal, BisectState, BisectVerdict};
 pub use blame::{
     Blame, BlameCommit, BlameLine, IGNORE_REVS_FILE, count_ignored_revs, parse_porcelain,
 };
@@ -107,7 +107,7 @@ pub use purge::{
 pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
 pub use reach::CommitReach;
 pub use rebase::{RebaseAction, RebaseStep, autosquash, rebase_todo, rebase_todo_running};
-pub use reflog::{ReflogAction, ReflogEntry};
+pub use reflog::{LastPull, ReflogAction, ReflogEntry};
 pub use release::ReleaseDraft;
 pub use remote::RemoteFailure;
 pub use repo_settings::{ConfigValue, Hook, RepoSettings, RepoSettingsEdit, SigningChoice};
@@ -126,7 +126,7 @@ pub use submodules::{
     Submodule, SubmoduleCommit, SubmoduleMove, SubmoduleState, parse_submodule_patch,
     parse_submodule_status,
 };
-pub use sync::{Progress, PullMode, PushRequest, RewrittenBranch, SyncFailure};
+pub use sync::{Progress, PullMode, PushRequest, RewrittenBranch, SyncFailure, TagSync};
 pub use undo::{FileBackup, HeadRef, RefState, Undo, UndoReset, UndoStep, plan_undo};
 pub use version::GitVersion;
 pub use worktree::IgnoreRule;

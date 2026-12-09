@@ -491,6 +491,8 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.apply-patch",
         "repository.save-bundle",
         "repository.split-folder",
+        "repository.last-pull",
+        "repository.sync-tags",
         "edit.redo",
         "repository.bisect",
         "repository.add-submodule",

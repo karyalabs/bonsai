@@ -268,6 +268,32 @@ impl RepositoryModel {
         self.pump(cx);
     }
 
+    /// Runs `work` in the background beside the operation queue, for work
+    /// that isn't Git's and may take a while, like a custom command. It
+    /// reports like an operation, without undo, and refreshes afterwards.
+    pub fn run_beside(
+        &mut self,
+        name: impl Into<SharedString>,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let name = name.into();
+        let task = cx.background_spawn(async move { work() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                cx.emit(RepositoryEvent::OperationFinished {
+                    name,
+                    error: result.err().map(SharedString::from),
+                    quiet: false,
+                    undo: UndoNote::None,
+                });
+                this.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Like [`Self::run`], with hints that let undo reverse it exactly, such
     /// as the files a discard throws away.
     pub fn run_with(

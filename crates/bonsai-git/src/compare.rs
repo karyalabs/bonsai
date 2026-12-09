@@ -21,7 +21,37 @@ pub struct Comparison {
     pub files_changed: usize,
     pub insertions: usize,
     pub deletions: usize,
+    /// Commits in `ahead` that `base` already has under another hash, such
+    /// as ones cherry-picked or rebased onto it. Empty when the sides are
+    /// too far apart to check.
+    pub already_in_base: Vec<Oid>,
 }
+
+impl Comparison {
+    /// The commits in `ahead` that `base` doesn't have in any form, oldest
+    /// first as they'd be picked; `None` when some weren't loaded or one
+    /// is a merge, which a pick can't take as it is.
+    #[must_use]
+    pub fn missing_from_base(&self) -> Option<Vec<Oid>> {
+        if self.ahead.len() < self.ahead_count
+            || self.ahead.iter().any(|commit| commit.parents.len() > 1)
+        {
+            return None;
+        }
+        Some(
+            self.ahead
+                .iter()
+                .rev()
+                .map(|commit| commit.oid.clone())
+                .filter(|oid| !self.already_in_base.contains(oid))
+                .collect(),
+        )
+    }
+}
+
+/// Past this many commits on the two sides together, finding which are
+/// already in the base (by patch) takes too long to do on every compare.
+const CHERRY_MARK_LIMIT: usize = 500;
 
 impl Repository {
     /// Compares `head` with `base`, listing up to `limit` commits a side.
@@ -73,6 +103,30 @@ impl Repository {
             )
         };
         let ahead = side(head, base)?;
+        let already_in_base = if ahead_count > 0 && ahead_count + behind_count <= CHERRY_MARK_LIMIT
+        {
+            let marked = self.git().run(
+                &self
+                    .git()
+                    .command([
+                        "rev-list",
+                        "--cherry-mark",
+                        "--right-only",
+                        "--no-merges",
+                        &format!("{base}...{head}"),
+                        "--",
+                    ])
+                    .cwd(self.root()),
+            )?;
+            marked
+                .stdout_lossy()
+                .lines()
+                .filter_map(|line| line.strip_prefix('='))
+                .map(|oid| Oid::new(oid.trim()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let behind = side(base, head)?;
         let (mut files_changed, mut insertions, mut deletions) = (0, 0, 0);
         if let Some(merge_base) = &merge_base {
@@ -105,6 +159,7 @@ impl Repository {
             files_changed,
             insertions,
             deletions,
+            already_in_base,
         })
     }
 

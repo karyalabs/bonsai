@@ -122,6 +122,10 @@ pub enum RefDialog {
     RemoveSubmodule {
         path: PathBuf,
     },
+    /// Push the tags only here to `remote` and fetch the ones only there.
+    SyncTags {
+        remote: String,
+    },
     /// A branch was dropped onto the current branch, or the current branch
     /// onto another: bring `revision` into the current branch.
     Integrate {
@@ -256,6 +260,11 @@ pub struct RefsPanel {
     /// For a rebase in the Integrate dialog: the branch's merges, for the
     /// revision they were counted against, and whether to keep them.
     branch_merges: Option<(String, bonsai_git::BranchMerges)>,
+    /// For Sync Tags: how the tags differ from the remote's, once asked.
+    tag_sync: Option<(String, Result<bonsai_git::TagSync, String>)>,
+    /// Bumped on each Sync Tags load, so a slow answer for a dialog that
+    /// was closed and opened again can't replace the fresh one.
+    tag_sync_load: u64,
     keep_merges: bool,
     /// The revision merges are being counted against, so a second count
     /// doesn't start or overwrite the user's choice.
@@ -393,6 +402,8 @@ impl RefsPanel {
             checkout_new: true,
             integrate_mode: IntegrateMode::Merge,
             branch_merges: None,
+            tag_sync: None,
+            tag_sync_load: 0,
             keep_merges: false,
             counting_merges: None,
             stash_options: bonsai_git::StashOptions {
@@ -437,7 +448,44 @@ impl RefsPanel {
         self.branch_merges = None;
         self.counting_merges = None;
         self.load_branch_merges(cx);
+        self.load_tag_sync(cx);
         cx.notify();
+    }
+
+    /// Asks the remote of an open Sync Tags dialog which tags differ.
+    fn load_tag_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(RefDialog::SyncTags { remote }) = &self.dialog else {
+            return;
+        };
+        self.tag_sync = None;
+        self.tag_sync_load += 1;
+        let load = self.tag_sync_load;
+        let remote = remote.clone();
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let asked = remote.clone();
+            let sync = cx
+                .background_spawn(async move { repository.tag_sync(&asked) })
+                .await
+                .map_err(|error| error.to_string());
+            let _ = this.update(cx, |this, cx| {
+                if this.tag_sync_load == load
+                    && matches!(&this.dialog, Some(RefDialog::SyncTags { remote: open }) if *open == remote)
+                {
+                    this.tag_sync = Some((remote, sync));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The loaded tag differences for the open Sync Tags dialog.
+    fn loaded_tag_sync(&self, remote: &str) -> Option<&Result<bonsai_git::TagSync, String>> {
+        self.tag_sync
+            .as_ref()
+            .filter(|(asked, _)| asked == remote)
+            .map(|(_, sync)| sync)
     }
 
     /// Counts the current branch's merges when the Integrate dialog is set
@@ -648,6 +696,61 @@ impl RefsPanel {
         );
     }
 
+    /// Asks for a new location for the worktree at `path` and moves it.
+    fn move_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let parent = path.parent().unwrap_or(&path).to_path_buf();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let to = cx.prompt_for_new_path(&parent, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(to))) = to.await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.run(
+                    format!("Move {name}"),
+                    move |repository| repository.move_worktree(&path, &to),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where a missing worktree's folder went, and reconnects it.
+    fn find_moved_worktree(&mut self, entry: PathBuf, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Reconnect".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                view.run(
+                    format!("Reconnect {name}"),
+                    move |repository| repository.repair_worktree(&entry, &path),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     fn worktree_menu(
         &self,
         worktree: &Worktree,
@@ -657,7 +760,10 @@ impl RefsPanel {
         let this = cx.entity().downgrade();
         let path = worktree.path.clone();
         let mut items = Vec::new();
-        if !current && !worktree.prunable {
+        // Git doesn't call a locked worktree prunable, even when its
+        // folder is gone, as on an unplugged drive.
+        let missing = worktree_missing(worktree);
+        if !current && !missing {
             items.push(
                 MenuItem::new("refs.worktree.open", "Open in Tab")
                     .icon(LucideIcon::AppWindow)
@@ -667,7 +773,7 @@ impl RefsPanel {
                     })),
             );
         }
-        if !worktree.prunable {
+        if !missing {
             let reveal = path.clone();
             items.push(
                 MenuItem::new("refs.worktree.reveal", "Reveal in Finder")
@@ -683,8 +789,61 @@ impl RefsPanel {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                 }),
         );
-        if worktree.prunable {
+        let locked = worktree.locked.is_some();
+        if !worktree.main && (!missing || locked) {
             items.push(MenuItem::separator());
+            if !current && !missing {
+                items.push(
+                    MenuItem::new("refs.worktree.move", "Move…")
+                        .icon(LucideIcon::FolderInput)
+                        .disabled(locked)
+                        .on_click(with(&this, {
+                            let path = path.clone();
+                            move |view, _, cx| view.move_worktree(path.clone(), cx)
+                        })),
+                );
+            }
+            items.push(
+                MenuItem::new("refs.worktree.lock", if locked { "Unlock" } else { "Lock" })
+                    .icon(if locked {
+                        LucideIcon::LockOpen
+                    } else {
+                        LucideIcon::Lock
+                    })
+                    .on_click(with(&this, {
+                        let path = path.clone();
+                        move |view, _, cx| {
+                            let path = path.clone();
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            if locked {
+                                view.run(
+                                    format!("Unlock {name}"),
+                                    move |repository| repository.unlock_worktree(&path),
+                                    cx,
+                                );
+                            } else {
+                                view.run(
+                                    format!("Lock {name}"),
+                                    move |repository| repository.lock_worktree(&path),
+                                    cx,
+                                );
+                            }
+                        }
+                    })),
+            );
+        }
+        if missing {
+            items.push(MenuItem::separator());
+            items.push(
+                MenuItem::new("refs.worktree.find", "Find Moved Folder…")
+                    .icon(LucideIcon::FolderSearch)
+                    .on_click(with(&this, {
+                        let path = path.clone();
+                        move |view, _, cx| view.find_moved_worktree(path.clone(), cx)
+                    })),
+            );
+        }
+        if worktree.prunable {
             items.push(
                 MenuItem::new("refs.worktree.prune", "Forget Missing Worktrees")
                     .icon(LucideIcon::Eraser)
@@ -697,7 +856,6 @@ impl RefsPanel {
                     })),
             );
         } else if !worktree.main && !current {
-            items.push(MenuItem::separator());
             items.push(
                 MenuItem::new("refs.worktree.remove", "Remove…")
                     .icon(LucideIcon::Trash)
@@ -991,6 +1149,9 @@ impl RefsPanel {
             }
             Some(RefDialog::AddWorktree { .. }) => self.worktree_problem(cx).is_none(),
             Some(RefDialog::AddSubmodule) => self.submodule_problem(cx).is_none(),
+            Some(RefDialog::SyncTags { remote }) => {
+                matches!(self.loaded_tag_sync(remote), Some(Ok(sync)) if !sync.only_here.is_empty() || !sync.only_there.is_empty())
+            }
             Some(_) => true,
             None => false,
         }
@@ -1325,6 +1486,19 @@ impl RefsPanel {
                 move |repository| repository.remove_submodule(&path),
                 cx,
             ),
+            RefDialog::SyncTags { remote } => {
+                if let Some(Ok(sync)) = self.loaded_tag_sync(&remote).cloned() {
+                    self.model.update(cx, |model, cx| {
+                        model.run_network(
+                            format!("Sync tags with {remote}"),
+                            move |repository, _, _| {
+                                repository.sync_tags(&remote, &sync.only_here, &sync.only_there)
+                            },
+                            cx,
+                        );
+                    });
+                }
+            }
             RefDialog::DeleteRemoteBranch { remote, branch } => {
                 self.model.update(cx, |model, cx| {
                     model.run_network(
@@ -1680,6 +1854,12 @@ impl RefsPanel {
             &name,
             cx,
         ));
+        items.extend(crate::custom_commands::submenu(
+            crate::custom_commands::CommandTarget::Branch,
+            &crate::custom_commands::CommandSubject::Branch(name.clone()),
+            &self.model.downgrade(),
+            cx,
+        ));
         items.push(MenuItem::separator());
         items.push(
             MenuItem::new("refs.rename", "Rename…")
@@ -1905,6 +2085,21 @@ impl RefsPanel {
                         });
                     }
                 })),
+            );
+        }
+        for (i, remote) in snapshot.remotes.iter().enumerate() {
+            items.push(
+                MenuItem::new(
+                    SharedString::from(format!("refs.tag.sync.{i}")),
+                    format!("Sync All Tags with {}…", remote.name),
+                )
+                .icon(LucideIcon::ArrowDownUp)
+                .on_click(show(
+                    &this,
+                    RefDialog::SyncTags {
+                        remote: remote.name.clone(),
+                    },
+                )),
             );
         }
         if !snapshot.remotes.is_empty() {
@@ -2201,6 +2396,12 @@ impl RefsPanel {
                 "Clones another repository into a folder of this one, pinned at its current commit. Commit the change to share it."
                     .to_owned(),
                 "Add Submodule",
+                false,
+            ),
+            RefDialog::SyncTags { remote } => (
+                format!("Sync Tags with {remote}"),
+                tag_sync_description(remote, self.loaded_tag_sync(remote)),
+                "Sync",
                 false,
             ),
             RefDialog::RemoveSubmodule { path } => (
@@ -2684,7 +2885,8 @@ impl RefsPanel {
                     || default_worktree_folder(main, worktree.branch.as_deref().unwrap_or(""))
                         == worktree.path
             });
-            let (icon, trailing) = if worktree.prunable {
+            let missing = worktree_missing(worktree);
+            let (icon, trailing) = if missing {
                 (
                     LucideIcon::TriangleExclamationPoint,
                     Some("missing".to_owned()),
@@ -2698,7 +2900,7 @@ impl RefsPanel {
                 SharedString::from(format!("worktree:{}", worktree.path.display())),
                 label,
             )
-            .icon(lucide(icon).size(px(16.)).text_color(if worktree.prunable {
+            .icon(lucide(icon).size(px(16.)).text_color(if missing {
                 c.warning
             } else {
                 c.sidebar_foreground
@@ -2714,7 +2916,7 @@ impl RefsPanel {
                         .child(trailing),
                 );
             }
-            if !current && !worktree.prunable {
+            if !current && !missing {
                 let path = worktree.path.clone();
                 item = item.on_activate(with(&this, move |_, _, cx| {
                     cx.emit(RefsEvent::OpenRepository(path.clone()));
@@ -3422,6 +3624,82 @@ impl Render for RefsPanel {
         div()
             .child(context_menu(&self.menu, "Branch actions", list))
             .child(self.render_dialog(window, cx))
+    }
+}
+
+/// Whether a linked worktree's folder is gone. Git marks it prunable, but
+/// not when it's locked.
+fn worktree_missing(worktree: &Worktree) -> bool {
+    worktree.prunable || (!worktree.main && !worktree.bare && !worktree.path.exists())
+}
+
+/// What Sync Tags will do, or why it can't yet.
+fn tag_sync_description(
+    remote: &str,
+    sync: Option<&Result<bonsai_git::TagSync, String>>,
+) -> String {
+    const SHOWN: usize = 8;
+    let list = |names: &[String]| {
+        let mut text = names
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if names.len() > SHOWN {
+            let _ = std::fmt::Write::write_fmt(
+                &mut text,
+                format_args!(" and {} more", names.len() - SHOWN),
+            );
+        }
+        text
+    };
+    let count = |n: usize| {
+        if n == 1 {
+            "1 tag".to_owned()
+        } else {
+            format!("{n} tags")
+        }
+    };
+    match sync {
+        None => format!("Asking {remote} which tags it has…"),
+        Some(Err(error)) => format!("Bonsai couldn't ask {remote} for its tags. {error}"),
+        Some(Ok(sync)) => {
+            let mut lines = Vec::new();
+            if !sync.only_here.is_empty() {
+                lines.push(format!(
+                    "Push {} only here: {}.",
+                    count(sync.only_here.len()),
+                    list(&sync.only_here)
+                ));
+            }
+            if !sync.only_there.is_empty() {
+                lines.push(format!(
+                    "Fetch {} only on {remote}: {}.",
+                    count(sync.only_there.len()),
+                    list(&sync.only_there)
+                ));
+            }
+            if !sync.different.is_empty() {
+                lines.push(if sync.different.len() == 1 {
+                    format!(
+                        "1 tag points somewhere else on {remote}, so it stays as it is on both sides: {}.",
+                        list(&sync.different)
+                    )
+                } else {
+                    format!(
+                        "{} point somewhere else on {remote}, so they stay as they are on both sides: {}.",
+                        count(sync.different.len()),
+                        list(&sync.different)
+                    )
+                });
+            }
+            if lines.is_empty() {
+                format!("Your tags and {remote}'s already match.")
+            } else {
+                lines.join("\n\n")
+            }
+        }
     }
 }
 

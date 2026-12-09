@@ -114,3 +114,39 @@ fn lists_the_paths_a_branch_changed_since_it_left_its_base() {
     }
     assert!(!root.join("x").exists());
 }
+
+#[test]
+fn knows_which_commits_the_base_already_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    run(root, &["config", "user.name", "Ada Lovelace"]);
+    run(root, &["config", "user.email", "ada@example.com"]);
+    commit(root, "README.md", "hi\n", "Start");
+    run(root, &["checkout", "-q", "-b", "feature"]);
+    commit(root, "a.rs", "a\n", "Add a");
+    commit(root, "b.rs", "b\n", "Add b");
+    commit(root, "c.rs", "c\n", "Add c");
+    let b = run(root, &["rev-parse", "HEAD~1"]);
+    run(root, &["checkout", "-q", "main"]);
+    run(root, &["cherry-pick", &b]);
+
+    let comparison = repository.compare("main", "feature", 100).unwrap();
+    assert_eq!(comparison.already_in_base.len(), 1);
+    assert_eq!(comparison.already_in_base[0].as_str(), b);
+    let missing: Vec<String> = comparison
+        .missing_from_base()
+        .unwrap()
+        .iter()
+        .map(|oid| run(root, &["log", "-1", "--format=%s", oid.as_str()]))
+        .collect();
+    assert_eq!(missing, ["Add a", "Add c"], "oldest first, without b");
+    // Not when some weren't loaded.
+    assert!(
+        repository
+            .compare("main", "feature", 1)
+            .unwrap()
+            .missing_from_base()
+            .is_none()
+    );
+}

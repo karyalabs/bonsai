@@ -1021,6 +1021,15 @@ impl FilesView {
                 .icon(LucideIcon::Eraser)
                 .on_click(emit(&this, FilesEvent::Purge, &path)),
         );
+        // At a past revision the file may not be in the work tree.
+        if at_work_tree {
+            items.extend(crate::custom_commands::submenu(
+                crate::custom_commands::CommandTarget::File,
+                &crate::custom_commands::CommandSubject::File(path.to_string_lossy().into_owned()),
+                &self.model.downgrade(),
+                cx,
+            ));
+        }
         items
     }
 

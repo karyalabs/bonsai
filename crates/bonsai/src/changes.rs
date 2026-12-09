@@ -1391,6 +1391,12 @@ impl ChangesView {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                     }),
             );
+            items.extend(crate::custom_commands::submenu(
+                crate::custom_commands::CommandTarget::File,
+                &crate::custom_commands::CommandSubject::File(path.to_string_lossy().into_owned()),
+                &self.model.downgrade(),
+                cx,
+            ));
         }
         self.menu.update(cx, |menu, cx| menu.set_items(items, cx));
     }

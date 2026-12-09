@@ -219,10 +219,32 @@ fn force_push_with_lease_refuses_unseen_commits() {
         .unwrap_err();
     assert_eq!(error.sync_failure(), Some(SyncFailure::StaleLease));
 
-    // After fetching, the lease matches and the force push goes through.
+    // A fetch alone (as background fetch does) isn't enough: a's branch
+    // never took b's commit in, so the push still stops.
     s.a.fetch(Some("origin"), false, None, None).unwrap();
+    let error =
+        s.a.push(
+            &PushRequest::new("origin", "main").force_with_lease(),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.sync_failure(), Some(SyncFailure::NotIncluded));
+
+    // Overwriting on purpose names the commit it replaces, and stops if the
+    // remote moved on from it.
+    let theirs = run(s.a.root(), &["rev-parse", "origin/main"]);
+    let stale = run(s.a.root(), &["rev-parse", "origin/main~1"]);
+    let error =
+        s.a.push(
+            &PushRequest::new("origin", "main").overwriting(stale.trim()),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.sync_failure(), Some(SyncFailure::StaleLease));
     s.a.push(
-        &PushRequest::new("origin", "main").force_with_lease(),
+        &PushRequest::new("origin", "main").overwriting(theirs.trim()),
         None,
         None,
     )
@@ -323,4 +345,137 @@ fn force_pushes_a_rebased_stack_in_one_go() {
         run(&s.remote, &["rev-parse", "part-1~1"]),
         run(&s.remote, &["rev-parse", "main"])
     );
+}
+
+#[test]
+fn syncs_tags_both_ways_and_leaves_different_ones_alone() {
+    let setup = setup();
+    let (a, b) = (setup.a.root().to_path_buf(), setup.b.root().to_path_buf());
+    run(&a, &["tag", "v1"]);
+    run(&a, &["tag", "-a", "v2", "-m", "Two"]);
+    run(&a, &["push", "-q", "origin", "v2"]);
+    run(&b, &["fetch", "-q", "--no-tags"]);
+    run(&b, &["tag", "from-b"]);
+    run(&b, &["push", "-q", "origin", "from-b"]);
+    commit(&a, "two.txt", "2");
+    run(&a, &["tag", "clash"]);
+    run(&b, &["tag", "clash", "HEAD"]);
+    run(&b, &["push", "-q", "origin", "clash"]);
+
+    let sync = setup.a.tag_sync("origin").unwrap();
+    assert_eq!(sync.only_here, ["v1"]);
+    assert_eq!(sync.only_there, ["from-b"]);
+    assert_eq!(sync.different, ["clash"]);
+
+    setup
+        .a
+        .sync_tags("origin", &sync.only_here, &sync.only_there)
+        .unwrap();
+    let after = setup.a.tag_sync("origin").unwrap();
+    assert!(after.only_here.is_empty() && after.only_there.is_empty());
+    assert_eq!(after.different, ["clash"], "left alone");
+}
+
+#[test]
+fn a_refused_tag_push_still_fetches_the_remote_tags() {
+    let setup = setup();
+    let (a, b) = (setup.a.root().to_path_buf(), setup.b.root().to_path_buf());
+    run(&b, &["tag", "from-b"]);
+    run(&b, &["push", "-q", "origin", "from-b"]);
+    run(&a, &["tag", "mine"]);
+    // The remote refuses every push.
+    let hook = setup.remote.join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let sync = setup.a.tag_sync("origin").unwrap();
+    assert!(
+        setup
+            .a
+            .sync_tags("origin", &sync.only_here, &sync.only_there)
+            .is_err()
+    );
+    let after = setup.a.tag_sync("origin").unwrap();
+    assert!(
+        after.only_there.is_empty(),
+        "fetched despite the refused push"
+    );
+    assert_eq!(after.only_here, ["mine"]);
+}
+
+#[test]
+fn force_push_after_rebasing_onto_fetched_commits_goes_through() {
+    let s = setup();
+    commit(s.b.root(), "b.txt", "b");
+    s.b.push(&PushRequest::new("origin", "main"), None, None)
+        .unwrap();
+    commit(s.a.root(), "a.txt", "a");
+    s.a.fetch(Some("origin"), false, None, None).unwrap();
+    run(s.a.root(), &["rebase", "-q", "origin/main"]);
+    run(s.a.root(), &["commit", "-q", "--amend", "-m", "reworded"]);
+    s.a.push(
+        &PushRequest::new("origin", "main").force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&s.remote, &["log", "-2", "--format=%s", "main"]).trim(),
+        "reworded\nb.txt"
+    );
+}
+
+#[test]
+fn force_push_works_on_a_fresh_clone_and_a_renamed_upstream() {
+    let s = setup();
+    // b is a fresh clone: its remote-tracking ref has no reflog.
+    run(
+        s.b.root(),
+        &["commit", "-q", "--amend", "-m", "amended in b"],
+    );
+    s.b.push(
+        &PushRequest::new("origin", "main").force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // A local branch pushed under another name.
+    run(s.a.root(), &["fetch", "-q"]);
+    run(s.a.root(), &["switch", "-q", "-c", "mine", "origin/main"]);
+    run(s.a.root(), &["push", "-q", "origin", "mine:theirs"]);
+    run(s.a.root(), &["fetch", "-q"]);
+    run(
+        s.a.root(),
+        &["commit", "-q", "--amend", "-m", "amended mine"],
+    );
+    s.a.push(
+        &PushRequest::new("origin", "mine")
+            .to_branch("theirs")
+            .force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&s.remote, &["log", "-1", "--format=%s", "theirs"]).trim(),
+        "amended mine"
+    );
+}
+
+#[test]
+fn force_push_after_the_reflog_was_cleared_relies_on_the_lease() {
+    let s = setup();
+    run(s.a.root(), &["commit", "-q", "--amend", "-m", "rewritten"]);
+    run(s.a.root(), &["reflog", "expire", "--expire=now", "--all"]);
+    s.a.push(
+        &PushRequest::new("origin", "main").force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
 }
