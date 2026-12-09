@@ -333,11 +333,21 @@ impl RebaseSheet {
     /// Why the plan can't run, if it can't.
     fn problem(&self) -> Option<String> {
         let first = self.steps.iter().find(|s| s.action != RebaseAction::Drop);
+        if self.paused {
+            let can_join_first = self.plan.as_ref().is_some_and(|p| p.can_join_first);
+            return match first {
+                Some(step) if step.action.joins() && !can_join_first => Some(format!(
+                    "\u{201c}{}\u{201d} has no commit of this rebase to fold into yet. Pick it, or move it down.",
+                    step.summary()
+                )),
+                _ => None,
+            };
+        }
         match first {
             None if self.base.is_none() => {
                 return Some("A branch needs at least one commit. Keep one.".into());
             }
-            Some(step) if step.action.joins() && !self.paused => {
+            Some(step) if step.action.joins() => {
                 return Some(format!(
                     "\u{201c}{}\u{201d} has no commit above it to join. Pick it, or move it down.",
                     step.summary()
@@ -391,11 +401,20 @@ impl RebaseSheet {
     /// command on each.
     fn rewrites(&self) -> bool {
         if let Some(plan) = &self.plan {
+            // Continuing never stops for a new message, so a reword from
+            // the command line is a pick here.
+            let shown = |a: RebaseAction| {
+                if a == RebaseAction::Reword {
+                    RebaseAction::Pick
+                } else {
+                    a
+                }
+            };
             return self
                 .steps
                 .iter()
-                .map(|s| (&s.oid, s.action))
-                .ne(plan.steps.iter().map(|s| (&s.oid, s.action)));
+                .map(|s| (&s.oid, shown(s.action)))
+                .ne(plan.steps.iter().map(|s| (&s.oid, shown(s.action))));
         }
         self.steps.iter().any(|s| {
             s.action != RebaseAction::Pick
@@ -424,7 +443,8 @@ impl RebaseSheet {
         if let Some(plan) = self.plan.clone() {
             let steps = self.steps.clone();
             self.model.update(cx, |model, cx| {
-                model.run(
+                // Moves no refs, so nothing to undo.
+                model.run_read_only(
                     "Change the rebase's remaining steps",
                     move |repository| repository.set_rebase_plan(&plan, &steps),
                     cx,
@@ -475,6 +495,7 @@ impl RebaseSheet {
         let step = self.steps[index].clone();
         let editing = self.editing == Some(index);
         let actions = self.actions();
+        let paused = self.paused;
         let this = cx.entity().downgrade();
         let label = step.summary().to_owned();
         SortableRow::new(
@@ -490,9 +511,14 @@ impl RebaseSheet {
                     .and_then(|m| m.lines().next())
                     .unwrap_or_else(|| step.summary())
                     .to_owned();
+                let shown = if paused && step.action == RebaseAction::Reword {
+                    RebaseAction::Pick
+                } else {
+                    step.action
+                };
                 let selected = actions
                     .iter()
-                    .position(|a| *a == step.action)
+                    .position(|a| *a == shown)
                     .map(|i| SharedString::from(i.to_string()));
                 let mut group =
                     ToggleGroup::new(SharedString::from(format!("rebase.action.{}", step.oid)))
@@ -571,7 +597,7 @@ impl RebaseSheet {
                             .when(step.new_message.is_some(), |this| {
                                 this.text_color(c.primary)
                             })
-                            .when(step.action == RebaseAction::Reword, |this| {
+                            .when(step.action == RebaseAction::Reword && !paused, |this| {
                                 this.cursor_pointer().on_click(move |_, window, cx| {
                                     let _ = on_edit.update(cx, |sheet, cx| {
                                         sheet.edit_message(index, window, cx);

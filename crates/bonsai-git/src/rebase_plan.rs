@@ -19,6 +19,10 @@ enum Line {
 pub struct RebasePlan {
     /// The commits still to apply, in order.
     pub steps: Vec<RebaseStep>,
+    /// Whether the rebase has made a commit yet, so a first remaining step
+    /// can squash or fix up into it. Before then, that would rewrite the
+    /// commit the rebase started from.
+    pub can_join_first: bool,
     /// The todo list as read, with commit lines pointing into `steps` as
     /// they were then.
     lines: Vec<Line>,
@@ -100,7 +104,58 @@ impl RebasePlan {
     }
 }
 
+/// A commit line's action and commit, as written.
+type CommitLine = (RebaseAction, String);
+
+/// The todo list's lines, and its commit lines' actions and commits. Refuses
+/// a plan whose lines are tied to particular commits in ways moving them
+/// would break: merges kept with labels, `fixup -C`, and the commands
+/// Bonsai adds to reword, re-author or re-date commits.
+fn classify(text: &str) -> Result<(Vec<Line>, Vec<CommitLine>)> {
+    let mut lines = Vec::new();
+    let mut short = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let command = trimmed.split_whitespace().next().unwrap_or_default();
+        if matches!(command, "l" | "label" | "t" | "reset" | "m" | "merge") {
+            return Err(Error::Refused(
+                "This rebase keeps merges, so its steps can't be rearranged here.".to_owned(),
+            ));
+        }
+        if (matches!(command, "x" | "exec") && trimmed.contains("bonsai-rebase"))
+            || (action(command).is_some() && commit_line(trimmed).is_none())
+        {
+            return Err(Error::Refused(
+                "This rebase changes messages or authors as it goes, so its steps can't be rearranged here.".to_owned(),
+            ));
+        }
+        match commit_line(trimmed) {
+            Some((action, oid)) => {
+                lines.push(Line::Step(short.len()));
+                short.push((action, oid.to_owned()));
+            }
+            None => lines.push(Line::Other(trimmed.to_owned())),
+        }
+    }
+    if short.is_empty() {
+        return Err(Error::Refused(
+            "The paused rebase has no commits left to apply.".to_owned(),
+        ));
+    }
+    Ok((lines, short))
+}
+
 impl Repository {
+    /// Whether a paused rebase has steps [`Self::rebase_plan`] can change,
+    /// from its todo list alone (no Git commands), to offer the change.
+    #[must_use]
+    pub fn rebase_has_plan(&self) -> bool {
+        std::fs::read_to_string(self.todo_path()).is_ok_and(|text| classify(&text).is_ok())
+    }
+
     fn todo_path(&self) -> PathBuf {
         self.git_dir().join("rebase-merge").join("git-rebase-todo")
     }
@@ -114,32 +169,7 @@ impl Repository {
         let path = self.todo_path();
         let text = std::fs::read_to_string(&path)
             .map_err(|_| Error::Refused("No paused rebase has steps left to change.".to_owned()))?;
-        let mut lines = Vec::new();
-        let mut short = Vec::new();
-        for raw in text.lines() {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let command = trimmed.split_whitespace().next().unwrap_or_default();
-            if matches!(command, "l" | "label" | "t" | "reset" | "m" | "merge") {
-                return Err(Error::Refused(
-                    "This rebase keeps merges, so its steps can't be rearranged here.".to_owned(),
-                ));
-            }
-            match commit_line(trimmed) {
-                Some((action, oid)) => {
-                    lines.push(Line::Step(short.len()));
-                    short.push((action, oid.to_owned()));
-                }
-                None => lines.push(Line::Other(trimmed.to_owned())),
-            }
-        }
-        if short.is_empty() {
-            return Err(Error::Refused(
-                "The paused rebase has no commits left to apply.".to_owned(),
-            ));
-        }
+        let (lines, short) = classify(&text)?;
         let git = self.git();
         let mut args = vec![
             "log".to_owned(),
@@ -191,7 +221,18 @@ impl Repository {
                     .to_owned(),
             ));
         }
-        Ok(RebasePlan { steps, lines })
+        let onto = std::fs::read_to_string(self.git_dir().join("rebase-merge").join("onto"))
+            .map_or_default(|text| text.trim().to_owned());
+        let head = git
+            .run(&git.command(["rev-parse", "HEAD"]).cwd(self.root()))?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        Ok(RebasePlan {
+            steps,
+            can_join_first: !onto.is_empty() && head != onto,
+            lines,
+        })
     }
 
     /// Writes `steps` (the plan's own commits, in a new order or with new
@@ -213,6 +254,16 @@ impl Repository {
         {
             return Err(Error::Refused(
                 "The rebase moved on since its steps were read. Open them again.".to_owned(),
+            ));
+        }
+        if !now.can_join_first
+            && steps
+                .iter()
+                .find(|s| s.action != RebaseAction::Drop)
+                .is_some_and(|s| s.action.joins())
+        {
+            return Err(Error::Refused(
+                "The first commit left has no commit of this rebase to fold into. Pick it, or move it down.".to_owned(),
             ));
         }
         let mut ours: Vec<&Oid> = steps.iter().map(|s| &s.oid).collect();
@@ -256,6 +307,7 @@ mod tests {
     #[test]
     fn keeps_other_lines_after_the_commit_they_followed() {
         let plan = RebasePlan {
+            can_join_first: true,
             steps: vec![
                 step("aaa", RebaseAction::Pick),
                 step("bbb", RebaseAction::Pick),
@@ -276,6 +328,17 @@ mod tests {
             plan.render(&reordered).unwrap(),
             "exec make\nfixup bbb Subject bbb\nexec make test\ndrop aaa Subject aaa\nupdate-ref refs/heads/a\n"
         );
+    }
+
+    #[test]
+    fn refuses_plans_tied_to_their_commits() {
+        assert!(classify("pick a1 x\nlabel onto\n").is_err());
+        assert!(classify("pick a1 x\nfixup -C b2 y\n").is_err());
+        assert!(
+            classify("pick a1 x\nexec test HEAD = $(cat /r/.git/bonsai-rebase/head-0)\n").is_err()
+        );
+        assert!(classify("noop\n").is_err());
+        assert!(classify("pick a1 x\nexec make\nupdate-ref refs/heads/b\n").is_ok());
     }
 
     #[test]
