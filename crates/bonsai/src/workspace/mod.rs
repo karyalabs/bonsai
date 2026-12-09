@@ -30,9 +30,9 @@ pub use git_flow::{GIT_FLOW, GitFlowDialog, GitFlowEvent, GitFlowStatus};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task,
-    Window, div, img, prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, ObjectFit, OperatingSystem, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    StyledImage as _, Subscription, Task, Window, div, img, prelude::FluentBuilder as _, px,
 };
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
 pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
@@ -80,6 +80,7 @@ use crate::{
         context_menu::context_menu,
         dialog::{DialogHandle, dialog, dialog_popup, dialog_with},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
+        kbd::{Kbd, format_shortcut},
         menu::{MenuItem, MenuState},
         resizable::{PaneLimits, Resizable},
         sidebar::{Sidebar, SidebarItem, sidebar_badge, sidebar_group_label},
@@ -254,6 +255,9 @@ pub struct Workspace {
     recent_summaries_at: Option<Instant>,
     /// A path to open Purge from History for on the next render.
     purge_requested: Option<PathBuf>,
+    /// Repositories to open once the named operation in the given tab's
+    /// repository succeeds.
+    open_after: Vec<(gpui_kit::EntityId, SharedString, PathBuf)>,
     /// A tag a release was asked for, opened on the next render.
     release_requested: Option<String>,
     /// A release the Releases view asked to edit.
@@ -367,6 +371,7 @@ impl Workspace {
             recent_summaries_task: None,
             recent_summaries_at: None,
             purge_requested: None,
+            open_after: Vec::new(),
             release_requested: None,
             release_edit_requested: None,
             release_handle: DialogHandle::new(false),
@@ -476,10 +481,14 @@ impl Workspace {
             let events = cx.subscribe(&model, |this, model, event: &RepositoryEvent, cx| {
                 match event {
                     RepositoryEvent::OperationFinished {
+                        name,
                         error: Some(error),
                         quiet: false,
                         ..
                     } => {
+                        let id = model.entity_id();
+                        this.open_after
+                            .retain(|(waiting, operation, _)| *waiting != id || operation != name);
                         this.message = Some(error.clone());
                         this.message_details = Some(error.clone());
                     }
@@ -492,6 +501,17 @@ impl Workspace {
                         // A later success makes an earlier failure moot.
                         if this.message.is_some() && this.message == this.message_details {
                             this.message = None;
+                        }
+                        let id = model.entity_id();
+                        if let Some(index) = this
+                            .open_after
+                            .iter()
+                            .position(|(waiting, operation, _)| *waiting == id && operation == name)
+                        {
+                            let (_, _, path) = this.open_after.remove(index);
+                            if let Err(error) = this.open_path(&path, true, cx) {
+                                this.message = Some(error);
+                            }
                         }
                         if let Some(notice) = finished_notice(name, undo, &model, cx) {
                             this.toasts.update(cx, |toasts, cx| {
@@ -669,8 +689,14 @@ impl Workspace {
                     cx.notify();
                 });
             let history_target = history.downgrade();
+            let stash_refs = refs.downgrade();
             let diff_events = cx.subscribe(&diff, move |this, _, event: &DiffPaneEvent, cx| {
                 match event {
+                    DiffPaneEvent::ApplyStash { stash, drop } => {
+                        let _ =
+                            stash_refs.update(cx, |refs, cx| refs.apply_stash(stash, *drop, cx));
+                        return;
+                    }
                     DiffPaneEvent::ShowInHistory(oid) => {
                         let _ = history_target.update(cx, |history, cx| history.reveal(oid, cx));
                     }
@@ -687,6 +713,7 @@ impl Workspace {
             let files_events = cx.subscribe(&files, move |this, _, event: &FilesEvent, cx| {
                 match event {
                     FilesEvent::Purge(path) => this.purge_requested = Some(path.clone()),
+                    FilesEvent::Split(folder) => this.split_folder(folder.clone(), cx),
                     FilesEvent::History(path) => {
                         let search = crate::history::path_search(path);
                         let _ =
@@ -725,8 +752,14 @@ impl Workspace {
                                     .map_or((None, SharedString::default()), |(oid, summary)| {
                                         (Some(DiffTarget::Commit(oid)), summary)
                                     });
-                                let _ =
-                                    reflog_diff.update(cx, |diff, cx| diff.show(target, title, cx));
+                                let _ = reflog_diff.update(cx, |diff, cx| {
+                                    diff.show_with(
+                                        target,
+                                        title,
+                                        Some(crate::diff_pane::NOTHING_IN_REFLOG),
+                                        cx,
+                                    );
+                                });
                             }
                         }
                         ReflogEvent::ShowInHistory(oid) => {
@@ -1837,6 +1870,90 @@ impl Workspace {
                     move |repository| repository.save_bundle(&path),
                     cx,
                 );
+            });
+        })
+        .detach();
+    }
+
+    fn on_split_folder(
+        &mut self,
+        _: &commands::SplitFolder,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let root = model.read(cx).repository().root().to_path_buf();
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Split".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let inside = canonical(&chosen)
+                    .strip_prefix(canonical(&root))
+                    .ok()
+                    .filter(|folder| !folder.as_os_str().is_empty())
+                    .map(Path::to_path_buf);
+                if let Some(folder) = inside {
+                    this.split_folder(folder, cx);
+                } else {
+                    this.message = Some("Choose a folder inside this repository.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where the new repository goes, then splits `folder` (relative
+    /// to the root) into it and opens it.
+    fn split_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let root = model.read(cx).repository().root().to_path_buf();
+        let directory = root
+            .parent()
+            .map_or_else(|| root.clone(), Path::to_path_buf);
+        let suggested = folder
+            .file_name()
+            .map_or_else(|| "split".to_owned(), |n| n.to_string_lossy().into_owned());
+        let path = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(destination))) = path.await else {
+                return;
+            };
+            let name: SharedString = format!(
+                "Split {} into {}",
+                folder.display(),
+                destination.file_name().map_or_else(
+                    || destination.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
+            )
+            .into();
+            let _ = this.update(cx, |this, cx| {
+                this.open_after
+                    .push((model.entity_id(), name.clone(), destination.clone()));
+                model.update(cx, |model, cx| {
+                    model.run_read_only(
+                        name,
+                        move |repository| {
+                            repository.split_folder(&folder, &destination).map(|_| ())
+                        },
+                        cx,
+                    );
+                });
             });
         })
         .detach();
@@ -3090,6 +3207,9 @@ impl Workspace {
             HostedEvent::ShowIssue(number) => {
                 this.show_hosted_item(Section::Issues, *number, cx);
             }
+            HostedEvent::Compare { base, head } => {
+                this.compare(base.clone(), head.clone(), cx);
+            }
             HostedEvent::ShowCommit(sha) => {
                 if let Some(history) = this.tabs.get(this.active).map(|tab| tab.history.clone()) {
                     let oid = Oid::new(sha.clone());
@@ -4112,7 +4232,7 @@ impl Workspace {
                 .bg(c.background)
                 .when(available, |this| {
                     this.cursor_pointer()
-                        .hover(|this| this.bg(c.accent).border_color(c.ring))
+                        .hover(|this| this.bg(c.muted).border_color(c.input))
                 })
                 .when(!available, |this| this.opacity(0.5))
                 .child(
@@ -4130,16 +4250,7 @@ impl Workspace {
                                 .bg(c.primary.opacity(0.1))
                                 .child(lucide(icon).size(px(17.)).text_color(c.primary)),
                         )
-                        .child(
-                            div()
-                                .px(px(5.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(c.border)
-                                .text_xs()
-                                .text_color(c.muted_foreground)
-                                .child(keys),
-                        ),
+                        .child(Kbd::shortcut(keys)),
                 )
                 .child(
                     div()
@@ -4170,7 +4281,7 @@ impl Workspace {
                     LucideIcon::FolderOpen,
                     "Open Repository",
                     "A Git folder on this Mac",
-                    "⌘O",
+                    "secondary-o",
                 )
                 .when(available, |this| {
                     this.on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx)))
@@ -4182,7 +4293,7 @@ impl Workspace {
                     LucideIcon::Download,
                     "Clone",
                     "From GitHub, GitLab or any URL",
-                    "⇧⌘O",
+                    "secondary-shift-o",
                 )
                 .when(available, |this| {
                     this.on_click(
@@ -4196,7 +4307,7 @@ impl Workspace {
                     LucideIcon::FolderPlus,
                     "New Repository",
                     "Start one in a new folder",
-                    "⌘N",
+                    "secondary-n",
                 )
                 .when(available, |this| {
                     this.on_click(cx.listener(|this, _, window, cx| this.show_new_repo(window, cx)))
@@ -4431,7 +4542,7 @@ impl Workspace {
                         self.remote_browser().cloned(),
                         gpui_kit::ParentElement::child,
                     )
-                    .child(welcome_highlights(c))
+                    .child(welcome_highlights(c, cx.platform_info().os))
                     .child(
                         div()
                             .flex()
@@ -4534,7 +4645,10 @@ impl Workspace {
                 });
                 let state = state.read(cx).0.clone();
                 state.update(cx, |state, cx| state.focus(window, cx));
+                // The input border, a step lighter than the surface border,
+                // keeps the palette apart from the overlay in dark mode.
                 command_dialog_popup("workspace.palette.popup", &state, cx)
+                    .border_color(UiTheme::read(cx).colors.input)
             },
             window,
             cx,
@@ -4643,8 +4757,9 @@ fn commit_notice(
 /// small, frequent ones (staging) show nothing.
 #[must_use]
 pub fn success_title(operation: &str) -> Option<String> {
-    const CONFIRMED: [&str; 14] = [
+    const CONFIRMED: [&str; 15] = [
         "Export",
+        "Split",
         "Save",
         "Fetch",
         "Pull",
@@ -4672,6 +4787,7 @@ pub fn past_tense(operation: &str) -> String {
     const VERBS: &[(&str, &str)] = &[
         ("Export", "Exported"),
         ("Save", "Saved"),
+        ("Split", "Split"),
         ("Create", "Created"),
         ("Delete", "Deleted"),
         ("Rename", "Renamed"),
@@ -4917,6 +5033,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_git_flow))
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_save_bundle))
+            .on_action(cx.listener(Self::on_split_folder))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_commit_and_push))
@@ -5014,10 +5131,16 @@ pub(crate) fn bonsai_mark(mode: ThemeMode) -> Arc<Image> {
     }
 }
 
+/// A sentence that starts with a shortcut, written the way `os` writes it:
+/// "⌘K does everything" on macOS and "Ctrl+K does everything" elsewhere.
+fn shortcut_sentence(source: &str, rest: &str, os: OperatingSystem) -> SharedString {
+    format!("{} {rest}", format_shortcut(source, os)).into()
+}
+
 /// Four things worth knowing on day one, on the Welcome screen, so the
 /// features that make Bonsai different are seen before they're needed.
-fn welcome_highlights(c: &UiColors) -> impl IntoElement + use<> {
-    let card = |icon: LucideIcon, title: &'static str, body: &'static str| {
+fn welcome_highlights(c: &UiColors, os: OperatingSystem) -> impl IntoElement + use<> {
+    let card = |icon: LucideIcon, title: SharedString, body: &'static str| {
         div()
             .w(px(290.))
             .min_h(px(84.))
@@ -5067,22 +5190,22 @@ fn welcome_highlights(c: &UiColors) -> impl IntoElement + use<> {
                 .gap(px(12.))
                 .child(card(
                     LucideIcon::Command,
-                    "⌘K does everything",
+                    shortcut_sentence("secondary-k", "does everything", os),
                     "Type what you want to do. It also suggests what's next for the repository.",
                 ))
                 .child(card(
                     LucideIcon::Undo2,
-                    "⌘Z undoes Git",
+                    shortcut_sentence("secondary-z", "undoes Git", os),
                     "Undo a commit, a branch switch, a discard or a deleted branch.",
                 ))
                 .child(card(
                     LucideIcon::ShieldExclamationPoint,
-                    "Purge a leaked secret",
+                    "Purge a leaked secret".into(),
                     "Find .env files and credentials in history and remove them from every commit.",
                 ))
                 .child(card(
                     LucideIcon::GitPullRequest,
-                    "Pull requests, issues and CI",
+                    "Pull requests, issues and CI".into(),
                     "Review, merge and rerun without leaving the app, on GitHub, GitLab, Bitbucket, Gitea or Azure DevOps.",
                 )),
         )

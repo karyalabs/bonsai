@@ -10,9 +10,9 @@ use crate::{
     ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod,
     Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification,
     NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
-    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, Request, Response, Result,
-    StateFilter, TimelineEvent, Verdict, Workflow, count_lines, draft_title, github::next_link,
-    multipart_file, percent_encode,
+    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
+    Response, Result, StateFilter, TimelineEvent, Verdict, Workflow, count_lines, draft_title,
+    github::next_link, multipart_file, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -133,19 +133,52 @@ impl<C: HttpClient> Gitea<C> {
         self.get(token, format!("{}/user", self.api)).await
     }
 
-    async fn list(&self, token: &str, query: &RepositoryQuery) -> Result<Page<RemoteRepository>> {
+    async fn list(
+        &self,
+        token: &str,
+        scope: &RepositoryScope,
+        query: &RepositoryQuery,
+    ) -> Result<Page<RemoteRepository>> {
         let search = query.search.trim();
-        let first = if search.is_empty() {
-            format!("{}/user/repos?limit={PER_PAGE}", self.api)
+        let first = if query.cursor.is_some() {
+            String::new()
         } else {
-            // Repositories the account owns or can write to, by name.
-            let user = self.user(token).await?;
-            format!(
-                "{}/repos/search?q={}&uid={}&sort=updated&order=desc&limit={PER_PAGE}",
-                self.api,
-                percent_encode(search),
-                user.id
-            )
+            match scope {
+                RepositoryScope::Mine if search.is_empty() => {
+                    format!("{}/user/repos?limit={PER_PAGE}", self.api)
+                }
+                // Repositories the account owns or can write to, by name.
+                RepositoryScope::Mine => {
+                    let user = self.user(token).await?;
+                    self.search_url(search, &format!("&uid={}", user.id))
+                }
+                RepositoryScope::Starred if search.is_empty() => {
+                    format!("{}/user/starred?limit={PER_PAGE}", self.api)
+                }
+                RepositoryScope::Starred => {
+                    let user = self.user(token).await?;
+                    self.search_url(search, &format!("&starredBy={}", user.id))
+                }
+                RepositoryScope::Everywhere if search.is_empty() => {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next: None,
+                    });
+                }
+                // Every repository the account can see, descriptions too.
+                RepositoryScope::Everywhere => self.search_url(search, "&includeDesc=true"),
+                RepositoryScope::Organization(org) if search.is_empty() => format!(
+                    "{}/orgs/{}/repos?limit={PER_PAGE}",
+                    self.api,
+                    percent_encode(org)
+                ),
+                RepositoryScope::Organization(org) => {
+                    let org: Organization = self
+                        .get(token, format!("{}/orgs/{}", self.api, percent_encode(org)))
+                        .await?;
+                    self.search_url(search, &format!("&uid={}&exclusive=true", org.id))
+                }
+            }
         };
         let url = self.page_url(first, query.cursor.as_ref())?;
         let is_search = url.starts_with(&format!("{}/repos/search", self.api));
@@ -159,6 +192,15 @@ impl<C: HttpClient> Gitea<C> {
             items: items.into_iter().map(Repo::into_remote).collect(),
             next: response.header("link").and_then(next_link),
         })
+    }
+
+    /// `/repos/search` for `q` with `filter`, most recently updated first.
+    fn search_url(&self, q: &str, filter: &str) -> String {
+        format!(
+            "{}/repos/search?q={}{filter}&sort=updated&order=desc&limit={PER_PAGE}",
+            self.api,
+            percent_encode(q),
+        )
     }
 
     async fn list_pulls(
@@ -320,7 +362,32 @@ impl<C: HttpClient> Provider for Gitea<C> {
         token: &'a str,
         query: &'a RepositoryQuery,
     ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
-        Box::pin(self.list(token, query))
+        Box::pin(self.list(token, &RepositoryScope::Mine, query))
+    }
+
+    fn can_discover(&self) -> bool {
+        true
+    }
+
+    fn organizations<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let orgs: Vec<Organization> = self
+                .get(token, format!("{}/user/orgs?limit={PER_PAGE}", self.api))
+                .await?;
+            Ok(orgs
+                .into_iter()
+                .filter_map(Organization::into_path)
+                .collect())
+        })
+    }
+
+    fn discover_repositories<'a>(
+        &'a self,
+        token: &'a str,
+        scope: &'a RepositoryScope,
+        query: &'a RepositoryQuery,
+    ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
+        Box::pin(self.list(token, scope, query))
     }
 
     fn repository<'a>(
@@ -2465,6 +2532,24 @@ struct Repo {
     ssh_url: Option<String>,
     html_url: String,
     updated_at: Option<String>,
+    stars_count: Option<u64>,
+    language: Option<String>,
+}
+
+/// An organization: `username` is its path, called `name` too on newer
+/// servers.
+#[derive(Deserialize)]
+struct Organization {
+    #[serde(default)]
+    id: u64,
+    username: Option<String>,
+    name: Option<String>,
+}
+
+impl Organization {
+    fn into_path(self) -> Option<String> {
+        self.username.or(self.name).filter(|path| !path.is_empty())
+    }
 }
 
 impl Repo {
@@ -2482,6 +2567,8 @@ impl Repo {
             clone_ssh: self.ssh_url.filter(|s| !s.is_empty()),
             web_url: self.html_url,
             updated_at: self.updated_at,
+            stars: self.stars_count,
+            language: self.language.filter(|l| !l.is_empty()),
         }
     }
 }

@@ -694,14 +694,12 @@ impl RefsPanel {
                     view.apply_stash(&apply, false, cx);
                 },
             )),
-            item(
-                "refs.stash.pop",
-                "Pop (Apply and Drop)",
-                LucideIcon::PackageOpen,
-            )
-            .on_click(with(&this, move |view, _, cx| {
-                view.apply_stash(&pop, true, cx);
-            })),
+            item("refs.stash.pop", "Apply and Drop", LucideIcon::PackageOpen).on_click(with(
+                &this,
+                move |view, _, cx| {
+                    view.apply_stash(&pop, true, cx);
+                },
+            )),
             item("refs.stash.view", "View Changes", LucideIcon::FileDiff)
                 .on_click(with(&this, move |panel, _, cx| panel.view_stash(&view, cx))),
             item(

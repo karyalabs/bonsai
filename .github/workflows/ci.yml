@@ -2,12 +2,17 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
   merge_group:
 
+# A pull request's new push cancels its older run. On main, a run in
+# progress finishes, and only the newest waiting push runs after it: the
+# Release workflow follows CI on whichever main commit passes, so an older
+# waiting commit adds nothing but a wait on the one Mac runner.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -37,7 +42,40 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked --features bonsai/runtime_shaders -- -D warnings
-      - run: cargo test --workspace --locked --features bonsai/runtime_shaders
+      # The tests take most of this job's 9 minutes on the one Mac runner,
+      # which Bonsai shares with other apps. Pull requests run them on
+      # Linux (the `app` job); main and the merge queue run them here too,
+      # before a release. Label a pull request `macos-tests` to run them
+      # here sooner.
+      - if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos-tests')
+        run: cargo test --workspace --locked --features bonsai/runtime_shaders
+
+  app:
+    # Bonsai's own tests (GPUI's test context, no window) on Linux.
+    runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.KARYA_LINUX_RUNNER || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A self-hosted runner keeps target/ warm between jobs.
+          clean: ${{ runner.environment != 'self-hosted' }}
+      - uses: karyalabs/.github/actions/self-hosted-prep@v1
+      # Keep in step with rust-toolchain.toml.
+      - uses: karyalabs/.github/actions/rust-toolchain@v1
+        with:
+          toolchain: "1.99.1"
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: karyalabs/.github/actions/gpui-deps@v1
+      # The tests run Git in temporary repositories. Keep the runner's own
+      # Git settings (signing, hooks, rebase options) out of them;
+      # each test sets the identity it needs.
+      - run: git --version
+      - run: cargo test --locked -p bonsai --features bonsai/runtime_shaders
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
 
   core:
     # The GPUI-free crates also build and test on Linux, which is quicker.

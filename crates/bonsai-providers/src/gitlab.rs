@@ -10,8 +10,9 @@ use crate::{
     ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent,
-    Verdict, Workflow, draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, StateFilter,
+    TimelineEvent, Verdict, Workflow, draft_title, form_encode, github::next_link, oauth::Tokens,
+    percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -179,7 +180,13 @@ impl<C: HttpClient> GitLab<C> {
         })
     }
 
-    async fn list(&self, token: &str, query: &RepositoryQuery) -> Result<Page<RemoteRepository>> {
+    async fn list(
+        &self,
+        token: &str,
+        scope: &RepositoryScope,
+        query: &RepositoryQuery,
+    ) -> Result<Page<RemoteRepository>> {
+        let search = query.search.trim();
         let url = if let Some(cursor) = &query.cursor {
             if !cursor.starts_with(&format!("{}/", self.api)) {
                 return Err(Error::Rejected(
@@ -188,13 +195,33 @@ impl<C: HttpClient> GitLab<C> {
             }
             cursor.clone()
         } else {
-            let mut url = format!(
-                "{}/projects?membership=true&order_by=last_activity_at&sort=desc&per_page={PER_PAGE}",
-                self.api
-            );
-            let search = query.search.trim();
+            let recent = format!("order_by=last_activity_at&sort=desc&per_page={PER_PAGE}");
+            let mut url = match scope {
+                RepositoryScope::Mine => format!("{}/projects?membership=true&{recent}", self.api),
+                RepositoryScope::Starred => format!("{}/projects?starred=true&{recent}", self.api),
+                RepositoryScope::Everywhere if search.is_empty() => {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next: None,
+                    });
+                }
+                // Every project the account can see, most starred first:
+                // `similarity` would keep to the account's own projects.
+                RepositoryScope::Everywhere => format!(
+                    "{}/projects?order_by=star_count&sort=desc&per_page={PER_PAGE}",
+                    self.api
+                ),
+                RepositoryScope::Organization(group) => format!(
+                    "{}/groups/{}/projects?include_subgroups=true&{recent}",
+                    self.api,
+                    percent_encode(group)
+                ),
+            };
             if !search.is_empty() {
-                url.push_str("&search_namespaces=true&search=");
+                if *scope == RepositoryScope::Mine {
+                    url.push_str("&search_namespaces=true");
+                }
+                url.push_str("&search=");
                 url.push_str(&percent_encode(search));
             }
             url
@@ -284,7 +311,36 @@ impl<C: HttpClient> Provider for GitLab<C> {
         token: &'a str,
         query: &'a RepositoryQuery,
     ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
-        Box::pin(self.list(token, query))
+        Box::pin(self.list(token, &RepositoryScope::Mine, query))
+    }
+
+    fn can_discover(&self) -> bool {
+        true
+    }
+
+    fn organizations<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    Request::get(format!(
+                        "{}/groups?min_access_level=10&order_by=path&per_page=100",
+                        self.api
+                    )),
+                    Some(token),
+                )
+                .await?;
+            let groups: Vec<ProjectNamespace> = self.parse(&response.body)?;
+            Ok(groups.into_iter().map(|g| g.full_path).collect())
+        })
+    }
+
+    fn discover_repositories<'a>(
+        &'a self,
+        token: &'a str,
+        scope: &'a RepositoryScope,
+        query: &'a RepositoryQuery,
+    ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
+        Box::pin(self.list(token, scope, query))
     }
 
     fn repository<'a>(
@@ -2357,6 +2413,7 @@ struct Project {
     ssh_url_to_repo: Option<String>,
     web_url: String,
     last_activity_at: Option<String>,
+    star_count: Option<u64>,
 }
 
 impl Project {
@@ -2376,6 +2433,9 @@ impl Project {
             clone_ssh: self.ssh_url_to_repo,
             web_url: self.web_url,
             updated_at: self.last_activity_at,
+            stars: self.star_count,
+            // GitLab lists languages per project only, one request each.
+            language: None,
         }
     }
 }

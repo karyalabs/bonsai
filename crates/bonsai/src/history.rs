@@ -10,8 +10,8 @@ use std::{
 };
 
 use bonsai_git::{
-    BisectVerdict, CommitInfo, Head, LineRange, LogFilter, LogReader, LogScope, Oid, RebaseAction,
-    ResetMode, Snapshot,
+    BisectVerdict, CherryPick, CommitInfo, Head, LineRange, LogFilter, LogReader, LogScope, Oid,
+    RebaseAction, ResetMode, Snapshot,
 };
 use bonsai_graph::{Commit, Layout, Row};
 use bonsai_providers::CheckState;
@@ -215,6 +215,60 @@ pub fn parse_search(text: &str) -> Search {
     search
 }
 
+/// The filters the search field understands, with what each narrows to,
+/// as the search filters popover lists them.
+pub const SEARCH_FILTERS: [(&str, &str); 4] = [
+    ("author:", "Who wrote it"),
+    ("path:", "A file or folder it touched"),
+    ("since:", "Newer than, such as 2 weeks"),
+    ("code:", "Text it added or removed"),
+];
+
+/// The search field's `text` with the filter `prefix` added at its end,
+/// after a space when needed. A filter still waiting for its value at the
+/// end (`author:` picked before `path:`) is dropped first, as the parser
+/// would read the new filter as its value. `code:` only works at the start
+/// and takes the rest of the field, so it goes in front and keeps only the
+/// words the field searched messages for: the other filters don't combine
+/// with it.
+#[must_use]
+pub fn add_search_filter(text: &str, prefix: &str) -> String {
+    if prefix == "code:" {
+        let rest = text.trim();
+        if rest.starts_with("code:") {
+            return rest.to_owned();
+        }
+        let search = parse_search(rest);
+        let words = if search.hash.is_some() {
+            rest.to_owned()
+        } else {
+            search.filter.message.unwrap_or_default()
+        };
+        return format!("code:{words}");
+    }
+    let text = text.trim_end();
+    let text = match text.rsplit_once(char::is_whitespace) {
+        Some((before, last)) if is_bare_filter(last) => before.trim_end(),
+        None if is_bare_filter(text) => "",
+        _ => text,
+    };
+    if text.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{text} {prefix}")
+    }
+}
+
+/// Whether `word` is a filter key with no value yet, such as `author:`.
+fn is_bare_filter(word: &str) -> bool {
+    word.strip_suffix(':').is_some_and(|key| {
+        matches!(
+            key,
+            "author" | "path" | "since" | "after" | "until" | "before"
+        )
+    })
+}
+
 /// The `path:` search for `path`, quoted when it has spaces.
 #[must_use]
 pub fn path_search(path: &std::path::Path) -> String {
@@ -350,25 +404,18 @@ pub fn labels(snapshot: &Snapshot) -> HashMap<Oid, Vec<GraphLabel>> {
 
 /// The commits on local branches that their upstreams don't have yet,
 /// among `commits`: what pushing those branches would send.
+///
+/// `commits` are in Git's topological order (no parent before its
+/// children), so one pass that paints each commit with the tips it is
+/// reachable from finds them. A commit's paint is final when the pass
+/// reaches it, and the pass stops once no commit painted by the branch
+/// alone is left, which is usually within the first few rows rather than
+/// the whole loaded history. A tip that isn't loaded yet comes after every
+/// loaded commit, so none of them is reachable from it.
 #[must_use]
 pub fn unpushed(snapshot: &Snapshot, commits: &[CommitInfo]) -> HashSet<Oid> {
-    let parents: HashMap<&Oid, &[Oid]> = commits
-        .iter()
-        .map(|c| (&c.oid, c.parents.as_slice()))
-        .collect();
-    let walk = |from: &Oid, stop: &HashSet<Oid>| {
-        let mut seen = HashSet::new();
-        let mut stack = vec![from.clone()];
-        while let Some(oid) = stack.pop() {
-            if stop.contains(&oid) || !parents.contains_key(&oid) || !seen.insert(oid.clone()) {
-                continue;
-            }
-            if let Some(next) = parents.get(&oid) {
-                stack.extend(next.iter().cloned());
-            }
-        }
-        seen
-    };
+    const BRANCH: u8 = 1;
+    const UPSTREAM: u8 = 2;
     let mut out = HashSet::new();
     for branch in &snapshot.branches {
         let Some(tracking) = branch.upstream.as_ref().filter(|t| t.ahead > 0 && !t.gone) else {
@@ -381,8 +428,40 @@ pub fn unpushed(snapshot: &Snapshot, commits: &[CommitInfo]) -> HashSet<Oid> {
         else {
             continue;
         };
-        let pushed = walk(&upstream.oid, &HashSet::new());
-        out.extend(walk(&branch.oid, &pushed));
+        // Painted commits the pass hasn't reached, and how many of them
+        // only the branch reaches.
+        let mut paint: HashMap<&Oid, u8> = HashMap::new();
+        paint.insert(&branch.oid, BRANCH);
+        *paint.entry(&upstream.oid).or_default() |= UPSTREAM;
+        let mut branch_only = usize::from(paint[&branch.oid] == BRANCH);
+        let mut found = 0u32;
+        for commit in commits {
+            if branch_only == 0 || found >= tracking.ahead {
+                break;
+            }
+            let Some(flags) = paint.remove(&commit.oid) else {
+                continue;
+            };
+            if flags == BRANCH {
+                branch_only -= 1;
+                found += 1;
+                out.insert(commit.oid.clone());
+            }
+            for parent in &commit.parents {
+                let old = paint.get(parent).copied().unwrap_or(0);
+                let new = old | flags;
+                if old == new {
+                    continue;
+                }
+                if old == BRANCH {
+                    branch_only -= 1;
+                }
+                if new == BRANCH {
+                    branch_only += 1;
+                }
+                paint.insert(parent, new);
+            }
+        }
     }
     out
 }
@@ -539,7 +618,7 @@ pub struct HistoryView {
     keep: Option<String>,
     /// How far a reload pages looking for `keep` before giving up on it.
     keep_depth: usize,
-    labels: HashMap<Oid, Vec<GraphLabel>>,
+    labels: Rc<HashMap<Oid, Vec<GraphLabel>>>,
     search: Search,
     paging: Paging,
     /// Whether the repository is a shallow clone, so the history stops
@@ -740,7 +819,7 @@ impl HistoryView {
             reader: None,
             keep: None,
             keep_depth: 0,
-            labels: HashMap::new(),
+            labels: Rc::default(),
             search: Search::default(),
             paging: Paging::More,
             shallow: false,
@@ -909,7 +988,7 @@ impl HistoryView {
         let snapshot = self.model.read(cx).snapshot();
         self.refs_key = snapshot.map(refs_key);
         if skip == 0 {
-            self.labels = snapshot.map_or_default(labels);
+            self.labels = Rc::new(snapshot.map_or_default(labels));
         }
         let repository = self.model.read(cx).repository().clone();
         let mut filter = self.search.filter.clone();
@@ -1218,6 +1297,115 @@ impl HistoryView {
         self.set_search(text, cx);
     }
 
+    /// Adds a filter from the search filters popover to the search field,
+    /// with the cursor after it ready for its value.
+    pub fn insert_search_filter(
+        &mut self,
+        prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.ensure_search(window, cx);
+        let text = add_search_filter(&input.read(cx).value(), prefix);
+        input.update(cx, |input, cx| {
+            input.set_value(text.clone(), window, cx);
+            input.focus(window, cx);
+        });
+        self.set_search(&text, cx);
+        cx.notify();
+    }
+
+    /// The button beside the search field that lists its filters.
+    fn render_search_filters(&self, theme: &UiTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
+
+        let view = cx.entity().downgrade();
+        let trigger_theme = theme.clone();
+        crate::ui::popover::popover("history.search-filters")
+            .anchor(gpui_kit::Anchor::TopRight)
+            .offset(px(4.))
+            .trigger(
+                crate::ui::button::style_button(
+                    gpui_kit::base::Button::new("history.search-filters.trigger"),
+                    false,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    &trigger_theme,
+                )
+                .accessibility_label("Search filters")
+                .debug_selector(|| "history.search-filters".into())
+                .tooltip(|_, cx| crate::ui::tooltip::text_tooltip("Search filters".into(), cx))
+                .child(
+                    lucide(LucideIcon::ListFilter)
+                        .size(px(15.))
+                        .text_color(theme.colors.foreground),
+                ),
+            )
+            .content(move |_, _, cx| {
+                let theme = UiTheme::read(cx).clone();
+                let c = theme.colors;
+                let popover = cx.entity();
+                crate::ui::popover::popover_popup(
+                    "history.search-filters.popup",
+                    "Search filters",
+                    cx,
+                )
+                .w(px(280.))
+                .gap(px(2.))
+                .p(px(6.))
+                .child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child("Narrow the search"),
+                )
+                .children(SEARCH_FILTERS.iter().map(|&(prefix, hint)| {
+                    let view = view.clone();
+                    let popover = popover.clone();
+                    div()
+                        .id(SharedString::from(format!(
+                            "history.search-filter.{prefix}"
+                        )))
+                        .debug_selector(move || format!("history.search-filter.{prefix}"))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_sm()
+                        .hover(move |style| style.bg(c.accent))
+                        .child(
+                            div()
+                                .font_family(theme.fonts.mono.clone())
+                                .text_color(c.foreground)
+                                .child(prefix),
+                        )
+                        .child(div().text_color(c.muted_foreground).child(hint))
+                        .on_click(move |_, window, cx| {
+                            popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                            let _ = view.update(cx, |view, cx| {
+                                view.insert_search_filter(prefix, window, cx);
+                            });
+                        })
+                }))
+                .child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child("Or paste a commit hash."),
+                )
+            })
+    }
+
     /// Applies the search field's text.
     pub fn set_search(&mut self, text: &str, cx: &mut Context<Self>) {
         let search = parse_search(text);
@@ -1310,36 +1498,93 @@ impl HistoryView {
     /// Cherry-picks the commit onto the current branch. A merge brings the
     /// changes it merged in, as one commit.
     pub fn cherry_pick(&mut self, oid: Oid, cx: &mut Context<Self>) {
-        let name = format!("Cherry-pick {}", short(&oid));
-        let merge = self.is_merge(&oid);
+        self.cherry_pick_with(vec![oid], CherryPick::default(), cx);
+    }
+
+    /// Cherry-picks `oids` onto the current branch, oldest first.
+    pub fn cherry_pick_all(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
+        self.cherry_pick_with(oids, CherryPick::default(), cx);
+    }
+
+    /// Cherry-picks `oids` (newest first, as History lists them) onto the
+    /// current branch, oldest first, as `options` say. A single merge
+    /// brings in what it merged, as one commit.
+    pub fn cherry_pick_with(
+        &mut self,
+        oids: Vec<Oid>,
+        mut options: CherryPick,
+        cx: &mut Context<Self>,
+    ) {
+        let what = match oids.as_slice() {
+            [oid] => short(oid),
+            _ => format!("{} commits", oids.len()),
+        };
+        let name = if options.no_commit {
+            format!("Apply the changes of {what}")
+        } else if options.record_origin {
+            format!("Cherry-pick {what}, noting the original")
+        } else {
+            format!("Cherry-pick {what}")
+        };
+        options.mainline = matches!(oids.as_slice(), [oid] if self.is_merge(oid));
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
                 move |repository| {
-                    if merge {
-                        repository.cherry_pick_merge(oid.as_str()).map(drop)
-                    } else {
-                        repository.cherry_pick(&[oid.as_str()]).map(drop)
-                    }
+                    let hashes: Vec<&str> = oids.iter().rev().map(Oid::as_str).collect();
+                    repository.cherry_pick_with(&hashes, options).map(drop)
                 },
                 cx,
             );
         });
     }
 
-    /// Cherry-picks `oids` onto the current branch, oldest first.
-    pub fn cherry_pick_all(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
-        let name = format!("Cherry-pick {} commits", oids.len());
-        self.model.update(cx, |model, cx| {
-            model.run(
-                name,
-                move |repository| {
-                    let hashes: Vec<&str> = oids.iter().rev().map(Oid::as_str).collect();
-                    repository.cherry_pick(&hashes).map(drop)
-                },
-                cx,
-            );
-        });
+    /// Cherry-pick's other ways, for `oids`: note the original in the
+    /// message, or apply the changes without committing.
+    fn cherry_pick_options(
+        &self,
+        id: &'static str,
+        oids: &[Oid],
+        disabled: bool,
+        cx: &Context<Self>,
+    ) -> MenuItem {
+        let this = cx.entity().downgrade();
+        let option = |id: &'static str, label: &'static str, text: &'static str, options| {
+            let this = this.clone();
+            let oids = oids.to_vec();
+            MenuItem::new(id, label)
+                .description(text)
+                .on_click(move |_, _, cx| {
+                    let oids = oids.clone();
+                    let _ = this.update(cx, |view, cx| view.cherry_pick_with(oids, options, cx));
+                })
+        };
+        MenuItem::submenu(
+            id,
+            "Cherry-pick with Options",
+            vec![
+                option(
+                    "history.cherry-pick.record",
+                    "Note the Original in the Message",
+                    "Adds \u{201c}cherry picked from commit\u{201d} and its hash",
+                    CherryPick {
+                        record_origin: true,
+                        ..CherryPick::default()
+                    },
+                ),
+                option(
+                    "history.cherry-pick.no-commit",
+                    "Apply Changes without Committing",
+                    "Stages them in Changes, to edit before you commit",
+                    CherryPick {
+                        no_commit: true,
+                        ..CherryPick::default()
+                    },
+                ),
+            ],
+        )
+        .icon(LucideIcon::Cherry)
+        .disabled(disabled)
     }
 
     /// Reverts `oids`, newest first.
@@ -1403,6 +1648,7 @@ impl HistoryView {
                     let oids = oids.clone();
                     move |view, cx| view.cherry_pick_all(oids.clone(), cx)
                 })),
+                self.cherry_pick_options("history.cherry-pick-all.options", &oids, has_merge, cx),
                 MenuItem::new("history.squash-all", format!("Squash {count} Commits…"))
                     .icon(LucideIcon::Combine)
                     .disabled(squash.is_none())
@@ -1683,6 +1929,7 @@ impl HistoryView {
                 })),
             MenuItem::new("history.reword", "Reword…")
                 .icon(LucideIcon::PencilLine)
+                .description("Change its message or author")
                 .on_click(edit(preset(RebaseAction::Reword))),
             MenuItem::new("history.amend", "Amend with Staged Changes")
                 .icon(LucideIcon::GitCommitVertical)
@@ -1921,6 +2168,12 @@ impl HistoryView {
                     let oid = oid.clone();
                     Box::new(move |view, cx| view.cherry_pick(oid.clone(), cx))
                 })),
+                self.cherry_pick_options(
+                    "history.cherry-pick.options",
+                    std::slice::from_ref(&oid),
+                    false,
+                    cx,
+                ),
                 for_merge(
                     MenuItem::new(
                         "history.revert",
@@ -1982,10 +2235,7 @@ impl HistoryView {
         if let Some(input) = &self.search_input {
             return input.clone();
         }
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search messages, author:, path:, since:, code: or a hash")
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search commits"));
         self.subscriptions
             .push(cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -2167,7 +2417,7 @@ impl Render for HistoryView {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let commits = self.commits.clone();
-        let labels: Rc<HashMap<Oid, Vec<GraphLabel>>> = Rc::new(self.labels.clone());
+        let labels = self.labels.clone();
         let ci = self.ci.clone();
         let unpushed = self.unpushed_commits(cx);
         let row_theme = theme.clone();
@@ -2267,6 +2517,7 @@ impl Render for HistoryView {
                             .flex_1()
                             .child(Input::new(&search).aria_label("Search history")),
                     )
+                    .child(self.render_search_filters(&theme, cx))
                     .child(
                         crate::workspace::title_bar::bar_button(
                             "history.head",
@@ -2538,6 +2789,83 @@ mod tests {
         assert_eq!(found, ["b", "c", "m", "s"]);
     }
 
+    fn tracking_snapshot(tip: &str, upstream: &str, ahead: u32) -> Snapshot {
+        use bonsai_git::{Branch, RemoteBranch, Tracking};
+        Snapshot {
+            head: Head::Branch {
+                name: "main".into(),
+                oid: Some(Oid::new(tip)),
+            },
+            changes: Vec::new(),
+            branches: vec![Branch {
+                name: "main".into(),
+                oid: Oid::new(tip),
+                is_head: true,
+                upstream: Some(Tracking {
+                    name: "origin/main".into(),
+                    gone: false,
+                    ahead,
+                    behind: 1,
+                }),
+            }],
+            remote_branches: vec![RemoteBranch {
+                remote: "origin".into(),
+                name: "main".into(),
+                oid: Oid::new(upstream),
+            }],
+            tags: Vec::new(),
+            remotes: Vec::new(),
+            stashes: Vec::new(),
+            worktrees: Vec::new(),
+            submodules: Vec::new(),
+            operation: None,
+            descriptions: std::collections::BTreeMap::new(),
+            hidden: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    fn sorted(set: HashSet<Oid>) -> Vec<String> {
+        let mut found: Vec<_> = set.into_iter().map(|o| o.as_str().to_owned()).collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn unpushed_skips_what_a_diverged_upstream_has() {
+        // main (l2, l1) and origin/main (r1) both grew from b, and the
+        // upstream merged a side commit s that main merged too.
+        let commits = [
+            commit("r1", &["b", "s"]),
+            commit("l2", &["l1"]),
+            commit("l1", &["b", "s"]),
+            commit("s", &["a"]),
+            commit("b", &["a"]),
+            commit("a", &[]),
+        ];
+        let snapshot = tracking_snapshot("l2", "r1", 2);
+        assert_eq!(sorted(unpushed(&snapshot, &commits)), ["l1", "l2"]);
+    }
+
+    #[test]
+    fn unpushed_counts_every_loaded_commit_before_an_unloaded_upstream() {
+        // origin/main is further down than the loaded page.
+        let commits = [commit("c", &["b"]), commit("b", &["a"])];
+        let snapshot = tracking_snapshot("c", "a", 2);
+        assert_eq!(sorted(unpushed(&snapshot, &commits)), ["b", "c"]);
+    }
+
+    #[test]
+    fn unpushed_in_a_long_history_is_only_the_new_commit() {
+        let mut commits = vec![commit("new", &["c0"])];
+        for i in 0..10_000 {
+            let parent = format!("c{}", i + 1);
+            commits.push(commit(&format!("c{i}"), &[parent.as_str()]));
+        }
+        let snapshot = tracking_snapshot("new", "c0", 1);
+        assert_eq!(sorted(unpushed(&snapshot, &commits)), ["new"]);
+    }
+
     #[test]
     fn a_branch_scope_reads_the_branch_and_its_upstream() {
         use bonsai_git::{Branch, Tracking};
@@ -2715,12 +3043,96 @@ mod tests {
             git.run(&git.command(full).cwd(dir)).unwrap().stdout_lossy()
         }
 
+        #[test]
+        fn search_filters_go_where_the_parser_reads_them() {
+            assert_eq!(add_search_filter("", "author:"), "author:");
+            assert_eq!(add_search_filter("crash", "author:"), "crash author:");
+            assert_eq!(add_search_filter("crash ", "path:"), "crash path:");
+            assert_eq!(add_search_filter("crash", "code:"), "code:crash");
+            assert_eq!(add_search_filter("code:retry", "code:"), "code:retry");
+            // `code:` keeps the message words and drops filters it can't
+            // combine with.
+            assert_eq!(
+                add_search_filter("author:grace crash", "code:"),
+                "code:crash"
+            );
+            assert_eq!(
+                add_search_filter("author: grace since:2w", "code:"),
+                "code:"
+            );
+            assert_eq!(add_search_filter("lines:a.rs:1-2", "code:"), "code:");
+            assert_eq!(add_search_filter("abc1234", "code:"), "code:abc1234");
+            // A filter still waiting for its value gives way to the next.
+            assert_eq!(add_search_filter("author:", "path:"), "path:");
+            assert_eq!(add_search_filter("crash author: ", "path:"), "crash path:");
+            assert_eq!(
+                add_search_filter("author:grace", "path:"),
+                "author:grace path:"
+            );
+            assert_eq!(
+                parse_search(&add_search_filter("author:", "path:"))
+                    .filter
+                    .author,
+                None
+            );
+            // Every filter offered is one the search reads.
+            for (prefix, _) in SEARCH_FILTERS {
+                let search = parse_search(&format!("{prefix}x"));
+                assert_ne!(search.filter, LogFilter::default(), "{prefix}");
+                assert!(search.filter.message.is_none(), "{prefix}");
+            }
+        }
+
+        #[gpui_kit::test]
+        fn the_search_filters_popover_inserts_a_filter(cx: &mut TestAppContext) {
+            use gpui_kit::Focusable as _;
+
+            cx.update(crate::ui::theme::init);
+            let dir = tempfile::tempdir().unwrap();
+            let git = Git::locate(None).unwrap();
+            let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+            std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+            run(dir.path(), &["add", "."]);
+            run(dir.path(), &["commit", "-qm", "base"]);
+            let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+            let refs = cx.new(|cx| RefsPanel::new(model.clone(), cx));
+            let (history, cx) =
+                cx.add_window_view(|_, cx| HistoryView::new(model.clone(), refs, cx));
+            cx.run_until_parked();
+            history.update(cx, |view, cx| view.search_for("crash", cx));
+            cx.run_until_parked();
+            let click = |selector: &'static str, cx: &mut gpui_kit::VisualTestContext| {
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                let bounds = cx.debug_bounds(selector).expect(selector);
+                cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+                cx.run_until_parked();
+            };
+            click("history.search-filters", cx);
+            click("history.search-filter.author:", cx);
+            history.update_in(cx, |view, window, cx| {
+                let input = view.search_input.clone().unwrap();
+                assert_eq!(input.read(cx).value().to_string(), "crash author:");
+                assert!(input.read(cx).focus_handle(cx).is_focused(window));
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(
+                cx.debug_bounds("history.search-filter.path:").is_none(),
+                "the popover closed"
+            );
+        }
+
         #[gpui_kit::test]
         fn loads_labels_searches_and_cherry_picks(cx: &mut TestAppContext) {
             cx.update(crate::ui::theme::init);
             let dir = tempfile::tempdir().unwrap();
             let git = Git::locate(None).unwrap();
             let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+            // Bonsai's own commits (cherry-pick, revert) need an identity
+            // even where Git has no global one, as on CI. It differs from
+            // `run`'s, or a pick made in the same second as the original
+            // would be the very same commit.
+            run(dir.path(), &["config", "user.name", "Grace"]);
+            run(dir.path(), &["config", "user.email", "grace@example.com"]);
             std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
             run(dir.path(), &["add", "."]);
             run(dir.path(), &["commit", "-qm", "base"]);
@@ -2789,6 +3201,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let git = Git::locate(None).unwrap();
             let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+            // Bonsai's own commits (cherry-pick, revert) need an identity
+            // even where Git has no global one, as on CI. It differs from
+            // `run`'s, or a pick made in the same second as the original
+            // would be the very same commit.
+            run(dir.path(), &["config", "user.name", "Grace"]);
+            run(dir.path(), &["config", "user.email", "grace@example.com"]);
             std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
             run(dir.path(), &["add", "."]);
             run(dir.path(), &["commit", "-qm", "base"]);

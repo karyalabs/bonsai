@@ -19,15 +19,16 @@ use std::{
 
 use bonsai::{
     changes::{ChangesView, group_rows, tree_nodes},
-    history::HistoryView,
+    history::{HistoryView, unpushed},
     refs::RefsPanel,
     repository::RepositoryModel,
 };
 use bonsai_git::{
-    DiffOptions, DiffOutput, DiffTarget, Git, LogFilter, LogScope, PatchHunks, Repository,
+    DiffOptions, DiffOutput, DiffTarget, Git, LogFilter, LogScope, PatchHunks, RemoteBranch,
+    Repository, Tracking,
 };
 use bonsai_graph::{Commit, Layout};
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, ElementId, TestAppContext};
 
 const COMMITS: usize = 100_000;
 const FILES: usize = 10_000;
@@ -266,6 +267,29 @@ fn large_repository(cx: &mut TestAppContext) {
         Some(REFRESH_MS),
     );
 
+    // Select every change (⌘A), then read the selection as a render and
+    // the context menu do.
+    changes.update(cx, |view, _| {
+        let all: Vec<_> = view
+            .rows()
+            .iter()
+            .filter(|row| row.change.is_some())
+            .map(|row| ElementId::Name(row.id.clone()))
+            .collect();
+        view.list().set_selected(all);
+    });
+    let selected = report.time(
+        "read a selection of all 10k changes",
+        Some(FRAME_MS),
+        || {
+            changes.read_with(cx, |view, _| {
+                let t = view.selection();
+                t.staged.len() + t.unstaged.len() + t.untracked.len() + t.conflicted.len()
+            })
+        },
+    );
+    assert!(selected >= 10_000);
+
     let started = Instant::now();
     let mut slowest = Duration::ZERO;
     let mut pages = 0;
@@ -322,6 +346,34 @@ fn large_repository(cx: &mut TestAppContext) {
         None,
     );
     history.read_with(cx, |view, _| assert!(view.selected().is_some()));
+
+    // The ↑ marks on unpushed commits, worked out again for each page:
+    // main one commit ahead of an upstream, with all history loaded.
+    let tracked = model.read_with(cx, |model, _| {
+        let mut snapshot = model.snapshot().unwrap().clone();
+        let head = history.read_with(cx, |view, _| view.commits()[1].oid.clone());
+        let branch = snapshot.branches.iter_mut().find(|b| b.is_head).unwrap();
+        branch.upstream = Some(Tracking {
+            name: "origin/main".into(),
+            gone: false,
+            ahead: 1,
+            behind: 0,
+        });
+        snapshot.remote_branches.push(RemoteBranch {
+            remote: "origin".into(),
+            name: "main".into(),
+            oid: head,
+        });
+        snapshot
+    });
+    let found = history.read_with(cx, |view, _| {
+        report.time(
+            "find unpushed commits in all history",
+            Some(FRAME_MS),
+            || unpushed(&tracked, view.commits()).len(),
+        )
+    });
+    assert_eq!(found, 1);
 
     let memory = resident_mb();
     println!(

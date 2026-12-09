@@ -9,7 +9,7 @@ use std::{
 
 use bonsai_git::{
     Change, ChangeKind, DiffTarget, EntryStatus, IgnoreRule, InProgress, LineCount, LineCounts,
-    OperationAction, Side, Snapshot,
+    OperationAction, Side, Snapshot, sensitive_name,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -84,6 +84,30 @@ impl Group {
             Self::Unstaged => "unstaged",
             Self::Untracked => "untracked",
         }
+    }
+}
+
+/// Whether a change not yet staged looks like a secrets file, by the names the
+/// purge scanner looks for. Staged rows are left alone: that choice is made.
+/// `.key` and `.pem` aren't warned about here, though the scanner looks for
+/// them: `.key` is also a Keynote deck, and a `.pem` is often a public
+/// certificate, so a warning on every such row would mostly be wrong.
+fn looks_secret(group: Group, path: &Path) -> bool {
+    let often_not_secret = path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("key") || extension.eq_ignore_ascii_case("pem")
+    });
+    matches!(group, Group::Unstaged | Group::Untracked)
+        && !often_not_secret
+        && sensitive_name(path.as_os_str().as_encoded_bytes())
+}
+
+/// What the shield on a secrets row says. A tracked file can't be ignored
+/// away, so for one it points at Purge from History in the row's menu.
+fn secret_tip(group: Group) -> &'static str {
+    if group == Group::Untracked {
+        "Looks like a secrets file. Ignore it rather than commit it."
+    } else {
+        "Looks like a secrets file that Git already tracks. Purge it from history if it was ever pushed: right-click it and choose Purge from History."
     }
 }
 
@@ -224,10 +248,13 @@ pub fn tree_nodes(rows: &[ChangeRow]) -> Vec<TreeNode> {
 }
 
 /// Whether the row with `row_id` is `selected_id` or sits in that folder.
-fn covers(selected_id: &str, row_id: &str) -> bool {
-    selected_id == row_id
-        || ((selected_id.ends_with('/') || selected_id.ends_with(':'))
-            && row_id.starts_with(selected_id))
+/// Whether `row_id`, or a folder or group that holds it, is in `selected`:
+fn is_covered(selected: &HashSet<SharedString>, row_id: &str) -> bool {
+    selected.contains(row_id)
+        || row_id
+            .char_indices()
+            .filter(|(_, c)| *c == '/' || *c == ':')
+            .any(|(i, _)| selected.contains(&row_id[..=i]))
 }
 
 /// Every folder id in `nodes`.
@@ -255,17 +282,21 @@ impl Targets {
     #[must_use]
     pub fn from_rows<'a>(rows: impl IntoIterator<Item = &'a ChangeRow>) -> Self {
         let mut targets = Self::default();
+        // Each list once per path, without scanning the list per row, which
+        // took a second for a selection of 10,000 changes.
+        let mut seen: HashSet<(Group, &Path)> = HashSet::new();
         for row in rows {
             let Some(change) = &row.change else { continue };
+            if !seen.insert((row.group, change.path.as_path())) {
+                continue;
+            }
             let list = match row.group {
                 Group::Staged => &mut targets.staged,
                 Group::Unstaged => &mut targets.unstaged,
                 Group::Untracked => &mut targets.untracked,
                 Group::Conflicted => &mut targets.conflicted,
             };
-            if !list.contains(&change.path) {
-                list.push(change.path.clone());
-            }
+            list.push(change.path.clone());
         }
         targets
     }
@@ -334,7 +365,11 @@ impl ChangeRow {
 
 pub struct ChangesView {
     model: Entity<RepositoryModel>,
-    rows: Vec<ChangeRow>,
+    /// Shared with each frame's row builder, which would otherwise copy
+    /// every row (10,000 of them in a large work tree) on every render.
+    rows: Rc<Vec<ChangeRow>>,
+    /// Each row's position in `rows`, by id, for the tree's rows.
+    row_index: Rc<HashMap<SharedString, usize>>,
     list: VirtualListState,
     tree: TreeState,
     /// Shows folders (gpuicn Tree) instead of a flat list per group.
@@ -492,7 +527,8 @@ impl ChangesView {
         });
         let mut this = Self {
             model,
-            rows: Vec::new(),
+            rows: Rc::default(),
+            row_index: Rc::default(),
             list,
             tree,
             tree_mode,
@@ -666,7 +702,13 @@ impl ChangesView {
                 );
             }
         }
-        self.rows = rows;
+        self.row_index = Rc::new(
+            rows.iter()
+                .enumerate()
+                .map(|(i, row)| (row.id.clone(), i))
+                .collect(),
+        );
+        self.rows = Rc::new(rows);
         self.load_counts(cx);
         self.rebuild_menu(cx);
         self.emit_focus(cx);
@@ -699,8 +741,19 @@ impl ChangesView {
                 })
                 .collect()
         };
+        // A set, so selecting all 10,000 changes isn't 10,000 × 10,000
+        // comparisons: each row looks up itself and its folders instead.
+        let folders = selected
+            .iter()
+            .any(|id| id.ends_with('/') || id.ends_with(':'));
+        let selected: HashSet<SharedString> = selected.into_iter().collect();
         self.rows.iter().filter(move |row| {
-            row.change.is_some() && selected.iter().any(|id| covers(id, &row.id))
+            row.change.is_some()
+                && if folders {
+                    is_covered(&selected, &row.id)
+                } else {
+                    selected.contains(&row.id)
+                }
         })
     }
 
@@ -1052,6 +1105,27 @@ impl ChangesView {
             }
         };
         let mut items = Vec::new();
+        // A secrets file's first choice is to keep it out of Git. Only for an
+        // untracked file: ignoring a tracked one doesn't stop tracking it.
+        if let [path] = targets.untracked.as_slice()
+            && targets.single().is_some()
+            && looks_secret(Group::Untracked, path)
+        {
+            let path = path.clone();
+            items.push(
+                MenuItem::new("changes.ignore.secret", "Add to .gitignore")
+                    .icon(LucideIcon::EyeOff)
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            let _ = this.update(cx, |view, cx| {
+                                view.ignore(IgnoreRule::Path(path.clone()), cx);
+                            });
+                        }
+                    }),
+            );
+            items.push(MenuItem::separator());
+        }
         if !targets.conflicted.is_empty() {
             let operation = self.model.read(cx).snapshot().and_then(|s| s.operation);
             for side in [Side::Ours, Side::Theirs] {
@@ -1351,7 +1425,14 @@ impl ChangesView {
                         )
                         .tooltip(move |_, cx| text_tooltip(tip.into(), cx))
                     })
-                    .child(lucide(icon).size(px(14.)).text_color(c.foreground))
+                    .child(lucide(icon).size(px(14.)).map(|icon| {
+                        if selected {
+                            icon.text_color(c.foreground)
+                        } else {
+                            icon.text_color(c.muted_foreground)
+                                .group_hover("change-row", |s| s.text_color(c.foreground))
+                        }
+                    }))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         let action = action.clone();
@@ -1455,16 +1536,7 @@ impl ChangesView {
         let deleted = status == 'D';
         let key = row.id.clone();
         let paths = vec![change.path.clone()];
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            // The selected row keeps its buttons in view; the rest show
-            // theirs on hover.
-            .when(!selected, |this| {
-                this.opacity(0.)
-                    .group_hover("change-row", |s| s.opacity(1.))
-            });
+        let mut actions = div().flex().items_center().gap(px(2.));
         match row.group {
             Group::Staged => {
                 actions = actions.child(action_button(
@@ -1476,12 +1548,22 @@ impl ChangesView {
             }
             Group::Unstaged | Group::Untracked | Group::Conflicted => {
                 if row.group != Group::Conflicted {
-                    actions = actions.child(action_button(
-                        format!("changes.discard.{key}").into(),
-                        LucideIcon::Undo2,
-                        "Discard…",
-                        RowAction::Discard(Targets::from_rows([row])),
-                    ));
+                    // Discard destroys work, so only the selected row
+                    // and the hovered one show it. It keeps its space
+                    // either way, so Stage doesn't move.
+                    actions = actions.child(
+                        div()
+                            .when(!selected, |this| {
+                                this.opacity(0.)
+                                    .group_hover("change-row", |s| s.opacity(1.))
+                            })
+                            .child(action_button(
+                                format!("changes.discard.{key}").into(),
+                                LucideIcon::Undo2,
+                                "Discard changes…",
+                                RowAction::Discard(Targets::from_rows([row])),
+                            )),
+                    );
                 }
                 actions = actions.child(action_button(
                     format!("changes.stage.{key}").into(),
@@ -1533,7 +1615,21 @@ impl ChangesView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(
+            .child(if looks_secret(row.group, &change.path) {
+                div()
+                    .id(SharedString::from(format!("changes.secret.{key}")))
+                    .flex_shrink_0()
+                    .tooltip({
+                        let group = row.group;
+                        move |_, cx| text_tooltip(secret_tip(group).into(), cx)
+                    })
+                    .child(
+                        lucide(LucideIcon::ShieldExclamationPoint)
+                            .size(px(15.))
+                            .text_color(c.warning),
+                    )
+                    .into_any_element()
+            } else {
                 lucide(if change.submodule {
                     LucideIcon::Package
                 } else {
@@ -1541,8 +1637,9 @@ impl ChangesView {
                 })
                 .size(px(15.))
                 .flex_shrink_0()
-                .text_color(c.muted_foreground),
-            )
+                .text_color(c.muted_foreground)
+                .into_any_element()
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -1595,12 +1692,8 @@ impl ChangesView {
 
     fn render_tree(&self, theme: &UiTheme, cx: &mut Context<Self>) -> Tree {
         // Group headings are the tree's top folders and share their ids.
-        let rows: Rc<HashMap<SharedString, ChangeRow>> = Rc::new(
-            self.rows
-                .iter()
-                .map(|row| (row.id.clone(), row.clone()))
-                .collect(),
-        );
+        let rows = self.rows.clone();
+        let index = self.row_index.clone();
         let row_theme = theme.clone();
         let view = cx.entity().downgrade();
         let row_view = view.clone();
@@ -1611,7 +1704,7 @@ impl ChangesView {
             "Changes",
             self.tree.clone(),
             move |row: &TreeRow, _, _| {
-                if let Some(change) = rows.get(&row.id) {
+                if let Some(change) = index.get(&row.id).and_then(|i| rows.get(*i)) {
                     return Self::render_row(
                         change,
                         &row_theme,
@@ -2228,6 +2321,38 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
 mod tests {
     use super::*;
 
+    #[test]
+    fn flags_unstaged_secrets_files_by_the_purge_scanners_names() {
+        for path in [
+            ".env",
+            "config/.env.production",
+            "deploy/id_ed25519",
+            "id_rsa",
+            "x.p12",
+            "service-account-prod.json",
+        ] {
+            assert!(looks_secret(Group::Untracked, Path::new(path)), "{path}");
+            assert!(looks_secret(Group::Unstaged, Path::new(path)), "{path}");
+        }
+        for path in [
+            ".env.example",
+            "id_rsa.pub",
+            // A Keynote deck and a certificate, not secrets.
+            "slides.key",
+            "cert.pem",
+            "src/environment.rs",
+            "README.md",
+        ] {
+            assert!(!looks_secret(Group::Untracked, Path::new(path)), "{path}");
+        }
+        // Staged and conflicted rows keep their file icon.
+        assert!(!looks_secret(Group::Staged, Path::new(".env")));
+        assert!(!looks_secret(Group::Conflicted, Path::new(".env")));
+        // Only an untracked file can be ignored instead.
+        assert!(secret_tip(Group::Untracked).contains("Ignore it"));
+        assert!(secret_tip(Group::Unstaged).contains("Purge it from history"));
+    }
+
     fn change(path: &str, kind: ChangeKind) -> Change {
         Change {
             path: path.into(),
@@ -2280,10 +2405,18 @@ mod tests {
             folders,
             ["untracked:", "untracked:src/", "untracked:src/ui/"]
         );
+        let covers = |selected: &str, row: &str| {
+            is_covered(
+                &HashSet::from([SharedString::from(selected.to_owned())]),
+                row,
+            )
+        };
         assert!(covers("untracked:src/", "untracked:src/ui/a.rs"));
         assert!(covers("untracked:", "untracked:README.md"));
         assert!(!covers("untracked:src/", "untracked:srcx/a.rs"));
         assert!(!covers("untracked:src/b.rs", "untracked:src/b.rs.orig"));
+        assert!(!covers("untracked:src", "untracked:src/b.rs"));
+        assert!(covers("untracked:src/b.rs", "untracked:src/b.rs"));
     }
 
     #[test]

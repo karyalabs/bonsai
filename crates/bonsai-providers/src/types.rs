@@ -60,6 +60,12 @@ pub struct RemoteRepository {
     pub web_url: String,
     /// When it last changed, as the provider reports it (RFC 3339).
     pub updated_at: Option<String>,
+    /// How many accounts starred it, where the host says.
+    #[serde(default)]
+    pub stars: Option<u64>,
+    /// The main language, as the host detects it.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 /// One page of results and where the next one starts.
@@ -76,6 +82,23 @@ pub struct RepositoryQuery {
     pub search: String,
     /// The page to fetch, from [`Page::next`].
     pub cursor: Option<String>,
+}
+
+/// Where the remote browser looks for repositories (CONTEXT.md: Remote
+/// repository).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RepositoryScope {
+    /// The account's own, its collaborations and its organizations'.
+    #[default]
+    Mine,
+    /// Repositories the account has starred.
+    Starred,
+    /// Every repository on the host the account can see that matches the
+    /// search; nothing without a search.
+    Everywhere,
+    /// One organization's repositories (a group's on GitLab, subgroups
+    /// included), by its path.
+    Organization(String),
 }
 
 /// A repository to create, for publishing a local one.
@@ -489,6 +512,19 @@ pub struct ChangedFile {
     /// The unified diff's hunks, when the provider sends them (not for
     /// binary or very large files, nor on Bitbucket).
     pub patch: Option<String>,
+}
+
+/// Which of a pull request's files the signed-in user has viewed, as the
+/// host keeps it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileViews {
+    /// The host's id for the pull request, which marking a file needs.
+    pub pull_id: String,
+    /// Paths marked viewed.
+    pub viewed: Vec<String>,
+    /// Paths marked viewed that have changed since, so read as not viewed
+    /// (GitHub's "dismissed").
+    pub changed: Vec<String>,
 }
 
 /// One commit on a pull request.
@@ -1123,13 +1159,67 @@ pub trait Provider: Send + Sync {
         resolved: bool,
     ) -> BoxFuture<'a, Result<()>>;
 
-    /// The files a pull request changes, the first 100.
+    /// The files a pull request changes: the first 100, or on GitHub up
+    /// to the 3,000 it lists.
     fn changed_files<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<ChangedFile>>>;
+
+    /// Whether the host keeps which of a pull request's files the
+    /// signed-in user has marked viewed: GitHub does. Elsewhere Bonsai
+    /// keeps them on this Mac.
+    fn can_sync_viewed(&self) -> bool {
+        false
+    }
+
+    /// Which of a pull request's files the signed-in user has marked
+    /// viewed on the host.
+    fn viewed_files<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<FileViews>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} doesn't keep which files you viewed."
+            )))
+        })
+    }
+
+    /// Marks a file of the pull request [`FileViews::pull_id`] names
+    /// viewed on the host, or not viewed.
+    fn set_file_viewed<'a>(
+        &'a self,
+        _token: &'a str,
+        _pull_id: &'a str,
+        _path: &'a str,
+        _viewed: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} doesn't keep which files you viewed."
+            )))
+        })
+    }
+
+    /// The head commit of `username`'s latest review of a pull request,
+    /// when the host says which commit a review was of. `None` when they
+    /// haven't reviewed it.
+    fn last_review_commit<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _username: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
 
     /// What happened to a pull request or issue besides comments, such as
     /// labels, assignments, renames and state changes, oldest first. Hosts
@@ -1221,6 +1311,39 @@ pub trait Provider: Send + Sync {
             Err(Error::Rejected(format!(
                 "{name} can't list pull requests across repositories yet."
             )))
+        })
+    }
+
+    /// Whether the remote browser can look beyond the account's own
+    /// repositories, with [`Self::discover_repositories`]: its starred
+    /// ones, a search of the whole host, and one organization's. GitHub,
+    /// GitLab and Gitea can.
+    fn can_discover(&self) -> bool {
+        false
+    }
+
+    /// The organizations (groups on GitLab) the account belongs to, by
+    /// path, for [`RepositoryScope::Organization`].
+    fn organizations<'a>(&'a self, _token: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Repositories in `scope` matching `query`. Hosts that can't
+    /// [discover](Self::can_discover) list only [`RepositoryScope::Mine`].
+    fn discover_repositories<'a>(
+        &'a self,
+        token: &'a str,
+        scope: &'a RepositoryScope,
+        query: &'a RepositoryQuery,
+    ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            if *scope != RepositoryScope::Mine {
+                return Err(Error::Rejected(format!(
+                    "Bonsai can only list your own repositories on {name}."
+                )));
+            }
+            self.repositories(token, query).await
         })
     }
 

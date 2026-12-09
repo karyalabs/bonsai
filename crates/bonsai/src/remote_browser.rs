@@ -1,12 +1,15 @@
 //! Browsing an account's remote repositories (CONTEXT.md: Remote
 //! repository), with search, paging, the ones already cloned marked, and
-//! one-click clone; and its open pull requests across every repository:
-//! the ones waiting for its review, and the ones it opened.
+//! one-click clone; beyond its own, where the host can, its starred ones, a
+//! search of the whole host and one organization's; and its open pull
+//! requests across every repository: the ones waiting for its review, and
+//! the ones it opened.
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use bonsai_providers::{
     HttpClient, InvolvedPull, Involvement, ItemState, RemoteRepository, RepositoryQuery,
+    RepositoryScope,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -18,10 +21,12 @@ use gpui_kit::{
 use crate::{
     accounts::{Accounts, Connected, account_provider},
     ui::{
-        button::{Button, ButtonSize, ButtonVariant},
+        button::{Button, ButtonSize, ButtonVariant, style_button},
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
+        menu::{Menu, MenuItem, MenuState},
         theme::UiTheme,
+        toggle_group::{ToggleGroup, ToggleGroupItem},
     },
 };
 
@@ -95,6 +100,22 @@ fn local_clones(paths: &[PathBuf]) -> HashMap<String, PathBuf> {
     found
 }
 
+/// A count as GitHub shows one: `950`, `1.2k`, `52k`.
+fn short_count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..10_000 => {
+            let tenths = n / 100;
+            if tenths.is_multiple_of(10) {
+                format!("{}k", tenths / 10)
+            } else {
+                format!("{}.{}k", tenths / 10, tenths % 10)
+            }
+        }
+        _ => format!("{}k", n / 1_000),
+    }
+}
+
 /// What the browser lists for the selected account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Showing {
@@ -112,6 +133,12 @@ pub struct RemoteBrowser {
     showing: Showing,
     pulls: Vec<InvolvedPull>,
     search: Entity<InputState>,
+    /// Where to look for repositories, when the host can look beyond the
+    /// account's own.
+    scope: RepositoryScope,
+    /// The selected account's organizations (groups on GitLab).
+    organizations: Vec<String>,
+    organization_menu: Entity<MenuState>,
     repositories: Vec<RemoteRepository>,
     next: Option<String>,
     loading: bool,
@@ -140,6 +167,7 @@ impl RemoteBrowser {
                 this.reload_after(Duration::from_millis(300), cx);
             }
         })];
+        let organization_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(240.)));
         let mut this = Self {
             accounts,
             client,
@@ -147,6 +175,9 @@ impl RemoteBrowser {
             showing: Showing::Repositories,
             pulls: Vec::new(),
             search,
+            scope: RepositoryScope::Mine,
+            organizations: Vec::new(),
+            organization_menu,
             repositories: Vec::new(),
             next: None,
             loading: false,
@@ -165,6 +196,7 @@ impl RemoteBrowser {
                 cx.notify();
             });
         }));
+        this.load_organizations(cx);
         this.reload(cx);
         this
     }
@@ -196,14 +228,126 @@ impl RemoteBrowser {
         self.accounts.list().get(self.selected)
     }
 
-    pub fn select_account(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub fn select_account(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = index;
         if !self.can_list_pulls() {
             self.showing = Showing::Repositories;
         } else if self.showing == Showing::ReviewRequests && !self.can_list_review_requests() {
             self.showing = Showing::Authored;
         }
+        self.scope = RepositoryScope::Mine;
+        self.name_search(window, cx);
+        self.load_organizations(cx);
         self.reload(cx);
+    }
+
+    #[must_use]
+    pub fn scope(&self) -> &RepositoryScope {
+        &self.scope
+    }
+
+    #[must_use]
+    pub fn organizations(&self) -> &[String] {
+        &self.organizations
+    }
+
+    /// Whether the selected account's provider can look beyond the
+    /// account's own repositories.
+    fn can_discover(&self) -> bool {
+        self.account().is_some_and(|connected| {
+            account_provider(&connected.account, self.client.clone()).can_discover()
+        })
+    }
+
+    /// Looks in `scope` instead, keeping the search.
+    pub fn set_scope(
+        &mut self,
+        scope: RepositoryScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scope == scope {
+            return;
+        }
+        self.scope = scope;
+        self.name_search(window, cx);
+        self.reload(cx);
+    }
+
+    /// Says in the search field what a search looks through.
+    fn name_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = match &self.scope {
+            RepositoryScope::Mine => "Search repositories".to_owned(),
+            RepositoryScope::Starred => "Search starred repositories".to_owned(),
+            RepositoryScope::Everywhere => format!(
+                "Search all of {}",
+                self.account()
+                    .map_or("the host", |c| c.account.host.as_str())
+            ),
+            RepositoryScope::Organization(org) => format!("Search {org}"),
+        };
+        self.search.update(cx, |search, cx| {
+            search.set_placeholder(placeholder, window, cx);
+        });
+    }
+
+    /// Fetches the selected account's organizations for the scope menu.
+    fn load_organizations(&mut self, cx: &mut Context<Self>) {
+        self.organizations.clear();
+        self.fill_organization_menu(cx);
+        if !self.can_discover() {
+            return;
+        }
+        let Some(connected) = self.account().cloned() else {
+            return;
+        };
+        let Some(token) = self
+            .accounts
+            .token(&connected)
+            .or_else(|| crate::http::replaying().then(|| bonsai_keychain::Secret::new("")))
+        else {
+            return;
+        };
+        let api = connected.api_token(&token);
+        let provider = account_provider(&connected.account, self.client.clone());
+        let selected = self.selected;
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            // The menu is a shortcut: without it the other scopes still work.
+            let organizations = provider.organizations(&api).await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if this.selected == selected {
+                    this.organizations = organizations;
+                    this.fill_organization_menu(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn fill_organization_menu(&mut self, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let current = match &self.scope {
+            RepositoryScope::Organization(org) => Some(org.clone()),
+            _ => None,
+        };
+        let items: Vec<MenuItem> = self
+            .organizations
+            .iter()
+            .enumerate()
+            .map(|(index, org)| {
+                let view = view.clone();
+                let scope = RepositoryScope::Organization(org.clone());
+                MenuItem::new(("remote.org", index), org.clone())
+                    .radio(true)
+                    .checked(current.as_ref() == Some(org))
+                    .on_click(move |_, window, cx| {
+                        let scope = scope.clone();
+                        let _ = view.update(cx, |this, cx| this.set_scope(scope, window, cx));
+                    })
+            })
+            .collect();
+        self.organization_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
     }
 
     #[must_use]
@@ -268,6 +412,7 @@ impl RemoteBrowser {
     /// Fetches the first page for the current account and search, or its
     /// pull requests.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.fill_organization_menu(cx);
         self.repositories.clear();
         self.pulls.clear();
         self.next = None;
@@ -349,8 +494,9 @@ impl RemoteBrowser {
             search: self.search.read(cx).value().trim().to_owned(),
             cursor,
         };
+        let scope = self.scope.clone();
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = provider.repositories(&api, &query).await;
+            let result = provider.discover_repositories(&api, &scope, &query).await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -387,6 +533,12 @@ impl RemoteBrowser {
             repository.clone_https.clone()
         };
         let mut meta = Vec::new();
+        if let Some(stars) = repository.stars.filter(|n| *n > 0) {
+            meta.push(format!("★ {}", short_count(stars)));
+        }
+        if let Some(language) = &repository.language {
+            meta.push(language.clone());
+        }
         if repository.private {
             meta.push("Private".to_owned());
         }
@@ -557,10 +709,99 @@ impl RemoteBrowser {
     }
 }
 
+impl RemoteBrowser {
+    /// Where to look: the account's own repositories, its starred ones, the
+    /// whole host, or one of its organizations.
+    fn render_scopes(&self, theme: &UiTheme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let c = &theme.colors;
+        let key = match &self.scope {
+            RepositoryScope::Mine => "mine",
+            RepositoryScope::Starred => "starred",
+            RepositoryScope::Everywhere => "everywhere",
+            RepositoryScope::Organization(_) => "organization",
+        };
+        let organization = match &self.scope {
+            RepositoryScope::Organization(org) => Some(org.clone()),
+            _ => None,
+        };
+        let view = cx.entity().downgrade();
+        let style = theme.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                ToggleGroup::new("remote.scope")
+                    .aria_label("Show")
+                    .segmented(true)
+                    .value([key])
+                    .item(ToggleGroupItem::new("remote.scope.mine", "mine").child("Mine"))
+                    .item(ToggleGroupItem::new("remote.scope.starred", "starred").child("Starred"))
+                    .item(
+                        ToggleGroupItem::new("remote.scope.everywhere", "everywhere")
+                            .child("Everywhere"),
+                    )
+                    .on_change(move |values, window, cx| {
+                        let scope = match values.first().map(SharedString::as_ref) {
+                            Some("mine") => RepositoryScope::Mine,
+                            Some("starred") => RepositoryScope::Starred,
+                            Some("everywhere") => RepositoryScope::Everywhere,
+                            _ => return,
+                        };
+                        let _ = view.update(cx, |this, cx| this.set_scope(scope, window, cx));
+                    }),
+            )
+            .when(!self.organizations.is_empty(), |this| {
+                let active = organization.is_some();
+                this.child(
+                    Menu::new(&self.organization_menu, "Organization")
+                        .trigger_style_with(move |button| {
+                            style_button(
+                                button,
+                                false,
+                                if active {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Ghost
+                                },
+                                ButtonSize::Sm,
+                                &style,
+                            )
+                        })
+                        .trigger(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_xs()
+                                .text_color(if active {
+                                    c.foreground
+                                } else {
+                                    c.muted_foreground
+                                })
+                                .child(
+                                    lucide(LucideIcon::Users)
+                                        .size(px(13.))
+                                        .text_color(c.muted_foreground),
+                                )
+                                .child(organization.unwrap_or_else(|| "Organization".to_owned()))
+                                .child(
+                                    lucide(LucideIcon::ChevronDown)
+                                        .size(px(12.))
+                                        .text_color(c.muted_foreground),
+                                ),
+                        ),
+                )
+            })
+    }
+}
+
 impl Render for RemoteBrowser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
+        let connected = !self.accounts.list().is_empty();
         let header = div()
             .flex()
             .items_center()
@@ -572,16 +813,20 @@ impl Render for RemoteBrowser {
                     .text_color(c.muted_foreground)
                     .child("Your repositories"),
             )
-            .child(
-                Button::new("remote.accounts")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Sm)
-                    .label("Accounts…")
-                    .on_click(
-                        cx.listener(|_, _, _, cx| cx.emit(RemoteBrowserEvent::ManageAccounts)),
-                    ),
-            );
-        if self.accounts.list().is_empty() {
+            // With no account yet, Connect sits under the sentence that
+            // explains it instead.
+            .when(connected, |this| {
+                this.child(
+                    Button::new("remote.accounts")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .label("Accounts…")
+                        .on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(RemoteBrowserEvent::ManageAccounts)),
+                        ),
+                )
+            });
+        if !connected {
             return div()
                 .flex()
                 .flex_col()
@@ -592,6 +837,17 @@ impl Render for RemoteBrowser {
                         .text_sm()
                         .text_color(c.muted_foreground)
                         .child("Connect GitHub, GitLab, Bitbucket, Gitea or Azure DevOps to see your repositories here and clone them in one click."),
+                )
+                .child(
+                    div().flex().child(
+                        Button::new("remote.connect")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label("Connect an Account…")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(RemoteBrowserEvent::ManageAccounts);
+                            })),
+                    ),
                 )
                 .into_any_element();
         }
@@ -609,7 +865,9 @@ impl Render for RemoteBrowser {
                         "{} · {}",
                         connected.account.username, connected.account.host
                     ))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_account(i, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_account(i, window, cx);
+                    })),
             );
         }
         let showing = self.showing;
@@ -651,6 +909,8 @@ impl Render for RemoteBrowser {
                     Showing::Authored,
                 ))
         });
+        let scopes = (showing == Showing::Repositories && self.can_discover())
+            .then(|| self.render_scopes(&theme, cx));
         let mut list = div().flex().flex_col().gap(px(2.));
         if showing == Showing::Repositories {
             let repositories = self.repositories.clone();
@@ -667,17 +927,29 @@ impl Render for RemoteBrowser {
             Showing::Repositories => self.repositories.is_empty(),
             Showing::ReviewRequests | Showing::Authored => self.pulls.is_empty(),
         };
+        let searching = !self.search.read(cx).value().trim().is_empty();
         let status = if self.loading {
             Some("Loading…".to_owned())
         } else if empty && self.error.is_none() {
-            Some(
-                match showing {
-                    Showing::Repositories => "No repositories match.",
-                    Showing::ReviewRequests => "No open pull requests are waiting for your review.",
-                    Showing::Authored => "You have no open pull requests.",
+            Some(match showing {
+                Showing::Repositories => match &self.scope {
+                    RepositoryScope::Everywhere if !searching => format!(
+                        "Type to search every repository on {}.",
+                        self.account()
+                            .map_or("the host", |c| c.account.host.as_str())
+                    ),
+                    RepositoryScope::Starred if !searching => {
+                        "You haven't starred any repositories.".to_owned()
+                    }
+                    // A long starred list is searched a stretch at a time.
+                    _ if self.next.is_some() => "No repositories match so far.".to_owned(),
+                    _ => "No repositories match.".to_owned(),
+                },
+                Showing::ReviewRequests => {
+                    "No open pull requests are waiting for your review.".to_owned()
                 }
-                .to_owned(),
-            )
+                Showing::Authored => "You have no open pull requests.".to_owned(),
+            })
         } else {
             None
         };
@@ -688,6 +960,7 @@ impl Render for RemoteBrowser {
             .child(header)
             .child(tabs)
             .children(views)
+            .children(scopes)
             .when(showing == Showing::Repositories, |this| {
                 this.child(
                     div()
@@ -740,7 +1013,16 @@ impl Render for RemoteBrowser {
 
 #[cfg(test)]
 mod tests {
-    use super::repository_key;
+    use super::{repository_key, short_count};
+
+    #[test]
+    fn counts_stars_briefly() {
+        let shown: Vec<String> = [0, 950, 1_000, 1_250, 9_999, 52_400, 101_000]
+            .into_iter()
+            .map(short_count)
+            .collect();
+        assert_eq!(shown, ["0", "950", "1k", "1.2k", "9.9k", "52k", "101k"]);
+    }
 
     #[test]
     fn https_and_ssh_urls_of_one_repository_match() {
@@ -868,7 +1150,14 @@ mod browse_tests {
             assert_eq!(browser.repositories().len(), 3);
             assert!(!browser.is_loading());
         });
-        assert_eq!(client.0.lock().unwrap().len(), 2);
+        let urls = client.0.lock().unwrap().clone();
+        assert_eq!(
+            urls.iter()
+                .filter(|url| url.contains("/user/repos"))
+                .count(),
+            2,
+            "{urls:?}"
+        );
     }
 
     struct Searches(Mutex<Vec<String>>);
@@ -971,6 +1260,114 @@ mod browse_tests {
                 .unwrap()
                 .iter()
                 .any(|url| url.contains("author%3A%40me"))
+        );
+    }
+
+    struct Scopes(Mutex<Vec<String>>);
+
+    impl HttpClient for Scopes {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            self.0.lock().unwrap().push(request.url.clone());
+            let body = if request.url.contains("/user/orgs") {
+                r#"[{"login":"analytical"}]"#.to_owned()
+            } else if request.url.contains("/search/") {
+                format!(
+                    r#"{{"total_count":1,"items":[{}]}}"#,
+                    repo("gitui-org/gitui")
+                )
+            } else if request.url.contains("/user/starred") {
+                format!("[{}]", repo("rust-lang/rust"))
+            } else {
+                format!("[{}]", repo("ada/engine"))
+            };
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.into_bytes(),
+                })
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn looks_beyond_the_accounts_own_repositories(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let mut accounts = Accounts::load(accounts_path(dir.path()), store);
+        accounts
+            .add(
+                Connected {
+                    account: Account {
+                        kind: ProviderKind::GitHub,
+                        host: "github.com".into(),
+                        api_url: "https://api.github.com".into(),
+                        username: "ada".into(),
+                        display_name: None,
+                        avatar_url: None,
+                    },
+                    method: SignInMethod::Token,
+                },
+                &Secret::new("t"),
+            )
+            .unwrap();
+        let client = Arc::new(Scopes(Mutex::new(Vec::new())));
+        let shared: Arc<dyn HttpClient> = client.clone();
+        let (browser, cx) = cx.add_window_view(|window, cx| {
+            RemoteBrowser::new(accounts, shared, Vec::new(), window, cx)
+        });
+        cx.run_until_parked();
+        let names = |browser: &RemoteBrowser| -> Vec<String> {
+            browser
+                .repositories()
+                .iter()
+                .map(|r| r.full_name.clone())
+                .collect()
+        };
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.organizations(), ["analytical"]);
+            assert_eq!(names(browser), ["ada/engine"]);
+        });
+
+        browser.update_in(cx, |browser, window, cx| {
+            browser.set_scope(RepositoryScope::Starred, window, cx);
+        });
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.scope(), &RepositoryScope::Starred);
+            assert_eq!(names(browser), ["rust-lang/rust"]);
+        });
+
+        // Searching everywhere waits for a search, then asks the host.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.set_scope(RepositoryScope::Everywhere, window, cx);
+        });
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| assert_eq!(browser.repositories(), []));
+        let search = browser.read_with(cx, |browser, _| browser.search.clone());
+        search.update_in(cx, |search, window, cx| {
+            search.set_value("gitui", window, cx);
+        });
+        browser.update(cx, RemoteBrowser::reload);
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(names(browser), ["gitui-org/gitui"]);
+        });
+
+        // Picking another account goes back to its own repositories.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.select_account(0, window, cx);
+        });
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.scope(), &RepositoryScope::Mine);
+        });
+        let urls = client.0.lock().unwrap().clone();
+        assert!(
+            urls.iter()
+                .any(|url| url.ends_with("/search/repositories?per_page=50&q=gitui")),
+            "{urls:?}"
         );
     }
 }

@@ -29,6 +29,7 @@ use crate::{
     accounts::{Accounts, Connected, account_provider},
     activity_panel::ago,
     repository::{RepositoryEvent, RepositoryModel},
+    review_progress::{HostMark, ReviewProgress},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         checkbox::Checkbox,
@@ -85,6 +86,12 @@ pub enum HostedEvent {
     ShowReference {
         number: u64,
         pull: bool,
+    },
+    /// Open Compare with `head` against `base`, commits in the local
+    /// repository.
+    Compare {
+        base: String,
+        head: String,
     },
 }
 
@@ -640,71 +647,6 @@ const FILTERS: [(StateFilter, &str); 3] = [
     (StateFilter::All, "All"),
 ];
 
-/// Files marked viewed in pull requests, kept beside the accounts file as
-/// `{"owner/name#7": ["path\u0000hash", …]}`. A file whose diff changes
-/// since is unviewed again, as on GitHub.
-#[derive(Debug, Default)]
-struct ViewedFiles {
-    path: PathBuf,
-    marks: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-}
-
-impl ViewedFiles {
-    fn load(path: PathBuf) -> Self {
-        let marks = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Self { path, marks }
-    }
-
-    fn key(full_name: &str, number: u64) -> String {
-        format!("{full_name}#{number}")
-    }
-
-    /// The file and its diff, so a changed diff reads as not viewed.
-    /// Saved marks must keep matching, so this must not change.
-    fn mark(file: &ChangedFile) -> String {
-        // FNV-1a: stable across runs and builds, unlike std's hasher.
-        let fnv = |bytes: &[u8]| {
-            bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-            })
-        };
-        let hash = match &file.patch {
-            Some(patch) => fnv(patch.as_bytes()),
-            None => fnv(format!("{}+{}-{}", file.path, file.additions, file.deletions).as_bytes()),
-        };
-        format!("{}\u{0}{hash:016x}", file.path)
-    }
-
-    fn contains(&self, key: &str, file: &ChangedFile) -> bool {
-        self.contains_mark(key, &Self::mark(file))
-    }
-
-    fn contains_mark(&self, key: &str, mark: &str) -> bool {
-        self.marks
-            .get(key)
-            .is_some_and(|marks| marks.contains(mark))
-    }
-
-    fn set(&mut self, key: &str, file: &ChangedFile, viewed: bool) {
-        let marks = self.marks.entry(key.to_owned()).or_default();
-        // Older marks for the same path are stale either way.
-        let prefix = format!("{}\u{0}", file.path);
-        marks.retain(|mark| !mark.starts_with(&prefix));
-        if viewed {
-            marks.insert(Self::mark(file));
-        }
-        if marks.is_empty() {
-            self.marks.remove(key);
-        }
-        if let Ok(json) = serde_json::to_vec(&self.marks) {
-            let _ = std::fs::write(&self.path, json);
-        }
-    }
-}
-
 /// Replies kept for reuse in comments, on this Mac, beside the accounts
 /// file, newest last.
 #[derive(Debug, Default)]
@@ -950,8 +892,9 @@ pub struct HostedView {
     /// The pull request being made a draft, or ready for review.
     drafting: Option<u64>,
     tasks: Vec<Task<()>>,
-    /// Files marked viewed in pull requests.
-    viewed: ViewedFiles,
+    /// Files marked viewed in pull requests, and the commit each was last
+    /// reviewed at.
+    progress: ReviewProgress,
     saved_replies: SavedReplies,
     replies_menu: Entity<MenuState>,
 }
@@ -1171,7 +1114,7 @@ const PATCH_LINES: usize = 400;
 /// when the files load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileFacts {
-    /// The file's viewed mark: see [`ViewedFiles::mark`].
+    /// The file's viewed mark: see [`ReviewProgress::mark`].
     mark: String,
     /// Lines in its diff.
     lines: usize,
@@ -1184,7 +1127,7 @@ impl FileFacts {
     fn new(file: &ChangedFile) -> Self {
         let patch = file.patch.as_deref().unwrap_or_default();
         Self {
-            mark: ViewedFiles::mark(file),
+            mark: ReviewProgress::mark(file),
             lines: patch.lines().count(),
             numbers: line_numbers_iter(patch).take(PATCH_LINES).collect(),
         }
@@ -1302,7 +1245,7 @@ impl HostedView {
                 }
             }
         });
-        let viewed = ViewedFiles::load(env.accounts_path.with_file_name("viewed-files.json"));
+        let progress = ReviewProgress::load(env.accounts_path.with_file_name("viewed-files.json"));
         let saved_replies =
             SavedReplies::load(env.accounts_path.with_file_name("saved-replies.json"));
         let weak = cx.entity().downgrade();
@@ -1390,7 +1333,7 @@ impl HostedView {
             my_reactions: std::collections::HashSet::new(),
             drafting: None,
             tasks: Vec::new(),
-            viewed,
+            progress,
             saved_replies,
             replies_menu,
         }
@@ -1765,6 +1708,7 @@ impl HostedView {
         if item.pull.is_none() || self.files.contains_key(&number) {
             return;
         }
+        let head = item.pull.as_ref().and_then(|p| p.head_sha.clone());
         if self.code_owners_for != Some(number) {
             // Read off the main thread; the files load again once it's in,
             // in case the rules ask for them.
@@ -1814,7 +1758,30 @@ impl HostedView {
                     (result, facts)
                 })
                 .await;
+            // Without the host's viewed files, they're kept on this Mac.
+            let views = if provider.can_sync_viewed() && result.is_ok() {
+                provider
+                    .viewed_files(&api, &target.full_name, number)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let reviewed = provider
+                .last_review_commit(
+                    &api,
+                    &target.full_name,
+                    number,
+                    &target.connected.account.username,
+                )
+                .await
+                .ok()
+                .flatten();
             let _ = this.update(cx, |this, cx| {
+                if let Some(views) = views {
+                    this.progress.set_host(number, views);
+                }
+                this.load_since_review(number, reviewed, head, cx);
                 this.line_comments.insert(number, comments);
                 this.file_facts.insert(number, facts);
                 let files = match result {
@@ -3539,23 +3506,47 @@ impl HostedView {
 
     fn viewed_key(&self, number: u64) -> Option<String> {
         match &self.availability {
-            Availability::Ready(target) => Some(ViewedFiles::key(&target.full_name, number)),
+            Availability::Ready(target) => Some(ReviewProgress::key(&target.full_name, number)),
             _ => None,
         }
     }
 
     /// Whether `file` of pull request `number` is marked viewed, at its
-    /// current diff.
+    /// current diff: on GitHub, as GitHub has it.
     #[must_use]
     pub fn is_viewed(&self, number: u64, file: &ChangedFile) -> bool {
         let Some(key) = self.viewed_key(number) else {
             return false;
         };
-        self.viewed.contains(&key, file)
+        self.progress.is_viewed(&key, number, file)
+    }
+
+    /// Whether `file` of pull request `number` was marked viewed but has
+    /// changed since.
+    #[must_use]
+    pub fn changed_since_viewed(&self, number: u64, file: &ChangedFile) -> bool {
+        let Some(key) = self.viewed_key(number) else {
+            return false;
+        };
+        self.progress.changed_since_viewed(&key, number, file)
+    }
+
+    /// Whether the host keeps which of pull request `number`'s files are
+    /// viewed, rather than this Mac.
+    #[must_use]
+    pub fn viewed_on_host(&self, number: u64) -> bool {
+        self.progress.on_host(number)
+    }
+
+    /// Why the last viewed mark on pull request `number` didn't reach the
+    /// host.
+    #[must_use]
+    pub fn viewed_error(&self, number: u64) -> Option<&SharedString> {
+        self.progress.error(number)
     }
 
     /// Marks a file of pull request `number` viewed, which folds its diff,
-    /// or not viewed.
+    /// or not viewed. On GitHub the mark is sent there too.
     pub fn set_viewed(
         &mut self,
         number: u64,
@@ -3566,8 +3557,96 @@ impl HostedView {
         let Some(key) = self.viewed_key(number) else {
             return;
         };
-        self.viewed.set(&key, file, viewed);
+        if let Some(mark) = self.progress.set(&key, number, file, viewed) {
+            self.send_viewed(number, mark, cx);
+        }
         cx.notify();
+    }
+
+    /// Sends a viewed mark to the host. Marks of one file go one at a time,
+    /// so a quick second click can't arrive before the first: once this one
+    /// is answered, whatever the file has become since is sent after it.
+    fn send_viewed(&mut self, number: u64, mark: HostMark, cx: &mut Context<Self>) {
+        match self.session() {
+            Ok((_, api, provider)) => {
+                self.tasks.push(cx.spawn(async move |this, cx| {
+                    let error = provider
+                        .set_file_viewed(&api, &mark.pull_id, &mark.path, mark.viewed)
+                        .await
+                        .err()
+                        .map(|error| SharedString::from(error.to_string()));
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(next) = this.progress.settled(number, &mark, error) {
+                            this.send_viewed(number, next, cx);
+                        }
+                        cx.notify();
+                    });
+                }));
+            }
+            Err(error) => {
+                self.progress.settled(number, &mark, Some(error));
+            }
+        }
+    }
+
+    /// Keeps `reviewed`, the commit your last review of pull request
+    /// `number` was of, when the local repository has it in `head`'s
+    /// history, so Files can compare them. After a force-push it isn't:
+    /// Compare would show everything since the two split, not what changed
+    /// since the review.
+    fn load_since_review(
+        &mut self,
+        number: u64,
+        reviewed: Option<String>,
+        head: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(reviewed), Some(head)) = (reviewed, head) else {
+            self.progress.set_since_review(number, None);
+            return;
+        };
+        if reviewed == head {
+            self.progress.set_since_review(number, None);
+            return;
+        }
+        let repository = self.model.read(cx).repository().clone();
+        let check = cx.background_spawn(async move {
+            repository.is_ancestor(&reviewed, &head).then_some(reviewed)
+        });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let found = check.await;
+            let _ = this.update(cx, |this, cx| {
+                this.progress.set_since_review(number, found);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The commit your last review of pull request `number` was of and its
+    /// head, when the local repository has both, they differ, and the head
+    /// builds on the reviewed commit.
+    #[must_use]
+    pub fn since_last_review(&self, number: u64) -> Option<(String, String)> {
+        let base = self.progress.since_review(number)?;
+        let head = self
+            .items
+            .iter()
+            .find(|item| item.number == number)?
+            .pull
+            .as_ref()?
+            .head_sha
+            .clone()?;
+        Some((base.to_owned(), head))
+    }
+
+    /// Opens Compare with what changed since your last review.
+    pub fn compare_since_review(&mut self, base: String, head: String, cx: &mut Context<Self>) {
+        // Short, as Compare's pickers show them.
+        let short = |sha: String| sha.chars().take(12).collect::<String>();
+        cx.emit(HostedEvent::Compare {
+            base: short(base),
+            head: short(head),
+        });
     }
 
     /// The replies saved for reuse.
@@ -6745,9 +6824,11 @@ impl HostedView {
             }
         };
         let key = this.viewed_key(number);
-        let is_viewed = |facts: &FileFacts| {
-            key.as_ref()
-                .is_some_and(|key| this.viewed.contains_mark(key, &facts.mark))
+        let is_viewed = |(file, facts): (&ChangedFile, &FileFacts)| {
+            key.as_ref().is_some_and(|key| {
+                this.progress
+                    .is_viewed_at(key, number, &file.path, &facts.mark)
+            })
         };
         let mut comments_by_path: std::collections::HashMap<&str, Vec<&LineComment>> =
             std::collections::HashMap::new();
@@ -6762,17 +6843,27 @@ impl HostedView {
             .flex_col()
             .gap(px(10.))
             .children(Self::render_review_bar(view, number, &theme, cx));
-        let viewed_count = facts.iter().filter(|facts| is_viewed(facts)).count();
+        let viewed_count = files
+            .iter()
+            .zip(facts)
+            .filter(|pair| is_viewed(*pair))
+            .count();
         if !files.is_empty() {
-            list = list.child(
-                div()
-                    .text_xs()
-                    .text_color(c.muted_foreground)
-                    .child(format!("{viewed_count} of {} files viewed", files.len())),
-            );
+            list = list.child(crate::review_progress::render_summary(
+                view,
+                number,
+                viewed_count,
+                files.len(),
+                cx,
+            ));
         }
         for (i, (file, facts)) in files.iter().zip(facts).enumerate() {
-            let viewed = is_viewed(facts);
+            let viewed = is_viewed((file, facts));
+            let changed_since = !viewed
+                && key.as_ref().is_some_and(|key| {
+                    this.progress
+                        .changed_since_viewed_at(key, number, &file.path, &facts.mark)
+                });
             let mark = view.clone();
             let marked = file.path.clone();
             let shown_path = match &file.old_path {
@@ -6822,6 +6913,13 @@ impl HostedView {
                                     cx,
                                 )
                             }),
+                    )
+                })
+                .when(changed_since, |header| {
+                    header.child(
+                        div()
+                            .text_color(c.warning)
+                            .child("Changed since you viewed it"),
                     )
                 })
                 .child(
@@ -8379,7 +8477,7 @@ mod tests {
         }
     }
 
-    /// `ViewedFiles::mark` as it was first written: saved marks must keep
+    /// `ReviewProgress::mark` as it was first written: saved marks must keep
     /// matching.
     fn first_mark(file: &ChangedFile) -> String {
         let text = file.patch.as_deref().map_or_else(
@@ -8416,7 +8514,7 @@ mod tests {
         ] {
             let facts = FileFacts::new(&file);
             assert_eq!(facts.mark, first_mark(&file), "{}", file.path);
-            assert_eq!(facts.mark, ViewedFiles::mark(&file));
+            assert_eq!(facts.mark, ReviewProgress::mark(&file));
             let patch = file.patch.as_deref().unwrap_or_default();
             assert_eq!(facts.lines, patch.lines().count());
             let mut numbers = line_numbers(patch);
@@ -8424,7 +8522,7 @@ mod tests {
             assert_eq!(facts.numbers, numbers);
         }
         assert_eq!(
-            ViewedFiles::mark(&changed_file("a.rs", Some(String::new()))),
+            ReviewProgress::mark(&changed_file("a.rs", Some(String::new()))),
             "a.rs\u{0}cbf29ce484222325"
         );
     }

@@ -240,6 +240,7 @@ impl Git {
             stdin: None,
             env: Vec::new(),
             cancel: None,
+            timeout: None,
             on_stderr: None,
         }
     }
@@ -274,14 +275,19 @@ impl Git {
         let stderr_reader = read_to_end(child.stderr.take(), command.on_stderr.clone());
 
         let mut cancelled = false;
+        let mut timed_out = false;
         let status = loop {
             if let Some(status) = child.try_wait().map_err(Error::Spawn)? {
                 break status;
             }
-            if command
-                .cancel
-                .as_ref()
-                .is_some_and(CancelToken::is_cancelled)
+            timed_out = command
+                .timeout
+                .is_some_and(|limit| started.elapsed() >= limit);
+            if timed_out
+                || command
+                    .cancel
+                    .as_ref()
+                    .is_some_and(CancelToken::is_cancelled)
             {
                 cancelled = true;
                 kill_tree(&mut child);
@@ -319,6 +325,9 @@ impl Git {
         };
         if let Some(log) = &self.log {
             log.record(&record);
+        }
+        if timed_out {
+            return Err(Error::TimedOut(started.elapsed()));
         }
         if cancelled {
             return Err(Error::Cancelled);
@@ -573,6 +582,7 @@ pub struct GitCommand {
     stdin: Option<Vec<u8>>,
     env: Vec<(OsString, OsString)>,
     cancel: Option<CancelToken>,
+    timeout: Option<Duration>,
     on_stderr: Option<LineSink>,
 }
 
@@ -598,6 +608,14 @@ impl GitCommand {
     #[must_use]
     pub fn cancel(mut self, token: CancelToken) -> Self {
         self.cancel = Some(token);
+        self
+    }
+
+    /// Stops the command, like a cancellation, once it has run this long;
+    /// it then fails with [`Error::TimedOut`].
+    #[must_use]
+    pub fn timeout(mut self, limit: Duration) -> Self {
+        self.timeout = Some(limit);
         self
     }
 

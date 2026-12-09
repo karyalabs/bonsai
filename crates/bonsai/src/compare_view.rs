@@ -766,7 +766,7 @@ impl CompareView {
             .p(px(12.))
             .rounded(px(8.))
             .border_1()
-            .border_color(if all_selected { c.primary } else { c.border })
+            .border_color(c.border)
             .when(all_selected, |this| this.bg(c.accent))
             .when(comparison.ahead_count > 0, |this| {
                 this.cursor_pointer()

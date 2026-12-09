@@ -86,6 +86,20 @@ impl OperationAction {
     }
 }
 
+/// How a cherry-pick applies its commits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CherryPick {
+    /// Adds "(cherry picked from commit …)" to each message, so the copy
+    /// can be traced back to its original.
+    pub record_origin: bool,
+    /// Applies the changes to the work tree and index and makes no commit,
+    /// to edit or combine them before committing.
+    pub no_commit: bool,
+    /// The commits are merges: take what each merged in, measured from its
+    /// first parent. Git refuses this for a commit that isn't a merge.
+    pub mainline: bool,
+}
+
 impl Repository {
     /// Runs an integrating command; a stop with conflicts is not an error.
     pub(crate) fn integrate(&self, args: Vec<OsString>) -> Result<Integration> {
@@ -270,9 +284,92 @@ impl Repository {
 
     /// Applies these commits, oldest first, on the current branch.
     pub fn cherry_pick(&self, commits: &[&str]) -> Result<Integration> {
-        let mut args: Vec<OsString> = vec!["cherry-pick".into()];
-        args.extend(commits.iter().map(OsString::from));
-        self.integrate(args)
+        self.cherry_pick_with(commits, CherryPick::default())
+    }
+
+    /// Applies these commits, oldest first, on the current branch, as
+    /// `options` say. A merge among them brings in what it merged, measured
+    /// from its first parent.
+    pub fn cherry_pick_with(&self, commits: &[&str], options: CherryPick) -> Result<Integration> {
+        let args = |commits: &[&str]| {
+            let mut args: Vec<OsString> = vec!["cherry-pick".into()];
+            if options.mainline {
+                args.extend(["-m".into(), "1".into()]);
+            }
+            if options.record_origin {
+                args.push("-x".into());
+            }
+            if options.no_commit {
+                args.push("--no-commit".into());
+            }
+            args.extend(commits.iter().map(OsString::from));
+            args
+        };
+        if !options.no_commit {
+            return self.integrate(args(commits));
+        }
+        self.apply_without_committing(commits, args)
+    }
+
+    /// Applies `commits` one at a time with `--no-commit`, so a conflict
+    /// stops with no cherry-pick left in progress, and the changes stay
+    /// apart from anything staged before.
+    fn apply_without_committing(
+        &self,
+        commits: &[&str],
+        args: impl Fn(&[&str]) -> Vec<OsString>,
+    ) -> Result<Integration> {
+        if self.has_conflicts()? {
+            return Err(Error::Refused(
+                "Resolve the conflicts in Changes first.".to_owned(),
+            ));
+        }
+        let staged = self.git().run_unchecked(
+            &self
+                .git()
+                .command(["diff", "--cached", "--quiet"])
+                .cwd(self.root()),
+        )?;
+        if !staged.status.success() {
+            return Err(Error::Refused(
+                "Commit or unstage what's staged first, so the applied changes stay separate."
+                    .to_owned(),
+            ));
+        }
+        for (done, commit) in commits.iter().enumerate() {
+            match self.integrate(args(&[commit])) {
+                Ok(_) => {}
+                Err(Error::Failed { .. }) if self.has_conflicts()? => {
+                    let left = commits.len() - done - 1;
+                    if left == 0 {
+                        return Ok(Integration::Conflicts);
+                    }
+                    return Err(Error::Refused(format!(
+                        "{commit:.7} conflicted, so it and the {left} commit{} after it weren't applied. \
+                         Resolve the conflicts in Changes.",
+                        if left == 1 { "" } else { "s" },
+                    )));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let applied = self.git().run_unchecked(
+            &self
+                .git()
+                .command(["diff", "--cached", "--quiet"])
+                .cwd(self.root()),
+        )?;
+        if applied.status.success() {
+            return Err(Error::Refused(
+                "This branch already has those changes, so nothing was applied.".to_owned(),
+            ));
+        }
+        if commits.len() > 1 {
+            // Git leaves only the last commit's message; it would mislabel
+            // the combined changes.
+            let _ = std::fs::remove_file(self.git_dir().join("MERGE_MSG"));
+        }
+        Ok(Integration::Completed)
     }
 
     /// Creates a commit that undoes `commit`.
@@ -295,12 +392,13 @@ impl Repository {
     /// Applies the changes merge commit `commit` brought in, measured from
     /// its first parent, as one commit on the current branch.
     pub fn cherry_pick_merge(&self, commit: &str) -> Result<Integration> {
-        self.integrate(vec![
-            "cherry-pick".into(),
-            "-m".into(),
-            "1".into(),
-            commit.into(),
-        ])
+        self.cherry_pick_with(
+            &[commit],
+            CherryPick {
+                mainline: true,
+                ..CherryPick::default()
+            },
+        )
     }
 
     /// Creates a commit undoing each of `commits`, in the order given:

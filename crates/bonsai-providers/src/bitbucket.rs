@@ -2060,6 +2060,8 @@ impl Repo {
             clone_ssh: ssh,
             web_url: self.links.html.href,
             updated_at: self.updated_on,
+            stars: None,
+            language: None,
             full_name: self.full_name,
         }
     }

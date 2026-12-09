@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use crate::{
     repository::RepositoryModel,
-    ui::{switch::Switch, theme::UiTheme},
+    ui::{switch::Switch, theme::UiTheme, tooltip::text_tooltip},
 };
 
 /// Command lines read as typed: no ligatures or contextual forms, which in
@@ -341,6 +341,24 @@ pub fn duration(d: Duration) -> String {
     }
 }
 
+/// "3 commands · 1 failed": the log's size, and how many failed. An empty
+/// log says so, so the header isn't left blank.
+#[must_use]
+pub fn command_count(total: usize, failed: usize) -> String {
+    if total == 0 {
+        return "No commands yet".to_owned();
+    }
+    let commands = if total == 1 {
+        "1 command".to_owned()
+    } else {
+        format!("{total} commands")
+    };
+    match failed {
+        0 => commands,
+        n => format!("{commands} · {n} failed"),
+    }
+}
+
 /// How long ago `at` was: "just now", "4 min ago", "yesterday", "5 weeks ago".
 #[must_use]
 pub fn ago(at: SystemTime) -> String {
@@ -410,7 +428,7 @@ impl Render for ActivityPanel {
                             .child(if self.show_reads {
                                 "Every Git command Bonsai runs here appears with its full output."
                             } else {
-                                "Fetches, commits, pushes and other changes appear here with their full output. Turn on Show Reads to see status and log reads too."
+                                "Fetches, commits, pushes and other changes appear here with their full output. Turn on Include read-only commands to see status and log reads too."
                             }),
                     ),
             );
@@ -487,39 +505,37 @@ impl Render for ActivityPanel {
             .px(px(12.))
             .border_b_1()
             .border_color(c.border)
+            // The page title already names the view; the count heads it.
             .child(
                 div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Activity"),
-                    )
-                    .when(total > 0, |this| {
-                        this.child(div().text_xs().text_color(c.muted_foreground).child(
-                            match failed {
-                                0 => format!("{total} commands"),
-                                1 => format!("{total} commands · 1 failed"),
-                                n => format!("{total} commands · {n} failed"),
-                            },
-                        ))
-                    }),
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(if total > 0 {
+                        c.foreground
+                    } else {
+                        c.muted_foreground
+                    })
+                    .child(command_count(total, failed)),
             )
             .child(
                 div()
+                    .id("activity.show-reads.row")
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .text_xs()
                     .text_color(c.muted_foreground)
-                    .child("Show Reads")
+                    .tooltip(|_, cx| {
+                        text_tooltip(
+                            "Also list status and log checks Bonsai runs in the background".into(),
+                            cx,
+                        )
+                    })
+                    .child("Include read-only commands")
                     .child(
                         Switch::new("activity.show-reads")
                             .checked(self.show_reads)
-                            .aria_label("Show read-only commands")
+                            .aria_label("Include read-only commands")
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.set_show_reads(*checked, cx);
                             })),
@@ -580,6 +596,14 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
 
     use super::*;
+
+    #[test]
+    fn counts_commands_and_failures() {
+        assert_eq!(command_count(0, 0), "No commands yet");
+        assert_eq!(command_count(1, 0), "1 command");
+        assert_eq!(command_count(2, 1), "2 commands · 1 failed");
+        assert_eq!(command_count(5, 3), "5 commands · 3 failed");
+    }
 
     #[gpui_kit::test]
     fn lists_changes_hides_reads_and_finds_the_failure(cx: &mut TestAppContext) {
