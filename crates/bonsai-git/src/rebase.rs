@@ -335,6 +335,42 @@ pub fn rebase_todo_running(
     dir: &Path,
     run: Option<&str>,
 ) -> Result<String> {
+    rebase_todo_full(git, steps, dir, run, &[], true)
+}
+
+/// [`rebase_todo_running`], also moving each of `refs` (an object name and
+/// a branch's full ref name pointing at it) along with the commit it
+/// points at, as `rebase --update-refs` does: an `update-ref` line once
+/// that commit's group (it and the commits folded into it) is complete.
+/// A branch follows its commit when commits are reordered. A branch on a
+/// dropped commit moves to the kept commit before it, or, with
+/// `from_base`, to the base when no kept commit comes before.
+///
+/// # Errors
+/// As [`rebase_todo_running`].
+pub fn rebase_todo_full(
+    git: &Path,
+    steps: &[RebaseStep],
+    dir: &Path,
+    run: Option<&str>,
+    refs: &[(String, String)],
+    from_base: bool,
+) -> Result<String> {
+    let mut group_refs: Vec<&str> = Vec::new();
+    let refs_at = |oid: &Oid| -> Vec<&str> {
+        refs.iter()
+            .filter(|(at, _)| at == oid.as_str())
+            .map(|(_, name)| name.as_str())
+            .collect()
+    };
+    // Branches on commits dropped before the first kept one move to the
+    // base, which HEAD is when the todo starts.
+    let mut leading_refs: Vec<&str> = Vec::new();
+    let update_refs = |todo: &mut String, group_refs: &mut Vec<&str>| {
+        for name in group_refs.drain(..) {
+            let _ = writeln!(todo, "update-ref {name}");
+        }
+    };
     let run = run.map(str::trim).filter(|run| !run.is_empty());
     if run.is_some_and(|run| run.chars().any(char::is_control)) {
         return Err(Error::Refused(
@@ -405,6 +441,11 @@ pub fn rebase_todo_running(
     for (index, step) in steps.iter().enumerate() {
         if step.action == RebaseAction::Drop {
             let _ = writeln!(todo, "drop {}", step.oid);
+            if started {
+                group_refs.extend(refs_at(&step.oid));
+            } else if from_base {
+                leading_refs.extend(refs_at(&step.oid));
+            }
             continue;
         }
         if step.action.joins() {
@@ -416,11 +457,13 @@ pub fn rebase_todo_running(
             }
         } else {
             flush(&mut todo, &mut pending);
+            update_refs(&mut todo, &mut group_refs);
             if started {
                 test(&mut todo);
             }
         }
         started = true;
+        group_refs.extend(refs_at(&step.oid));
         let word = if step.action.joins() {
             if step.action == RebaseAction::Squash {
                 "squash"
@@ -487,10 +530,13 @@ pub fn rebase_todo_running(
         }
     }
     flush(&mut todo, &mut pending);
+    update_refs(&mut todo, &mut group_refs);
     if started {
         test(&mut todo);
     }
-    Ok(todo)
+    let mut leading = String::new();
+    update_refs(&mut leading, &mut leading_refs);
+    Ok(leading + &todo)
 }
 
 impl Repository {
@@ -689,7 +735,15 @@ impl Repository {
         };
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(io)?;
-        let todo = rebase_todo_running(self.git().program(), steps, &dir, run)?;
+        let refs = self.stacked_branches(steps)?;
+        let todo = rebase_todo_full(
+            self.git().program(),
+            steps,
+            &dir,
+            run,
+            &refs,
+            base.is_some(),
+        )?;
         let todo_file = dir.join("todo");
         std::fs::write(&todo_file, todo).map_err(io)?;
         let mut args: Vec<OsString> = vec!["rebase".into(), "-i".into(), "--autostash".into()];
@@ -702,6 +756,60 @@ impl Repository {
             &format!("cp {}", quote(&todo_file.to_string_lossy())),
             reflog_action,
         )
+    }
+
+    /// Other branches on the commits being rewritten, as object name and
+    /// full ref name, when `rebase.updateRefs` asks Git to move them along
+    /// (Git 2.38 and later). Branches checked out in any worktree stay, as
+    /// Git leaves them.
+    fn stacked_branches(&self, steps: &[RebaseStep]) -> Result<Vec<(String, String)>> {
+        if self.git().version() < crate::UPDATE_REFS_SINCE {
+            return Ok(Vec::new());
+        }
+        let wanted = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["config", "--type=bool", "rebase.updateRefs"])
+                    .cwd(self.root()),
+            )
+            .is_ok_and(|output| output.status.success() && output.stdout_lossy().trim() == "true");
+        if !wanted {
+            return Ok(Vec::new());
+        }
+        let oids: std::collections::HashSet<&str> =
+            steps.iter().map(|step| step.oid.as_str()).collect();
+        let listed = self
+            .git()
+            .run(
+                &self
+                    .git()
+                    .command([
+                        "for-each-ref",
+                        "--format=%(objectname) %(symref)%00%(refname)",
+                        "refs/heads/",
+                    ])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy();
+        let mut refs = Vec::new();
+        for line in listed.lines() {
+            let Some((head, name)) = line.split_once('\0') else {
+                continue;
+            };
+            let (oid, symref) = head.split_once(' ').unwrap_or((head, ""));
+            // An alias of another branch would move that one twice.
+            if !symref.is_empty() || !oids.contains(oid) {
+                continue;
+            }
+            // Checked out, or being rebased or bisected, in any worktree.
+            if self.branch_in_use(name)?.is_some() {
+                continue;
+            }
+            refs.push((oid.to_owned(), name.to_owned()));
+        }
+        Ok(refs)
     }
 
     /// Splits `target`, a commit on the current branch: an interactive
@@ -1015,13 +1123,17 @@ impl Repository {
         let git = self
             .git()
             .clone()
-            .with_env("GIT_CONFIG_COUNT", "3")
+            .with_env("GIT_CONFIG_COUNT", "4")
             .with_env("GIT_CONFIG_KEY_0", "core.hooksPath")
             .with_env("GIT_CONFIG_VALUE_0", aside.hooks.as_os_str())
             .with_env("GIT_CONFIG_KEY_1", "core.sparseCheckout")
             .with_env("GIT_CONFIG_VALUE_1", "true")
             .with_env("GIT_CONFIG_KEY_2", "core.sparseCheckoutCone")
             .with_env("GIT_CONFIG_VALUE_2", "false")
+            // The rewrite lands with one update-ref of the branch, so no
+            // other branch moves on the way.
+            .with_env("GIT_CONFIG_KEY_3", "rebase.updateRefs")
+            .with_env("GIT_CONFIG_VALUE_3", "false")
             .with_env("GIT_LFS_SKIP_SMUDGE", "1");
         git.run(
             &git.command([
@@ -1304,6 +1416,43 @@ mod tests {
         let mut changed = step(RebaseAction::Pick, "a", None);
         changed.new_author = Some("A <a@example.com>\nexec rm -rf /".into());
         assert!(rebase_todo(Path::new("git"), &[changed], dir.path()).is_err());
+    }
+
+    #[test]
+    fn moves_branches_after_their_commits_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = |oid: &str, action| RebaseStep {
+            action,
+            oid: Oid::new(oid),
+            message: format!("{oid}\n"),
+            new_message: None,
+            author: String::new(),
+            new_author: None,
+            date: String::new(),
+            new_date: None,
+        };
+        // a dropped first; c fixes up b; e moved before d.
+        let steps = [
+            step("a", RebaseAction::Drop),
+            step("b", RebaseAction::Pick),
+            step("c", RebaseAction::Fixup),
+            step("e", RebaseAction::Pick),
+            step("d", RebaseAction::Pick),
+        ];
+        let refs: Vec<(String, String)> = [("a", "first"), ("c", "folded"), ("d", "last")]
+            .iter()
+            .map(|(oid, name)| ((*oid).to_owned(), format!("refs/heads/{name}")))
+            .collect();
+        let todo =
+            rebase_todo_full(Path::new("git"), &steps, dir.path(), None, &refs, true).unwrap();
+        assert_eq!(
+            todo,
+            "update-ref refs/heads/first\ndrop a\npick b\nfixup c\nupdate-ref refs/heads/folded\npick e\npick d\nupdate-ref refs/heads/last\n"
+        );
+        // From the root, there's no base to move a branch to.
+        let todo =
+            rebase_todo_full(Path::new("git"), &steps, dir.path(), None, &refs, false).unwrap();
+        assert!(!todo.contains("first"));
     }
 
     #[test]
