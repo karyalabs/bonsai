@@ -87,18 +87,30 @@ impl<C: HttpClient> Bitbucket<C> {
     }
 
     /// When the newest failed build of a pull request finished, if any.
-    async fn failed_build(&self, token: &str, full_name: &str, number: u64) -> Option<String> {
+    async fn failed_build(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<Option<String>> {
         let url = format!(
             "{}/pullrequests/{number}/statuses?pagelen=20&sort=-updated_on",
-            repo_url(full_name).ok()?
+            repo_url(full_name)?
         );
-        let response = self.send(Request::get(url), Some(token)).await.ok()?;
-        let page: Values<Status> = parse(&response.body).ok()?;
-        page.values
+        let response = match self.send(Request::get(url), Some(token)).await {
+            Ok(response) => response,
+            Err(error) if pull_inbox::only_there(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Ok(page) = parse::<Values<Status>>(&response.body) else {
+            return Ok(None);
+        };
+        Ok(page
+            .values
             .into_iter()
             .filter(|s| s.state == "FAILED")
             .filter_map(|s| s.updated_on)
-            .max_by(|a, b| pull_inbox::utc(a).cmp(&pull_inbox::utc(b)))
+            .max_by(|a, b| pull_inbox::utc(a).cmp(&pull_inbox::utc(b))))
     }
 
     /// The inbox items among `pulls`, each with the repository it's in.
@@ -107,7 +119,7 @@ impl<C: HttpClient> Bitbucket<C> {
         token: &str,
         me: &str,
         pulls: Vec<(String, Pull)>,
-    ) -> Vec<Notification> {
+    ) -> Result<Vec<Notification>> {
         let mut out = Vec::new();
         let mut authored = Vec::new();
         for (repository, mut pull) in pulls {
@@ -165,13 +177,14 @@ impl<C: HttpClient> Bitbucket<C> {
             .take(MOST_AUTHORED)
             .map(|(repository, _, pull, _)| (repository.clone(), pull.number))
             .collect();
-        let builds: Vec<Option<String>> = stream::iter(looked)
+        let builds: Vec<Result<Option<String>>> = stream::iter(looked)
             .map(|(repository, number)| async move {
                 self.failed_build(token, &repository, number).await
             })
             .buffered(AT_ONCE)
             .collect()
             .await;
+        let builds = builds.into_iter().collect::<Result<Vec<_>>>()?;
         for (index, (repository, url, pull, mut events)) in authored.into_iter().enumerate() {
             if let Some(Some(at)) = builds.get(index) {
                 events.push(Event {
@@ -181,7 +194,7 @@ impl<C: HttpClient> Bitbucket<C> {
             }
             out.extend(pull_inbox::activity(&repository, &url, &pull, &events));
         }
-        out
+        Ok(out)
     }
 
     /// The inbox for one repository: its open pull requests that ask the
@@ -204,7 +217,7 @@ impl<C: HttpClient> Bitbucket<C> {
             .map(|p| (full_name.to_owned(), p))
             .collect();
         Ok(pull_inbox::finish(
-            self.inbox_items(token, &me, pulls).await,
+            self.inbox_items(token, &me, pulls).await?,
         ))
     }
 
@@ -261,18 +274,20 @@ impl<C: HttpClient> Bitbucket<C> {
                         }
                     }
                 }
-                Err(error) => {
+                Err(error) if pull_inbox::only_there(&error) => {
                     failed.get_or_insert(error);
                 }
+                Err(error) => return Err(error),
             }
         }
         let mut recent: Vec<RepoUpdated> = Vec::new();
         for result in repos {
             match result {
                 Ok(page) => recent.extend(page.values),
-                Err(error) => {
+                Err(error) if pull_inbox::only_there(&error) => {
                     failed.get_or_insert(error);
                 }
+                Err(error) => return Err(error),
             }
         }
         recent.sort_by(|a, b| b.updated_on.cmp(&a.updated_on));
@@ -302,19 +317,21 @@ impl<C: HttpClient> Bitbucket<C> {
                     answered = true;
                     pulls.extend(list.into_iter().map(|p| (repository.clone(), p)));
                 }
-                Err(error) => {
+                Err(error) if pull_inbox::only_there(&error) => {
                     failed.get_or_insert(error);
                 }
+                Err(error) => return Err(error),
             }
         }
         // A workspace that refuses, say for wanting single sign-on,
-        // doesn't hide the others'.
+        // doesn't hide the others'; trouble that isn't one workspace's
+        // has failed the read by now.
         if let (false, Some(error)) = (answered, failed) {
             return Err(error);
         }
         Ok(NotificationPoll {
             notifications: Some(pull_inbox::finish(
-                self.inbox_items(token, &me, pulls).await,
+                self.inbox_items(token, &me, pulls).await?,
             )),
             last_modified: None,
             poll_interval: Some(POLL_SECONDS),

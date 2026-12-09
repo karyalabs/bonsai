@@ -66,9 +66,11 @@ impl<C: HttpClient> AzureDevOps<C> {
         full_name: &str,
         number: u64,
         me: &str,
-    ) -> Vec<Event> {
-        let Ok(threads) = self.threads(token, full_name, number).await else {
-            return Vec::new();
+    ) -> Result<Vec<Event>> {
+        let threads = match self.threads(token, full_name, number).await {
+            Ok(threads) => threads,
+            Err(error) if pull_inbox::only_there(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
         };
         let mut events = Vec::new();
         for thread in threads {
@@ -97,7 +99,7 @@ impl<C: HttpClient> AzureDevOps<C> {
                 }
             }
         }
-        events
+        Ok(events)
     }
 
     /// Failed pull request builds in a project since `since`, by pull
@@ -108,7 +110,7 @@ impl<C: HttpClient> AzureDevOps<C> {
         org: &str,
         project: &str,
         since: &str,
-    ) -> Vec<(u64, String)> {
+    ) -> Result<Vec<(u64, String)>> {
         let url = format!(
             "{}/{}/{}/_apis/build/builds?reasonFilter=pullRequest&resultFilter=failed&queryOrder=finishTimeDescending&minTime={}&$top=50&{VERSION}",
             self.instance.base,
@@ -116,10 +118,14 @@ impl<C: HttpClient> AzureDevOps<C> {
             percent_encode(project),
             percent_encode(since)
         );
-        let Ok(list) = self.get::<List<Build>>(token, url).await else {
-            return Vec::new();
+        // A project without Pipelines, or one this token can't read.
+        let list = match self.get::<List<Build>>(token, url).await {
+            Ok(list) => list,
+            Err(error) if pull_inbox::only_there(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
         };
-        list.value
+        Ok(list
+            .value
             .into_iter()
             .filter_map(|build| {
                 let number = build
@@ -137,7 +143,7 @@ impl<C: HttpClient> AzureDevOps<C> {
                     })?;
                 Some((number, build.finish_time.or(build.queue_time)?))
             })
-            .collect()
+            .collect())
     }
 
     /// The inbox items among `pulls`, each with the repository it's in.
@@ -146,7 +152,7 @@ impl<C: HttpClient> AzureDevOps<C> {
         token: &str,
         me: &str,
         pulls: Vec<(String, Pull)>,
-    ) -> Vec<Notification> {
+    ) -> Result<Vec<Notification>> {
         let mut out = Vec::new();
         let mut authored: Vec<(String, Pull)> = Vec::new();
         for (full_name, pull) in pulls {
@@ -179,13 +185,14 @@ impl<C: HttpClient> AzureDevOps<C> {
             .iter()
             .map(|(full_name, pull)| (full_name.clone(), pull.id))
             .collect();
-        let events: Vec<Vec<Event>> = stream::iter(looked)
+        let events: Vec<Result<Vec<Event>>> = stream::iter(looked)
             .map(|(full_name, number)| async move {
                 self.thread_events(token, &full_name, number, me).await
             })
             .buffered(AT_ONCE)
             .collect()
             .await;
+        let events = events.into_iter().collect::<Result<Vec<_>>>()?;
         let mut projects: Vec<(String, String, String)> = Vec::new();
         for (full_name, pull) in &authored {
             let Some((org, project)) = project_of(full_name) else {
@@ -209,8 +216,10 @@ impl<C: HttpClient> AzureDevOps<C> {
                 self.failed_builds(token, &org, &project, &since).await
             })
             .buffered(AT_ONCE)
-            .collect::<Vec<_>>()
+            .collect::<Vec<Result<_>>>()
             .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
             .into_iter()
             .flatten()
             .collect();
@@ -228,7 +237,7 @@ impl<C: HttpClient> AzureDevOps<C> {
             let pull = pull.into_pull_request(&home);
             out.extend(pull_inbox::activity(&full_name, &home, &pull, &events));
         }
-        out
+        Ok(out)
     }
 
     /// The inbox for one repository: its active pull requests that ask the
@@ -255,7 +264,7 @@ impl<C: HttpClient> AzureDevOps<C> {
             .map(|pull| (full_name.to_owned(), pull))
             .collect();
         Ok(pull_inbox::finish(
-            self.inbox_items(token, &me.id, pulls).await,
+            self.inbox_items(token, &me.id, pulls).await?,
         ))
     }
 
@@ -303,13 +312,11 @@ impl<C: HttpClient> AzureDevOps<C> {
                         pulls.push((full_name, pull));
                     }
                 }
-                Err(error @ (crate::Error::Unauthorized(_) | crate::Error::Network { .. })) => {
-                    return Err(error);
-                }
                 // A project without Repos, or one this token can't read.
-                Err(error) => {
+                Err(error) if pull_inbox::only_there(&error) => {
                     first_error.get_or_insert(error);
                 }
+                Err(error) => return Err(error),
             }
         }
         if !any_ok && let Some(error) = first_error {
@@ -317,7 +324,7 @@ impl<C: HttpClient> AzureDevOps<C> {
         }
         Ok(NotificationPoll {
             notifications: Some(pull_inbox::finish(
-                self.inbox_items(token, &me.id, pulls).await,
+                self.inbox_items(token, &me.id, pulls).await?,
             )),
             last_modified: None,
             poll_interval: Some(POLL_SECONDS),

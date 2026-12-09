@@ -235,6 +235,66 @@ fn bitbucket_reads_one_repositorys_inbox_in_one_list() {
     assert!(client.finished());
 }
 
+/// A read that the host's own trouble cut short fails, rather than
+/// listing less: an item that left the list would come back as if new.
+/// A build list that just isn't there only leaves the builds out.
+#[test]
+fn bitbucket_fails_the_read_for_trouble_that_is_not_one_repositorys() {
+    let read = |status: u16| {
+        let client = Recorded::new(vec![
+            (
+                Method::Get,
+                "https://api.bitbucket.org/2.0/user",
+                json(200, r#"{"username":"ada","uuid":"{a-1}"}"#),
+            ),
+            (
+                Method::Get,
+                &format!(
+                    "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests?state=OPEN&pagelen=50&sort=-updated_on&q=state%3D%22OPEN%22%20AND%20%28reviewers.uuid%3D%22%7Ba-1%7D%22%20OR%20author.uuid%3D%22%7Ba-1%7D%22%29&{FIELDS}"
+                ),
+                json(
+                    200,
+                    &format!(
+                        r#"{{"values":[{}]}}"#,
+                        bitbucket_pull(
+                            12,
+                            ADA,
+                            &[GRACE],
+                            &[(
+                                GRACE,
+                                "REVIEWER",
+                                false,
+                                None,
+                                Some("2026-12-02T10:00:00.000000+00:00")
+                            )]
+                        )
+                    ),
+                ),
+            ),
+            (
+                Method::Get,
+                "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/12/statuses?pagelen=20&sort=-updated_on",
+                json(status, r#"{"type":"error","error":{"message":"No"}}"#),
+            ),
+        ]);
+        let bitbucket = Bitbucket::new(&client);
+        let list = block_on(bitbucket.notifications("t", "analytical/engine"));
+        assert!(client.finished());
+        list
+    };
+    assert!(read(503).is_err());
+    let list = read(404).unwrap();
+    assert_eq!(
+        summary(&list),
+        [(
+            "analytical/engine#12",
+            Some(12),
+            "New comment",
+            "2026-12-02T10:00:00Z"
+        )]
+    );
+}
+
 const AZURE_ME: &str = r#"{"authenticatedUser":{"id":"d6245f20-2af8-44f4-9451-8107cb2767db","providerDisplayName":"Ada Lovelace"}}"#;
 const ADA_ID: &str = "d6245f20-2af8-44f4-9451-8107cb2767db";
 

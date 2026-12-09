@@ -7,7 +7,7 @@
 //! and `updated_at`): an item's `updated_at` is the newest thing someone
 //! else did, so it reads as unread again only when there's news.
 
-use crate::{Notification, NotificationSubject, PullRequest};
+use crate::{Error, Notification, NotificationSubject, PullRequest};
 
 /// The fewest seconds between two reads of the whole inbox: each read
 /// asks several lists, so it goes slower than one notifications request.
@@ -15,6 +15,20 @@ pub(crate) const POLL_SECONDS: u64 = 300;
 /// The most of the account's own pull requests looked into further (their
 /// comments, votes or builds), most recently updated first.
 pub(crate) const MOST_AUTHORED: usize = 5;
+
+/// Whether a request that failed says something about only the place it
+/// asked of (a repository or project the account can't read, or that has
+/// no pull requests), so the rest of the inbox still shows. Anything else
+/// (the network, the sign-in, a rate limit, the host's own trouble) fails
+/// the whole read: what's listed stays as it was and the read backs off,
+/// rather than items leaving the list and coming back as if new.
+pub(crate) fn only_there(error: &Error) -> bool {
+    match error {
+        Error::Network { .. } | Error::Unauthorized(_) | Error::RateLimited(..) => false,
+        Error::Status { status, .. } => (400..500).contains(status) && *status != 408,
+        _ => true,
+    }
+}
 
 /// Why one of the account's own pull requests is in the inbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +134,24 @@ pub(crate) fn finish(mut list: Vec<Notification>) -> Vec<Notification> {
 
 #[cfg(test)]
 mod tests {
-    use super::utc;
+    use super::{only_there, utc};
+    use crate::Error;
+
+    #[test]
+    fn fails_the_whole_read_for_trouble_that_is_not_one_places() {
+        let status = |status| Error::Status {
+            host: "h".into(),
+            status,
+        };
+        assert!(only_there(&Error::NotFound));
+        assert!(only_there(&status(403)));
+        assert!(!only_there(&status(503)));
+        assert!(!only_there(&Error::RateLimited("h".into(), None)));
+        assert!(!only_there(&Error::Network {
+            host: "h".into(),
+            message: "down".into()
+        }));
+    }
 
     #[test]
     fn writes_times_in_utc() {
