@@ -31,6 +31,9 @@ pub enum SyncFailure {
     RemoteRejected,
     /// The branches diverged and only a fast-forward was allowed.
     Diverged,
+    /// A force push stopped because the remote branch has commits this
+    /// branch never took in, though they were fetched.
+    NotIncluded,
     /// The current branch has no upstream to pull from.
     NoUpstream,
     /// A pull stopped on conflicting changes, which wait in Changes.
@@ -46,6 +49,9 @@ impl SyncFailure {
             }
             Self::StaleLease => {
                 "The remote branch changed since your last fetch, so the force push was stopped to keep someone else's work. Fetch and look at the new commits first."
+            }
+            Self::NotIncluded => {
+                "The remote branch has commits your branch never took in, so the force push was stopped to keep them. Pull them in first, or overwrite them on purpose."
             }
             Self::RemoteRejected => {
                 "The server refused the push, usually because of branch protection or a server hook. Its message is below."
@@ -65,7 +71,9 @@ impl SyncFailure {
     /// Recognizes Git's output; conflicts are reported on stdout, so pass
     /// both streams.
     pub(crate) fn classify(stderr: &str) -> Option<Self> {
-        if stderr.contains("(stale info)") {
+        if stderr.contains("(remote ref updated since checkout)") {
+            Some(Self::NotIncluded)
+        } else if stderr.contains("(stale info)") {
             Some(Self::StaleLease)
         } else if stderr.contains("[remote rejected]") || stderr.contains("hook declined") {
             Some(Self::RemoteRejected)
@@ -91,6 +99,9 @@ impl Error {
             Self::Failed { record } => {
                 SyncFailure::classify(&format!("{}\n{}", record.stderr, record.stdout))
             }
+            Self::Refused(message) if message == SyncFailure::NotIncluded.message() => {
+                Some(SyncFailure::NotIncluded)
+            }
             _ => None,
         }
     }
@@ -106,9 +117,14 @@ pub struct PushRequest {
     pub remote_branch: Option<String>,
     /// Make the remote branch the local branch's upstream (publishing it).
     pub set_upstream: bool,
-    /// Force with `--force-with-lease`, so commits Bonsai has not fetched are
-    /// never overwritten. Bonsai has no plain force push.
+    /// Force with a lease, and only when the branch (or an earlier version
+    /// of it in its reflog) took in the remote branch's commits, so a
+    /// background fetch can't make Bonsai drop someone else's work. Bonsai
+    /// has no plain force push.
     pub force: bool,
+    /// Overwrite the remote branch only while it is at exactly this commit,
+    /// even if the branch never took it in: the user saw what gets lost.
+    pub overwrite: Option<String>,
 }
 
 impl PushRequest {
@@ -120,6 +136,7 @@ impl PushRequest {
             remote_branch: None,
             set_upstream: false,
             force: false,
+            overwrite: None,
         }
     }
 
@@ -138,6 +155,15 @@ impl PushRequest {
     #[must_use]
     pub fn force_with_lease(mut self) -> Self {
         self.force = true;
+        self
+    }
+
+    /// Force push over the remote branch while it is at `oid`, dropping
+    /// its commits this branch doesn't have.
+    #[must_use]
+    pub fn overwriting(mut self, oid: impl Into<String>) -> Self {
+        self.force = true;
+        self.overwrite = Some(oid.into());
         self
     }
 }
@@ -176,6 +202,61 @@ fn with_progress(
 const TAG_BATCH: usize = 200;
 
 impl Repository {
+    /// The `--force-with-lease` argument for force pushing `request` to
+    /// `target`, pinned to the remote-tracking commit. Git's own
+    /// `--force-if-includes` misfires on fresh clones, renamed upstreams and
+    /// cleared reflogs, so Bonsai checks itself: the remote commit must be
+    /// in the branch or in an earlier version of it from its reflog. With no
+    /// reflog to tell, the lease alone protects unfetched work.
+    fn lease(&self, request: &PushRequest, target: &str) -> Result<OsString> {
+        if let Some(oid) = &request.overwrite {
+            return Ok(format!("--force-with-lease=refs/heads/{target}:{oid}").into());
+        }
+        let git = self.git();
+        let tracking = format!("refs/remotes/{}/{target}", request.remote);
+        let Ok(found) = git.run(
+            &git.command([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{tracking}^{{commit}}"),
+            ])
+            .cwd(self.root()),
+        ) else {
+            return Ok(format!("--force-with-lease=refs/heads/{target}").into());
+        };
+        let theirs = found.stdout_lossy().trim().to_owned();
+        let local = format!("refs/heads/{}", request.branch);
+        let versions = git
+            .run(
+                &git.command(["log", "-g", "--format=%H", &local])
+                    .cwd(self.root()),
+            )
+            .map_or_default(|out| out.stdout_lossy());
+        let mut seen = std::collections::HashSet::new();
+        let mut stdin = format!("{theirs}\n^{local}\n");
+        for version in versions.lines().filter(|l| !l.is_empty()) {
+            if seen.insert(version) {
+                stdin.push('^');
+                stdin.push_str(version);
+                stdin.push('\n');
+            }
+        }
+        if !seen.is_empty() {
+            let missing = git.run(
+                &git.command(["rev-list", "--count", "--stdin"])
+                    .cwd(self.root())
+                    .stdin(stdin.into_bytes()),
+            )?;
+            if missing.stdout_lossy().trim() != "0" {
+                return Err(Error::Refused(
+                    SyncFailure::NotIncluded.message().to_owned(),
+                ));
+            }
+        }
+        Ok(format!("--force-with-lease=refs/heads/{target}:{theirs}").into())
+    }
+
     fn network(
         &self,
         args: Vec<OsString>,
@@ -413,7 +494,7 @@ impl Repository {
             args.push("--set-upstream".into());
         }
         if request.force {
-            args.push(format!("--force-with-lease=refs/heads/{target}").into());
+            args.push(self.lease(request, target)?);
         }
         args.push("--".into());
         args.push(request.remote.clone().into());
@@ -443,7 +524,7 @@ impl Repository {
         for request in requests {
             if request.force {
                 let target = request.remote_branch.as_deref().unwrap_or(&request.branch);
-                args.push(format!("--force-with-lease=refs/heads/{target}").into());
+                args.push(self.lease(request, target)?);
             }
         }
         args.push("--".into());

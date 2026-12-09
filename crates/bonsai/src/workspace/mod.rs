@@ -3743,6 +3743,7 @@ impl Workspace {
             [
                 F::Rejected,
                 F::StaleLease,
+                F::NotIncluded,
                 F::Diverged,
                 F::NoUpstream,
                 F::Conflicts,
@@ -3768,6 +3769,14 @@ impl Workspace {
             let sync = sync.downgrade();
             notice = notice.action("Pull and Push", move |_, cx| {
                 let _ = sync.update(cx, SyncBar::pull_then_push);
+            });
+        } else if message.starts_with(bonsai_git::SyncFailure::NotIncluded.message())
+            && let Some(sync) = self.active_sync()
+            && sync.read(cx).overwrite_target(cx).is_some()
+        {
+            let sync = sync.downgrade();
+            notice = notice.action("Overwrite…", move |window, cx| {
+                let _ = sync.update(cx, |sync, cx| sync.confirm_overwrite(window, cx));
             });
         } else if self.message_details.as_ref() == Some(&message) {
             let this = this.clone();
