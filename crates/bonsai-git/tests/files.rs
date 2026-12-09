@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use bonsai_git::{Git, Repository};
+use bonsai_git::{Git, GrepQuery, Repository};
 
 fn git() -> Git {
     Git::locate(None).expect("git is installed")
@@ -134,4 +134,57 @@ fn searches_file_contents_in_the_work_tree_and_at_a_revision() {
     assert_eq!(exact.hits[0].text, "// Grind slowly");
     assert_eq!(repository.grep("grind", None, 100).unwrap().hits.len(), 0);
     assert_eq!(repository.grep("mill", None, 100).unwrap().hits.len(), 1);
+}
+
+#[test]
+fn searches_with_regular_expressions_and_whole_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = git();
+    let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+    std::fs::write(
+        dir.path().join("notes.txt"),
+        "TODO: grind\ntodo later\nmastodon\nFIXME now\ncount = 42\n",
+    )
+    .unwrap();
+    git.run(&git.command(["add", "."]).cwd(dir.path())).unwrap();
+
+    let lines = |query: GrepQuery| -> Vec<usize> {
+        repository
+            .grep_for(&query, None, 100)
+            .unwrap()
+            .hits
+            .iter()
+            .map(|hit| hit.line)
+            .collect()
+    };
+    let regex = |text: &str| GrepQuery {
+        text: text.into(),
+        regex: true,
+        ..GrepQuery::default()
+    };
+    assert_eq!(lines(regex("todo|fixme")), [1, 2, 3, 4]);
+    assert_eq!(lines(regex("TODO|FIXME")), [1, 4], "capitals match case");
+    assert_eq!(lines(regex("[0-9]+$")), [5]);
+    // `\W` is no capital letter, so case is still ignored.
+    assert_eq!(lines(regex("todo\\W")), [1, 2]);
+    assert_eq!(
+        lines(GrepQuery {
+            whole_word: true,
+            ..GrepQuery::text("todo")
+        }),
+        [1, 2],
+        "not mastodon"
+    );
+    // Plain text keeps regex characters literal.
+    assert_eq!(lines(GrepQuery::text("todo|fixme")), Vec::<usize>::new());
+
+    let error = repository
+        .grep_for(&regex("(grind"), None, 100)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("couldn't search with this pattern"),
+        "{error}"
+    );
 }

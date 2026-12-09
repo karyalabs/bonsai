@@ -13,6 +13,49 @@ pub struct GrepHit {
     pub text: String,
 }
 
+/// What to search the files' contents for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GrepQuery {
+    pub text: String,
+    /// `text` is an extended regular expression rather than plain text.
+    pub regex: bool,
+    /// Only matches that are whole words: not next to a letter, digit or
+    /// underscore.
+    pub whole_word: bool,
+}
+
+impl GrepQuery {
+    /// Plain text, matched anywhere.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether case is ignored: when the query has no capital letters. In
+    /// a regular expression, an escape such as `\W` or `\S` doesn't count.
+    #[must_use]
+    pub fn ignores_case(&self) -> bool {
+        let mut escaped = false;
+        for c in self.text.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if self.regex && c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c.is_uppercase() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// What a search of the files' contents found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GrepResults {
@@ -93,14 +136,38 @@ impl Repository {
     /// # Errors
     /// When Git can't search, such as for an unknown revision.
     pub fn grep(&self, query: &str, rev: Option<&str>, limit: usize) -> Result<GrepResults> {
-        if query.is_empty() {
+        self.grep_for(&GrepQuery::text(query), rev, limit)
+    }
+
+    /// Lines of tracked files that match `query`, as [`Self::grep`] finds
+    /// them, as plain text or a regular expression, and optionally only as
+    /// whole words.
+    ///
+    /// # Errors
+    /// When Git can't search, such as for an unknown revision or a pattern
+    /// that isn't a valid regular expression.
+    pub fn grep_for(
+        &self,
+        query: &GrepQuery,
+        rev: Option<&str>,
+        limit: usize,
+    ) -> Result<GrepResults> {
+        if query.text.is_empty() {
             return Ok(GrepResults::default());
         }
-        let mut args = vec!["grep", "-n", "-z", "-I", "--full-name", "--fixed-strings"];
-        if !query.chars().any(char::is_uppercase) {
+        let mut args = vec!["grep", "-n", "-z", "-I", "--full-name"];
+        args.push(if query.regex {
+            "--extended-regexp"
+        } else {
+            "--fixed-strings"
+        });
+        if query.whole_word {
+            args.push("--word-regexp");
+        }
+        if query.ignores_case() {
             args.push("--ignore-case");
         }
-        args.extend(["-e", query]);
+        args.extend(["-e", query.text.as_str()]);
         if let Some(rev) = rev {
             args.push(rev);
         }
@@ -112,10 +179,17 @@ impl Repository {
         match output.status.code() {
             Some(0) => Ok(parse_grep(&output.stdout, rev, limit)),
             Some(1) => Ok(GrepResults::default()),
-            _ => Err(Error::Refused(format!(
-                "Git couldn't search: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))),
+            _ => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let reason = stderr.trim().trim_start_matches("fatal: ");
+                Err(Error::Refused(if query.regex {
+                    // Such as "command line, '(': Unmatched ( or \\(".
+                    let reason = reason.trim_start_matches("command line, ");
+                    format!("Git couldn't search with this pattern: {reason}")
+                } else {
+                    format!("Git couldn't search: {reason}")
+                }))
+            }
         }
     }
 }
