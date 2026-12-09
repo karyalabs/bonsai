@@ -47,3 +47,55 @@ fn lists_ignored_files_largest_first_and_removes_chosen_ones() {
     assert!(root.join(".env").exists());
     assert!(root.join("notes.txt").exists());
 }
+
+#[test]
+fn says_which_rule_ignores_a_path_and_ignores_just_for_you() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("mill");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    std::fs::write(
+        root.join(".gitignore"),
+        "# build\ntarget/\n*.log\n!keep.log\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::write(root.join("target/stamp"), "x").unwrap();
+    std::fs::write(root.join("run.log"), "x").unwrap();
+    std::fs::write(root.join("keep.log"), "x").unwrap();
+    std::fs::write(root.join("notes.txt"), "x").unwrap();
+
+    repository
+        .ignore_locally(&bonsai_git::IgnoreRule::Path("notes.txt".into()))
+        .unwrap();
+    // Twice adds it once.
+    repository
+        .ignore_locally(&bonsai_git::IgnoreRule::Path("notes.txt".into()))
+        .unwrap();
+    let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert_eq!(exclude.matches("/notes.txt").count(), 1);
+    // Not in the shared .gitignore.
+    assert!(
+        !std::fs::read_to_string(root.join(".gitignore"))
+            .unwrap()
+            .contains("notes")
+    );
+
+    let paths: Vec<String> = ["target/", "run.log", "keep.log", "notes.txt", "other.txt"]
+        .map(str::to_owned)
+        .to_vec();
+    let found = repository.ignore_sources(&paths).unwrap();
+    let described: Vec<Option<String>> = found
+        .iter()
+        .map(|s| s.as_ref().map(bonsai_git::IgnoreSource::describe))
+        .collect();
+    assert_eq!(
+        described,
+        [
+            Some("Ignored by .gitignore, line 2 (target/)".to_owned()),
+            Some("Ignored by .gitignore, line 3 (*.log)".to_owned()),
+            None,
+            Some("Ignored just for you (/notes.txt, in info/exclude)".to_owned()),
+            None,
+        ]
+    );
+}

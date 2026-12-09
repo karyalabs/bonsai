@@ -16,7 +16,73 @@ pub struct IgnoredEntry {
     pub bytes: u64,
 }
 
+/// The rule that ignores a path, as `git check-ignore -v` finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IgnoreSource {
+    /// The file the rule is in, as Git names it: relative to the root for
+    /// a `.gitignore` or `info/exclude`, absolute for a global file.
+    pub file: String,
+    pub line: usize,
+    pub pattern: String,
+}
+
+impl IgnoreSource {
+    /// Where the rule is, in words: whose file and which line.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let pattern = &self.pattern;
+        if self.file.ends_with("info/exclude") {
+            format!("Ignored just for you ({pattern}, in info/exclude)")
+        } else if Path::new(&self.file).is_absolute() {
+            format!("Ignored by your global ignore file ({pattern})")
+        } else {
+            format!("Ignored by {}, line {} ({pattern})", self.file, self.line)
+        }
+    }
+}
+
 impl Repository {
+    /// The rule that ignores each of `paths`, if one does; `None` for a
+    /// path Git doesn't ignore.
+    pub fn ignore_sources(&self, paths: &[String]) -> Result<Vec<Option<IgnoreSource>>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        // Exits 1 when nothing is ignored; --non-matching lists every path.
+        let output = self.git().run_unchecked(
+            &self
+                .git()
+                .command(["check-ignore", "-v", "-z", "--non-matching", "--stdin"])
+                .cwd(self.root())
+                .stdin(input),
+        )?;
+        let text = output.stdout_lossy();
+        let mut found = std::collections::HashMap::new();
+        let mut fields = text.split('\0');
+        while let (Some(file), Some(line), Some(pattern), Some(path)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        {
+            // A matching `!rule` is what un-ignores the path.
+            if file.is_empty() || pattern.starts_with('!') {
+                continue;
+            }
+            found.insert(
+                path.to_owned(),
+                IgnoreSource {
+                    file: file.to_owned(),
+                    line: line.parse().unwrap_or_default(),
+                    pattern: pattern.to_owned(),
+                },
+            );
+        }
+        Ok(paths.iter().map(|path| found.remove(path)).collect())
+    }
+
     /// The ignored files and folders in the working tree, largest first.
     /// A folder that holds only ignored files is one entry.
     pub fn ignored_entries(&self) -> Result<Vec<IgnoredEntry>> {

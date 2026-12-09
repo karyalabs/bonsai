@@ -86,7 +86,7 @@ pub use files::{GrepHit, GrepQuery, GrepResults};
 pub use flow::{FlowBranch, FlowConfig, FlowKind};
 pub use guard::{CommitWarning, LARGE_FILE, added_lines};
 pub use identities::{FolderIdentity, folder_pattern};
-pub use ignored::{IgnoredEntry, parse_ignored};
+pub use ignored::{IgnoreSource, IgnoredEntry, parse_ignored};
 pub use insights::{
     CHURN_LIMIT, ChurnCommit, Insights, InsightsAuthor, InsightsCommit, civil_from_days,
     days_from_civil,
