@@ -38,6 +38,8 @@ pub enum SyncFailure {
     NoUpstream,
     /// A pull stopped on conflicting changes, which wait in Changes.
     Conflicts,
+    /// The remote doesn't accept push options.
+    NoPushOptions,
 }
 
 impl SyncFailure {
@@ -65,13 +67,18 @@ impl SyncFailure {
             Self::Conflicts => {
                 "Pulled, but some files changed on both sides. Choose what to keep in Changes, then continue."
             }
+            Self::NoPushOptions => {
+                "This remote doesn't accept push options, so nothing was pushed. Push without them, or ask whoever runs the server to turn on receive.advertisePushOptions."
+            }
         }
     }
 
     /// Recognizes Git's output; conflicts are reported on stdout, so pass
     /// both streams.
     pub(crate) fn classify(stderr: &str) -> Option<Self> {
-        if stderr.contains("(remote ref updated since checkout)") {
+        if stderr.contains("does not support push options") {
+            Some(Self::NoPushOptions)
+        } else if stderr.contains("(remote ref updated since checkout)") {
             Some(Self::NotIncluded)
         } else if stderr.contains("(stale info)") {
             Some(Self::StaleLease)
@@ -125,6 +132,9 @@ pub struct PushRequest {
     /// Overwrite the remote branch only while it is at exactly this commit,
     /// even if the branch never took it in: the user saw what gets lost.
     pub overwrite: Option<String>,
+    /// Push options for the server, such as GitLab's `ci.skip` or
+    /// `merge_request.create`, each sent with `--push-option`.
+    pub options: Vec<String>,
 }
 
 impl PushRequest {
@@ -137,6 +147,7 @@ impl PushRequest {
             set_upstream: false,
             force: false,
             overwrite: None,
+            options: Vec::new(),
         }
     }
 
@@ -155,6 +166,13 @@ impl PushRequest {
     #[must_use]
     pub fn force_with_lease(mut self) -> Self {
         self.force = true;
+        self
+    }
+
+    /// Sends `options` to the server with the push.
+    #[must_use]
+    pub fn with_options(mut self, options: Vec<String>) -> Self {
+        self.options = options;
         self
     }
 
@@ -495,6 +513,12 @@ impl Repository {
         }
         if request.force {
             args.push(self.lease(request, target)?);
+        }
+        for option in &request.options {
+            if option.contains(['\n', '\0']) {
+                return Err(Error::Refused("A push option can't span lines.".to_owned()));
+            }
+            args.push(format!("--push-option={option}").into());
         }
         args.push("--".into());
         args.push(request.remote.clone().into());

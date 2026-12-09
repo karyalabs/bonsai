@@ -13,9 +13,11 @@ use crate::{
     repository::{RepositoryEvent, RepositoryModel},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
+        checkbox::Checkbox,
         dialog::{DialogHandle, dialog},
         menu::{Menu, MenuItem, MenuState},
         progress::Progress,
+        textarea::{Textarea, TextareaState},
         theme::UiTheme,
     },
     workspace::title_bar::{bar_button, ghost_trigger},
@@ -150,7 +152,57 @@ pub struct SyncBar {
     notice: Option<&'static str>,
     /// The pull in flight that a push follows once it lands.
     push_after: Option<SharedString>,
+    /// Push with Options: the push it changes, and the options picked.
+    options: DialogHandle,
+    options_request: Option<PushRequest>,
+    options_picked: PushChoices,
+    options_more: Option<Entity<TextareaState>>,
+    /// Redraws as the options are typed, for the Push button.
+    _options_typed: Option<Subscription>,
     _events: Subscription,
+}
+
+/// GitLab's push options that Push with Options offers as checkboxes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "independent checkboxes")]
+pub struct PushChoices {
+    pub skip_ci: bool,
+    pub merge_request: bool,
+    pub draft: bool,
+    pub auto_merge: bool,
+    pub delete_branch: bool,
+}
+
+impl PushChoices {
+    /// The push options these send, then `more`'s lines, trimmed, with
+    /// blank ones left out.
+    #[must_use]
+    pub fn options(self, more: &str) -> Vec<String> {
+        let mut options: Vec<String> = [
+            (self.skip_ci, "ci.skip"),
+            (self.merge_request, "merge_request.create"),
+            (self.merge_request && self.draft, "merge_request.draft"),
+            (
+                self.merge_request && self.auto_merge,
+                "merge_request.merge_when_pipeline_succeeds",
+            ),
+            (
+                self.merge_request && self.delete_branch,
+                "merge_request.remove_source_branch",
+            ),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, option)| option.to_owned())
+        .collect();
+        options.extend(
+            more.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned),
+        );
+        options
+    }
 }
 
 impl SyncBar {
@@ -185,6 +237,11 @@ impl SyncBar {
             stack_task: None,
             notice: None,
             push_after: None,
+            options: DialogHandle::new(false),
+            options_request: None,
+            options_picked: PushChoices::default(),
+            options_more: None,
+            _options_typed: None,
             _events: events,
         };
         this.load_stack(cx);
@@ -331,6 +388,59 @@ impl SyncBar {
             PushPlan::Unavailable(reason) => return Some(reason),
         }
         None
+    }
+
+    /// Opens Push with Options for `request`.
+    pub fn choose_push_options(
+        &mut self,
+        request: PushRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.options_more.is_none() {
+            let more = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(3)
+                    .placeholder("More options, one per line, such as merge_request.label=docs")
+            });
+            self._options_typed = Some(cx.observe(&more, |_, _, cx| cx.notify()));
+            self.options_more = Some(more);
+        }
+        let Some(more) = self.options_more.clone() else {
+            return;
+        };
+        more.update(cx, |more, cx| more.set_value(String::new(), window, cx));
+        self.options_picked = PushChoices::default();
+        self.options_request = Some(request);
+        self.options.open(window, cx);
+        cx.notify();
+    }
+
+    /// Push with Options' Push: pushes with the options picked.
+    pub fn push_with_picked_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.options.close(window, cx);
+        let options = self.picked_options(cx);
+        if let Some(request) = self.options_request.take()
+            && !options.is_empty()
+        {
+            self.run_push(request.with_options(options), cx);
+        }
+    }
+
+    /// Whether `remote` is on GitLab, whose push options get checkboxes.
+    fn on_gitlab(&self, remote: &str, cx: &gpui_kit::App) -> bool {
+        self.snapshot(cx)
+            .and_then(|snapshot| crate::web::remote_web(snapshot, remote, cx))
+            .is_some_and(|web| web.kind == bonsai_providers::ProviderKind::GitLab)
+    }
+
+    /// The push options picked in Push with Options.
+    fn picked_options(&self, cx: &gpui_kit::App) -> Vec<String> {
+        let more = self
+            .options_more
+            .as_ref()
+            .map_or_default(|more| more.read(cx).value().to_string());
+        self.options_picked.options(&more)
     }
 
     /// Asks before a force push with lease to the upstream.
@@ -532,6 +642,15 @@ impl SyncBar {
                             bar.run_push(upstream.clone(), cx);
                         })),
                 );
+                let with_options = request.clone();
+                push.push(
+                    MenuItem::new("sync.push.options", "Push with Options…")
+                        .description("Skip CI, open a merge request, and the like")
+                        .icon(LucideIcon::SlidersHorizontal)
+                        .on_click(with(&this, move |bar, window, cx| {
+                            bar.choose_push_options(with_options.clone(), window, cx);
+                        })),
+                );
                 // Mirrors: the same branch name on each other remote, without
                 // changing the upstream.
                 for (i, remote) in others.iter().enumerate() {
@@ -597,6 +716,17 @@ impl SyncBar {
                 }
             }
             Some(PushPlan::Publish { branch, remotes }) => {
+                let first = PushRequest::new(remotes[0].clone(), branch.clone()).set_upstream();
+                let publish_options =
+                    MenuItem::new("sync.publish.options", "Publish with Options…")
+                        .description(format!(
+                            "To {}: skip CI, open a merge request, and the like",
+                            remotes[0]
+                        ))
+                        .icon(LucideIcon::SlidersHorizontal)
+                        .on_click(with(&this, move |bar, window, cx| {
+                            bar.choose_push_options(first.clone(), window, cx);
+                        }));
                 for (i, remote) in remotes.into_iter().enumerate() {
                     let request = PushRequest::new(remote.clone(), branch.clone()).set_upstream();
                     push.push(
@@ -610,6 +740,8 @@ impl SyncBar {
                         })),
                     );
                 }
+                push.push(MenuItem::separator());
+                push.push(publish_options);
             }
             Some(PushPlan::Unavailable(reason)) => {
                 push.push(MenuItem::new("sync.push.unavailable", reason).disabled(true));
@@ -693,6 +825,155 @@ impl SyncBar {
             .footer(cx),
         );
         dialog("sync.force", &self.force, popup, window, cx)
+    }
+}
+
+impl SyncBar {
+    /// Push with Options: GitLab's common options as checkboxes, then any
+    /// others, one per line.
+    fn render_options(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let Some(request) = self.options_request.clone() else {
+            return dialog(
+                "sync.options",
+                &self.options,
+                div().into_any_element(),
+                window,
+                cx,
+            );
+        };
+        let target = format!(
+            "{}/{}",
+            request.remote,
+            request.remote_branch.as_deref().unwrap_or(&request.branch)
+        );
+        let gitlab = self.on_gitlab(&request.remote, cx);
+        let publish = request.set_upstream;
+        let title = if publish {
+            format!("Publish {} with Options", request.branch)
+        } else {
+            format!("Push to {target} with Options")
+        };
+        let body = if gitlab {
+            format!(
+                "GitLab acts on these options as {} lands.",
+                if publish { "the branch" } else { "the push" }
+            )
+        } else {
+            format!(
+                "Push options ask the server to do something with this push. {} must accept them, as GitLab and Gerrit do; GitHub doesn't.",
+                request.remote
+            )
+        };
+        let picked = self.options_picked;
+        let check = |id: &'static str,
+                     label: &'static str,
+                     on: bool,
+                     enabled: bool,
+                     set: fn(&mut PushChoices, bool),
+                     cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_sm()
+                .when(!enabled, |this| this.opacity(0.5))
+                .child(
+                    Checkbox::new(id)
+                        .checked(on && enabled)
+                        .disabled(!enabled)
+                        .aria_label(label)
+                        .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                            set(&mut this.options_picked, *checked);
+                            cx.notify();
+                        })),
+                )
+                .child(label)
+        };
+        let mut fields = div().flex().flex_col().gap(px(8.));
+        if gitlab {
+            fields = fields
+                .child(check(
+                    "sync.options.skip_ci",
+                    "Skip the CI pipeline",
+                    picked.skip_ci,
+                    true,
+                    |p, on| p.skip_ci = on,
+                    cx,
+                ))
+                .child(check(
+                    "sync.options.merge_request",
+                    "Open a merge request",
+                    picked.merge_request,
+                    true,
+                    |p, on| p.merge_request = on,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .pl(px(24.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(check(
+                            "sync.options.draft",
+                            "As a draft",
+                            picked.draft,
+                            picked.merge_request,
+                            |p, on| p.draft = on,
+                            cx,
+                        ))
+                        .child(check(
+                            "sync.options.auto_merge",
+                            "Merge when the pipeline succeeds",
+                            picked.auto_merge,
+                            picked.merge_request,
+                            |p, on| p.auto_merge = on,
+                            cx,
+                        ))
+                        .child(check(
+                            "sync.options.delete_branch",
+                            "Delete the branch once merged",
+                            picked.delete_branch,
+                            picked.merge_request,
+                            |p, on| p.delete_branch = on,
+                            cx,
+                        )),
+                );
+        }
+        if let Some(more) = &self.options_more {
+            fields = fields.child(Textarea::new(more).aria_label("More push options"));
+        }
+        let ready = !self.picked_options(cx).is_empty();
+        let popup = confirm::popup("sync.options", title, body, cx)
+            .child(fields)
+            .when(!ready, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child("Pick or type at least one option."),
+                )
+            })
+            .child(
+                Confirm::new(
+                    "sync.options",
+                    if publish { "Publish" } else { "Push" },
+                    |this: &mut Self, window, cx| {
+                        this.options_request = None;
+                        this.options.close(window, cx);
+                    },
+                    Self::push_with_picked_options,
+                )
+                .enabled(ready)
+                .footer(cx),
+            );
+        dialog("sync.options", &self.options, popup, window, cx)
     }
 }
 
@@ -895,6 +1176,7 @@ impl Render for SyncBar {
                 ))
             })
             .child(self.render_force(window, cx))
+            .child(self.render_options(window, cx))
     }
 }
 
@@ -908,6 +1190,103 @@ mod tests {
     fn git(dir: &std::path::Path, args: &[&str]) {
         let g = Git::locate(None).unwrap();
         g.run(&g.command(args.iter().copied()).cwd(dir)).unwrap();
+    }
+
+    #[test]
+    fn push_choices_become_options() {
+        let none = PushChoices::default();
+        assert_eq!(none.options(" \n\n"), Vec::<String>::new());
+        let all = PushChoices {
+            skip_ci: true,
+            merge_request: false,
+            draft: true,
+            auto_merge: true,
+            delete_branch: true,
+        };
+        // The merge request's own options need the merge request.
+        assert_eq!(all.options(""), ["ci.skip"]);
+        let all = PushChoices {
+            merge_request: true,
+            ..all
+        };
+        assert_eq!(
+            all.options("  merge_request.label=docs \n\ntopic=x"),
+            [
+                "ci.skip",
+                "merge_request.create",
+                "merge_request.draft",
+                "merge_request.merge_when_pipeline_succeeds",
+                "merge_request.remove_source_branch",
+                "merge_request.label=docs",
+                "topic=x",
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn pushes_with_typed_options(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        git(
+            remote.path(),
+            &["config", "receive.advertisePushOptions", "true"],
+        );
+        let seen = remote.path().join("seen.txt");
+        let hook = remote.path().join("hooks/pre-receive");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\necho \"$GIT_PUSH_OPTION_0\" > '{}'\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        git(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(
+            root,
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (bar, cx) = cx.add_window_view(|_, cx| SyncBar::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        bar.update_in(cx, |bar, window, cx| {
+            bar.choose_push_options(
+                PushRequest::new("origin", "main").set_upstream(),
+                window,
+                cx,
+            );
+        });
+        let more = bar.read_with(cx, |bar, cx| {
+            // Not GitLab: only the typed options.
+            assert!(!bar.on_gitlab("origin", cx));
+            bar.options_more.clone().unwrap()
+        });
+        more.update_in(cx, |more, window, cx| {
+            more.set_value("topic=docs\n", window, cx);
+        });
+        bar.update_in(cx, SyncBar::push_with_picked_options);
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "topic=docs\n");
+        model.read_with(cx, |model, _| {
+            let upstream = model.snapshot().unwrap().branches[0].upstream.clone();
+            assert_eq!(upstream.map(|u| u.name), Some("origin/main".into()));
+        });
     }
 
     #[gpui_kit::test]

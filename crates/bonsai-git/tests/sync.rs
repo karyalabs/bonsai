@@ -479,3 +479,46 @@ fn force_push_after_the_reflog_was_cleared_relies_on_the_lease() {
     )
     .unwrap();
 }
+
+#[test]
+fn sends_push_options_when_the_remote_accepts_them() {
+    let s = setup();
+    commit(s.a.root(), "two.txt", "2");
+    let options = vec!["ci.skip".to_owned(), "merge_request.title=Two".to_owned()];
+    let request = PushRequest::new("origin", "main").with_options(options);
+
+    let error = s.a.push(&request, None, None).unwrap_err();
+    assert_eq!(error.sync_failure(), Some(SyncFailure::NoPushOptions));
+    assert!(
+        error.to_string().contains("doesn't accept push options"),
+        "{error}"
+    );
+
+    run(
+        &s.remote,
+        &["config", "receive.advertisePushOptions", "true"],
+    );
+    let hook = s.remote.join("hooks/pre-receive");
+    let seen = s.remote.join("seen.txt");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ni=0\nwhile [ $i -lt \"$GIT_PUSH_OPTION_COUNT\" ]; do eval \"echo \\$GIT_PUSH_OPTION_$i\" >> '{}'; i=$((i+1)); done\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    s.a.push(&request, None, None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "ci.skip\nmerge_request.title=Two\n"
+    );
+
+    let split = PushRequest::new("origin", "main").with_options(vec!["a\nb".to_owned()]);
+    assert!(s.a.push(&split, None, None).is_err());
+}
