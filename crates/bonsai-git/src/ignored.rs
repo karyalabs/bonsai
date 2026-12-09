@@ -31,12 +31,17 @@ impl IgnoreSource {
     #[must_use]
     pub fn describe(&self) -> String {
         let pattern = &self.pattern;
-        if self.file.ends_with("info/exclude") {
+        let file = &self.file;
+        let line = self.line;
+        if file.ends_with("info/exclude") {
             format!("Ignored just for you ({pattern}, in info/exclude)")
-        } else if Path::new(&self.file).is_absolute() {
-            format!("Ignored by your global ignore file ({pattern})")
+        } else if file == ".gitignore"
+            || file.ends_with("/.gitignore") && !Path::new(file).is_absolute()
+        {
+            format!("Ignored by {file}, line {line} ({pattern})")
         } else {
-            format!("Ignored by {}, line {} ({pattern})", self.file, self.line)
+            // core.excludesFile, named as configured.
+            format!("Ignored by your global ignore file {file}, line {line} ({pattern})")
         }
     }
 }

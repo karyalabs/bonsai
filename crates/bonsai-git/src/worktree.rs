@@ -216,7 +216,11 @@ fn append_ignore_rule(path: PathBuf, pattern: &str) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(source) => return Err(Error::Io { path, source }),
     };
-    if existing.lines().any(|line| line.trim_end() == pattern) {
+    // Only a line ending goes: a trailing escaped space is part of it.
+    if existing
+        .lines()
+        .any(|line| line.trim_end_matches('\r') == pattern)
+    {
         return Ok(());
     }
     let mut file = std::fs::OpenOptions::new()

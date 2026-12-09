@@ -1300,7 +1300,8 @@ impl ChangesView {
                 .disabled(targets.discardable() == 0)
                 .on_click(action(&this, Self::ask_discard)),
         );
-        if let Some(path) = targets.single() {
+        // Only an untracked file: ignoring a tracked one changes nothing.
+        if let Some(path) = targets.single().filter(|_| targets.untracked.len() == 1) {
             let mut ignore = vec![
                 MenuItem::new(
                     "changes.ignore.path",
