@@ -127,6 +127,29 @@ impl Repository {
         self.run_args(args)
     }
 
+    /// Switches to a new branch `name` with no history: its first commit
+    /// will have no parents. With `keep_files`, the files of `start` (HEAD
+    /// when `None`) stay staged, along with any uncommitted changes, ready
+    /// to be committed as that first commit. Without it the branch starts
+    /// empty, and Git refuses while there are changes it would lose.
+    ///
+    /// # Errors
+    /// When the branch exists, or Git refuses to switch.
+    pub fn create_orphan_branch(
+        &self,
+        name: &str,
+        start: Option<&str>,
+        keep_files: bool,
+    ) -> Result<()> {
+        if keep_files {
+            let mut args = vec!["checkout", "-q", "--orphan", name];
+            args.extend(start);
+            self.run_args(args)
+        } else {
+            self.run_args(["switch", "-q", "--orphan", name])
+        }
+    }
+
     pub fn rename_branch(&self, old: &str, new: &str) -> Result<()> {
         self.run_args(["branch", "-m", "--", old, new])
     }

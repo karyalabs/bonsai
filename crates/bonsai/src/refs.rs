@@ -252,6 +252,17 @@ struct Inputs {
     _subscriptions: Vec<Subscription>,
 }
 
+/// What New Branch starts with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewHistory {
+    /// The start's commits, as usual.
+    Continue,
+    /// Nothing: no commits and no files.
+    Empty,
+    /// The start's files, staged, but none of its commits.
+    KeepFiles,
+}
+
 /// What the Subtrees dialog does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SubtreeChoice {
@@ -286,6 +297,8 @@ pub struct RefsPanel {
     open_after: Arc<Mutex<Option<PathBuf>>>,
     inputs: Option<Inputs>,
     checkout_new: bool,
+    /// What a new branch starts with.
+    new_history: NewHistory,
     /// How the Integrate dialog brings a dropped branch in.
     integrate_mode: IntegrateMode,
     /// What Subtrees does, and how.
@@ -441,6 +454,7 @@ impl RefsPanel {
             open_after: Arc::new(Mutex::new(None)),
             inputs: None,
             checkout_new: true,
+            new_history: NewHistory::Continue,
             integrate_mode: IntegrateMode::Merge,
             merge_chosen: Vec::new(),
             subtree: SubtreeChoice::default(),
@@ -489,6 +503,7 @@ impl RefsPanel {
         self.stash_paths.clear();
         self.dialog = Some(dialog);
         self.open_requested = true;
+        self.new_history = NewHistory::Continue;
         // The branch may have moved since they were last counted.
         self.branch_merges = None;
         self.counting_merges = None;
@@ -1563,10 +1578,24 @@ impl RefsPanel {
         match dialog {
             RefDialog::CreateBranch { start } => {
                 let checkout = self.checkout_new;
-                let label = format!("Create branch {value}");
+                let history = self.new_history;
+                let label = match history {
+                    NewHistory::Continue => format!("Create branch {value}"),
+                    NewHistory::Empty | NewHistory::KeepFiles => {
+                        format!("Create branch {value} with no history")
+                    }
+                };
                 self.run(
                     label,
-                    move |repository| repository.create_branch(&value, start.as_deref(), checkout),
+                    move |repository| match history {
+                        NewHistory::Continue => {
+                            repository.create_branch(&value, start.as_deref(), checkout)
+                        }
+                        NewHistory::Empty => repository.create_orphan_branch(&value, None, false),
+                        NewHistory::KeepFiles => {
+                            repository.create_orphan_branch(&value, start.as_deref(), true)
+                        }
+                    },
                     cx,
                 );
             }
@@ -2497,6 +2526,34 @@ impl RefsPanel {
         Some((hint, self.keep_merges))
     }
 
+    /// New Branch's choice of history: the start's, or none.
+    fn render_new_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let key = match self.new_history {
+            NewHistory::Continue => "continue",
+            NewHistory::Empty => "empty",
+            NewHistory::KeepFiles => "files",
+        };
+        let view = cx.entity().downgrade();
+        ToggleGroup::new("refs.new_history")
+            .aria_label("History")
+            .segmented(true)
+            .value([key])
+            .item(ToggleGroupItem::new("refs.new_history.continue", "continue").child("History"))
+            .item(ToggleGroupItem::new("refs.new_history.empty", "empty").child("Empty"))
+            .item(ToggleGroupItem::new("refs.new_history.files", "files").child("Files Only"))
+            .on_change(move |values, _, cx| {
+                let history = match values.first().map(SharedString::as_ref) {
+                    Some("empty") => NewHistory::Empty,
+                    Some("files") => NewHistory::KeepFiles,
+                    _ => NewHistory::Continue,
+                };
+                let _ = view.update(cx, |view, cx| {
+                    view.new_history = history;
+                    cx.notify();
+                });
+            })
+    }
+
     /// The Subtrees dialog's body: what to do, the subtrees here, and the
     /// fields.
     fn render_subtrees(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -2666,12 +2723,19 @@ impl RefsPanel {
             Head::Detached { oid } => oid.short().to_owned(),
         });
         let (title, description, confirm, destructive) = match &open {
-            RefDialog::CreateBranch { start } => (
-                "New Branch".to_owned(),
-                format!("Starts at {}.", start.as_deref().unwrap_or(&current)),
-                "Create Branch",
-                false,
-            ),
+            RefDialog::CreateBranch { start } => {
+                let start = start.as_deref().unwrap_or(&current);
+                (
+                    "New Branch".to_owned(),
+                    match self.new_history {
+                        NewHistory::Continue => format!("Starts at {start}."),
+                        NewHistory::Empty => "Starts with no commits and no files, and you switch to it. Untracked files stay. Its first commit starts a history of its own, as for a docs or gh-pages branch.".to_owned(),
+                        NewHistory::KeepFiles => format!("Starts with no commits, and you switch to it with {start}'s files and your changes staged. Committing them starts a history of its own, with none of the commits before it."),
+                    },
+                    "Create Branch",
+                    false,
+                )
+            }
             RefDialog::StashBranch { message, .. } => (
                 "New Branch from Stash".to_owned(),
                 format!(
@@ -3015,26 +3079,33 @@ impl RefsPanel {
                             this.child(Textarea::new(&message).aria_label("Tag message"))
                         })
                         .when(matches!(open, RefDialog::CreateBranch { .. }), |this| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .text_sm()
-                                    .child(
-                                        Checkbox::new("refs.dialog.checkout")
-                                            .checked(self.checkout_new)
-                                            .aria_label("Switch to the new branch")
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    this.checkout_new = *checked;
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                    .child("Switch to it"),
-                            )
-                        }),
+                            this.child(self.render_new_history(cx))
+                        })
+                        .when(
+                            matches!(open, RefDialog::CreateBranch { .. })
+                                && self.new_history == NewHistory::Continue,
+                            |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .text_sm()
+                                        .child(
+                                            Checkbox::new("refs.dialog.checkout")
+                                                .checked(self.checkout_new)
+                                                .aria_label("Switch to the new branch")
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        this.checkout_new = *checked;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child("Switch to it"),
+                                )
+                            },
+                        ),
                 )
             })
             .when_some(
@@ -5047,6 +5118,53 @@ mod tests {
             "vendor-lib"
         );
         assert_eq!(submodule_folder("../shared/"), "shared");
+    }
+
+    #[gpui_kit::test]
+    fn creates_a_branch_with_no_history(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let g = Git::locate(None).unwrap();
+        let repository = Repository::init(&g, &root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada Lovelace"),
+            ("user.email", "ada@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "base"]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        for (name, history, files) in [
+            ("pages", NewHistory::Empty, ""),
+            ("fresh", NewHistory::KeepFiles, "a.txt\n"),
+        ] {
+            git(&root, &["switch", "-q", "main"]);
+            panel.update(cx, |panel, cx| {
+                panel.show(RefDialog::CreateBranch { start: None }, cx);
+                assert_eq!(panel.new_history, NewHistory::Continue);
+                panel.new_history = history;
+            });
+            cx.run_until_parked();
+            let input = panel.read_with(cx, |panel, _| panel.inputs.as_ref().unwrap().name.clone());
+            input.update_in(cx, |input, window, cx| input.set_value(name, window, cx));
+            panel.update_in(cx, RefsPanel::confirm);
+            cx.run_until_parked();
+            let out = |args: &[&str]| {
+                g.run_unchecked(&g.command(args.iter().copied()).cwd(&root))
+                    .unwrap()
+                    .stdout_lossy()
+            };
+            assert_eq!(out(&["branch", "--show-current"]).trim(), name);
+            assert_eq!(out(&["ls-files"]), files);
+            assert_eq!(out(&["rev-parse", "--verify", "-q", "HEAD"]), "");
+        }
     }
 
     #[gpui_kit::test]
