@@ -675,6 +675,9 @@ impl Repository {
         let commit = children
             .iter()
             .find(|ids| self.changes_line(last, ids[0], &named_arg, at, ignore_whitespace))
+            // Diff and blame can place a hunk a line apart where lines
+            // repeat, more so ignoring spacing; a lone child is the one.
+            .or_else(|| children.first().filter(|_| children.len() == 1))
             .ok_or_else(|| {
                 crate::Error::Refused(
                     "Bonsai couldn't find the commit that changed this line.".into(),
@@ -717,6 +720,8 @@ impl Repository {
             "--no-ext-diff",
             "--no-color",
             "-U0",
+            // Hunks as they are, whatever diff.interHunkContext joins.
+            "--inter-hunk-context=0",
         ];
         if ignore_whitespace {
             args.push("-w");
