@@ -54,3 +54,126 @@ fn lists_where_head_has_been_and_which_commits_are_lost() {
 
     assert_eq!(repository.reflog(2).unwrap().len(), 2);
 }
+
+#[test]
+fn finds_what_the_last_pull_brought_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = dir.path().join("upstream");
+    let repository = Repository::init(&git(), &upstream, Some("main")).unwrap();
+    drop(repository);
+    for args in [
+        &["config", "user.name", "Ada Lovelace"][..],
+        &["config", "user.email", "ada@example.com"],
+        &["commit", "-q", "--allow-empty", "-m", "One"],
+    ] {
+        run(&upstream, args);
+    }
+    let local = dir.path().join("local");
+    run(
+        dir.path(),
+        &["clone", "-q", upstream.to_str().unwrap(), "local"],
+    );
+    for args in [
+        &["config", "user.name", "Ada Lovelace"][..],
+        &["config", "user.email", "ada@example.com"],
+        &["config", "pull.rebase", "false"],
+    ] {
+        run(&local, args);
+    }
+    let repository = Repository::open(&git(), &local).unwrap();
+    assert_eq!(
+        repository.last_pull().unwrap(),
+        None,
+        "cloned, never pulled"
+    );
+
+    run(&upstream, &["commit", "-q", "--allow-empty", "-m", "Two"]);
+    run(&upstream, &["commit", "-q", "--allow-empty", "-m", "Three"]);
+    let before = run(&local, &["rev-parse", "HEAD"]);
+    run(&local, &["pull", "-q"]);
+    let pull = repository.last_pull().unwrap().unwrap();
+    assert_eq!(pull.branch, "main");
+    assert_eq!(pull.before.as_str(), before);
+    assert_eq!(pull.after.as_str(), run(&upstream, &["rev-parse", "HEAD"]));
+
+    // A rebasing pull: what came in is the upstream, not the rebased work.
+    run(&local, &["commit", "-q", "--allow-empty", "-m", "Mine"]);
+    run(&upstream, &["commit", "-q", "--allow-empty", "-m", "Four"]);
+    let before = run(&local, &["rev-parse", "HEAD"]);
+    run(&local, &["pull", "-q", "--rebase"]);
+    let pull = repository.last_pull().unwrap().unwrap();
+    assert_eq!(pull.before.as_str(), before);
+    assert_eq!(pull.after.as_str(), run(&upstream, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        pull.since.as_str(),
+        run(&upstream, &["rev-parse", "HEAD~1"])
+    );
+    // Later commits don't hide it.
+    run(&local, &["commit", "-q", "--allow-empty", "-m", "Five"]);
+    assert_eq!(
+        repository.last_pull().unwrap().unwrap().before.as_str(),
+        before
+    );
+}
+
+#[test]
+fn finds_a_pull_finished_by_hand_and_a_merge_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = dir.path().join("upstream");
+    drop(Repository::init(&git(), &upstream, Some("main")).unwrap());
+    for args in [
+        &["config", "user.name", "Ada Lovelace"][..],
+        &["config", "user.email", "ada@example.com"],
+    ] {
+        run(&upstream, args);
+    }
+    std::fs::write(upstream.join("a.txt"), "base\n").unwrap();
+    run(&upstream, &["add", "."]);
+    run(&upstream, &["commit", "-qm", "One"]);
+    run(
+        dir.path(),
+        &["clone", "-q", upstream.to_str().unwrap(), "local"],
+    );
+    let local = dir.path().join("local");
+    for args in [
+        &["config", "user.name", "Ada Lovelace"][..],
+        &["config", "user.email", "ada@example.com"],
+    ] {
+        run(&local, args);
+    }
+    let repository = Repository::open(&git(), &local).unwrap();
+
+    // A merge pull: what came in is the merged side, not the merge.
+    std::fs::write(upstream.join("b.txt"), "b\n").unwrap();
+    run(&upstream, &["add", "."]);
+    run(&upstream, &["commit", "-qm", "Two"]);
+    std::fs::write(local.join("c.txt"), "c\n").unwrap();
+    run(&local, &["add", "."]);
+    run(&local, &["commit", "-qm", "Mine"]);
+    run(&local, &["pull", "-q", "--no-rebase", "--no-edit"]);
+    let pull = repository.last_pull().unwrap().unwrap();
+    assert_eq!(pull.after.as_str(), run(&upstream, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        pull.since.as_str(),
+        run(&upstream, &["rev-parse", "HEAD~1"])
+    );
+
+    // A rebasing pull that stopped on a conflict and was continued.
+    std::fs::write(upstream.join("a.txt"), "upstream\n").unwrap();
+    run(&upstream, &["commit", "-qam", "Three"]);
+    std::fs::write(local.join("a.txt"), "local\n").unwrap();
+    run(&local, &["commit", "-qam", "Clash"]);
+    let _ = git().run(&git().command(["pull", "-q", "--rebase"]).cwd(&local));
+    std::fs::write(local.join("a.txt"), "both\n").unwrap();
+    run(&local, &["add", "a.txt"]);
+    git()
+        .run(
+            &git()
+                .command(["rebase", "--continue"])
+                .cwd(&local)
+                .env("GIT_EDITOR", "true"),
+        )
+        .unwrap();
+    let pull = repository.last_pull().unwrap().unwrap();
+    assert_eq!(pull.after.as_str(), run(&upstream, &["rev-parse", "HEAD"]));
+}

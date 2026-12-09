@@ -17,6 +17,7 @@ mod compare;
 mod conflict;
 mod deleted;
 mod diff;
+mod dropped;
 mod error;
 mod external_tool;
 mod files;
@@ -58,9 +59,10 @@ mod worktrees;
 
 pub use absorb::{AbsorbPlan, AbsorbTarget};
 pub use archive::{archive_format, archive_name};
-pub use bisect::{BisectCommit, BisectState, BisectVerdict};
+pub use bisect::{BisectCommit, BisectGoal, BisectState, BisectVerdict};
 pub use blame::{
-    Blame, BlameCommit, BlameLine, IGNORE_REVS_FILE, count_ignored_revs, parse_porcelain,
+    Blame, BlameCommit, BlameLine, BlameMoves, IGNORE_REVS_FILE, count_ignored_revs,
+    parse_porcelain,
 };
 pub use branch::{CheckoutBlocker, StaleBranch, StaleReason, is_valid_ref_name};
 pub use clone::{CloneOptions, CloneProgress, RemoteRefs, clone_name};
@@ -70,9 +72,10 @@ pub use compare::Comparison;
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};
 pub use deleted::{DeletedFile, parse_deleted};
 pub use diff::{
-    DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts, Whitespace,
-    parse_numstat,
+    DiffAlgorithm, DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts,
+    Whitespace, parse_numstat,
 };
+pub use dropped::DroppedStash;
 pub use error::{Error, Result};
 pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
 pub use files::{GrepHit, GrepResults};
@@ -84,7 +87,9 @@ pub use insights::{
     CHURN_LIMIT, ChurnCommit, Insights, InsightsAuthor, InsightsCommit, civil_from_days,
     days_from_civil,
 };
-pub use integrate::{CherryPick, Integration, MergeMode, OperationAction, ResetMode, Side};
+pub use integrate::{
+    BranchMerges, CherryPick, Integration, MergeMode, OperationAction, ResetMode, Side,
+};
 pub use lfs::{
     LfsLock, LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_locks, parse_lfs_patch,
     parse_lfs_pointer,
@@ -102,8 +107,10 @@ pub use purge::{
 };
 pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
 pub use reach::CommitReach;
-pub use rebase::{RebaseAction, RebaseStep, autosquash, rebase_todo};
-pub use reflog::{ReflogAction, ReflogEntry};
+pub use rebase::{
+    RebaseAction, RebaseStep, autosquash, is_commit_date, rebase_todo, rebase_todo_running,
+};
+pub use reflog::{LastPull, ReflogAction, ReflogEntry};
 pub use release::ReleaseDraft;
 pub use remote::RemoteFailure;
 pub use repo_settings::{ConfigValue, Hook, RepoSettings, RepoSettingsEdit, SigningChoice};
@@ -122,7 +129,7 @@ pub use submodules::{
     Submodule, SubmoduleCommit, SubmoduleMove, SubmoduleState, parse_submodule_patch,
     parse_submodule_status,
 };
-pub use sync::{Progress, PullMode, PushRequest, RewrittenBranch, SyncFailure};
+pub use sync::{Progress, PullMode, PushRequest, RewrittenBranch, SyncFailure, TagSync};
 pub use undo::{FileBackup, HeadRef, RefState, Undo, UndoReset, UndoStep, plan_undo};
 pub use version::GitVersion;
 pub use worktree::IgnoreRule;

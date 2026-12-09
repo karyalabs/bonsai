@@ -521,3 +521,148 @@ fn cherry_picks_with_a_note_or_without_committing() {
     assert!(!root.join(".git/sequencer").exists());
     assert_eq!(repository.in_progress(), None);
 }
+
+#[test]
+fn rebase_keeps_merged_branches_but_drops_catching_up() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    // topic has a sub-branch merged into it.
+    run(root, &["switch", "-qc", "topic"]);
+    commit(root, "t.txt", "t\n", "topic one");
+    run(root, &["switch", "-qc", "sub"]);
+    commit(root, "s.txt", "s\n", "sub work");
+    run(root, &["switch", "-q", "topic"]);
+    run(root, &["merge", "-q", "--no-ff", "--no-edit", "sub"]);
+    commit(root, "t.txt", "t2\n", "topic two");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m\n", "main moves");
+    run(root, &["switch", "-q", "topic"]);
+
+    let merges = repository.branch_merges("main").unwrap();
+    assert_eq!(
+        merges,
+        bonsai_git::BranchMerges {
+            branches: 1,
+            catching_up: 0,
+            from_fork_point: true,
+        }
+    );
+    assert!(merges.keep_by_default());
+    assert_eq!(repository.rebase("main").unwrap(), Integration::Completed);
+    assert_eq!(
+        run(root, &["rev-list", "--merges", "--count", "main..HEAD"]).trim(),
+        "1"
+    );
+    assert_eq!(
+        run(root, &["merge-base", "HEAD", "main"]),
+        run(root, &["rev-parse", "main"])
+    );
+
+    // Merging main in only catches up, so a rebase flattens as Git does.
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m2\n", "main again");
+    run(root, &["switch", "-q", "topic"]);
+    run(root, &["merge", "-q", "--no-edit", "main"]);
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m3\n", "main third");
+    run(root, &["switch", "-q", "topic"]);
+    let merges = repository.branch_merges("main").unwrap();
+    assert_eq!(
+        merges,
+        bonsai_git::BranchMerges {
+            branches: 1,
+            catching_up: 1,
+            from_fork_point: false,
+        }
+    );
+    assert!(!merges.keep_by_default());
+    // Flattening means flattening, whatever the config says.
+    run(root, &["config", "rebase.rebaseMerges", "true"]);
+    assert_eq!(
+        repository.rebase_keeping_merges("main", false).unwrap(),
+        Integration::Completed
+    );
+    assert_eq!(
+        run(root, &["rev-list", "--merges", "--count", "main..HEAD"]).trim(),
+        "0"
+    );
+    assert!(subjects(root).contains(&"sub work".to_owned()));
+}
+
+#[test]
+fn rebase_keeps_no_merges_that_would_strand_the_branch() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    // topic forks at base; sub forks from a newer main and is merged in.
+    run(root, &["switch", "-qc", "topic"]);
+    commit(root, "t.txt", "t\n", "topic one");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m\n", "main moves");
+    run(root, &["switch", "-qc", "sub"]);
+    commit(root, "s.txt", "s\n", "sub work");
+    run(root, &["switch", "-q", "topic"]);
+    run(root, &["merge", "-q", "--no-ff", "--no-edit", "sub"]);
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m2\n", "main again");
+    run(root, &["switch", "-q", "topic"]);
+
+    let merges = repository.branch_merges("main").unwrap();
+    assert_eq!(merges.branches, 1);
+    assert!(!merges.from_fork_point);
+    assert!(!merges.keep_by_default());
+    assert_eq!(repository.rebase("main").unwrap(), Integration::Completed);
+    assert_eq!(
+        run(root, &["merge-base", "HEAD", "main"]),
+        run(root, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn knows_when_a_rebase_stopped_at_a_merge() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    // sub forks from base, so it stays put; its merge needed a resolution.
+    run(root, &["switch", "-qc", "sub"]);
+    commit(root, "x.txt", "sub\n", "sub edit");
+    run(root, &["switch", "-qc", "topic", "main"]);
+    commit(root, "x.txt", "topic\n", "topic edit");
+    let _ = git().run(
+        &git()
+            .command(["merge", "-q", "--no-ff", "--no-edit", "sub"])
+            .cwd(root),
+    );
+    commit(root, "x.txt", "both\n", "Merge sub");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m\n", "main moves");
+    run(root, &["switch", "-q", "topic"]);
+    assert!(!repository.rebase_stopped_at_merge());
+    assert_eq!(
+        repository.rebase_keeping_merges("main", true).unwrap(),
+        Integration::Conflicts
+    );
+    assert!(repository.rebase_stopped_at_merge());
+    run(root, &["rebase", "--abort"]);
+}
+
+#[test]
+fn cherry_pick_skips_commits_the_branch_already_has() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-qc", "topic"]);
+    commit(root, "x.txt", "x\n", "add x");
+    commit(root, "y.txt", "y\n", "add y");
+    let x = run(root, &["rev-parse", "HEAD~1"]).trim().to_owned();
+    let y = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    run(root, &["switch", "-q", "main"]);
+    // main has x's change in another form.
+    std::fs::write(root.join("x.txt"), "x\n").unwrap();
+    std::fs::write(root.join("q.txt"), "q\n").unwrap();
+    run(root, &["add", "--all"]);
+    run(root, &["commit", "-qm", "add x and q"]);
+    assert_eq!(
+        repository.cherry_pick(&[&x, &y]).unwrap(),
+        Integration::Completed
+    );
+    assert_eq!(repository.in_progress(), None);
+    assert_eq!(subjects(root)[0], "add y");
+}

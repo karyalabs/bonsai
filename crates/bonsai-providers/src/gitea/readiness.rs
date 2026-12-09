@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use super::Gitea;
 use crate::{
-    CheckState, Error, HttpClient, MergeBlocker, MergeReadiness, Provider as _, Result,
+    CheckState, Error, ForkHead, HttpClient, MergeBlocker, MergeReadiness, Provider as _, Result,
     percent_encode, readiness::glob_matches,
 };
 
@@ -72,14 +72,25 @@ impl<C: HttpClient> Gitea<C> {
             }
             None => false,
         };
-        Ok(Some(readiness(
-            &pull,
-            protected,
-            &reviews,
-            &reported,
-            blocks_on_rejection,
-        )))
+        let mut readiness = readiness(&pull, protected, &reviews, &reported, blocks_on_rejection);
+        readiness.fork = fork(pull, full_name);
+        Ok(Some(readiness))
     }
+}
+
+/// The fork a pull request's branch is in, unless it is this repository
+/// or was deleted.
+fn fork(pull: Pull, full_name: &str) -> Option<ForkHead> {
+    let repo = pull.head.repo?;
+    if repo.full_name.is_empty() || repo.full_name.eq_ignore_ascii_case(full_name) {
+        return None;
+    }
+    Some(ForkHead {
+        owner: repo.owner?.login,
+        https_url: repo.clone_url.filter(|url| !url.is_empty())?,
+        ssh_url: repo.ssh_url.filter(|url| !url.is_empty()),
+        maintainers_can_push: pull.allow_maintainer_edit,
+    })
 }
 
 fn readiness(
@@ -156,6 +167,7 @@ fn readiness(
     MergeReadiness {
         blockers,
         merge_queue: None,
+        fork: None,
     }
 }
 
@@ -169,6 +181,8 @@ struct Pull {
     head: Ref,
     #[serde(default)]
     requested_reviewers: Option<Vec<Login>>,
+    /// Missing from older Gitea.
+    allow_maintainer_edit: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -176,6 +190,18 @@ struct Ref {
     #[serde(rename = "ref")]
     name: String,
     sha: Option<String>,
+    repo: Option<Repo>,
+}
+
+/// The repository a branch is in. Each field may be missing, which only
+/// leaves the fork unknown.
+#[derive(Deserialize)]
+struct Repo {
+    #[serde(default)]
+    full_name: String,
+    clone_url: Option<String>,
+    ssh_url: Option<String>,
+    owner: Option<Login>,
 }
 
 #[derive(Deserialize)]

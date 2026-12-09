@@ -254,6 +254,26 @@ pub fn items(suggested: &[Suggestion], hidden: &[&str]) -> Vec<CommandItem> {
     out
 }
 
+/// The prefix of a custom command's palette value, before its index in
+/// the settings.
+pub const CUSTOM: &str = "custom-command:";
+
+/// The Repository custom commands, under their own heading.
+#[must_use]
+pub fn custom_items(commands: &[crate::custom_commands::CustomCommand]) -> Vec<CommandItem> {
+    commands
+        .iter()
+        .enumerate()
+        .filter(|(_, command)| command.target == crate::custom_commands::CommandTarget::Repository)
+        .map(|(i, command)| {
+            CommandItem::new(format!("{CUSTOM}{i}"), command.name.clone())
+                .group("Custom Commands")
+                .keywords([command.command.clone()])
+                .icon(LucideIcon::SquareTerminal)
+        })
+        .collect()
+}
+
 /// The command a palette value runs.
 #[must_use]
 pub fn command_id(value: &str) -> &str {

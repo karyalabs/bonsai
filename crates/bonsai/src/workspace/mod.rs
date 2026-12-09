@@ -632,10 +632,10 @@ impl Workspace {
                             cx.notify();
                             return;
                         }
-                        HistoryEvent::Bisect(oid, verdict) => {
+                        HistoryEvent::Bisect(oid, verdict, goal) => {
                             if let Some(tab) = this.tabs.iter().find(|t| t.model == history_model) {
                                 tab.bisect.update(cx, |bar, cx| {
-                                    bar.mark_commit(oid.clone(), *verdict, cx);
+                                    bar.mark_commit(oid.clone(), *verdict, *goal, cx);
                                 });
                             }
                             return;
@@ -1209,6 +1209,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let sheet = cx.new(|cx| RebaseSheet::new(model, request.base, request.preset, window, cx));
+        if request.test {
+            sheet.update(cx, |sheet, _| sheet.focus_run());
+        }
         self.rebase_events = Some(cx.subscribe_in(
             &sheet,
             window,
@@ -1312,10 +1315,61 @@ impl Workspace {
         let bisecting = tab.bisect.read(cx).state().is_some();
         if !bisecting {
             tab.bisect.update(cx, |bar, cx| {
-                bar.mark_commit(head, bonsai_git::BisectVerdict::Bad, cx);
+                bar.mark_commit(
+                    head,
+                    bonsai_git::BisectVerdict::Bad,
+                    bonsai_git::BisectGoal::Bug,
+                    cx,
+                );
             });
         }
         self.set_section(Section::History, cx);
+    }
+
+    /// Opens Sync Tags for the current branch's remote, else origin, else
+    /// the first remote.
+    fn on_sync_tags(&mut self, _: &commands::SyncTags, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active).filter(|_| !self.welcome) else {
+            return;
+        };
+        let Some(snapshot) = tab.model.read(cx).snapshot() else {
+            return;
+        };
+        let upstream = match &snapshot.head {
+            bonsai_git::Head::Branch { name, .. } => snapshot
+                .branches
+                .iter()
+                .find(|b| b.name == *name)
+                .and_then(|b| b.upstream.as_ref())
+                .and_then(|u| {
+                    // Remote names may hold slashes: take the longest that
+                    // prefixes the upstream.
+                    snapshot
+                        .remotes
+                        .iter()
+                        .filter(|r| u.name.starts_with(&format!("{}/", r.name)))
+                        .max_by_key(|r| r.name.len())
+                        .map(|r| r.name.clone())
+                }),
+            bonsai_git::Head::Detached { .. } => None,
+        };
+        let remote = upstream
+            .filter(|remote| snapshot.remotes.iter().any(|r| r.name == *remote))
+            .or_else(|| {
+                snapshot
+                    .remotes
+                    .iter()
+                    .find(|r| r.name == "origin")
+                    .or_else(|| snapshot.remotes.first())
+                    .map(|r| r.name.clone())
+            });
+        let Some(remote) = remote else {
+            self.message = Some("This repository has no remote to sync tags with.".into());
+            cx.notify();
+            return;
+        };
+        tab.refs
+            .update(cx, |refs, cx| refs.show(RefDialog::SyncTags { remote }, cx));
     }
 
     fn on_add_submodule(
@@ -1875,6 +1929,44 @@ impl Workspace {
         .detach();
     }
 
+    /// Opens Compare on the commits the current branch's last pull
+    /// brought in.
+    fn on_show_last_pull(
+        &mut self,
+        _: &commands::ShowLastPull,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let repository = model.read(cx).repository().clone();
+        let pull = cx.background_spawn(async move { repository.last_pull() });
+        cx.spawn(async move |this, cx| {
+            let pull = pull.await;
+            let _ = this.update(cx, |this, cx| {
+                // Only into the tab it was asked in.
+                if this.active_model() != Some(&model) {
+                    return;
+                }
+                match pull {
+                    Ok(Some(pull)) => {
+                        this.compare(pull.since.as_str().to_owned(), pull.after.as_str().to_owned(), cx);
+                    }
+                    Ok(None) => {
+                        this.message = Some(
+                            "Nothing pulled yet. This branch has no pull in its history, so there's nothing to show. After the next pull, this shows the commits it brought in."
+                                .into(),
+                        );
+                    }
+                    Err(error) => this.message = Some(error.to_string().into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn on_split_folder(
         &mut self,
         _: &commands::SplitFolder,
@@ -1966,23 +2058,26 @@ impl Workspace {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: Some("Apply".into()),
         });
         cx.spawn(async move |_, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
+            let Ok(Ok(Some(mut paths))) = paths.await else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
+            // Numbered patches (0001-…, 0002-…) apply in their order.
+            paths.sort_by_key(|path| path.file_name().map(ToOwned::to_owned));
+            let name = match &paths[..] {
+                [] => return,
+                [path] => path
+                    .file_name()
+                    .map_or_default(|n| n.to_string_lossy().into_owned()),
+                paths => format!("{} patches", paths.len()),
             };
-            let name = path
-                .file_name()
-                .map_or_default(|n| n.to_string_lossy().into_owned());
             model.update(cx, |model, cx| {
                 model.run(
                     format!("Apply {name}"),
-                    move |repository| repository.apply_patch_file(&path).map(drop),
+                    move |repository| repository.apply_patch_files(&paths).map(drop),
                     cx,
                 );
             });
@@ -3653,6 +3748,7 @@ impl Workspace {
             [
                 F::Rejected,
                 F::StaleLease,
+                F::NotIncluded,
                 F::Diverged,
                 F::NoUpstream,
                 F::Conflicts,
@@ -3678,6 +3774,14 @@ impl Workspace {
             let sync = sync.downgrade();
             notice = notice.action("Pull and Push", move |_, cx| {
                 let _ = sync.update(cx, SyncBar::pull_then_push);
+            });
+        } else if message.starts_with(bonsai_git::SyncFailure::NotIncluded.message())
+            && let Some(sync) = self.active_sync()
+            && sync.read(cx).overwrite_target(cx).is_some()
+        {
+            let sync = sync.downgrade();
+            notice = notice.action("Overwrite…", move |window, cx| {
+                let _ = sync.update(cx, |sync, cx| sync.confirm_overwrite(window, cx));
             });
         } else if self.message_details.as_ref() == Some(&message) {
             let this = this.clone();
@@ -4614,12 +4718,19 @@ impl Workspace {
         ));
         let suggestions = self.palette_suggestions.clone();
         let hidden = self.palette_hidden.clone();
+        // Custom commands run in the open repository.
+        let open = !self.welcome && self.active_model().is_some();
         dialog_with(
             "workspace.palette",
             &self.palette,
             move |window, cx| {
                 let state = window.use_keyed_state(key.clone(), cx, |window, cx| {
-                    let items = palette::items(&suggestions, &hidden);
+                    let mut items = palette::items(&suggestions, &hidden);
+                    if open {
+                        items.extend(palette::custom_items(
+                            &crate::settings::get(cx).custom_commands,
+                        ));
+                    }
                     let state = cx.new(|cx| CommandState::new(items, window, cx));
                     let handle = handle.clone();
                     let workspace = workspace.clone();
@@ -4629,7 +4740,32 @@ impl Workspace {
                         move |_, _, event, window, cx| match event {
                             CommandEvent::Confirm(id) => {
                                 handle.close(window, cx);
-                                if let Some(command) = commands::find(palette::command_id(id)) {
+                                if let Some(index) = id
+                                    .strip_prefix(palette::CUSTOM)
+                                    .and_then(|i| i.parse::<usize>().ok())
+                                {
+                                    let command = crate::settings::get(cx)
+                                        .custom_commands
+                                        .get(index)
+                                        .cloned();
+                                    let model = workspace
+                                        .upgrade()
+                                        .and_then(|w| w.read(cx).active_model().cloned());
+                                    if let Some(workspace) = workspace.upgrade() {
+                                        let focus = workspace.read(cx).focus.clone();
+                                        window.focus(&focus, cx);
+                                    }
+                                    if let (Some(command), Some(model)) = (command, model) {
+                                        crate::custom_commands::run_in(
+                                            &model,
+                                            command,
+                                            crate::custom_commands::CommandSubject::Repository,
+                                            cx,
+                                        );
+                                    }
+                                } else if let Some(command) =
+                                    commands::find(palette::command_id(id))
+                                {
                                     if let Some(workspace) = workspace.upgrade() {
                                         let focus = workspace.read(cx).focus.clone();
                                         window.focus(&focus, cx);
@@ -4757,7 +4893,9 @@ fn commit_notice(
 /// small, frequent ones (staging) show nothing.
 #[must_use]
 pub fn success_title(operation: &str) -> Option<String> {
-    const CONFIRMED: [&str; 15] = [
+    const CONFIRMED: [&str; 17] = [
+        "Run",
+        "Test",
         "Export",
         "Split",
         "Save",
@@ -4785,6 +4923,7 @@ pub fn success_title(operation: &str) -> Option<String> {
 #[must_use]
 pub fn past_tense(operation: &str) -> String {
     const VERBS: &[(&str, &str)] = &[
+        ("Run", "Ran"),
         ("Export", "Exported"),
         ("Save", "Saved"),
         ("Split", "Split"),
@@ -4799,6 +4938,8 @@ pub fn past_tense(operation: &str) -> String {
         ("Discard", "Discarded"),
         ("Stash", "Stashed"),
         ("Apply", "Applied"),
+        ("Restore", "Restored"),
+        ("Test", "Tested"),
         ("Drop", "Dropped"),
         ("Reset", "Reset"),
         ("Fetch all remotes", "Fetched all remotes"),
@@ -5034,6 +5175,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_save_bundle))
             .on_action(cx.listener(Self::on_split_folder))
+            .on_action(cx.listener(Self::on_show_last_pull))
+            .on_action(cx.listener(Self::on_sync_tags))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_commit_and_push))

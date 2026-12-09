@@ -12,7 +12,7 @@ pub enum ProviderKind {
     Bitbucket,
     /// Gitea or Forgejo, such as Codeberg.
     Gitea,
-    /// Azure DevOps Services (`dev.azure.com`).
+    /// Azure DevOps Services (`dev.azure.com`) or Azure DevOps Server.
     AzureDevOps,
 }
 
@@ -436,6 +436,26 @@ pub fn reaction_emoji(content: &str) -> &'static str {
         "eyes" => "👀",
         _ => "•",
     }
+}
+
+/// Counts reactions by their [`REACTIONS`] name, in that order; any other
+/// name is left out.
+pub(crate) fn count_reactions<'a>(contents: impl IntoIterator<Item = &'a str>) -> Vec<Reaction> {
+    let mut counts = [0u32; REACTIONS.len()];
+    for content in contents {
+        if let Some(i) = REACTIONS.iter().position(|r| *r == content) {
+            counts[i] += 1;
+        }
+    }
+    REACTIONS
+        .iter()
+        .zip(counts)
+        .filter(|(_, count)| *count > 0)
+        .map(|(content, count)| Reaction {
+            content: (*content).to_owned(),
+            count,
+        })
+        .collect()
 }
 
 /// How many people left one reaction on a comment.
@@ -1045,7 +1065,8 @@ pub trait Provider: Send + Sync {
         })
     }
 
-    /// Whether files can be attached to a release (GitHub and Gitea).
+    /// Whether files can be attached to a release (GitHub, Gitea and
+    /// GitLab).
     fn can_upload_release_assets(&self) -> bool {
         false
     }
@@ -1067,7 +1088,7 @@ pub trait Provider: Send + Sync {
     }
 
     /// Reviews a pull request: approves it, or asks for changes with `body`
-    /// saying what. GitLab has no request for changes.
+    /// saying what. GitLab asks for changes from 19.2.
     fn review<'a>(
         &'a self,
         token: &'a str,
@@ -1607,12 +1628,15 @@ pub trait Provider: Send + Sync {
     }
 
     /// Leaves the reaction `content` ([`REACTIONS`]) on the conversation
-    /// comment with `id`, or takes it back if `me` already left it. Returns
-    /// whether it is now there.
+    /// comment with `id` on pull request or issue `number`, or takes it
+    /// back if `me` already left it. Returns whether it is now there.
+    #[allow(clippy::too_many_arguments)]
     fn toggle_reaction<'a>(
         &'a self,
         _token: &'a str,
         _full_name: &'a str,
+        _kind: ItemKind,
+        _number: u64,
         _id: &'a str,
         _content: &'a str,
         _me: &'a str,

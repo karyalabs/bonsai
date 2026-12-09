@@ -231,11 +231,16 @@ fn config(request: &Request) -> Result<(String, Option<BodyFile>), String> {
             return Err("Only a POST, PUT or PATCH sends a file.".to_owned());
         }
         Method::Get => {}
-        Method::Delete => lines.push("request = \"DELETE\"".to_owned()),
-        Method::Post | Method::Put | Method::Patch => {
+        Method::Delete if request.body.is_empty() => {
+            lines.push("request = \"DELETE\"".to_owned());
+        }
+        // A DELETE can carry a body too, such as the reaction Gitea takes
+        // back.
+        Method::Delete | Method::Post | Method::Put | Method::Patch => {
             let verb = match request.method {
                 Method::Put => "PUT",
                 Method::Patch => "PATCH",
+                Method::Delete => "DELETE",
                 _ => "POST",
             };
             lines.push(format!("request = \"{verb}\""));
@@ -748,6 +753,18 @@ mod tests {
         let (plain, _) = config(&Request::get("http://127.0.0.1/a")).unwrap();
         assert!(plain.contains("\ngloboff\n"), "{plain}");
         assert!(!plain.contains("proto-redir"));
+    }
+
+    #[test]
+    fn a_delete_sends_its_body_only_when_it_has_one() {
+        let (bare, _) = config(&Request::delete("https://api.example/a")).unwrap();
+        assert!(bare.contains("request = \"DELETE\""), "{bare}");
+        assert!(!bare.contains("data-binary"), "{bare}");
+        let mut request = Request::delete("https://api.example/a");
+        request.body = br#"{"content":"heart"}"#.to_vec();
+        let (with_body, _) = config(&request).unwrap();
+        assert!(with_body.contains("request = \"DELETE\""), "{with_body}");
+        assert!(with_body.contains("data-binary"), "{with_body}");
     }
 
     #[test]

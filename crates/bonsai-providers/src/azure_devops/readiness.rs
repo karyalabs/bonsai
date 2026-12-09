@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 
-use super::{AzureDevOps, VERSION, project_api, pull_api};
+use super::{AzureDevOps, VERSION};
 use crate::{Error, HttpClient, MergeBlocker, MergeReadiness, Result, percent_encode};
 
 /// The policy types Bonsai names (their ids are the same in every
@@ -19,7 +19,10 @@ impl<C: HttpClient> AzureDevOps<C> {
         number: u64,
     ) -> Result<Option<MergeReadiness>> {
         let pull: Pull = self
-            .get(token, format!("{}?{VERSION}", pull_api(full_name, number)?))
+            .get(
+                token,
+                format!("{}?{VERSION}", self.pull_api(full_name, number)?),
+            )
             .await?;
         let evaluations = match &pull.repository {
             Some(repository) => {
@@ -29,7 +32,7 @@ impl<C: HttpClient> AzureDevOps<C> {
                 );
                 let url = format!(
                     "{}/policy/evaluations?artifactId={}&api-version=7.1-preview.1",
-                    project_api(full_name)?,
+                    self.project_api(full_name)?,
                     percent_encode(&artifact)
                 );
                 match self.get::<Evaluations>(token, url).await {
@@ -134,6 +137,7 @@ fn readiness(pull: &Pull, evaluations: &[Evaluation]) -> MergeReadiness {
     MergeReadiness {
         blockers,
         merge_queue: None,
+        fork: None,
     }
 }
 

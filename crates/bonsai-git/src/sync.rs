@@ -31,6 +31,9 @@ pub enum SyncFailure {
     RemoteRejected,
     /// The branches diverged and only a fast-forward was allowed.
     Diverged,
+    /// A force push stopped because the remote branch has commits this
+    /// branch never took in, though they were fetched.
+    NotIncluded,
     /// The current branch has no upstream to pull from.
     NoUpstream,
     /// A pull stopped on conflicting changes, which wait in Changes.
@@ -46,6 +49,9 @@ impl SyncFailure {
             }
             Self::StaleLease => {
                 "The remote branch changed since your last fetch, so the force push was stopped to keep someone else's work. Fetch and look at the new commits first."
+            }
+            Self::NotIncluded => {
+                "The remote branch has commits your branch never took in, so the force push was stopped to keep them. Pull them in first, or overwrite them on purpose."
             }
             Self::RemoteRejected => {
                 "The server refused the push, usually because of branch protection or a server hook. Its message is below."
@@ -65,7 +71,9 @@ impl SyncFailure {
     /// Recognizes Git's output; conflicts are reported on stdout, so pass
     /// both streams.
     pub(crate) fn classify(stderr: &str) -> Option<Self> {
-        if stderr.contains("(stale info)") {
+        if stderr.contains("(remote ref updated since checkout)") {
+            Some(Self::NotIncluded)
+        } else if stderr.contains("(stale info)") {
             Some(Self::StaleLease)
         } else if stderr.contains("[remote rejected]") || stderr.contains("hook declined") {
             Some(Self::RemoteRejected)
@@ -91,6 +99,9 @@ impl Error {
             Self::Failed { record } => {
                 SyncFailure::classify(&format!("{}\n{}", record.stderr, record.stdout))
             }
+            Self::Refused(message) if message == SyncFailure::NotIncluded.message() => {
+                Some(SyncFailure::NotIncluded)
+            }
             _ => None,
         }
     }
@@ -106,9 +117,14 @@ pub struct PushRequest {
     pub remote_branch: Option<String>,
     /// Make the remote branch the local branch's upstream (publishing it).
     pub set_upstream: bool,
-    /// Force with `--force-with-lease`, so commits Bonsai has not fetched are
-    /// never overwritten. Bonsai has no plain force push.
+    /// Force with a lease, and only when the branch (or an earlier version
+    /// of it in its reflog) took in the remote branch's commits, so a
+    /// background fetch can't make Bonsai drop someone else's work. Bonsai
+    /// has no plain force push.
     pub force: bool,
+    /// Overwrite the remote branch only while it is at exactly this commit,
+    /// even if the branch never took it in: the user saw what gets lost.
+    pub overwrite: Option<String>,
 }
 
 impl PushRequest {
@@ -120,6 +136,7 @@ impl PushRequest {
             remote_branch: None,
             set_upstream: false,
             force: false,
+            overwrite: None,
         }
     }
 
@@ -138,6 +155,15 @@ impl PushRequest {
     #[must_use]
     pub fn force_with_lease(mut self) -> Self {
         self.force = true;
+        self
+    }
+
+    /// Force push over the remote branch while it is at `oid`, dropping
+    /// its commits this branch doesn't have.
+    #[must_use]
+    pub fn overwriting(mut self, oid: impl Into<String>) -> Self {
+        self.force = true;
+        self.overwrite = Some(oid.into());
         self
     }
 }
@@ -172,7 +198,65 @@ fn with_progress(
     command
 }
 
+/// Tags named per push or fetch, to stay under the argument limit.
+const TAG_BATCH: usize = 200;
+
 impl Repository {
+    /// The `--force-with-lease` argument for force pushing `request` to
+    /// `target`, pinned to the remote-tracking commit. Git's own
+    /// `--force-if-includes` misfires on fresh clones, renamed upstreams and
+    /// cleared reflogs, so Bonsai checks itself: the remote commit must be
+    /// in the branch or in an earlier version of it from its reflog. With no
+    /// reflog to tell, the lease alone protects unfetched work.
+    fn lease(&self, request: &PushRequest, target: &str) -> Result<OsString> {
+        if let Some(oid) = &request.overwrite {
+            return Ok(format!("--force-with-lease=refs/heads/{target}:{oid}").into());
+        }
+        let git = self.git();
+        let tracking = format!("refs/remotes/{}/{target}", request.remote);
+        let Ok(found) = git.run(
+            &git.command([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{tracking}^{{commit}}"),
+            ])
+            .cwd(self.root()),
+        ) else {
+            return Ok(format!("--force-with-lease=refs/heads/{target}").into());
+        };
+        let theirs = found.stdout_lossy().trim().to_owned();
+        let local = format!("refs/heads/{}", request.branch);
+        let versions = git
+            .run(
+                &git.command(["log", "-g", "--format=%H", &local])
+                    .cwd(self.root()),
+            )
+            .map_or_default(|out| out.stdout_lossy());
+        let mut seen = std::collections::HashSet::new();
+        let mut stdin = format!("{theirs}\n^{local}\n");
+        for version in versions.lines().filter(|l| !l.is_empty()) {
+            if seen.insert(version) {
+                stdin.push('^');
+                stdin.push_str(version);
+                stdin.push('\n');
+            }
+        }
+        if !seen.is_empty() {
+            let missing = git.run(
+                &git.command(["rev-list", "--count", "--stdin"])
+                    .cwd(self.root())
+                    .stdin(stdin.into_bytes()),
+            )?;
+            if missing.stdout_lossy().trim() != "0" {
+                return Err(Error::Refused(
+                    SyncFailure::NotIncluded.message().to_owned(),
+                ));
+            }
+        }
+        Ok(format!("--force-with-lease=refs/heads/{target}:{theirs}").into())
+    }
+
     fn network(
         &self,
         args: Vec<OsString>,
@@ -203,6 +287,31 @@ impl Repository {
             }
             None => args.push("--all".into()),
         }
+        self.network(args, progress, cancel)
+    }
+
+    /// Fetches one branch of a remote into its remote-tracking branch,
+    /// `refs/remotes/<remote>/<branch>`, and none of the remote's tags:
+    /// for a remote that isn't the user's own, such as a pull request's
+    /// fork, whose other branches and tags have no business here.
+    ///
+    /// # Errors
+    /// When the fetch fails, such as when the remote has no such branch.
+    pub fn fetch_branch(
+        &self,
+        remote: &str,
+        branch: &str,
+        progress: Option<Progress>,
+        cancel: Option<CancelToken>,
+    ) -> Result<()> {
+        let args = vec![
+            OsString::from("fetch"),
+            "--progress".into(),
+            "--no-tags".into(),
+            "--".into(),
+            remote.into(),
+            format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}").into(),
+        ];
         self.network(args, progress, cancel)
     }
 
@@ -385,7 +494,7 @@ impl Repository {
             args.push("--set-upstream".into());
         }
         if request.force {
-            args.push(format!("--force-with-lease=refs/heads/{target}").into());
+            args.push(self.lease(request, target)?);
         }
         args.push("--".into());
         args.push(request.remote.clone().into());
@@ -415,7 +524,7 @@ impl Repository {
         for request in requests {
             if request.force {
                 let target = request.remote_branch.as_deref().unwrap_or(&request.branch);
-                args.push(format!("--force-with-lease=refs/heads/{target}").into());
+                args.push(self.lease(request, target)?);
             }
         }
         args.push("--".into());
@@ -532,6 +641,97 @@ impl Repository {
         )
     }
 
+    /// How this repository's tags and `remote`'s differ. Asks the remote,
+    /// so it needs the network.
+    ///
+    /// # Errors
+    /// When the remote can't be reached.
+    pub fn tag_sync(&self, remote: &str) -> Result<TagSync> {
+        let git = self.git();
+        let theirs = git.run(
+            &git.command(["ls-remote", "--tags", "--refs", "--", remote])
+                .cwd(self.root()),
+        )?;
+        let ours = git.run(
+            &git.command([
+                "for-each-ref",
+                "--format=%(objectname) %(refname)",
+                "refs/tags/",
+            ])
+            .cwd(self.root()),
+        )?;
+        let parse = |text: &str| -> std::collections::BTreeMap<String, String> {
+            text.lines()
+                .filter_map(|line| {
+                    let (oid, name) = line.split_once(char::is_whitespace)?;
+                    let name = name.trim().strip_prefix("refs/tags/")?;
+                    Some((name.to_owned(), oid.to_owned()))
+                })
+                .collect()
+        };
+        let theirs = parse(&theirs.stdout_lossy());
+        let ours = parse(&ours.stdout_lossy());
+        let mut sync = TagSync::default();
+        for (name, oid) in &ours {
+            match theirs.get(name) {
+                None => sync.only_here.push(name.clone()),
+                Some(other) if other != oid => sync.different.push(name.clone()),
+                Some(_) => {}
+            }
+        }
+        sync.only_there = theirs
+            .keys()
+            .filter(|name| !ours.contains_key(*name))
+            .cloned()
+            .collect();
+        Ok(sync)
+    }
+
+    /// Pushes `push` to `remote` and fetches `fetch` from it, all tags by
+    /// name. Tags that exist on both sides with different commits are never
+    /// touched: that would move a tag someone may rely on.
+    ///
+    /// # Errors
+    /// When the remote refuses or can't be reached.
+    pub fn sync_tags(&self, remote: &str, push: &[String], fetch: &[String]) -> Result<()> {
+        let refs = |names: &[String], fetching: bool| -> Vec<OsString> {
+            names
+                .iter()
+                .map(|name| {
+                    if fetching {
+                        format!("refs/tags/{name}:refs/tags/{name}").into()
+                    } else {
+                        format!("refs/tags/{name}").into()
+                    }
+                })
+                .collect()
+        };
+        // Fetch first: a push the remote refuses (no rights, a protected
+        // tag) shouldn't also keep the remote's new tags away. Names go in
+        // batches so thousands of tags stay under the argument limit.
+        let mut failure = None;
+        for names in fetch.chunks(TAG_BATCH) {
+            let mut args: Vec<OsString> = vec![
+                "fetch".into(),
+                "--no-tags".into(),
+                "--".into(),
+                remote.into(),
+            ];
+            args.extend(refs(names, true));
+            if let Err(error) = self.network(args, None, None) {
+                failure.get_or_insert(error);
+            }
+        }
+        for names in push.chunks(TAG_BATCH) {
+            let mut args: Vec<OsString> = vec!["push".into(), "--".into(), remote.into()];
+            args.extend(refs(names, false));
+            if let Err(error) = self.network(args, None, None) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     /// Deletes a tag on a remote; the local tag stays.
     pub fn delete_remote_tag(&self, remote: &str, name: &str) -> Result<()> {
         self.network(
@@ -557,6 +757,13 @@ impl Repository {
         self.config_remote(&["remote", "add", "--", name, url])
     }
 
+    /// Adds a remote whose tags fetching leaves alone (`tagOpt =
+    /// --no-tags`): one for somebody else's fork, whose tags would
+    /// otherwise land among this repository's.
+    pub fn add_remote_without_tags(&self, name: &str, url: &str) -> Result<()> {
+        self.config_remote(&["remote", "add", "--no-tags", "--", name, url])
+    }
+
     pub fn set_remote_url(&self, name: &str, url: &str) -> Result<()> {
         self.config_remote(&["remote", "set-url", "--", name, url])
     }
@@ -568,4 +775,16 @@ impl Repository {
     pub fn remove_remote(&self, name: &str) -> Result<()> {
         self.config_remote(&["remote", "remove", "--", name])
     }
+}
+
+/// How a repository's tags and a remote's differ: see
+/// [`Repository::tag_sync`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TagSync {
+    /// Tags only in this repository, by name.
+    pub only_here: Vec<String>,
+    /// Tags only on the remote.
+    pub only_there: Vec<String>,
+    /// Tags on both that point at different things.
+    pub different: Vec<String>,
 }

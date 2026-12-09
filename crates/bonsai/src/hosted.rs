@@ -290,11 +290,35 @@ fn availability(snapshot: Option<&Snapshot>, accounts: &[Connected]) -> Availabi
     remotes.sort_by_key(|r| r.name != "origin");
     let mut first_host = None;
     for remote in remotes {
-        let Some((host, full_name)) = remote.fetch_url.as_deref().and_then(hosted_repository)
-        else {
+        let Some(url) = remote.fetch_url.as_deref() else {
             continue;
         };
-        let on_host = |c: &&Connected| c.account.host.eq_ignore_ascii_case(&host);
+        // A remote on a connected Azure DevOps Server, in that account's
+        // collection: its host alone doesn't say it is one.
+        if let Some((connected, full_name)) = accounts.iter().find_map(|c| {
+            (c.account.kind == ProviderKind::AzureDevOps)
+                .then(|| bonsai_providers::azure::Instance::parse(&c.account.api_url))
+                .flatten()
+                .and_then(|instance| instance.repository(url))
+                .map(|full_name| (c, full_name))
+        }) {
+            return Availability::Ready(Target {
+                remote: remote.name.clone(),
+                host: connected.account.host.clone(),
+                full_name,
+                connected: connected.clone(),
+            });
+        }
+        let Some((host, full_name)) = hosted_repository(url) else {
+            continue;
+        };
+        // An Azure DevOps Server account reads only its collection's
+        // remotes, found above.
+        let on_host = |c: &&Connected| {
+            c.account.host.eq_ignore_ascii_case(&host)
+                && (c.account.kind != ProviderKind::AzureDevOps
+                    || c.account.host == bonsai_providers::azure::HOST)
+        };
         // Azure DevOps accounts share one host: prefer the remote's
         // organization.
         let org = full_name.split('/').next().unwrap_or_default();
@@ -303,7 +327,7 @@ fn availability(snapshot: Option<&Snapshot>, accounts: &[Connected]) -> Availabi
             .filter(on_host)
             .find(|c| {
                 c.account.kind == ProviderKind::AzureDevOps
-                    && bonsai_providers::azure::organization(&c.account.api_url)
+                    && bonsai_providers::azure::collection(&c.account.api_url)
                         .is_some_and(|o| o.eq_ignore_ascii_case(org))
             })
             .or_else(|| accounts.iter().find(on_host))
@@ -568,7 +592,7 @@ fn label_color_for(name: &str) -> &'static str {
     COLORS[sum % COLORS.len()]
 }
 
-fn label_color(label: &Label) -> Option<gpui_kit::Rgba> {
+pub(crate) fn label_color(label: &Label) -> Option<gpui_kit::Rgba> {
     let hex = label.color.as_deref()?.trim_start_matches('#');
     (hex.len() == 6)
         .then(|| u32::from_str_radix(hex, 16).ok())
@@ -1475,12 +1499,20 @@ impl HostedView {
             return None;
         };
         Some(
-            bonsai_providers::WebRepository::hosted(
-                target.connected.account.kind,
-                &target.host,
-                &target.full_name,
-            )
-            .home,
+            match bonsai_providers::azure::Instance::parse(&target.connected.account.api_url)
+                .filter(|_| target.connected.account.kind == ProviderKind::AzureDevOps)
+            {
+                // Azure DevOps Server's pages sit under its collection URL.
+                Some(instance) => instance.web_home(&target.full_name),
+                None => {
+                    bonsai_providers::WebRepository::hosted(
+                        target.connected.account.kind,
+                        &target.host,
+                        &target.full_name,
+                    )
+                    .home
+                }
+            },
         )
     }
 
@@ -2086,22 +2118,7 @@ impl HostedView {
         else {
             return Vec::new();
         };
-        let mut owners: Vec<String> = Vec::new();
-        for file in files {
-            for owner in rules.owners(&file.path) {
-                let Some(name) = owner.strip_prefix('@') else {
-                    continue;
-                };
-                if name.contains('/')
-                    || name.eq_ignore_ascii_case(&item.author.username)
-                    || owners.iter().any(|o| o.eq_ignore_ascii_case(name))
-                {
-                    continue;
-                }
-                owners.push(name.to_owned());
-            }
-        }
-        owners
+        rules.people(files.iter().map(|f| f.path.as_str()), &item.author.username)
     }
 
     /// The people who can still be asked to review `item`: not its author
@@ -2363,6 +2380,7 @@ impl HostedView {
                 return;
             }
         };
+        let kind = self.item_kind();
         let id = id.to_owned();
         let content = content.to_owned();
         self.reacting = Some(id.clone());
@@ -2371,7 +2389,7 @@ impl HostedView {
         cx.notify();
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider
-                .toggle_reaction(&api, &target.full_name, &id, &content, &me)
+                .toggle_reaction(&api, &target.full_name, kind, number, &id, &content, &me)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.reacting = None;
@@ -3313,9 +3331,16 @@ impl HostedView {
         self.reviewed.get(&number).copied()
     }
 
+    /// Whether the host can ask for changes, asked without reading the
+    /// account's token, since it is shown on every frame.
     fn can_request_changes(&self) -> bool {
-        !matches!(&self.availability, Availability::Ready(t)
-            if t.connected.account.kind == ProviderKind::GitLab)
+        match &self.availability {
+            Availability::Ready(target) => {
+                account_provider(&target.connected.account, self.env.client.clone())
+                    .can_request_changes()
+            }
+            _ => false,
+        }
     }
 
     /// Approves the selected pull request, or asks for changes, with the
@@ -4742,13 +4767,14 @@ impl HostedView {
         let Some(pull) = &item.pull else {
             return false;
         };
-        let local = if pull.head_fork.is_none() {
-            pull.head.clone()
+        // A fork's branch is checked out under a name of its own.
+        let locals = if pull.head_fork.is_none() {
+            vec![pull.head.clone()]
         } else {
-            format!("pr-{}", item.number)
+            self.fork_branch_names(item)
         };
         self.model.read(cx).snapshot().is_some_and(
-            |s| matches!(&s.head, bonsai_git::Head::Branch { name, .. } if *name == local),
+            |s| matches!(&s.head, bonsai_git::Head::Branch { name, .. } if locals.contains(name)),
         )
     }
 
@@ -8230,6 +8256,100 @@ fn host_name(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_remotes(remotes: &[(&str, &str)]) -> Snapshot {
+        Snapshot {
+            head: bonsai_git::Head::Detached {
+                oid: bonsai_git::Oid::new("a".repeat(40)),
+            },
+            changes: Vec::new(),
+            branches: Vec::new(),
+            remote_branches: Vec::new(),
+            tags: Vec::new(),
+            remotes: remotes
+                .iter()
+                .map(|(name, url)| bonsai_git::Remote {
+                    name: (*name).into(),
+                    fetch_url: Some((*url).into()),
+                    push_url: None,
+                })
+                .collect(),
+            stashes: Vec::new(),
+            worktrees: Vec::new(),
+            submodules: Vec::new(),
+            operation: None,
+            descriptions: std::collections::BTreeMap::new(),
+            hidden: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    fn azure(host: &str, api_url: &str) -> Connected {
+        Connected {
+            account: bonsai_providers::Account {
+                kind: ProviderKind::AzureDevOps,
+                host: host.into(),
+                api_url: api_url.into(),
+                username: "ada".into(),
+                display_name: None,
+                avatar_url: None,
+            },
+            method: crate::accounts::SignInMethod::Token,
+        }
+    }
+
+    #[test]
+    fn reads_a_remote_on_a_connected_azure_devops_server() {
+        let server = azure(
+            "tfs.fabrikam.example",
+            "https://tfs.fabrikam.example/tfs/DefaultCollection",
+        );
+        let cloud = azure("dev.azure.com", "https://dev.azure.com/fabrikam");
+        let accounts = [cloud.clone(), server.clone()];
+        for url in [
+            "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber/_git/app",
+            "ssh://tfs.fabrikam.example:22/tfs/DefaultCollection/Fiber/_git/app",
+        ] {
+            let Availability::Ready(target) =
+                availability(Some(&with_remotes(&[("origin", url)])), &accounts)
+            else {
+                panic!("{url} is not ready");
+            };
+            assert_eq!(target.host, "tfs.fabrikam.example");
+            assert_eq!(target.full_name, "DefaultCollection/Fiber/app");
+            assert_eq!(target.connected, server);
+        }
+        // Another collection on the server has no account.
+        let other = with_remotes(&[(
+            "origin",
+            "https://tfs.fabrikam.example/tfs/Other/Fiber/_git/app",
+        )]);
+        assert_eq!(
+            availability(Some(&other), &accounts),
+            Availability::NoAccount("tfs.fabrikam.example".into())
+        );
+        // Without the server's account, its `_git` remotes are no provider's.
+        let unknown = with_remotes(&[(
+            "origin",
+            "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber/_git/app",
+        )]);
+        assert_eq!(
+            availability(Some(&unknown), std::slice::from_ref(&cloud)),
+            Availability::NoAccount("tfs.fabrikam.example".into())
+        );
+        // Azure DevOps Services is unchanged.
+        let Availability::Ready(target) = availability(
+            Some(&with_remotes(&[(
+                "origin",
+                "https://dev.azure.com/fabrikam/Fiber/_git/app",
+            )])),
+            &accounts,
+        ) else {
+            panic!("dev.azure.com is not ready");
+        };
+        assert_eq!(target.connected, cloud);
+        assert_eq!(target.full_name, "fabrikam/Fiber/app");
+    }
 
     #[test]
     fn links_references_outside_code() {

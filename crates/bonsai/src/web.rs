@@ -2,12 +2,15 @@
 
 use bonsai_git::{Head, Snapshot};
 use bonsai_providers::{ProviderKind, WebRepository, hosted_repository};
+
+use crate::accounts::AccountHost;
 use gpui_kit::{App, Global};
 
-/// The hosts of the signed-in accounts and their providers, so a server
-/// whose name doesn't say, such as a company's own GitLab, still links.
+/// The signed-in accounts' hosts and providers, so a server whose name
+/// doesn't say, such as a company's own GitLab or Azure DevOps Server,
+/// still links.
 #[derive(Clone, Debug, Default)]
-pub struct AccountHosts(pub Vec<(String, ProviderKind)>);
+pub struct AccountHosts(pub Vec<AccountHost>);
 
 impl Global for AccountHosts {}
 
@@ -18,12 +21,25 @@ fn web_for(url: &str, cx: &App) -> Option<WebRepository> {
     web_with_hosts(url, hosts)
 }
 
-fn web_with_hosts(url: &str, hosts: &[(String, ProviderKind)]) -> Option<WebRepository> {
+fn web_with_hosts(url: &str, hosts: &[AccountHost]) -> Option<WebRepository> {
+    let server = |h: &&AccountHost| {
+        h.kind == ProviderKind::AzureDevOps && h.host != bonsai_providers::azure::HOST
+    };
+    // A remote in a connected Azure DevOps Server collection.
+    if let Some(web) = hosts
+        .iter()
+        .filter(server)
+        .find_map(|h| WebRepository::azure_server(&h.api_url, url))
+    {
+        return Some(web);
+    }
+    // Another remote on such a server's host is not known to be its.
     let kind = hosted_repository(url).and_then(|(host, _)| {
         hosts
             .iter()
-            .find(|(h, _)| *h == host)
-            .map(|(_, kind)| *kind)
+            .filter(|h| !server(h))
+            .find(|h| h.host == host)
+            .map(|h| h.kind)
     });
     WebRepository::from_remote(url, kind)
 }
@@ -70,7 +86,11 @@ mod tests {
     fn a_signed_in_account_names_a_self_hosted_site() {
         let url = "git@git.example.com:team/engine.git";
         assert_eq!(web_with_hosts(url, &[]), None);
-        let hosts = [("git.example.com".to_owned(), ProviderKind::GitLab)];
+        let hosts = [AccountHost {
+            host: "git.example.com".to_owned(),
+            kind: ProviderKind::GitLab,
+            api_url: "https://git.example.com/api/v4".to_owned(),
+        }];
         let web = web_with_hosts(url, &hosts).unwrap();
         assert_eq!(web.open_label(), "Open on GitLab");
         assert_eq!(
@@ -79,5 +99,34 @@ mod tests {
         );
         // A host that names its site needs no account.
         assert!(web_with_hosts("git@github.com:ada/engine.git", &[]).is_some());
+    }
+
+    #[test]
+    fn an_azure_devops_server_account_names_its_collections_remotes() {
+        let url = "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber/_git/app";
+        assert_eq!(web_with_hosts(url, &[]), None);
+        let hosts = [AccountHost {
+            host: "tfs.fabrikam.example".to_owned(),
+            kind: ProviderKind::AzureDevOps,
+            api_url: "https://tfs.fabrikam.example/tfs/DefaultCollection".to_owned(),
+        }];
+        let home = "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber/_git/app";
+        for url in [
+            url,
+            "ssh://tfs.fabrikam.example:22/tfs/DefaultCollection/Fiber/_git/app",
+            "ssh://tfs.fabrikam.example:22/DefaultCollection/Fiber/_git/app",
+        ] {
+            let web = web_with_hosts(url, &hosts).unwrap();
+            assert_eq!(web.open_label(), "Open on Azure DevOps");
+            assert_eq!(web.commit("abc"), format!("{home}/commit/abc"), "{url}");
+        }
+        // Another collection on the same server is not the account's.
+        assert_eq!(
+            web_with_hosts(
+                "https://tfs.fabrikam.example/tfs/Other/Fiber/_git/app",
+                &hosts
+            ),
+            None
+        );
     }
 }

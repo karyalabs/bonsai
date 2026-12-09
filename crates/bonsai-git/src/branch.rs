@@ -269,14 +269,16 @@ impl Repository {
         self.run_args(["switch", "--no-guess", name])
     }
 
-    /// Creates `local` tracking `remote/branch` and switches to it.
+    /// Creates `local` tracking `remote/branch` and switches to it. The
+    /// remote-tracking branch is named in full, so a local branch or tag
+    /// called `remote/branch` can't stand in for it.
     pub fn checkout_remote_branch(&self, remote: &str, branch: &str, local: &str) -> Result<()> {
         self.run_args([
             "switch",
             "-c",
             local,
             "--track",
-            &format!("{remote}/{branch}"),
+            &format!("refs/remotes/{remote}/{branch}"),
         ])
     }
 

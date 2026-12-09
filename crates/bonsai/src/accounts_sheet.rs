@@ -36,6 +36,23 @@ fn default_finder() -> Finder {
     crate::existing_sign_in::no_finder()
 }
 
+/// What the Azure DevOps host field means, as [`crate::accounts::provider`]
+/// takes it: `dev.azure.com/{organization}` however it was typed, or a
+/// server's collection URL without `https://`, such as
+/// `tfs.example.com/tfs/DefaultCollection`. It ends in `/` until it names
+/// an organization or collection.
+fn azure_host(typed: &str) -> String {
+    use bonsai_providers::azure::{HOST, Instance};
+    match Instance::parse(typed) {
+        Some(instance) if instance.is_server() => instance.api_url().map_or_else(
+            || format!("{}/", instance.base.trim_start_matches("https://")),
+            |url| url.trim_start_matches("https://").to_owned(),
+        ),
+        Some(instance) => format!("{HOST}/{}", instance.organization.unwrap_or_default()),
+        None => format!("{HOST}/"),
+    }
+}
+
 /// Bonsai's GitHub OAuth app, set at build time. Without it, GitHub signs
 /// in with a personal access token only.
 pub const GITHUB_CLIENT_ID: Option<&str> = option_env!("BONSAI_GITHUB_CLIENT_ID");
@@ -417,19 +434,14 @@ impl AccountsSheet {
     }
 
     fn host_value(&self, cx: &gpui_kit::App) -> String {
+        if self.kind == ProviderKind::AzureDevOps {
+            return azure_host(&self.host.read(cx).value());
+        }
         let host = self.host.read(cx).value().trim().to_ascii_lowercase();
         let host = host
             .trim_start_matches("https://")
             .trim_end_matches('/')
             .to_owned();
-        if self.kind == ProviderKind::AzureDevOps {
-            // `dev.azure.com/{organization}`, however it was typed.
-            return format!(
-                "{}/{}",
-                bonsai_providers::azure::HOST,
-                bonsai_providers::azure::organization(&host).unwrap_or_default()
-            );
-        }
         if host.is_empty() {
             default_host(self.kind).to_owned()
         } else {
@@ -725,7 +737,7 @@ impl AccountsSheet {
             ProviderKind::AzureDevOps => (
                 "AZ",
                 gpui_kit::rgb(0x0000_78d4),
-                "An organization on dev.azure.com",
+                "dev.azure.com or Azure DevOps Server",
             ),
         };
         // GitHub's near-black mark would vanish on a dark card.
@@ -1119,7 +1131,19 @@ impl AccountsSheet {
             .filter(|connected| connected.account.kind != ProviderKind::Bitbucket)
             .map(|connected| match connected.account.kind {
                 // Azure DevOps serves Git over SSH from its own host.
-                ProviderKind::AzureDevOps => "ssh.dev.azure.com".to_owned(),
+                ProviderKind::AzureDevOps
+                    if connected.account.host == bonsai_providers::azure::HOST =>
+                {
+                    "ssh.dev.azure.com".to_owned()
+                }
+                // Azure DevOps Server's own host, on its SSH port.
+                ProviderKind::AzureDevOps => connected
+                    .account
+                    .host
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
                 _ => connected.account.host.clone(),
             })
             .collect();
@@ -1399,21 +1423,21 @@ impl AccountsSheet {
                 .gap(px(4.))
                 .child(div().text_xs().text_color(c.muted_foreground).child(
                     if kind == ProviderKind::AzureDevOps {
-                        "Organization URL"
+                        "Organization or collection URL"
                     } else {
                         "Host"
                     },
                 ))
                 .child(
                     Input::new(&self.host).aria_label(if kind == ProviderKind::AzureDevOps {
-                        "Organization URL"
+                        "Organization or collection URL"
                     } else {
                         "Host"
                     }),
                 )
                 .when(kind == ProviderKind::AzureDevOps, |this| {
                     this.child(div().text_xs().text_color(c.muted_foreground).child(
-                        "Type your organization after dev.azure.com/, as in its web address.",
+                        "Type your organization after dev.azure.com/, or paste your Azure DevOps Server collection's URL, such as https://tfs.example.com/tfs/DefaultCollection.",
                     ))
                 })
         };
@@ -1671,6 +1695,46 @@ mod tests {
 
     use super::*;
     use crate::accounts::accounts_path;
+
+    #[test]
+    fn reads_an_organization_or_a_server_collection() {
+        for typed in [
+            "fabrikam",
+            "dev.azure.com/fabrikam",
+            "https://dev.azure.com/Fabrikam/Fiber/_git/app",
+            "fabrikam.visualstudio.com",
+        ] {
+            assert_eq!(azure_host(typed), "dev.azure.com/fabrikam", "{typed}");
+        }
+        for typed in [
+            "",
+            "dev.azure.com/",
+            "https://dev.azure.com",
+            "http://tfs.example.com/tfs/DefaultCollection",
+        ] {
+            assert_eq!(azure_host(typed), "dev.azure.com/", "{typed}");
+        }
+        for typed in [
+            "https://tfs.fabrikam.example/tfs/DefaultCollection",
+            "tfs.fabrikam.example/tfs/DefaultCollection/",
+            "https://ada@TFS.fabrikam.example:443/tfs/DefaultCollection/_settings",
+        ] {
+            assert_eq!(
+                azure_host(typed),
+                "tfs.fabrikam.example/tfs/DefaultCollection",
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            azure_host("https://devops.example.com:8443/Default%20Collection"),
+            "devops.example.com:8443/Default%20Collection"
+        );
+        // A server without a collection can't sign in yet.
+        assert_eq!(
+            azure_host("https://tfs.fabrikam.example/"),
+            "tfs.fabrikam.example/"
+        );
+    }
 
     /// Answers /user by the bearer token: `good` is Ada, anything else 401.
     struct FakeGitHub(Mutex<Vec<String>>);

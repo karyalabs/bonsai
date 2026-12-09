@@ -136,6 +136,18 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::UserPen,
             ),
             tool(
+                "repository.sync-tags",
+                "Sync Tags",
+                "Push the tags only you have and fetch the ones only the remote has, leaving clashing ones alone.",
+                LucideIcon::Tags,
+            ),
+            tool(
+                "repository.last-pull",
+                "What the Last Pull Brought In",
+                "See the commits your last pull added to this branch, without your own work mixed in.",
+                LucideIcon::ArrowDownToLine,
+            ),
+            tool(
                 "repository.split-folder",
                 "Split Folder into New Repository",
                 "Make a repository from one folder, keeping only the commits that touched it.",

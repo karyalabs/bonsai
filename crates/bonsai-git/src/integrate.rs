@@ -1,7 +1,7 @@
 //! Merge, rebase, cherry-pick, revert and reset, and continuing, skipping or
 //! aborting an operation that stopped (CONTEXT.md: Operation in progress).
 
-use std::{ffi::OsString, path::PathBuf};
+use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 
 use crate::{Error, InProgress, Repository, Result};
 
@@ -171,9 +171,106 @@ impl Repository {
         }
     }
 
-    /// Replays the current branch's own commits on top of `onto`.
+    /// Replays the current branch's own commits on top of `onto`, keeping
+    /// its merges when [`BranchMerges::keep_by_default`] says so.
     pub fn rebase(&self, onto: &str) -> Result<Integration> {
-        self.integrate(vec!["rebase".into(), onto.into()])
+        let keep = self.branch_merges(onto)?.keep_by_default();
+        self.rebase_keeping_merges(onto, keep)
+    }
+
+    /// [`Self::rebase`], keeping merge commits (`--rebase-merges`) or
+    /// flattening them, whatever `rebase.rebaseMerges` says.
+    pub fn rebase_keeping_merges(&self, onto: &str, keep_merges: bool) -> Result<Integration> {
+        if onto.starts_with('-') {
+            return Err(Error::Refused(format!("{onto} isn't a branch or commit.")));
+        }
+        let args: Vec<OsString> = if keep_merges {
+            vec![
+                "rebase".into(),
+                "--rebase-merges=no-rebase-cousins".into(),
+                onto.into(),
+            ]
+        } else {
+            // Older Git has no --no-rebase-merges, and ignores the setting.
+            vec![
+                "-c".into(),
+                "rebase.rebaseMerges=false".into(),
+                "rebase".into(),
+                onto.into(),
+            ]
+        };
+        self.integrate(args)
+    }
+
+    /// The merges among the current branch's own commits, the ones a rebase
+    /// onto `onto` replays.
+    pub fn branch_merges(&self, onto: &str) -> Result<BranchMerges> {
+        if onto.starts_with('-') {
+            return Err(Error::Refused(format!("{onto} isn't a branch or commit.")));
+        }
+        let git = self.git();
+        let run = |args: &[&str]| git.run(&git.command(args).cwd(self.root()));
+        let output = run(&["rev-list", "--parents", &format!("{onto}..HEAD"), "--"])?;
+        let text = output.stdout_lossy();
+        let commits: HashMap<&str, Vec<&str>> = text
+            .lines()
+            .filter_map(|line| {
+                let mut oids = line.split_whitespace();
+                Some((oids.next()?, oids.collect()))
+            })
+            .collect();
+        // A parent outside the range is one `onto` already has.
+        let mut merges = BranchMerges::default();
+        let mut pulled_from = None;
+        for parents in commits.values().filter(|parents| parents.len() > 1) {
+            let others = &parents[1..];
+            if others.iter().all(|parent| !commits.contains_key(parent)) {
+                merges.catching_up += 1;
+                continue;
+            }
+            // Merging the branch's own copy on the remote, as a pull does,
+            // is catching up too.
+            let upstream = pulled_from.get_or_insert_with(|| {
+                run(&["rev-parse", "-q", "--verify", "@{upstream}"])
+                    .ok()
+                    .map(|output| output.stdout_lossy().trim().to_owned())
+            });
+            let pulled = upstream.as_deref().is_some_and(|upstream| {
+                others
+                    .iter()
+                    .all(|parent| run(&["merge-base", "--is-ancestor", parent, upstream]).is_ok())
+            });
+            if pulled {
+                merges.catching_up += 1;
+            } else {
+                merges.branches += 1;
+            }
+        }
+        // Keeping merges leaves the branch on its old base unless its
+        // first-parent line starts right where the branch forked from
+        // `onto`, as when it merged a branch newer than its own base.
+        if merges.branches > 0 {
+            let head = run(&["rev-parse", "HEAD"])?
+                .stdout_lossy()
+                .trim()
+                .to_owned();
+            let mut tip = head.as_str();
+            while let Some(first) = commits.get(tip).and_then(|parents| parents.first()) {
+                if !commits.contains_key(first) {
+                    break;
+                }
+                tip = first;
+            }
+            let root = commits
+                .get(tip)
+                .and_then(|parents| parents.first())
+                .copied();
+            let fork = run(&["merge-base", onto, "HEAD"])
+                .map(|output| output.stdout_lossy().trim().to_owned())
+                .ok();
+            merges.from_fork_point = root.is_some() && root == fork.as_deref();
+        }
+        Ok(merges)
     }
 
     /// Moves `first` and the commits after it on the current branch onto
@@ -282,7 +379,9 @@ impl Repository {
         Ok(parent)
     }
 
-    /// Applies these commits, oldest first, on the current branch.
+    /// Applies these commits, oldest first, on the current branch. One
+    /// whose change the branch already has, so it would be empty, is
+    /// skipped rather than stopping the rest.
     pub fn cherry_pick(&self, commits: &[&str]) -> Result<Integration> {
         self.cherry_pick_with(commits, CherryPick::default())
     }
@@ -306,7 +405,25 @@ impl Repository {
             args
         };
         if !options.no_commit {
-            return self.integrate(args(commits));
+            let mut result = self.integrate(args(commits));
+            // Git before 2.45 has no --empty=drop: it stops on an empty pick
+            // with nothing unmerged and nothing staged.
+            while matches!(result, Err(Error::Failed { .. }))
+                && self.in_progress() == Some(InProgress::CherryPick)
+                && !self.has_conflicts()?
+                && self
+                    .git()
+                    .run(
+                        &self
+                            .git()
+                            .command(["diff", "--cached", "--quiet"])
+                            .cwd(self.root()),
+                    )
+                    .is_ok()
+            {
+                result = self.integrate(vec!["cherry-pick".into(), "--skip".into()]);
+            }
+            return result;
         }
         self.apply_without_committing(commits, args)
     }
@@ -493,5 +610,30 @@ impl Repository {
     /// Marks conflicted paths resolved as they are in the work tree.
     pub fn mark_resolved(&self, paths: &[PathBuf]) -> Result<()> {
         self.stage(paths)
+    }
+}
+
+/// The merges on a branch that a rebase replays: see
+/// [`Repository::branch_merges`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BranchMerges {
+    /// Merges of work that isn't in the new base yet, like a sub-branch
+    /// merged into the branch. Flattening them loses that shape.
+    pub branches: usize,
+    /// Merges that only caught up with commits the new base already has,
+    /// like merging main into the branch. A rebase drops these.
+    pub catching_up: usize,
+    /// Whether the branch's own line of commits starts where it forked
+    /// from the new base, so keeping merges still moves all of it.
+    pub from_fork_point: bool,
+}
+
+impl BranchMerges {
+    /// Keep merges when there are some worth keeping and none that would
+    /// pull the old base back in: with `--rebase-merges`, a merge of main
+    /// into the branch keeps the branch's commits on the old base.
+    #[must_use]
+    pub fn keep_by_default(self) -> bool {
+        self.branches > 0 && self.catching_up == 0 && self.from_fork_point
     }
 }

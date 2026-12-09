@@ -57,6 +57,12 @@ pub struct RebaseStep {
     pub author: String,
     /// A new author, as `Name <email>`, for a kept (not folded) commit.
     pub new_author: Option<String>,
+    /// When the commit was written, as `YYYY-MM-DD HH:MM:SS +ZZZZ`.
+    pub date: String,
+    /// A new date for a kept commit, in a form [`is_commit_date`] takes.
+    /// It sets both the author and the committer date, as the commit
+    /// then reads as made at that time everywhere.
+    pub new_date: Option<String>,
 }
 
 impl RebaseStep {
@@ -64,6 +70,74 @@ impl RebaseStep {
     pub fn summary(&self) -> &str {
         self.message.lines().next().unwrap_or_default()
     }
+}
+
+/// Whether `text` is a date Git reads the same everywhere:
+/// `YYYY-MM-DD HH:MM`, optional `:SS`, then an optional zone such as
+/// `+0100`, `-05:00` or `Z` (none means this Mac's zone). A `T` may stand
+/// for the space, as in ISO 8601. The day must exist, and the year be
+/// from 1971 to 2099, which Git can store.
+#[must_use]
+pub fn is_commit_date(text: &str) -> bool {
+    fn number(text: &str, digits: usize, max: u32) -> bool {
+        text.len() == digits
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && text.parse::<u32>().is_ok_and(|n| n <= max)
+    }
+    let text = text.trim();
+    let Some((day, rest)) = text.split_once([' ', 'T']) else {
+        return false;
+    };
+    let mut parts = day.split('-');
+    let (Some(year), Some(month), Some(date), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    // Git's dates run from after the epoch (in any zone) to 2099.
+    if !number(year, 4, 2099) || year < "1971" || !number(month, 2, 12) || month == "00" {
+        return false;
+    }
+    let (Ok(y), Ok(m)) = (year.parse::<u32>(), month.parse::<u32>()) else {
+        return false;
+    };
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    // Git rolls 30 February over into March rather than refusing it.
+    if !number(date, 2, days) || date == "00" {
+        return false;
+    }
+    let rest = rest.trim_start();
+    let (time, zone) = match rest.find(['+', '-', 'Z', ' ']) {
+        Some(at) => (&rest[..at], rest[at..].trim_start()),
+        None => (rest, ""),
+    };
+    let mut clock = time.split(':');
+    let (Some(hour), Some(minute), second, None) =
+        (clock.next(), clock.next(), clock.next(), clock.next())
+    else {
+        return false;
+    };
+    if !number(hour, 2, 23) || !number(minute, 2, 59) || second.is_some_and(|s| !number(s, 2, 59)) {
+        return false;
+    }
+    if zone.is_empty() || zone == "Z" {
+        return true;
+    }
+    let Some(offset) = zone.strip_prefix(['+', '-']) else {
+        return false;
+    };
+    let (hours, minutes) = match offset.split_once(':') {
+        Some(parts) => parts,
+        None if offset.len() == 4 => offset.split_at(2),
+        None => return false,
+    };
+    number(hours, 2, 14) && number(minutes, 2, 59)
 }
 
 /// Lines up `fixup! …` and `squash! …` commits under the commits they
@@ -125,6 +199,16 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
+/// Amends waiting for a kept commit's group to complete.
+#[derive(Default)]
+struct Pending {
+    /// The kept commit's step.
+    index: usize,
+    /// The file holding its new message.
+    message: Option<String>,
+    date: Option<String>,
+}
+
 /// Writes the todo list Git follows for `steps`, with message files in
 /// `dir`. Rewording is an `exec` that amends the commit, run once the
 /// commit's squashes are folded in, so no editor is ever needed.
@@ -133,6 +217,44 @@ fn quote(value: &str) -> String {
 /// When the first kept commit would fold into a commit outside the rebase,
 /// or the message files can't be written.
 pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<String> {
+    rebase_todo_running(git, steps, dir, None)
+}
+
+/// [`rebase_todo`], running the shell command `run` once each kept commit
+/// is complete (its squashes folded in and its message and author set), so
+/// a failing command stops the rebase at the commit it failed on.
+///
+/// # Errors
+/// As [`rebase_todo`], and when `run` spans more than one line.
+pub fn rebase_todo_running(
+    git: &Path,
+    steps: &[RebaseStep],
+    dir: &Path,
+    run: Option<&str>,
+) -> Result<String> {
+    let run = run.map(str::trim).filter(|run| !run.is_empty());
+    if run.is_some_and(|run| run.chars().any(char::is_control)) {
+        return Err(Error::Refused(
+            "The command to run must fit on one line.".to_owned(),
+        ));
+    }
+    if run.is_some_and(|run| run.starts_with('#')) {
+        return Err(Error::Refused(
+            "The command to run starts with #, so the shell would skip it.".to_owned(),
+        ));
+    }
+    let test = |todo: &mut String| {
+        if let Some(run) = run {
+            // Git exports these to exec lines (GIT_DIR in a linked
+            // worktree), and a command that runs Git in another repository,
+            // as test suites with Git fixtures do, would write into this one.
+            let _ = writeln!(
+                todo,
+                "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
+                 GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; {run}"
+            );
+        }
+    };
     let io = |source| Error::Io {
         path: dir.to_path_buf(),
         source,
@@ -148,16 +270,32 @@ pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<Strin
             quote(&dir.join(format!("head-{index}")).to_string_lossy())
         )
     };
-    let mut pending: Option<(usize, String)> = None;
+    // What to amend once a kept commit's group (it and the commits folded
+    // into it) is complete: a new message, then a new date. The date goes
+    // last, as every amend before it would stamp the committer date anew.
+    let mut pending = Pending::default();
     let mut started = false;
     let mut group_start = 0;
-    let flush = |todo: &mut String, pending: &mut Option<(usize, String)>| {
-        if let Some((index, file)) = pending.take() {
+    let flush = |todo: &mut String, pending: &mut Pending| {
+        let Pending {
+            index,
+            message,
+            date,
+        } = std::mem::take(pending);
+        if let Some(file) = message {
             let _ = writeln!(
                 todo,
                 "exec {}{git_path} commit --amend --allow-empty --no-verify --cleanup=strip -q -F {}",
                 unless_unchanged(index),
                 quote(&file)
+            );
+        }
+        if let Some(date) = date {
+            let date = quote(&date);
+            let _ = writeln!(
+                todo,
+                "exec {}GIT_COMMITTER_DATE={date} {git_path} -c core.hooksPath=/dev/null commit --amend --allow-empty --no-verify --no-edit --cleanup=verbatim -q --date={date}",
+                unless_unchanged(index),
             );
         }
     };
@@ -175,6 +313,9 @@ pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<Strin
             }
         } else {
             flush(&mut todo, &mut pending);
+            if started {
+                test(&mut todo);
+            }
         }
         started = true;
         let word = if step.action.joins() {
@@ -195,6 +336,13 @@ pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<Strin
                 step.summary()
             )));
         }
+        let date = step.new_date.as_deref().filter(|_| !step.action.joins());
+        if date.is_some_and(|date| !is_commit_date(date)) {
+            return Err(Error::Refused(format!(
+                "The new date of \u{201c}{}\u{201d} isn't a date like 2026-12-09 14:30 +0100.",
+                step.summary()
+            )));
+        }
         let rewrites_group = || {
             steps[index + 1..]
                 .iter()
@@ -206,7 +354,7 @@ pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<Strin
         if !step.action.joins() {
             group_start = index;
         }
-        if !step.action.joins() && (author.is_some() || rewrites_group()) {
+        if !step.action.joins() && (author.is_some() || date.is_some() || rewrites_group()) {
             let _ = writeln!(
                 todo,
                 "exec {git_path} rev-parse HEAD > {}",
@@ -222,13 +370,21 @@ pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<Strin
                 quote(author)
             );
         }
+        if let Some(date) = date {
+            pending.index = group_start;
+            pending.date = Some(date.trim().to_owned());
+        }
         if let Some(message) = &step.new_message {
             let file = dir.join(format!("message-{index}"));
             std::fs::write(&file, message).map_err(io)?;
-            pending = Some((group_start, file.to_string_lossy().into_owned()));
+            pending.index = group_start;
+            pending.message = Some(file.to_string_lossy().into_owned());
         }
     }
     flush(&mut todo, &mut pending);
+    if started {
+        test(&mut todo);
+    }
     Ok(todo)
 }
 
@@ -240,6 +396,31 @@ impl Repository {
     /// When Git fails, or the run contains a merge, which an interactive
     /// rebase would flatten.
     pub fn rebase_steps(&self, base: Option<&str>) -> Result<Vec<RebaseStep>> {
+        self.rebase_steps_in(base)
+    }
+
+    /// Who new commits here are by, as `Name <email>`: what Git would
+    /// write as the author, from `user.name`, `user.email` and the
+    /// environment.
+    ///
+    /// # Errors
+    /// When Git has no name or email to use.
+    pub fn author_identity(&self) -> Result<String> {
+        let output = self.git().run(
+            &self
+                .git()
+                .command(["var", "GIT_AUTHOR_IDENT"])
+                .cwd(self.root()),
+        )?;
+        let ident = output.stdout_lossy();
+        // `Name <email> 1733750000 +0100`
+        let end = ident.rfind('>').ok_or_else(|| {
+            Error::Refused("Git has no name and email for new commits here.".to_owned())
+        })?;
+        Ok(ident[..=end].trim().to_owned())
+    }
+
+    fn rebase_steps_in(&self, base: Option<&str>) -> Result<Vec<RebaseStep>> {
         let range = base.map_or_else(|| "HEAD".to_owned(), |base| format!("{base}..HEAD"));
         let output = self.git().run(
             &self
@@ -247,7 +428,7 @@ impl Repository {
                 .command([
                     "log",
                     "--reverse",
-                    "--format=%H%x1f%P%x1f%an <%ae>%x1f%B%x1e",
+                    "--format=%H%x1f%P%x1f%an <%ae>%x1f%ai%x1f%B%x1e",
                     range.as_str(),
                 ])
                 .cwd(self.root()),
@@ -256,10 +437,14 @@ impl Repository {
         let mut steps = Vec::new();
         for record in text.split('\u{1e}') {
             let record = record.trim_start_matches('\n');
-            let mut fields = record.splitn(4, '\u{1f}');
-            let (Some(oid), Some(parents), Some(author), Some(message)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
+            let mut fields = record.splitn(5, '\u{1f}');
+            let (Some(oid), Some(parents), Some(author), Some(date), Some(message)) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
                 continue;
             };
             if parents.split(' ').filter(|p| !p.is_empty()).count() > 1 {
@@ -275,6 +460,8 @@ impl Repository {
                 new_message: None,
                 author: author.to_owned(),
                 new_author: None,
+                date: date.to_owned(),
+                new_date: None,
             });
         }
         Ok(steps)
@@ -291,7 +478,90 @@ impl Repository {
         base: Option<&str>,
         steps: &[RebaseStep],
     ) -> Result<Integration> {
-        self.rebase_interactive_as(base, steps, None)
+        self.rebase_interactive_as(base, steps, None, None)
+    }
+
+    /// [`Self::rebase_interactive`], running the shell command `run` after
+    /// each kept commit. Commits nothing else changes keep their hashes, so
+    /// with no other edits this only tests them. A failing command stops the
+    /// rebase at that commit, to look into before continuing or aborting.
+    ///
+    /// # Errors
+    /// As [`Self::rebase_interactive`]; [`Error::Refused`] naming the commit
+    /// when `run` fails on one.
+    pub fn rebase_interactive_running(
+        &self,
+        base: Option<&str>,
+        steps: &[RebaseStep],
+        run: Option<&str>,
+    ) -> Result<Integration> {
+        let result = self.rebase_interactive_as(base, steps, None, run);
+        let (Err(Error::Failed { record }), Some(run)) = (&result, run) else {
+            return result;
+        };
+        if self.in_progress() != Some(crate::InProgress::Rebase) {
+            return result;
+        }
+        let run = run.trim();
+        let commit = self
+            .git()
+            .run(
+                &self
+                    .git()
+                    .command(["log", "-1", "--format=%h \u{201c}%s\u{201d}", "HEAD"])
+                    .cwd(self.root()),
+            )
+            .map_or_default(|output| output.stdout_lossy().trim().to_owned());
+        let stderr = &record.stderr;
+        let output = format!("{}\n{}", record.stdout, stderr);
+        let tail: Vec<&str> = output
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter(|line| !line.starts_with("hint:") && !line.contains("git rebase --continue"))
+            .collect();
+        let tail = tail[tail.len().saturating_sub(12)..].join("\n");
+        let message = if stderr.contains("left changes to the index and/or the working tree") {
+            format!(
+                "\u{201c}{run}\u{201d} passed on {commit} but changed files, so the rebase stopped \
+                 there. Discard those changes and Continue, or Abort to put everything back."
+            )
+        } else if stderr.contains("execution failed:") && stderr.contains(run) {
+            let missing = if stderr.contains("command not found") || stderr.contains("not found") {
+                " Bonsai couldn't find the command; try its full path."
+            } else {
+                ""
+            };
+            format!(
+                "\u{201c}{run}\u{201d} failed on {commit}. The rebase stopped there so you can look \
+                 into it: Continue goes on with the rest, Abort puts everything back.{missing}\n\n{tail}"
+            )
+        } else {
+            return result;
+        };
+        Err(Error::Refused(message))
+    }
+
+    /// Whether a rebase that keeps merges stopped while making a merge
+    /// again. Skipping there would drop the merge and everything it
+    /// brought in.
+    #[must_use]
+    pub fn rebase_stopped_at_merge(&self) -> bool {
+        self.git_dir().join("rebase-merge").is_dir() && self.git_dir().join("MERGE_HEAD").exists()
+    }
+
+    /// Whether a rebase stopped after a command it runs between commits
+    /// failed or changed files, rather than at a conflict.
+    #[must_use]
+    pub fn rebase_stopped_on_command(&self) -> bool {
+        std::fs::read_to_string(self.git_dir().join("rebase-merge").join("done"))
+            .ok()
+            .and_then(|done| {
+                done.lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .map(|line| line.starts_with("exec ") || line.starts_with("x "))
+            })
+            .unwrap_or(false)
     }
 
     /// [`Self::rebase_interactive`], naming `reflog_action` in the reflog.
@@ -300,6 +570,7 @@ impl Repository {
         base: Option<&str>,
         steps: &[RebaseStep],
         reflog_action: Option<&str>,
+        run: Option<&str>,
     ) -> Result<Integration> {
         if steps.iter().all(|s| s.action == RebaseAction::Drop) && base.is_none() {
             return Err(Error::Refused(
@@ -313,7 +584,7 @@ impl Repository {
         };
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(io)?;
-        let todo = rebase_todo(self.git().program(), steps, &dir)?;
+        let todo = rebase_todo_running(self.git().program(), steps, &dir, run)?;
         let todo_file = dir.join("todo");
         std::fs::write(&todo_file, todo).map_err(io)?;
         let mut args: Vec<OsString> = vec!["rebase".into(), "-i".into(), "--autostash".into()];
@@ -358,7 +629,7 @@ impl Repository {
         if let Some(step) = steps.iter_mut().find(|step| step.oid == target) {
             step.action = RebaseAction::Edit;
         }
-        let result = self.rebase_interactive_as(Some(&parent), &steps, None)?;
+        let result = self.rebase_interactive_as(Some(&parent), &steps, None, None)?;
         if result == Integration::Completed && self.in_progress() == Some(crate::InProgress::Rebase)
         {
             run(&["reset", "-q", "HEAD^"])?;
@@ -425,11 +696,18 @@ impl Repository {
                 new_message: None,
                 author: String::new(),
                 new_author: None,
+                date: String::new(),
+                new_date: None,
             },
         );
         // Named so undoing it is a soft reset that leaves the changes staged
         // again, as undoing a commit does.
-        self.rebase_interactive_as(parent.as_deref(), &steps, Some(crate::undo::AMEND_ACTION))
+        self.rebase_interactive_as(
+            parent.as_deref(),
+            &steps,
+            Some(crate::undo::AMEND_ACTION),
+            None,
+        )
     }
 
     /// Runs a commit that needs no message from an editor.
@@ -475,6 +753,8 @@ mod tests {
             new_message: None,
             author: String::new(),
             new_author: None,
+            date: String::new(),
+            new_date: None,
         }
     }
 
@@ -513,6 +793,8 @@ mod tests {
             new_message: new_message.map(str::to_owned),
             author: String::new(),
             new_author: None,
+            date: String::new(),
+            new_date: None,
         }
     }
 
@@ -548,6 +830,31 @@ mod tests {
             std::fs::read_to_string(dir.path().join("message-0")).unwrap(),
             "New A"
         );
+    }
+
+    #[test]
+    fn runs_the_command_after_each_finished_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = [
+            step(RebaseAction::Reword, "a", Some("New A")),
+            step(RebaseAction::Fixup, "b", None),
+            step(RebaseAction::Drop, "c", None),
+            step(RebaseAction::Pick, "d", None),
+        ];
+        let todo =
+            rebase_todo_running(Path::new("git"), &steps, dir.path(), Some(" make test ")).unwrap();
+        let lines: Vec<&str> = todo.lines().collect();
+        let exec = "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
+                    GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; make test";
+        let test = |n: usize| lines.iter().position(|l| *l == exec) == Some(n);
+        // After a's fixup and new message, then after d.
+        assert!(lines[4].contains("commit --amend"));
+        assert!(test(5), "{todo}");
+        assert_eq!(lines[6], "pick d");
+        assert_eq!(lines[7], exec);
+        assert_eq!(lines.len(), 8);
+        assert!(rebase_todo_running(Path::new("git"), &steps, dir.path(), Some("a\nb")).is_err());
+        assert!(rebase_todo_running(Path::new("git"), &steps, dir.path(), Some("# x")).is_err());
     }
 
     #[test]

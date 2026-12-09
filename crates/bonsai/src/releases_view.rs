@@ -1,6 +1,6 @@
 //! The Releases view: the hosted repository's releases, newest first, with
 //! each one's notes and files, and buttons to edit one, attach a file to it
-//! (GitHub and Gitea) or delete it.
+//! (GitHub, Gitea and GitLab) or delete it.
 
 use std::{
     path::{Path, PathBuf},
@@ -423,7 +423,7 @@ impl ReleasesView {
                 let ask = entity.clone();
                 let edit = entity.clone();
                 let attach = entity.clone();
-                let can_upload = this.can_upload && release.id.is_some();
+                let can_upload = this.can_upload;
                 let uploading = this.uploading.clone();
                 div()
                     .flex()

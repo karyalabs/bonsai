@@ -10,8 +10,8 @@ use std::{
 };
 
 use bonsai_git::{
-    BisectVerdict, CherryPick, CommitInfo, Head, LineRange, LogFilter, LogReader, LogScope, Oid,
-    RebaseAction, ResetMode, Snapshot,
+    BisectGoal, BisectVerdict, CherryPick, CommitInfo, Head, LineRange, LogFilter, LogReader,
+    LogScope, Oid, RebaseAction, ResetMode, Snapshot,
 };
 use bonsai_graph::{Commit, Layout, Row};
 use bonsai_providers::CheckState;
@@ -64,8 +64,9 @@ pub enum HistoryEvent {
     EditCommits(EditCommits),
     /// Show this commit's files in Files.
     BrowseFiles(Oid),
-    /// Mark this commit good or bad in a bisect, starting one if needed.
-    Bisect(Oid, BisectVerdict),
+    /// Mark this commit good or bad in a bisect, starting one for the goal
+    /// if needed.
+    Bisect(Oid, BisectVerdict, BisectGoal),
     /// Open Compare with the newer commit (second) against the older.
     Compare(Oid, Oid),
     /// Show Changes: a split commit's changes wait there.
@@ -80,6 +81,9 @@ pub enum HistoryEvent {
 pub struct EditCommits {
     pub base: Option<Oid>,
     pub preset: Vec<(Oid, RebaseAction)>,
+    /// Opens with the command to run after each commit in focus, to test
+    /// them.
+    pub test: bool,
 }
 
 /// Which commits History shows.
@@ -156,7 +160,8 @@ pub struct Search {
 }
 
 /// Reads the search field. `code:` finds commits that add or remove the
-/// rest of the text, and `lines:path:10-20` (or `lines:path:10-20@revision`)
+/// rest of the text, `changed:` those whose changed lines match the rest
+/// as a regular expression, and `lines:path:10-20` (or `lines:path:10-20@revision`)
 /// follows those lines. Otherwise these narrow the search and combine:
 /// `author:`, `path:`, `since:` (or `after:`) and `until:` (or `before:`),
 /// taking a word or a "quoted phrase", and dates such as `2w` or
@@ -171,6 +176,10 @@ pub fn parse_search(text: &str) -> Search {
     }
     if let Some(code) = text.strip_prefix("code:") {
         search.filter.code = Some(code.trim().to_owned()).filter(|c| !c.is_empty());
+        return search;
+    }
+    if let Some(pattern) = text.strip_prefix("changed:") {
+        search.filter.changed = Some(pattern.trim().to_owned()).filter(|c| !c.is_empty());
         return search;
     }
     if let Some(lines) = text.strip_prefix("lines:") {
@@ -217,26 +226,50 @@ pub fn parse_search(text: &str) -> Search {
 
 /// The filters the search field understands, with what each narrows to,
 /// as the search filters popover lists them.
-pub const SEARCH_FILTERS: [(&str, &str); 4] = [
+pub const SEARCH_FILTERS: [(&str, &str); 5] = [
     ("author:", "Who wrote it"),
     ("path:", "A file or folder it touched"),
     ("since:", "Newer than, such as 2 weeks"),
     ("code:", "Text it added or removed"),
+    ("changed:", "Lines matching a pattern"),
 ];
+
+/// Filters that take the whole field, so they only work at its start.
+const WHOLE_FIELD_FILTERS: [&str; 2] = ["code:", "changed:"];
+
+/// `text` as an extended regular expression that matches it literally.
+fn escape_pattern(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len());
+    for c in text.chars() {
+        if r".^$*+?()[]{}|\".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
 
 /// The search field's `text` with the filter `prefix` added at its end,
 /// after a space when needed. A filter still waiting for its value at the
 /// end (`author:` picked before `path:`) is dropped first, as the parser
-/// would read the new filter as its value. `code:` only works at the start
-/// and takes the rest of the field, so it goes in front and keeps only the
-/// words the field searched messages for: the other filters don't combine
-/// with it.
+/// would read the new filter as its value. `code:` and `changed:` only
+/// work at the start and take the rest of the field, so they go in front
+/// and keep only the words the field searched messages for: the other
+/// filters don't combine with them.
 #[must_use]
 pub fn add_search_filter(text: &str, prefix: &str) -> String {
-    if prefix == "code:" {
+    if WHOLE_FIELD_FILTERS.contains(&prefix) {
         let rest = text.trim();
-        if rest.starts_with("code:") {
+        if rest.starts_with(prefix) {
             return rest.to_owned();
+        }
+        // Switching between the two keeps the text searched for; text
+        // searched for as code becomes a pattern matching it.
+        if let Some(code) = rest.strip_prefix("code:") {
+            return format!("{prefix}{}", escape_pattern(code.trim()));
+        }
+        if let Some(other) = rest.strip_prefix("changed:") {
+            return format!("{prefix}{}", other.trim());
         }
         let search = parse_search(rest);
         let words = if search.hash.is_some() {
@@ -244,7 +277,7 @@ pub fn add_search_filter(text: &str, prefix: &str) -> String {
         } else {
             search.filter.message.unwrap_or_default()
         };
-        return format!("code:{words}");
+        return format!("{prefix}{words}");
     }
     let text = text.trim_end();
     let text = match text.rsplit_once(char::is_whitespace) {
@@ -773,6 +806,7 @@ fn squash_request(commits: &[&CommitInfo]) -> Option<EditCommits> {
             .iter()
             .map(|c| (c.oid.clone(), RebaseAction::Squash))
             .collect(),
+        test: false,
     })
 }
 
@@ -1634,6 +1668,25 @@ impl HistoryView {
                     }),
             );
         }
+        items.extend([
+            MenuItem::new("history.copy-patches", "Copy as Patches")
+                .icon(LucideIcon::ClipboardCopy)
+                .disabled(has_merge)
+                .on_click(with_this(&this, {
+                    let oids = oids.clone();
+                    move |view, cx| view.copy_patches(oids.clone(), cx)
+                })),
+            MenuItem::new(
+                "history.save-patches",
+                format!("Save {count} Commits as Patches…"),
+            )
+            .icon(LucideIcon::FileDown)
+            .disabled(has_merge)
+            .on_click(with_this(&this, {
+                let oids = oids.clone();
+                move |view, cx| view.save_patches(oids.clone(), cx)
+            })),
+        ]);
         if let Some(current) = self.current_branch(cx) {
             items.extend([
                 MenuItem::separator(),
@@ -1701,6 +1754,50 @@ impl HistoryView {
             if let Ok(patch) = patch.await {
                 cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(patch)));
             }
+        })
+        .detach();
+    }
+
+    /// Copies the commits, newest first, as one patch series, oldest first.
+    pub fn copy_patches(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let patch = cx.background_spawn(async move {
+            let commits: Vec<&str> = oids.iter().map(Oid::as_str).collect();
+            repository.format_patches(&commits)
+        });
+        cx.spawn(async move |_, cx| {
+            if let Ok(patch) = patch.await {
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(patch)));
+            }
+        })
+        .detach();
+    }
+
+    /// Asks for a new folder, then saves the commits there as numbered
+    /// patch files, oldest first.
+    pub fn save_patches(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
+        let root = self.model.read(cx).repository().root().to_path_buf();
+        let Some(newest) = oids.first() else {
+            return;
+        };
+        let name = format!("{}-patches-to-{}", oids.len(), short(newest));
+        let path = cx.prompt_for_new_path(&root, Some(&name));
+        let model = self.model.downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(folder))) = path.await else {
+                return;
+            };
+            let _ = model.update(cx, |model, cx| {
+                let count = oids.len();
+                model.run_read_only(
+                    format!("Save {count} commits as patches"),
+                    move |repository| {
+                        let commits: Vec<&str> = oids.iter().map(Oid::as_str).collect();
+                        repository.save_patch_series(&commits, &folder).map(drop)
+                    },
+                    cx,
+                );
+            });
         })
         .detach();
     }
@@ -1910,6 +2007,7 @@ impl HistoryView {
         let preset = |action| EditCommits {
             base: base.clone(),
             preset: vec![(commit.oid.clone(), action)],
+            test: false,
         };
         // Squashing into the parent edits from the grandparent, if the
         // parent is loaded and isn't a merge.
@@ -1925,10 +2023,11 @@ impl HistoryView {
                 .on_click(edit(EditCommits {
                     base: base.clone(),
                     preset: Vec::new(),
+                    test: false,
                 })),
             MenuItem::new("history.reword", "Reword…")
                 .icon(LucideIcon::PencilLine)
-                .description("Change its message or author")
+                .description("Change its message, author or date")
                 .on_click(edit(preset(RebaseAction::Reword))),
             MenuItem::new("history.amend", "Amend with Staged Changes")
                 .icon(LucideIcon::GitCommitVertical)
@@ -1960,6 +2059,7 @@ impl HistoryView {
                     .on_click(edit(EditCommits {
                         base: grandparent,
                         preset: vec![(commit.oid.clone(), RebaseAction::Squash)],
+                        test: false,
                     })),
             );
         }
@@ -1980,6 +2080,16 @@ impl HistoryView {
                     })),
             );
         }
+        items.push(
+            MenuItem::new("history.test", "Test Commits from Here…")
+                .icon(LucideIcon::FlaskConical)
+                .description("Runs a command on this and each later commit")
+                .on_click(edit(EditCommits {
+                    base: base.clone(),
+                    preset: Vec::new(),
+                    test: true,
+                })),
+        );
         items.push(
             MenuItem::new("history.drop", "Drop…")
                 .icon(LucideIcon::Trash)
@@ -2110,15 +2220,22 @@ impl HistoryView {
                     })
                 })),
         ];
-        let bisect = |id: &'static str, label: &'static str, verdict: BisectVerdict| {
-            let this = this.clone();
-            let oid = oid.clone();
-            MenuItem::new(id, label).on_click(move |_, _, cx| {
-                let _ = this.update(cx, |_, cx| {
-                    cx.emit(HistoryEvent::Bisect(oid.clone(), verdict));
-                });
-            })
-        };
+        items.extend(crate::custom_commands::submenu(
+            crate::custom_commands::CommandTarget::Commit,
+            &crate::custom_commands::CommandSubject::Commit(oid.as_str().to_owned()),
+            &self.model.downgrade(),
+            cx,
+        ));
+        let bisect =
+            |id: &'static str, label: &'static str, verdict: BisectVerdict, goal: BisectGoal| {
+                let this = this.clone();
+                let oid = oid.clone();
+                MenuItem::new(id, label).on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |_, cx| {
+                        cx.emit(HistoryEvent::Bisect(oid.clone(), verdict, goal));
+                    });
+                })
+            };
         items.push(
             MenuItem::submenu(
                 "history.bisect",
@@ -2128,15 +2245,38 @@ impl HistoryView {
                         "history.bisect.bad",
                         "Mark as Bad (has the problem)",
                         BisectVerdict::Bad,
+                        BisectGoal::Bug,
                     ),
                     bisect(
                         "history.bisect.good",
                         "Mark as Good (before the problem)",
                         BisectVerdict::Good,
+                        BisectGoal::Bug,
                     ),
                 ],
             )
             .icon(LucideIcon::Crosshair),
+        );
+        items.push(
+            MenuItem::submenu(
+                "history.bisect-fix",
+                "Find the Fix",
+                vec![
+                    bisect(
+                        "history.bisect-fix.fixed",
+                        "Mark as Fixed (works here)",
+                        BisectVerdict::Bad,
+                        BisectGoal::Fix,
+                    ),
+                    bisect(
+                        "history.bisect-fix.broken",
+                        "Mark as Broken (before the fix)",
+                        BisectVerdict::Good,
+                        BisectGoal::Fix,
+                    ),
+                ],
+            )
+            .icon(LucideIcon::Wrench),
         );
         if let Some(current) = self.current_branch(cx) {
             let merge = commit.parents.len() > 1;
@@ -3061,6 +3201,20 @@ mod tests {
             );
             assert_eq!(add_search_filter("lines:a.rs:1-2", "code:"), "code:");
             assert_eq!(add_search_filter("abc1234", "code:"), "code:abc1234");
+            assert_eq!(add_search_filter("crash", "changed:"), "changed:crash");
+            assert_eq!(add_search_filter("code:retry", "changed:"), "changed:retry");
+            assert_eq!(
+                add_search_filter("code:retry(3)", "changed:"),
+                "changed:retry\\(3\\)"
+            );
+            assert_eq!(add_search_filter("changed:a|b", "code:"), "code:a|b");
+            assert_eq!(
+                parse_search("changed: retry\\(3 ")
+                    .filter
+                    .changed
+                    .as_deref(),
+                Some("retry\\(3")
+            );
             // A filter still waiting for its value gives way to the next.
             assert_eq!(add_search_filter("author:", "path:"), "path:");
             assert_eq!(add_search_filter("crash author: ", "path:"), "crash path:");

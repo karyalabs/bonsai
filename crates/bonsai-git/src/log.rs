@@ -28,6 +28,10 @@ pub struct LogFilter {
     /// Commits that add or remove this exact text in a file (Git's
     /// pickaxe, `-S`): where a line of code came from or went.
     pub code: Option<String>,
+    /// Commits whose added or removed lines match this extended regular
+    /// expression (`-G`): unlike `code`, also edits that keep the count of
+    /// matches, such as a changed argument on a line that mentions it.
+    pub changed: Option<String>,
     /// Commits that changed these lines of a file, following them back
     /// through edits and moves (`git log -L`).
     pub lines: Option<LineRange>,
@@ -58,6 +62,7 @@ impl LogFilter {
             && self.author.is_none()
             && self.path.is_none()
             && self.code.is_none()
+            && self.changed.is_none()
             && self.lines.is_none()
             && !self.first_parent
             && self.since.is_none()
@@ -165,7 +170,10 @@ impl Repository {
         let Some(args) = self.log_args(scope, filter, Some((skip, limit)))? else {
             return Ok(Vec::new());
         };
-        let output = self.git().run(&self.git().command(args).cwd(self.root()))?;
+        let output = self
+            .git()
+            .run(&self.git().command(args).cwd(self.root()))
+            .map_err(|error| bad_pattern(error, filter))?;
         output
             .stdout_lossy()
             .split('\0')
@@ -278,6 +286,30 @@ impl Repository {
         }
         if let Some(code) = &filter.code {
             args.push(format!("-S{code}"));
+        }
+        if let Some(pattern) = &filter.changed {
+            // A streamed log reports a broken pattern only once read, as
+            // Git's own words, so compile it first: a diff of nothing
+            // still compiles the pattern, whatever HEAD is.
+            if let Err(error) = self.git().run(
+                &self
+                    .git()
+                    .command([
+                        "diff",
+                        "--no-index",
+                        "--quiet",
+                        &format!("-G{pattern}"),
+                        "/dev/null",
+                        "/dev/null",
+                    ])
+                    .cwd(self.root()),
+            ) {
+                let error = bad_pattern(error, filter);
+                if matches!(error, crate::Error::Refused(_)) {
+                    return Err(error);
+                }
+            }
+            args.push(format!("-G{pattern}"));
         }
         if filter.first_parent {
             args.push("--first-parent".to_owned());
@@ -473,6 +505,20 @@ impl Repository {
         };
         git.run(&command.cwd(self.root()))?;
         Ok(())
+    }
+}
+
+/// Git's "invalid regex" for a `changed:` pattern, in words for people.
+fn bad_pattern(error: crate::Error, filter: &LogFilter) -> crate::Error {
+    let crate::Error::Failed { record } = &error else {
+        return error;
+    };
+    match record.stderr.split_once("invalid regex: ") {
+        Some((_, why)) if filter.changed.is_some() => crate::Error::Refused(format!(
+            "That pattern isn't a valid regular expression ({}). Put a \\ before characters such as ( or [ to match them as text.",
+            why.trim()
+        )),
+        _ => error,
     }
 }
 

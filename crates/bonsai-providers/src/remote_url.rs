@@ -8,15 +8,29 @@
 /// `organization/project/repository`.
 #[must_use]
 pub fn hosted_repository(url: &str) -> Option<(String, String)> {
+    let (host, path) = host_and_path(url)?;
+    let host = host.split(':').next()?.to_owned();
+    if let Some(found) = azure_repository(&host, &path) {
+        return Some(found);
+    }
+    // GitLab serves the same repository under `/-/`-free paths only.
+    (!host.is_empty() && path.contains('/') && !path.contains("/-/")).then_some((host, path))
+}
+
+/// The host (lowercase, with the URL's port, if any) and the path (without
+/// slashes around it or `.git` after it) of a remote URL in any of Git's
+/// forms.
+pub(crate) fn host_and_path(url: &str) -> Option<(String, String)> {
     let url = url.trim();
     let (host, path) = if let Some((scheme, rest)) = url.split_once("://") {
         if scheme == "file" {
             return None;
         }
         let (authority, path) = rest.split_once('/')?;
-        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        // A port is not part of the host's identity.
-        (host.split(':').next()?, path)
+        (
+            authority.rsplit_once('@').map_or(authority, |(_, h)| h),
+            path,
+        )
     } else {
         let (authority, path) = url.split_once(':')?;
         if authority.contains('/') || authority.is_empty() {
@@ -29,13 +43,7 @@ pub fn hosted_repository(url: &str) -> Option<(String, String)> {
     };
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
-    let host = host.to_ascii_lowercase();
-    if let Some(found) = azure_repository(&host, path) {
-        return Some(found);
-    }
-    // GitLab serves the same repository under `/-/`-free paths only.
-    (!host.is_empty() && path.contains('/') && !path.contains("/-/"))
-        .then(|| (host, path.to_owned()))
+    Some((host.to_ascii_lowercase(), path.to_owned()))
 }
 
 /// An Azure DevOps remote: `dev.azure.com/{org}/{project}/_git/{repo}`,

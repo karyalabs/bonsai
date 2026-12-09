@@ -231,7 +231,11 @@ A Git hosting service Bonsai speaks to over its API: GitHub, GitLab,
 Bitbucket, Gitea or Azure DevOps. A remote on any other server is a plain
 remote with no provider. An Azure DevOps repository is named
 `organization/project/repository`, and its account remembers the
-organization it lists repositories from. Its Issues are the project's
+organization it lists repositories from. On Azure DevOps Server (a
+company's own, connected with its collection URL such as
+`https://tfs.example.com/tfs/DefaultCollection`) the collection stands in
+for the organization, and only remotes in a connected collection are its
+repositories. Its Issues are the project's
 Azure Boards work items, and `#12` there names work item 12. Bitbucket
 has no issue tracker, so Bonsai offers no New Issue for it.
 _Avoid_: Host, integration, forge
@@ -254,7 +258,10 @@ first remote, `origin` first, on a host with a signed-in account. The
 Welcome screen also lists an account's open pull requests across every
 repository: Review Requests (waiting for its review) and Your Pull Requests
 (ones it opened), on GitHub, GitLab and Gitea; Open goes to one in a local
-clone.
+clone. New Pull Request can also ask for reviewers (the code owners of the
+files the branch changes first), assign it, label it and put it in a
+milestone, as far as the provider allows; they are set right after it
+opens, and any that don't apply are named with Try Again.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
 
 **Merge blocker**:

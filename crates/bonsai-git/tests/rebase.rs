@@ -312,3 +312,152 @@ fn a_skipped_commit_leaves_the_one_before_it_alone() {
         ["six|Ada Lovelace", "five|Ada Lovelace"]
     );
 }
+
+#[test]
+fn tests_each_commit_and_stops_where_the_command_fails() {
+    let f = Fixture::new();
+    let head = f.run(&["rev-parse", "HEAD"]);
+    let base = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    let steps = f.repository.rebase_steps(Some(&base)).unwrap();
+
+    let result = f
+        .repository
+        .rebase_interactive_running(Some(&base), &steps, Some("test -f three.txt"))
+        .unwrap();
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(f.run(&["rev-parse", "HEAD"]), head, "nothing was rewritten");
+
+    let error = f
+        .repository
+        .rebase_interactive_running(Some(&base), &steps, Some("test ! -f four.txt"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("four"), "{error}");
+    assert!(error.contains("failed on"), "{error}");
+    assert_eq!(f.repository.in_progress(), Some(InProgress::Rebase));
+    assert!(f.repository.rebase_stopped_on_command());
+    f.run(&["rebase", "--abort"]);
+    assert_eq!(f.run(&["rev-parse", "HEAD"]), head);
+
+    // The command's own output comes along, and Git's variables don't leak.
+    let error = f
+        .repository
+        .rebase_interactive_running(
+            Some(&base),
+            &steps,
+            Some("echo dir=${GIT_DIR:-none}; echo boom >&2; false"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("boom"), "{error}");
+    assert!(error.contains("dir=none"), "{error}");
+    f.run(&["rebase", "--abort"]);
+
+    // A command that changes files stops with its own explanation.
+    let error = f
+        .repository
+        .rebase_interactive_running(Some(&base), &steps, Some("echo x >> one.txt"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("changed files"), "{error}");
+    f.run(&["reset", "--hard"]);
+    f.run(&["rebase", "--abort"]);
+    assert_eq!(f.run(&["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn changes_a_commits_date_after_folding_and_rewording() {
+    let f = Fixture::new();
+    let base = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    let mut steps = f.repository.rebase_steps(Some(&base)).unwrap();
+    assert!(
+        bonsai_git::is_commit_date(&steps[0].date),
+        "{}",
+        steps[0].date
+    );
+    // three gets a new message and date, with four folded into it: the
+    // date is set last, so the fold and the message don't stamp it anew.
+    steps[0].action = RebaseAction::Reword;
+    steps[0].new_message = Some("three, earlier".into());
+    steps[0].new_date = Some("2024-02-29 09:15 +0530".into());
+    steps[1].action = RebaseAction::Fixup;
+    // A date on a folded commit means nothing and is left alone.
+    steps[1].new_date = Some("not a date".into());
+
+    let result = f
+        .repository
+        .rebase_interactive(Some(&base), &steps)
+        .unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    let dates = f.run(&["log", "--format=%s|%ai|%ci", "-2"]);
+    let lines: Vec<_> = dates.lines().collect();
+    assert_eq!(
+        lines[1],
+        "three, earlier|2024-02-29 09:15:00 +0530|2024-02-29 09:15:00 +0530"
+    );
+    assert!(!lines[0].contains("2024-02-29"), "five keeps its own date");
+    assert_eq!(
+        f.run(&["show", "-s", "--format=%an", "HEAD~1"]),
+        "Ada Lovelace\n"
+    );
+}
+
+#[test]
+fn refuses_a_date_git_could_read_differently() {
+    let f = Fixture::new();
+    let base = f.run(&["rev-parse", "HEAD~1"]).trim().to_owned();
+    let mut steps = f.repository.rebase_steps(Some(&base)).unwrap();
+    steps[0].action = RebaseAction::Reword;
+    steps[0].new_date = Some("12/09/2026".into());
+    let error = f
+        .repository
+        .rebase_interactive(Some(&base), &steps)
+        .unwrap_err();
+    assert!(error.to_string().contains("isn't a date"), "{error}");
+}
+
+#[test]
+fn reads_dates_and_the_current_identity() {
+    use bonsai_git::is_commit_date;
+    for good in [
+        "2026-12-09 14:30",
+        "2026-12-09 14:30:05",
+        "2026-12-09 14:30 +0100",
+        "2026-12-09T14:30:05-05:00",
+        "2026-12-09 14:30:05 Z",
+        " 2026-12-09 14:30:05 +0100 ",
+        "2024-02-29 00:00",
+        "2099-12-31 23:59 +0100",
+    ] {
+        assert!(is_commit_date(good), "{good}");
+    }
+    for bad in [
+        "",
+        "yesterday",
+        "12/09/2026 14:30",
+        "2026-13-09 14:30",
+        "2026-12-00 14:30",
+        "2026-12-09",
+        "2026-12-09 24:00",
+        "2026-12-09 14:30 +01",
+        "2026-12-09 14:30 CET",
+        "1969-12-31 23:59",
+        "1970-01-01 00:00 +0100",
+        "2100-01-01 00:00",
+        "2026-02-30 14:30",
+        "2026-04-31 14:30",
+        "2025-02-29 14:30",
+        "2026-12-09 14:30 +01:0:0",
+        "2026-12-09 14:30 +0:100",
+        "2026-12-09 14:30 +:0100",
+        "2026-12-09 14:30\nexec rm -rf /",
+    ] {
+        assert!(!is_commit_date(bad), "{bad}");
+    }
+    let f = Fixture::new();
+    assert_eq!(
+        f.repository.author_identity().unwrap(),
+        "Ada Lovelace <ada@example.com>"
+    );
+}

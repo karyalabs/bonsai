@@ -57,6 +57,22 @@ impl WebRepository {
         Self { kind, home }
     }
 
+    /// The site of a remote in the Azure DevOps Server collection at
+    /// `api_url` (an account's, such as
+    /// `https://tfs.example.com/tfs/DefaultCollection`); `None` for a
+    /// remote elsewhere, or for Azure DevOps Services, which
+    /// [`Self::from_remote`] knows.
+    #[must_use]
+    pub fn azure_server(api_url: &str, url: &str) -> Option<Self> {
+        let instance =
+            azure_devops::Instance::parse(api_url).filter(azure_devops::Instance::is_server)?;
+        let full_name = instance.repository(url)?;
+        Some(Self {
+            kind: ProviderKind::AzureDevOps,
+            home: instance.web_home(&full_name),
+        })
+    }
+
     /// "Open on GitHub" and the like.
     #[must_use]
     pub fn open_label(&self) -> String {

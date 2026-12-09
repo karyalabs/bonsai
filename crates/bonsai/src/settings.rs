@@ -68,6 +68,12 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// A version the person chose to skip; automatic checks don't offer it.
     pub skipped_update: Option<String>,
+    /// Shell commands the person added to Bonsai's menus.
+    pub custom_commands: Vec<crate::custom_commands::CustomCommand>,
+    /// How far Blame looks for where moved or copied lines came from.
+    pub blame_moves: bonsai_git::BlameMoves,
+    /// How diffs line up old and new lines.
+    pub diff_algorithm: bonsai_git::DiffAlgorithm,
 }
 
 impl Default for Settings {
@@ -83,6 +89,9 @@ impl Default for Settings {
             pull: PullSetting::Merge,
             check_for_updates: true,
             skipped_update: None,
+            custom_commands: Vec::new(),
+            blame_moves: bonsai_git::BlameMoves::Off,
+            diff_algorithm: bonsai_git::DiffAlgorithm::Default,
         }
     }
 }

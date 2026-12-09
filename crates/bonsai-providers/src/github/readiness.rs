@@ -9,13 +9,14 @@ use serde_json::json;
 
 use super::GitHub;
 use crate::{
-    Error, HttpClient, MergeBlocker, MergeQueue, MergeReadiness, Request, Result, percent_encode,
+    Error, ForkHead, HttpClient, MergeBlocker, MergeQueue, MergeReadiness, Request, Result,
+    percent_encode,
 };
 
 /// One query for everything GitHub knows about the merge. Branch rules
 /// that non-admins may read come from `refUpdateRule`; which checks are
 /// required from each check's `isRequired`.
-const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { isDraft mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
+const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { isDraft isCrossRepository maintainerCanModify headRepository { url sshUrl owner { login } } mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
 
 impl<C: HttpClient> GitHub<C> {
     pub(super) async fn readiness(
@@ -95,6 +96,16 @@ impl<C: HttpClient> GitHub<C> {
 /// would deal with them.
 fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
     let mut blockers = Vec::new();
+    // A fork that was deleted has no repository left to fetch from.
+    let fork = pull
+        .head_repository
+        .filter(|_| pull.is_cross_repository == Some(true))
+        .map(|repo| ForkHead {
+            owner: repo.owner.login,
+            https_url: format!("{}.git", repo.url.trim_end_matches('/')),
+            ssh_url: repo.ssh_url,
+            maintainers_can_push: pull.maintainer_can_modify,
+        });
     let classic = pull.base_ref.and_then(|r| r.ref_update_rule);
     if pull.is_draft {
         blockers.push(MergeBlocker::Draft);
@@ -259,6 +270,7 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
     MergeReadiness {
         blockers,
         merge_queue,
+        fork,
     }
 }
 
@@ -279,6 +291,9 @@ struct Repository {
 struct Pull {
     #[serde(default)]
     is_draft: bool,
+    is_cross_repository: Option<bool>,
+    maintainer_can_modify: Option<bool>,
+    head_repository: Option<HeadRepository>,
     mergeable: Option<String>,
     merge_state_status: Option<String>,
     review_decision: Option<String>,
@@ -293,6 +308,21 @@ struct Pull {
     latest_opinionated_reviews: Option<Nodes<Review>>,
     review_threads: Option<Nodes<Thread>>,
     commits: Nodes<CommitNode>,
+}
+
+/// The repository a pull request's branch is in.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeadRepository {
+    /// Its web address, which with `.git` is its HTTPS clone URL.
+    url: String,
+    ssh_url: Option<String>,
+    owner: Owner,
+}
+
+#[derive(Deserialize)]
+struct Owner {
+    login: String,
 }
 
 #[derive(Deserialize)]

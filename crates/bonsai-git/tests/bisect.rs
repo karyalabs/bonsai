@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use bonsai_git::{BisectVerdict, Git, Repository};
+use bonsai_git::{BisectGoal, BisectVerdict, Git, Repository};
 
 fn git() -> Git {
     Git::locate(None).expect("git is installed")
@@ -77,7 +77,7 @@ fn runs_a_command_at_each_step_and_skips() {
         .bisect_start(&commits[15], &[&commits[0]])
         .unwrap();
     let state = repository
-        .bisect_mark_commit(&commits[12], BisectVerdict::Bad)
+        .bisect_mark_commit(&commits[12], BisectVerdict::Bad, BisectGoal::Bug)
         .unwrap();
     assert_eq!(
         state.bad.as_ref().map(|o| o.as_str().to_owned()),
@@ -105,14 +105,88 @@ fn refuses_to_start_during_another_bisect() {
 fn marking_commits_in_history_starts_a_bisect() {
     let (_dir, repository, commits) = fixture();
     let state = repository
-        .bisect_mark_commit(&commits[15], BisectVerdict::Bad)
+        .bisect_mark_commit(&commits[15], BisectVerdict::Bad, BisectGoal::Bug)
         .unwrap();
     assert!(state.needs_more_marks());
     let state = repository
-        .bisect_mark_commit(&commits[3], BisectVerdict::Good)
+        .bisect_mark_commit(&commits[3], BisectVerdict::Good, BisectGoal::Bug)
         .unwrap();
     assert!(!state.needs_more_marks());
     assert_eq!(state.candidates, 12);
     let current = state.current.unwrap();
     assert!(commits[4..15].contains(&current.oid.as_str().to_owned()));
+}
+
+/// Here "fixed" means value.txt says broken, which commit 11 brings in: the
+/// same history, searched the other way round.
+#[test]
+fn finds_the_commit_that_fixed_it() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    repository
+        .bisect_mark_commit(&commits[15], BisectVerdict::Bad, BisectGoal::Fix)
+        .unwrap();
+    let state = repository
+        .bisect_mark_commit(&commits[0], BisectVerdict::Good, BisectGoal::Fix)
+        .unwrap();
+    assert_eq!(state.goal, BisectGoal::Fix);
+    assert_eq!(state.candidates, 15);
+    assert_eq!(state.good.len(), 1);
+
+    // Marking by hand uses the same terms.
+    let verdict = if is_broken(root) {
+        BisectVerdict::Bad
+    } else {
+        BisectVerdict::Good
+    };
+    repository.bisect_mark(verdict).unwrap();
+
+    // The command passes on fixed commits.
+    let state = repository.bisect_run("grep -q broken value.txt").unwrap();
+    let found = state.found.unwrap();
+    assert_eq!(found.oid.as_str(), commits[10]);
+
+    // A search for a bad commit can't mix in.
+    let error = repository
+        .bisect_mark_commit(&commits[3], BisectVerdict::Good, BisectGoal::Bug)
+        .unwrap_err();
+    assert!(error.to_string().contains("fixed it"), "{error}");
+}
+
+#[test]
+fn a_fix_search_stops_when_its_command_cant_run() {
+    let (_dir, repository, commits) = fixture();
+    repository
+        .bisect_mark_commit(&commits[15], BisectVerdict::Bad, BisectGoal::Fix)
+        .unwrap();
+    repository
+        .bisect_mark_commit(&commits[0], BisectVerdict::Good, BisectGoal::Fix)
+        .unwrap();
+    assert!(repository.bisect_run("no-such-command-here").is_err());
+    // A command that breaks out of a wrapper doesn't skip the check either.
+    let state = repository
+        .bisect_run("true ); exit 0; ( grep -q broken value.txt")
+        .unwrap_or_default();
+    assert_ne!(
+        state.found.map(|f| f.oid.as_str().to_owned()),
+        Some(commits[1].clone())
+    );
+}
+
+#[test]
+fn marks_a_bisect_started_elsewhere_with_its_own_terms() {
+    let (dir, repository, commits) = fixture();
+    run(
+        dir.path(),
+        &["bisect", "start", "--term-old=fast", "--term-new=slow"],
+    );
+    repository
+        .bisect_mark_commit(&commits[15], BisectVerdict::Bad, BisectGoal::Bug)
+        .unwrap();
+    let state = repository
+        .bisect_mark_commit(&commits[0], BisectVerdict::Good, BisectGoal::Bug)
+        .unwrap();
+    assert_eq!(state.good.len(), 1);
+    assert_eq!(state.candidates, 15);
+    assert!(!state.needs_more_marks());
 }

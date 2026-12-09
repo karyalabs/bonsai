@@ -197,6 +197,140 @@ impl Repository {
     }
 }
 
+/// What the current branch's last pull brought in: the commits in
+/// `before..after`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastPull {
+    pub branch: String,
+    /// The branch before the pull.
+    pub before: Oid,
+    /// Where what came in starts: `before`, or for a rebasing pull the
+    /// commit it and the upstream last shared, so the branch's own commits
+    /// don't show as left behind.
+    pub since: Oid,
+    /// What came in: the branch after a fast-forward or merge, or the
+    /// upstream it was rebased onto, so the branch's own rebased commits
+    /// don't count as new.
+    pub after: Oid,
+    /// Seconds since the Unix epoch.
+    pub time: i64,
+}
+
+impl Repository {
+    /// The current branch's last pull, from its reflog; `None` when it has
+    /// none there. A pull that stopped on a conflict counts once it was
+    /// finished: the merge committed, or the rebase continued.
+    ///
+    /// # Errors
+    /// When HEAD isn't on a branch, or Git fails.
+    pub fn last_pull(&self) -> Result<Option<LastPull>> {
+        let git = self.git();
+        let run = |args: &[&str]| git.run(&git.command(args).cwd(self.root()));
+        let branch = git.run_unchecked(
+            &git.command(["symbolic-ref", "-q", "--short", "HEAD"])
+                .cwd(self.root()),
+        )?;
+        if !branch.status.success() {
+            return Err(crate::Error::Refused(
+                "You're not on a branch, so there's no pull to show.".to_owned(),
+            ));
+        }
+        let branch = branch.stdout_lossy().trim().to_owned();
+        let read_log = |name: &str| -> Result<Vec<RawEntry>> {
+            let path = run(&["rev-parse", "--git-path", name])?;
+            let path = self.root().join(path.stdout_lossy().trim());
+            Ok(std::fs::read_to_string(path)
+                .map_or_default(|text| text.lines().filter_map(RawEntry::parse).collect()))
+        };
+        let entries = read_log(&format!("logs/refs/heads/{branch}"))?;
+        let mut head_log: Option<Vec<RawEntry>> = None;
+        for entry in entries.iter().rev() {
+            if entry.old.bytes().all(|b| b == b'0') {
+                continue;
+            }
+            let message = entry.message.as_str();
+            let pulled = if message.starts_with("pull") {
+                true
+            } else if let Some(rest) = message.strip_prefix("commit (merge): ") {
+                // A pull's merge, committed after resolving conflicts.
+                rest.starts_with("Merge branch '") && rest.contains("' of ")
+                    || rest.starts_with("Merge remote-tracking branch '")
+            } else if message.starts_with("rebase (finish): ") {
+                // A pull's rebase, continued after resolving conflicts: the
+                // rebase that HEAD's reflog last started.
+                let head =
+                    head_log.get_or_insert_with(|| read_log("logs/HEAD").unwrap_or_default());
+                head.iter()
+                    .rev()
+                    .filter(|e| e.time <= entry.time)
+                    .find(|e| e.message.contains("(start)"))
+                    .is_some_and(|e| e.message.starts_with("pull"))
+            } else {
+                false
+            };
+            if !pulled {
+                continue;
+            }
+            // A rebase names what it went onto; a merge brought in its
+            // second parent; a fast-forward is where the branch went.
+            let onto = message
+                .contains("(finish): ")
+                .then(|| message.rsplit_once(" onto ").map(|(_, oid)| oid.trim()))
+                .flatten()
+                .filter(|oid| {
+                    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+            let after = match onto {
+                Some(onto) => onto.to_owned(),
+                None => run(&["rev-parse", "-q", "--verify", &format!("{}^2", entry.new)])
+                    .map(|output| output.stdout_lossy().trim().to_owned())
+                    .ok()
+                    .filter(|_| message.contains("Merge"))
+                    .unwrap_or_else(|| entry.new.clone()),
+            };
+            let since = run(&["merge-base", &entry.old, &after])
+                .map(|output| output.stdout_lossy().trim().to_owned())
+                .ok()
+                .filter(|since| !since.is_empty())
+                .unwrap_or_else(|| entry.old.clone());
+            return Ok(Some(LastPull {
+                branch,
+                before: Oid::new(&entry.old),
+                since: Oid::new(since),
+                after: Oid::new(after),
+                time: entry.time,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+/// One line of a reflog file: `<old> <new> <who> <time> <zone>\t<message>`.
+struct RawEntry {
+    old: String,
+    new: String,
+    time: i64,
+    message: String,
+}
+
+impl RawEntry {
+    fn parse(line: &str) -> Option<Self> {
+        let (head, message) = line.split_once('\t')?;
+        let mut fields = head.split(' ');
+        let old = fields.next()?.to_owned();
+        let new = fields.next()?.to_owned();
+        let mut tail = head.rsplitn(3, ' ');
+        let _zone = tail.next()?;
+        let time = tail.next()?.parse().ok()?;
+        Some(Self {
+            old,
+            new,
+            time,
+            message: message.to_owned(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

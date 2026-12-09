@@ -15,6 +15,7 @@ use crate::{
     purge_sheet::callout,
     repository::RepositoryModel,
     ui::{
+        button::{Button, ButtonSize, ButtonVariant},
         dialog::{dialog_description, dialog_title},
         input::{Input, InputEvent, InputState},
         sortable::{Sortable, SortableGroup, SortableRow},
@@ -56,6 +57,15 @@ pub struct RebaseSheet {
     message: Entity<TextareaState>,
     /// The reworded commit's author, as `Name <email>`.
     author: Entity<InputState>,
+    /// The reworded commit's date.
+    date: Entity<InputState>,
+    /// Who new commits here are by, for Use Mine; `None` until read, or
+    /// when Git has no name and email.
+    me: Option<String>,
+    /// A shell command to run after each commit, such as `cargo test`.
+    run: Entity<InputState>,
+    /// Put the cursor in `run` once the commits load, to test them.
+    focus_run: bool,
     /// Applied to commits once the steps load, from a History shortcut.
     preset: Vec<(Oid, RebaseAction)>,
     /// How many `fixup!` and `squash!` commits were lined up under their
@@ -106,17 +116,49 @@ impl RebaseSheet {
                     }
                     Err(error) => this.status = Status::Failed(error),
                 }
+                if this.focus_run && this.status == Status::Ready {
+                    this.run.update(cx, |input, cx| input.focus(window, cx));
+                }
                 cx.notify();
             });
         })
         .detach();
         let message = cx.new(|cx| TextareaState::new(window, cx).rows(4));
         let author = cx.new(|cx| InputState::new(window, cx).placeholder("Name <email>"));
-        cx.subscribe(&author, |this, _, event: &InputEvent, cx| {
+        let date = cx.new(|cx| InputState::new(window, cx).placeholder("2026-12-09 14:30 +0100"));
+        let run = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Optional, such as cargo test or npm run build")
+        });
+        cx.subscribe(&run, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.sync_message(cx);
                 cx.notify();
             }
+        })
+        .detach();
+        for input in [&author, &date] {
+            cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.sync_message(cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        let repository = model.read(cx).repository().clone();
+        // Only an identity the sheet would take, so Use Mine never fills
+        // in one it then refuses.
+        let me = cx.background_spawn(async move {
+            repository
+                .author_identity()
+                .ok()
+                .filter(|me| is_identity(me))
+        });
+        cx.spawn(async move |this, cx| {
+            let me = me.await;
+            let _ = this.update(cx, |this, cx| {
+                this.me = me;
+                cx.notify();
+            });
         })
         .detach();
         cx.subscribe(&message, |this, _, event: &InputEvent, cx| {
@@ -135,6 +177,10 @@ impl RebaseSheet {
             editing: None,
             message,
             author,
+            date,
+            me: None,
+            run,
+            focus_run: false,
             preset,
             lined_up: 0,
         }
@@ -161,6 +207,7 @@ impl RebaseSheet {
         } else {
             step.new_message = None;
             step.new_author = None;
+            step.new_date = None;
             if self.editing == Some(index) {
                 self.editing = None;
             }
@@ -177,6 +224,9 @@ impl RebaseSheet {
             // An empty field keeps the original author.
             step.new_author =
                 (!author.is_empty() && author != step.author.trim()).then_some(author);
+            let date = self.date.read(cx).value().trim().to_owned();
+            // So does an empty date field.
+            step.new_date = (!date.is_empty() && date != step.date.trim()).then_some(date);
         }
     }
 
@@ -193,9 +243,12 @@ impl RebaseSheet {
             .new_author
             .clone()
             .unwrap_or_else(|| step.author.clone());
+        let date = step.new_date.clone().unwrap_or_else(|| step.date.clone());
         self.editing = Some(index);
         self.author
             .update(cx, |input, cx| input.set_value(author, window, cx));
+        self.date
+            .update(cx, |input, cx| input.set_value(date, window, cx));
         self.message.update(cx, |input, cx| {
             input.set_value(text, window, cx);
             input.focus(window, cx);
@@ -245,36 +298,77 @@ impl RebaseSheet {
                     .find(|a| !is_identity(a))
                     .map(|_| "An author looks like Name <name@example.com>.".to_owned())
             })
+            .or_else(|| {
+                self.steps
+                    .iter()
+                    .filter_map(|s| s.new_date.as_deref())
+                    .find(|d| !bonsai_git::is_commit_date(d))
+                    .map(|_| {
+                        "A date looks like 2026-12-09 14:30, with an optional zone such as +0100."
+                            .to_owned()
+                    })
+            })
     }
 
-    fn changed(&self) -> bool {
+    /// Opens with the cursor in the command to run after each commit, once
+    /// the commits load.
+    pub fn focus_run(&mut self) {
+        self.focus_run = true;
+    }
+
+    /// The command to run after each commit, if any.
+    fn run_command(&self, cx: &gpui_kit::App) -> Option<String> {
+        let run = self.run.read(cx).value().trim().to_owned();
+        (!run.is_empty()).then_some(run)
+    }
+
+    /// Whether the plan rewrites any commit, rather than only running a
+    /// command on each.
+    fn rewrites(&self) -> bool {
         self.steps.iter().any(|s| {
             s.action != RebaseAction::Pick
                 && !(s.action == RebaseAction::Reword
                     && s.new_message.is_none()
-                    && s.new_author.is_none())
+                    && s.new_author.is_none()
+                    && s.new_date.is_none())
         }) || self.steps.iter().map(|s| &s.oid).ne(self.original.iter())
     }
 
+    fn changed(&self, cx: &gpui_kit::App) -> bool {
+        self.rewrites() || self.run_command(cx).is_some()
+    }
+
     #[must_use]
-    pub fn can_confirm(&self) -> bool {
-        self.status == Status::Ready && self.changed() && self.problem().is_none()
+    pub fn can_confirm(&self, cx: &gpui_kit::App) -> bool {
+        self.status == Status::Ready && self.changed(cx) && self.problem().is_none()
     }
 
     /// Starts the rebase and closes the sheet.
     pub fn confirm(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.sync_message(cx);
-        if !self.can_confirm() {
+        if !self.can_confirm(cx) {
             return;
         }
         let (base, steps) = (self.base.clone(), self.steps.clone());
         let count = steps.len();
+        let run = self.run_command(cx);
+        let plural = if count == 1 { "" } else { "s" };
+        let name = match &run {
+            Some(run) if !self.rewrites() => {
+                format!("Test {count} commit{plural} with \u{201c}{run}\u{201d}")
+            }
+            _ => format!("Edit {count} commit{plural}"),
+        };
         self.model.update(cx, |model, cx| {
             model.run(
-                format!("Edit {count} commit{}", if count == 1 { "" } else { "s" }),
+                name,
                 move |repository| {
                     repository
-                        .rebase_interactive(base.as_ref().map(Oid::as_str), &steps)
+                        .rebase_interactive_running(
+                            base.as_ref().map(Oid::as_str),
+                            &steps,
+                            run.as_deref(),
+                        )
                         .map(drop)
                 },
                 cx,
@@ -486,7 +580,42 @@ impl Render for RebaseSheet {
                                     .text_color(c.muted_foreground)
                                     .child("Author"),
                             )
-                            .child(Input::new(&self.author).aria_label("Commit author")),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(div().flex_1().min_w_0().child(
+                                        Input::new(&self.author).aria_label("Commit author"),
+                                    ))
+                                    .when_some(
+                                        self.me
+                                            .clone()
+                                            .filter(|me| self.author.read(cx).value().trim() != me),
+                                        |this, me| {
+                                            this.child(
+                                                Button::new("rebase.author.me")
+                                                    .variant(ButtonVariant::Outline)
+                                                    .size(ButtonSize::Sm)
+                                                    .label("Use Mine")
+                                                    .aria_label(format!("Make {me} the author"))
+                                                    .on_click(cx.listener(
+                                                        move |sheet, _, window, cx| {
+                                                            sheet.author.update(cx, |input, cx| {
+                                                                input.set_value(
+                                                                    me.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(c.muted_foreground).child("Date"))
+                            .child(Input::new(&self.date).aria_label("Commit date")),
                     );
                 }
                 let kept = self
@@ -512,6 +641,22 @@ impl Render for RebaseSheet {
                         .text_color(c.muted_foreground)
                         .child(counts.join(" · ")),
                 );
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child("Run after each commit"),
+                        )
+                        .child(Input::new(&self.run).aria_label("Command to run after each commit"))
+                        .child(div().text_xs().text_color(c.muted_foreground).child(
+                            "If it fails, the rebase stops at that commit so you can look into it. Uncommitted changes are set aside until it finishes.",
+                        )),
+                );
                 if self.lined_up > 0 {
                     let line = if self.lined_up == 1 {
                         "A fixup! or squash! commit is already lined up under the commit it names."
@@ -532,7 +677,7 @@ impl Render for RebaseSheet {
                 if let Some(problem) = self.problem() {
                     body = body.child(div().text_xs().text_color(c.destructive).child(problem));
                 }
-                if let Some((pushed, upstream)) = self.pushed(cx) {
+                if let Some((pushed, upstream)) = self.pushed(cx).filter(|_| self.rewrites()) {
                     let line = format!(
                         "{pushed} of these commits {} already on {upstream}. Rewriting them means force pushing, which changes history for anyone who pulled them.",
                         if pushed == 1 { "is" } else { "are" }
@@ -547,24 +692,26 @@ impl Render for RebaseSheet {
             }
         }
         let count = self.steps.len();
-        let pushed = self.status == Status::Ready && self.pushed(cx).is_some();
+        let pushed = self.status == Status::Ready && self.rewrites() && self.pushed(cx).is_some();
+        let verb = if self.rewrites() || self.run_command(cx).is_none() {
+            "Rewrite"
+        } else {
+            "Test"
+        };
         body.child(
             Confirm::new(
                 "rebase",
                 if count > 0 {
-                    format!(
-                        "Rewrite {count} Commit{}",
-                        if count == 1 { "" } else { "s" }
-                    )
+                    format!("{verb} {count} Commit{}", if count == 1 { "" } else { "s" })
                 } else {
-                    "Rewrite".to_owned()
+                    verb.to_owned()
                 },
                 |_: &mut Self, _, cx| cx.emit(RebaseEvent::Dismissed),
                 Self::confirm,
             )
             // Red only when it rewrites commits others may have.
             .destructive(pushed)
-            .enabled(self.can_confirm())
+            .enabled(self.can_confirm(cx))
             .footer(cx),
         )
     }
@@ -633,7 +780,7 @@ mod tests {
             )
         });
         cx.run_until_parked();
-        sheet.read_with(cx, |sheet, _| {
+        sheet.read_with(cx, |sheet, cx| {
             let plan: Vec<(&str, RebaseAction)> = sheet
                 .steps()
                 .iter()
@@ -647,14 +794,14 @@ mod tests {
                     ("three", RebaseAction::Drop),
                 ]
             );
-            assert!(sheet.can_confirm());
+            assert!(sheet.can_confirm(cx));
         });
 
         // Squashing the first commit has nothing to join.
         sheet.update_in(cx, |sheet, window, cx| {
             sheet.set_action(0, RebaseAction::Squash, window, cx);
         });
-        sheet.read_with(cx, |sheet, _| assert!(!sheet.can_confirm()));
+        sheet.read_with(cx, |sheet, cx| assert!(!sheet.can_confirm(cx)));
         // two moves first and is reworded; one folds into it.
         sheet.update_in(cx, |sheet, window, cx| {
             sheet.set_action(0, RebaseAction::Fixup, window, cx);
@@ -684,6 +831,84 @@ mod tests {
             ["Two, with one folded in", "base"]
         );
         assert!(root.join("one").exists() && !root.join("three").exists());
+    }
+
+    #[gpui_kit::test]
+    fn changes_a_commits_date_and_author_to_mine(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada Lovelace"),
+            ("user.email", "ada@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        for name in ["base", "one"] {
+            std::fs::write(root.join(name), name).unwrap();
+            git(root, &["add", "."]);
+            git(
+                root,
+                &[
+                    "-c",
+                    "user.name=Grace",
+                    "-c",
+                    "user.email=g@example.com",
+                    "commit",
+                    "-qm",
+                    name,
+                ],
+            );
+        }
+        let base = Oid::new(git(root, &["rev-parse", "HEAD~1"]).trim());
+        let one = Oid::new(git(root, &["rev-parse", "HEAD"]).trim());
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        cx.run_until_parked();
+        let (sheet, cx) = cx.add_window_view(|window, cx| {
+            RebaseSheet::new(
+                model.clone(),
+                Some(base),
+                vec![(one, RebaseAction::Reword)],
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let (author, date, me) = sheet.read_with(cx, |sheet, cx| {
+            assert_eq!(sheet.me.as_deref(), Some("Ada Lovelace <ada@example.com>"));
+            // Nothing changed yet: the fields hold the commit's own.
+            assert_eq!(
+                sheet.author.read(cx).value().as_ref(),
+                "Grace <g@example.com>"
+            );
+            assert_eq!(sheet.date.read(cx).value().as_ref(), sheet.steps[0].date);
+            assert!(!sheet.can_confirm(cx));
+            (
+                sheet.author.clone(),
+                sheet.date.clone(),
+                sheet.me.clone().unwrap(),
+            )
+        });
+        date.update_in(cx, |input, window, cx| {
+            input.set_value("yesterday", window, cx);
+        });
+        sheet.read_with(cx, |sheet, cx| {
+            assert!(!sheet.can_confirm(cx));
+            assert!(sheet.problem().unwrap().starts_with("A date looks like"));
+        });
+        date.update_in(cx, |input, window, cx| {
+            input.set_value("2025-01-02 03:04 +0000", window, cx);
+        });
+        author.update_in(cx, |input, window, cx| input.set_value(me, window, cx));
+        sheet.read_with(cx, |sheet, cx| assert!(sheet.can_confirm(cx)));
+        sheet.update_in(cx, RebaseSheet::confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            git(root, &["log", "-1", "--format=%s|%an|%ai|%ci"]).trim(),
+            "one|Ada Lovelace|2025-01-02 03:04:00 +0000|2025-01-02 03:04:00 +0000"
+        );
     }
 
     #[gpui_kit::test]
@@ -717,7 +942,7 @@ mod tests {
             RebaseSheet::new(model.clone(), Some(base), Vec::new(), window, cx)
         });
         cx.run_until_parked();
-        sheet.read_with(cx, |sheet, _| {
+        sheet.read_with(cx, |sheet, cx| {
             let plan: Vec<(&str, RebaseAction)> = sheet
                 .steps()
                 .iter()
@@ -732,7 +957,7 @@ mod tests {
                 ]
             );
             assert_eq!(sheet.lined_up, 1);
-            assert!(sheet.can_confirm(), "lining up is a change to apply");
+            assert!(sheet.can_confirm(cx), "lining up is a change to apply");
         });
         sheet.update_in(cx, RebaseSheet::confirm);
         cx.run_until_parked();
