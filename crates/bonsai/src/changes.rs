@@ -818,7 +818,20 @@ impl ChangesView {
         self.model.update(cx, |model, cx| {
             model.run(
                 format!("Store {pattern} with Git LFS"),
-                move |repository| repository.lfs_track(&pattern),
+                move |repository| {
+                    let before: std::collections::HashSet<_> =
+                        repository.lfs_not_stored()?.into_iter().collect();
+                    repository.lfs_track(&pattern)?;
+                    // Files the new pattern covers that were committed
+                    // before now would otherwise show as changed; stage
+                    // them as pointers too.
+                    let covered: Vec<_> = repository
+                        .lfs_not_stored()?
+                        .into_iter()
+                        .filter(|path| !before.contains(path))
+                        .collect();
+                    repository.lfs_store_committed(&covered)
+                },
                 cx,
             );
         });
