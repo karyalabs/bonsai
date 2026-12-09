@@ -348,3 +348,109 @@ fn skips_when_a_remote_was_added_but_never_fetched() {
         )
     );
 }
+
+#[test]
+fn finds_the_commit_that_removed_a_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    let rev = |what: &str| {
+        let g = git();
+        g.run(&g.command(["rev-parse", what]).cwd(&root))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    std::fs::write(root.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    let start = rev("HEAD");
+    std::fs::write(root.join("other.txt"), "x\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Unrelated");
+    std::fs::write(root.join("notes.txt"), "zero\none\nthree\n").unwrap();
+    commit(&root, "Grace", "grace@example.com", "Drop two");
+    let dropped = rev("HEAD");
+    std::fs::write(root.join("other.txt"), "y\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Later");
+
+    let path = Path::new("notes.txt");
+    match repository.line_fate(path, &start, 2).unwrap() {
+        bonsai_git::LineFate::RemovedIn {
+            commit, summary, ..
+        } => {
+            assert_eq!(commit.as_str(), dropped);
+            assert_eq!(summary, "Drop two");
+        }
+        other @ bonsai_git::LineFate::StillThere { .. } => {
+            panic!("expected a removal, got {other:?}")
+        }
+    }
+    // "three" is still there, one line further down.
+    let still = |line| bonsai_git::LineFate::StillThere {
+        line,
+        path: path.to_path_buf(),
+    };
+    assert_eq!(repository.line_fate(path, &start, 3).unwrap(), still(3));
+    assert_eq!(repository.line_fate(path, &start, 1).unwrap(), still(2));
+    // At the current commit, every line is still there.
+    let head = rev("HEAD");
+    assert_eq!(repository.line_fate(path, &head, 2).unwrap(), still(2));
+}
+
+#[test]
+fn follows_a_removed_line_through_a_merge_and_a_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    let run = |args: &[&str]| {
+        let g = git();
+        g.run(
+            &g.command(
+                [
+                    "-c",
+                    "user.name=Ada",
+                    "-c",
+                    "user.email=ada@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ]
+                .iter()
+                .chain(args),
+            )
+            .cwd(&root),
+        )
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_owned()
+    };
+    std::fs::write(root.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start");
+    let start = run(&["rev-parse", "HEAD"]);
+    // Renamed on main, and the line removed on a side branch merged in.
+    run(&["switch", "-q", "-c", "side"]);
+    std::fs::write(root.join("a.txt"), "one\nthree\nfour\n").unwrap();
+    commit(&root, "Grace", "grace@example.com", "Drop two on the side");
+    let dropped = run(&["rev-parse", "HEAD"]);
+    run(&["switch", "-q", "main"]);
+    std::fs::write(root.join("other.txt"), "x\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Unrelated");
+    run(&["merge", "-q", "--no-edit", "side"]);
+    run(&["mv", "a.txt", "b.txt"]);
+    run(&["commit", "-q", "-m", "Rename"]);
+
+    let path = Path::new("a.txt");
+    match repository.line_fate(path, &start, 2).unwrap() {
+        bonsai_git::LineFate::RemovedIn { commit, .. } => assert_eq!(commit.as_str(), dropped),
+        other @ bonsai_git::LineFate::StillThere { .. } => {
+            panic!("expected a removal, got {other:?}")
+        }
+    }
+    assert_eq!(
+        repository.line_fate(path, &start, 4).unwrap(),
+        bonsai_git::LineFate::StillThere {
+            line: 3,
+            path: "b.txt".into()
+        }
+    );
+}

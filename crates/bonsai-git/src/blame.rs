@@ -296,14 +296,7 @@ impl Repository {
             // Git reads these itself and stops with "could not open object
             // name list" when one is missing, as after switching to a branch
             // without it; nothing on the command line clears them.
-            if let Some(missing) = configured
-                .iter()
-                .find(|file| !self.root().join(file).is_file())
-            {
-                return Err(crate::Error::Refused(format!(
-                    "Blame can't run: the blame.ignoreRevsFile setting names {missing}, which isn't in this checkout. Create the file, or remove the setting."
-                )));
-            }
+            self.check_ignore_revs_files(&configured)?;
             configured
         };
         let mut ignored_revs = 0;
@@ -507,5 +500,207 @@ impl Repository {
         }
         std::fs::write(&path, text).map_err(|source| crate::Error::Io { path, source })?;
         Ok(true)
+    }
+}
+
+/// What became of a line of an older version of a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LineFate {
+    /// The current commit still has it, at this line (from 1) of `path`,
+    /// which differs from the blamed path when the file was renamed.
+    StillThere { line: u32, path: std::path::PathBuf },
+    /// This commit changed or removed it; `last` is the last commit that
+    /// had it as it was.
+    RemovedIn {
+        commit: Oid,
+        summary: String,
+        last: Oid,
+    },
+}
+
+/// How deep [`Repository::line_fate`] follows a line into merged branches.
+const MERGE_DEPTH: usize = 8;
+
+impl Repository {
+    /// Refuses when a configured `blame.ignoreRevsFile` is missing: Git
+    /// stops with "could not open object name list", and nothing on the
+    /// command line clears the setting.
+    fn check_ignore_revs_files(&self, configured: &[String]) -> Result<()> {
+        if let Some(missing) = configured
+            .iter()
+            .find(|file| !self.root().join(file).is_file())
+        {
+            return Err(crate::Error::Refused(format!(
+                "Blame can't run: the blame.ignoreRevsFile setting names {missing}, which isn't in this checkout. Create the file, or remove the setting."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Follows line `line` (from 1) of `path` as `rev` has it forward to
+    /// the current commit with `git blame --reverse`, to find the commit
+    /// that changed or removed it. When that was a merge, follows the line
+    /// into the merged branch to name the commit there.
+    ///
+    /// # Errors
+    /// When Git fails, for example because `rev` isn't in the current
+    /// commit's history or has no such line.
+    pub fn line_fate(&self, path: &Path, rev: &str, line: u32) -> Result<LineFate> {
+        if rev.starts_with('-') {
+            return Err(crate::Error::Refused(format!("{rev} isn't a commit.")));
+        }
+        // Reverse blame needs no skipped commits, but Git still reads the
+        // setting and stops when its file is missing.
+        self.check_ignore_revs_files(&self.configured_ignore_revs_files())?;
+        let git = self.git();
+        let text = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .run(&git.command(args).cwd(self.root()))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        let head = text(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let start = text(&["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?;
+        if start == head {
+            return Ok(LineFate::StillThere {
+                line,
+                path: path.to_path_buf(),
+            });
+        }
+        if !self.is_ancestor(&start, &head) {
+            return Err(crate::Error::Refused(
+                "This version isn't in the current commit's history, so Bonsai can't follow its lines forward.".into(),
+            ));
+        }
+        self.follow_line(path, &start, &head, line, MERGE_DEPTH)
+    }
+
+    /// [`Self::line_fate`] from `start` to `end`, an ancestor-or-self of
+    /// the current commit, following merges `depth` deep.
+    fn follow_line(
+        &self,
+        path: &Path,
+        start: &str,
+        end: &str,
+        line: u32,
+        depth: usize,
+    ) -> Result<LineFate> {
+        let git = self.git();
+        let text = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .run(&git.command(args).cwd(self.root()))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        let range = format!("{line},{line}");
+        let output = text(&[
+            "blame",
+            "--porcelain",
+            "--reverse",
+            &format!("{start}..{end}"),
+            "-L",
+            &range,
+            "--",
+            &path.to_string_lossy(),
+        ])?;
+        let mut header = output.lines().next().unwrap_or_default().split(' ');
+        let (Some(last), Some(at)) = (header.next(), header.next()) else {
+            return Err(crate::Error::Parse(format!(
+                "unexpected blame output: {output}"
+            )));
+        };
+        let at: u32 = at
+            .parse()
+            .map_err(|_| crate::Error::Parse(format!("unexpected blame output: {output}")))?;
+        // The file's name in the last commit with the line, after renames.
+        let named = output
+            .lines()
+            .find_map(|row| row.strip_prefix("filename "))
+            .map_or_else(|| path.to_path_buf(), std::path::PathBuf::from);
+        if last == end {
+            return Ok(LineFate::StillThere {
+                line: at,
+                path: named,
+            });
+        }
+        // The commits after the last one with the line, on the way to
+        // `end`: the one whose changes to the file cover that line.
+        let listed = text(&[
+            "rev-list",
+            "--parents",
+            "--ancestry-path",
+            &format!("{last}..{end}"),
+        ])?;
+        let children: Vec<Vec<&str>> = listed
+            .lines()
+            .map(|row| row.split(' ').collect::<Vec<_>>())
+            .filter(|ids| ids[1..].contains(&last))
+            .collect();
+        let named_arg = named.to_string_lossy().into_owned();
+        let commit = children
+            .iter()
+            .find(|ids| self.changes_line(last, ids[0], &named_arg, at))
+            .ok_or_else(|| {
+                crate::Error::Refused(
+                    "Bonsai couldn't find the commit that changed this line.".into(),
+                )
+            })?;
+        // A merge: the line went in the branch it merged, unless the merge
+        // itself dropped it.
+        if commit.len() > 2 && depth > 0 {
+            for parent in commit[1..].iter().filter(|parent| **parent != last) {
+                if self.is_ancestor(start, parent)
+                    && let Ok(found @ LineFate::RemovedIn { .. }) =
+                        self.follow_line(path, start, parent, line, depth - 1)
+                {
+                    return Ok(found);
+                }
+            }
+        }
+        let summary = text(&["log", "-1", "--no-show-signature", "--format=%s", commit[0]])?;
+        Ok(LineFate::RemovedIn {
+            commit: Oid::new(commit[0]),
+            summary,
+            last: Oid::new(last),
+        })
+    }
+
+    /// Whether `child` changed line `line` (from 1) of `path` as `parent`
+    /// has it.
+    fn changes_line(&self, parent: &str, child: &str, path: &str, line: u32) -> bool {
+        let git = self.git();
+        let Ok(diff) = git.run(
+            &git.command([
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "-U0",
+                parent,
+                child,
+                "--",
+                path,
+            ])
+            .cwd(self.root()),
+        ) else {
+            return false;
+        };
+        diff.stdout_lossy().lines().any(|row| {
+            let Some(old) = row
+                .strip_prefix("@@ -")
+                .and_then(|rest| rest.split(' ').next())
+            else {
+                return false;
+            };
+            let (first, count) = old
+                .split_once(',')
+                .map_or((old, "1"), |(first, count)| (first, count));
+            let (Ok(first), Ok(count)) = (first.parse::<u32>(), count.parse::<u32>()) else {
+                return false;
+            };
+            count > 0 && (first..first + count).contains(&line)
+        })
     }
 }
