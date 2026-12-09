@@ -372,8 +372,7 @@ impl<C: HttpClient> GitHub<C> {
         Ok(data
             .repository
             .and_then(|r| r.pull_request)
-            .map(|p| p.review_threads.nodes)
-            .unwrap_or_default()
+            .map_or_default(|p| p.review_threads.nodes)
             .into_iter()
             .map(|t| ThreadInfo {
                 first_comment: t.comments.nodes.first().and_then(|c| c.database_id),
@@ -719,31 +718,25 @@ impl CommentBody {
     fn into_comment(self) -> Comment {
         Comment {
             id: crate::types::comment_id(self.id),
-            author: self
-                .user
-                .map(|u| Person {
-                    username: u.login,
-                    display_name: None,
-                    avatar_url: u.avatar_url,
-                })
-                .unwrap_or_default(),
+            author: self.user.map_or_default(|u| Person {
+                username: u.login,
+                display_name: None,
+                avatar_url: u.avatar_url,
+            }),
             body: self.body.unwrap_or_default(),
             created_at: self.created_at,
-            reactions: self
-                .reactions
-                .map(|counts| {
-                    REACTIONS
-                        .iter()
-                        .filter_map(|content| {
-                            let count = counts.get(*content)?.as_u64()?;
-                            Some(Reaction {
-                                content: (*content).to_owned(),
-                                count: u32::try_from(count).ok().filter(|n| *n > 0)?,
-                            })
+            reactions: self.reactions.map_or_default(|counts| {
+                REACTIONS
+                    .iter()
+                    .filter_map(|content| {
+                        let count = counts.get(*content)?.as_u64()?;
+                        Some(Reaction {
+                            content: (*content).to_owned(),
+                            count: u32::try_from(count).ok().filter(|n| *n > 0)?,
                         })
-                        .collect()
-                })
-                .unwrap_or_default(),
+                    })
+                    .collect()
+            }),
         }
     }
 }
@@ -2785,11 +2778,7 @@ struct HostCommitUser {
 
 impl HostCommit {
     fn into_commit(self) -> PullCommit {
-        let (name, date) = self
-            .commit
-            .author
-            .map(|a| (a.name, a.date))
-            .unwrap_or_default();
+        let (name, date) = self.commit.author.map_or_default(|a| (a.name, a.date));
         PullCommit {
             title: crate::commit_title(&self.commit.message),
             author: self.author.map_or(name, |user| user.login),
@@ -3052,7 +3041,7 @@ impl Pull {
             number: self.number,
             title: self.title,
             body: self.body.unwrap_or_default(),
-            author: self.user.map(Author::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(Author::into_person),
             state,
             head_fork: self
                 .head
@@ -3105,7 +3094,7 @@ impl IssueBody {
             number: self.number,
             title: self.title,
             body: self.body.unwrap_or_default(),
-            author: self.user.map(Author::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(Author::into_person),
             state: if self.state == "closed" {
                 ItemState::Closed
             } else {
@@ -3291,7 +3280,7 @@ struct Rename {
 
 impl IssueEvent {
     fn into_event(self) -> Option<TimelineEvent> {
-        let login = |who: Option<Login>| who.map(|w| w.login).unwrap_or_default();
+        let login = |who: Option<Login>| who.map_or_default(|w| w.login);
         let kind = match self.event.as_str() {
             "labeled" => EventKind::Labeled(self.label?.name),
             "unlabeled" => EventKind::Unlabeled(self.label?.name),

@@ -161,8 +161,7 @@ impl RestoreDeletedDialog {
 
 fn when(time: i64) -> String {
     u64::try_from(time)
-        .map(|secs| ago(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)))
-        .unwrap_or_default()
+        .map_or_default(|secs| ago(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)))
 }
 
 impl Render for RestoreDeletedDialog {

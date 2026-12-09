@@ -78,15 +78,12 @@ fn readiness(
     }
     let left = approvals.as_ref().and_then(|a| a.approvals_left);
     if status == "not_approved" || left.is_some_and(|n| n > 0) {
-        let approved_by: Vec<String> = approvals
-            .as_ref()
-            .map(|a| {
-                a.approved_by
-                    .iter()
-                    .map(|b| b.user.username.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let approved_by: Vec<String> = approvals.as_ref().map_or_default(|a| {
+            a.approved_by
+                .iter()
+                .map(|b| b.user.username.clone())
+                .collect()
+        });
         blockers.push(MergeBlocker::Approvals {
             approved: u32::try_from(approved_by.len()).unwrap_or(u32::MAX),
             required: approvals

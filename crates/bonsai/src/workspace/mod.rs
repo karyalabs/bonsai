@@ -1978,8 +1978,7 @@ impl Workspace {
             };
             let name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|n| n.to_string_lossy().into_owned());
             model.update(cx, |model, cx| {
                 model.run(
                     format!("Apply {name}"),
@@ -3054,10 +3053,7 @@ impl Workspace {
             })
         });
         self.palette_suggestions = palette::suggestions(snapshot.as_ref(), hosted);
-        self.palette_hidden = snapshot
-            .as_ref()
-            .map(|s| hidden_commands(s, cx))
-            .unwrap_or_default();
+        self.palette_hidden = snapshot.as_ref().map_or_default(|s| hidden_commands(s, cx));
         self.palette_generation += 1;
         self.palette.open(window, cx);
         cx.notify();
@@ -3712,8 +3708,7 @@ impl Workspace {
             .tabs
             .get(self.active)
             .filter(|_| !self.welcome)
-            .map(|tab| SharedString::from(tab.id.to_string()))
-            .unwrap_or_default();
+            .map_or_default(|tab| SharedString::from(tab.id.to_string()));
         let mut tabs = Tabs::new("workspace.tabs")
             .aria_label("Open repositories")
             .selected(selected)
@@ -3942,10 +3937,7 @@ impl Workspace {
             let accounts = Accounts::load(path, store);
             *cache = Some((Instant::now(), accounts.list().to_vec()));
         }
-        let connected = cache
-            .as_ref()
-            .map(|(_, list)| list.as_slice())
-            .unwrap_or_default();
+        let connected = cache.as_ref().map_or_default(|(_, list)| list.as_slice());
         if crate::http::replaying() {
             return None;
         }
@@ -4097,7 +4089,7 @@ impl Workspace {
         let c = &theme.colors;
         let body = match (self.section, snapshot, error) {
             (_, None, Some(error)) => message_panel(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read this repository",
                 error.clone(),
                 cx,
@@ -4159,8 +4151,7 @@ impl Workspace {
                 let name = self
                     .tabs
                     .get(self.active)
-                    .map(|tab| tab.title.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|tab| tab.title.clone());
                 let hidden = hidden_commands(snapshot, cx);
                 tools_hub::render(name, hosted, &hidden, cx).into_any_element()
             }
@@ -5208,7 +5199,7 @@ fn welcome_highlights(c: &UiColors, os: OperatingSystem) -> impl IntoElement + u
                     "Undo a commit, a branch switch, a discard or a deleted branch.",
                 ))
                 .child(card(
-                    LucideIcon::ShieldAlert,
+                    LucideIcon::ShieldExclamationPoint,
                     "Purge a leaked secret".into(),
                     "Find .env files and credentials in history and remove them from every commit.",
                 ))

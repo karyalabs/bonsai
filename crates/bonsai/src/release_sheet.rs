@@ -254,9 +254,9 @@ impl ReleaseSheet {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.generating = false;
-                let because = host_failed
-                    .map(|(host, error)| format!("{host} could not write notes: {error} "))
-                    .unwrap_or_default();
+                let because = host_failed.map_or_default(|(host, error)| {
+                    format!("{host} could not write notes: {error} ")
+                });
                 match draft {
                     Ok(draft) if !draft.lines.is_empty() => {
                         this.set_notes(draft.markdown(), window, cx);

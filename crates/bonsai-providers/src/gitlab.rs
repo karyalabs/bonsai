@@ -758,7 +758,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         resolved: note.resolved,
                         comment: Comment {
                             id: crate::types::comment_id(note.id),
-                            author: note.author.map(User::into_person).unwrap_or_default(),
+                            author: note.author.map_or_default(User::into_person),
                             body: note.body,
                             created_at: note.created_at,
                             reactions: Vec::new(),
@@ -830,7 +830,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 resolved: false,
                 comment: Comment {
                     id: crate::types::comment_id(note.id),
-                    author: note.author.map(User::into_person).unwrap_or_default(),
+                    author: note.author.map_or_default(User::into_person),
                     body: note.body,
                     created_at: note.created_at,
                     reactions: Vec::new(),
@@ -953,7 +953,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
             events.extend(labels.into_iter().filter_map(|e| {
                 let label = e.label?.name;
                 Some(TimelineEvent {
-                    actor: e.user.map(|u| u.username).unwrap_or_default(),
+                    actor: e.user.map_or_default(|u| u.username),
                     created_at: e.created_at,
                     kind: if e.action == "remove" {
                         EventKind::Unlabeled(label)
@@ -972,7 +972,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
             events.extend(milestones.into_iter().filter_map(|e| {
                 let title = e.milestone?.title;
                 Some(TimelineEvent {
-                    actor: e.user.map(|u| u.username).unwrap_or_default(),
+                    actor: e.user.map_or_default(|u| u.username),
                     created_at: e.created_at,
                     kind: if e.action == "remove" {
                         EventKind::Demilestoned(title)
@@ -996,7 +996,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     _ => return None,
                 };
                 Some(TimelineEvent {
-                    actor: e.user.map(|u| u.username).unwrap_or_default(),
+                    actor: e.user.map_or_default(|u| u.username),
                     created_at: e.created_at,
                     kind,
                 })
@@ -1257,8 +1257,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         .references
                         .as_ref()
                         .and_then(|r| r.full.rsplit_once('!'))
-                        .map(|(project, _)| project.to_owned())
-                        .unwrap_or_default();
+                        .map_or_default(|(project, _)| project.to_owned());
                     InvolvedPull {
                         repository,
                         pull: request.into_pull_request(),
@@ -1970,8 +1969,7 @@ impl<C: HttpClient> GitLab<C> {
             author: release.author.map(|author| author.username),
             assets: release
                 .assets
-                .map(|assets| assets.links)
-                .unwrap_or_default()
+                .map_or_default(|assets| assets.links)
                 .into_iter()
                 .map(|link| ReleaseAsset {
                     name: link.name,
@@ -2089,7 +2087,7 @@ impl Note {
     fn into_comment(self) -> Comment {
         Comment {
             id: crate::types::comment_id(self.id),
-            author: self.author.map(User::into_person).unwrap_or_default(),
+            author: self.author.map_or_default(User::into_person),
             body: self.body,
             created_at: self.created_at,
             reactions: Vec::new(),
@@ -2330,7 +2328,7 @@ impl MergeRequest {
             number: self.iid,
             title: self.title,
             body: self.description.unwrap_or_default(),
-            author: self.author.map(User::into_person).unwrap_or_default(),
+            author: self.author.map_or_default(User::into_person),
             state,
             head: self.source_branch,
             head_sha: self.sha,
@@ -2378,7 +2376,7 @@ impl IssueBody {
             number: self.iid,
             title: self.title,
             body: self.description.unwrap_or_default(),
-            author: self.author.map(User::into_person).unwrap_or_default(),
+            author: self.author.map_or_default(User::into_person),
             state: if self.state == "closed" {
                 ItemState::Closed
             } else {

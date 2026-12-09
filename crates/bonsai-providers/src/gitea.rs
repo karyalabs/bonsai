@@ -327,8 +327,7 @@ fn split_diff(diff: &str) -> Vec<(String, String)> {
         };
         let hunks = rest
             .find("@@")
-            .map(|start| rest[start..].trim_end().to_owned())
-            .unwrap_or_default();
+            .map_or_default(|start| rest[start..].trim_end().to_owned());
         files.push((path.to_owned(), hunks));
     }
     files
@@ -915,8 +914,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
                     Some(token),
                 )
                 .await
-                .map(|response| String::from_utf8_lossy(&response.body).into_owned())
-                .unwrap_or_default();
+                .map_or_default(|response| String::from_utf8_lossy(&response.body).into_owned());
             let hunks = split_diff(&diff);
             Ok(files
                 .into_iter()
@@ -2141,7 +2139,7 @@ impl CommentBody {
     fn into_comment(self) -> Comment {
         Comment {
             id: crate::types::comment_id(self.id),
-            author: self.user.map(User::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(User::into_person),
             body: self.body.unwrap_or_default(),
             created_at: self.created_at,
             reactions: Vec::new(),
@@ -2225,11 +2223,7 @@ struct HostCommitUser {
 
 impl HostCommit {
     fn into_commit(self) -> PullCommit {
-        let (name, date) = self
-            .commit
-            .author
-            .map(|a| (a.name, a.date))
-            .unwrap_or_default();
+        let (name, date) = self.commit.author.map_or_default(|a| (a.name, a.date));
         PullCommit {
             title: crate::commit_title(&self.commit.message),
             author: self.author.map_or(name, |user| user.login),
@@ -2406,7 +2400,7 @@ impl Pull {
             number: self.number,
             title: self.title,
             body: self.body.unwrap_or_default(),
-            author: self.user.map(User::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(User::into_person),
             state,
             head_fork: self
                 .head
@@ -2457,7 +2451,7 @@ impl SearchedIssue {
             .unwrap_or(false);
         let issue = self.issue.into_issue();
         InvolvedPull {
-            repository: self.repository.map(|r| r.full_name).unwrap_or_default(),
+            repository: self.repository.map_or_default(|r| r.full_name),
             pull: PullRequest {
                 number: issue.number,
                 title: issue.title,
@@ -2511,7 +2505,7 @@ impl IssueBody {
             number: self.number,
             title: self.title,
             body: self.body.unwrap_or_default(),
-            author: self.user.map(User::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(User::into_person),
             state: if self.state == "closed" {
                 ItemState::Closed
             } else {
@@ -2692,7 +2686,7 @@ impl TimelineEntry {
             _ => return None,
         };
         Some(TimelineEvent {
-            actor: self.user.map(|u| u.login).unwrap_or_default(),
+            actor: self.user.map_or_default(|u| u.login),
             created_at: self.created_at,
             kind,
         })

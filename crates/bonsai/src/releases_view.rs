@@ -700,8 +700,7 @@ fn file_name(path: &Path) -> String {
 pub fn content_type(name: &str) -> &'static str {
     let extension = Path::new(name)
         .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|e| e.to_string_lossy().to_ascii_lowercase());
     match extension.as_str() {
         "zip" => "application/zip",
         "gz" | "tgz" => "application/gzip",
@@ -757,7 +756,7 @@ impl Render for ReleasesView {
                 Self::placeholder(LucideIcon::Package, "No releases here", why, cx)
             }
             Status::Failed(why) => Self::placeholder(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read releases",
                 why,
                 cx,

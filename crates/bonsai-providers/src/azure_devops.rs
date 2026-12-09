@@ -1604,11 +1604,7 @@ impl Build {
                 .filter(|m| !m.is_empty())
                 .or(self.number)
                 .unwrap_or_default(),
-            branch: self
-                .source_branch
-                .as_deref()
-                .map(strip_heads)
-                .unwrap_or_default(),
+            branch: self.source_branch.as_deref().map_or_default(strip_heads),
             sha: self.source_version.unwrap_or_default(),
             event: self.reason.unwrap_or_default(),
             state: build_state(&self.status, self.result.as_deref()),

@@ -77,8 +77,7 @@ impl NewRepoDialog {
         branch.update(cx, |input, cx| input.set_value("main", window, cx));
         let holder = git
             .run_unchecked(&git.command(["config", "--global", "user.name"]))
-            .map(|output| output.stdout_lossy().trim().to_owned())
-            .unwrap_or_default();
+            .map_or_default(|output| output.stdout_lossy().trim().to_owned());
         let ignore_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(220.)));
         let subscriptions = vec![
             cx.subscribe_in(&name, window, |this, _, event, _, cx| match event {

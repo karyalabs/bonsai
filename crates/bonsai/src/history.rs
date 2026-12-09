@@ -117,8 +117,7 @@ impl HistoryScope {
                     _ => None,
                 };
                 let hidden: Vec<String> = snapshot
-                    .map(|s| s.hidden.as_slice())
-                    .unwrap_or_default()
+                    .map_or_default(|s| s.hidden.as_slice())
                     .iter()
                     .filter(|r| Some(*r) != current.as_ref())
                     .cloned()
@@ -989,7 +988,7 @@ impl HistoryView {
         let snapshot = self.model.read(cx).snapshot();
         self.refs_key = snapshot.map(refs_key);
         if skip == 0 {
-            self.labels = Rc::new(snapshot.map(labels).unwrap_or_default());
+            self.labels = Rc::new(snapshot.map_or_default(labels));
         }
         let repository = self.model.read(cx).repository().clone();
         let mut filter = self.search.filter.clone();
@@ -1256,8 +1255,7 @@ impl HistoryView {
             .model
             .read(cx)
             .snapshot()
-            .map(|s| s.branches.iter().map(|b| b.name.clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.branches.iter().map(|b| b.name.clone()).collect());
         if !branches.is_empty() {
             items.push(MenuItem::separator());
             items.push(MenuItem::label("history.scope.branches", "Branches"));
@@ -1428,12 +1426,11 @@ impl HistoryView {
     /// the diff pane follows the keyboard.
     #[must_use]
     pub fn selected(&self) -> Option<&CommitInfo> {
-        let selected = self.graph.selected();
         let id = self
             .graph
             .focused()
-            .filter(|id| selected.contains(id))
-            .or_else(|| selected.into_iter().next())?;
+            .filter(|id| self.graph.is_selected(id))
+            .or_else(|| self.graph.selected().into_iter().next())?;
         self.commit_for(&id)
     }
 
@@ -1985,7 +1982,7 @@ impl HistoryView {
         }
         items.push(
             MenuItem::new("history.drop", "Drop…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .on_click(edit(preset(RebaseAction::Drop))),
         );
         items
@@ -2281,8 +2278,7 @@ impl HistoryView {
         let when = u64::try_from(commit.author_time)
             .ok()
             .map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s))
-            .map(|at| short_ago(&ago(at)))
-            .unwrap_or_default();
+            .map_or_default(|at| short_ago(&ago(at)));
         let dark = theme.mode == crate::ui::theme::ThemeMode::Dark;
         let hidden = labels.len().saturating_sub(MAX_LABELS);
         div()
@@ -2403,8 +2399,7 @@ impl HistoryView {
             self.model
                 .read(cx)
                 .snapshot()
-                .map(|snapshot| unpushed(snapshot, &self.commits))
-                .unwrap_or_default(),
+                .map_or_default(|snapshot| unpushed(snapshot, &self.commits)),
         );
         self.unpushed = Some((len, key, set.clone()));
         set

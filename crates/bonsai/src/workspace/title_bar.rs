@@ -196,10 +196,7 @@ impl Workspace {
             ));
             for path in paths {
                 let this = this.clone();
-                let description = path
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
+                let description = path.parent().map_or_default(|p| p.display().to_string());
                 items.push(
                     MenuItem::new(
                         SharedString::from(format!("repo.{label}.{}", path.display())),

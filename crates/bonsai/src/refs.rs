@@ -551,8 +551,7 @@ impl RefsPanel {
         let typed = self
             .inputs
             .as_ref()
-            .map(|i| i.folder.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
+            .map_or_default(|i| i.folder.read(cx).value().trim().to_owned());
         if !typed.is_empty() {
             return expand_home(&typed);
         }
@@ -637,7 +636,7 @@ impl RefsPanel {
             items.push(MenuItem::separator());
             items.push(
                 MenuItem::new("refs.worktree.remove", "Remove…")
-                    .icon(LucideIcon::Trash2)
+                    .icon(LucideIcon::Trash)
                     .disabled(worktree.locked.is_some())
                     .on_click(show(
                         &this,
@@ -689,7 +688,7 @@ impl RefsPanel {
         };
         let (apply, pop, view) = (stash.clone(), stash.clone(), stash.clone());
         vec![
-            item("refs.stash.apply", "Apply", LucideIcon::ArchiveRestore).on_click(with(
+            item("refs.stash.apply", "Apply", LucideIcon::ArchiveArrowUp).on_click(with(
                 &this,
                 move |view, _, cx| {
                     view.apply_stash(&apply, false, cx);
@@ -725,7 +724,7 @@ impl RefsPanel {
                 },
             )),
             MenuItem::separator(),
-            item("refs.stash.drop", "Drop…", LucideIcon::Trash2).on_click(show(
+            item("refs.stash.drop", "Drop…", LucideIcon::Trash).on_click(show(
                 &this,
                 RefDialog::DropStash {
                     index: stash.index,
@@ -777,17 +776,13 @@ impl RefsPanel {
         let name = format!("Reset to {target}");
         // A hard reset throws away uncommitted changes; save them for undo.
         let backup = if mode == ResetMode::Hard {
-            self.model
-                .read(cx)
-                .snapshot()
-                .map(|s| {
-                    s.changes
-                        .iter()
-                        .filter(|c| c.kind != bonsai_git::ChangeKind::Untracked)
-                        .map(|c| c.path.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
+            self.model.read(cx).snapshot().map_or_default(|s| {
+                s.changes
+                    .iter()
+                    .filter(|c| c.kind != bonsai_git::ChangeKind::Untracked)
+                    .map(|c| c.path.clone())
+                    .collect()
+            })
         } else {
             Vec::new()
         };
@@ -891,15 +886,13 @@ impl RefsPanel {
     fn name_value(&self, cx: &gpui_kit::App) -> String {
         self.inputs
             .as_ref()
-            .map(|i| i.name.read(cx).value().trim().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|i| i.name.read(cx).value().trim().to_owned())
     }
 
     fn url_value(&self, cx: &gpui_kit::App) -> String {
         self.inputs
             .as_ref()
-            .map(|i| i.url.read(cx).value().trim().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|i| i.url.read(cx).value().trim().to_owned())
     }
 
     fn can_confirm(&self, cx: &gpui_kit::App) -> bool {
@@ -934,18 +927,14 @@ impl RefsPanel {
     /// Where the Add Submodule dialog puts the submodule: the folder typed,
     /// or one named after the repository.
     fn submodule_path(&self, cx: &gpui_kit::App) -> PathBuf {
-        let typed = self
-            .inputs
-            .as_ref()
-            .map(|i| {
-                i.folder
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .trim_matches('/')
-                    .to_owned()
-            })
-            .unwrap_or_default();
+        let typed = self.inputs.as_ref().map_or_default(|i| {
+            i.folder
+                .read(cx)
+                .value()
+                .trim()
+                .trim_matches('/')
+                .to_owned()
+        });
         if !typed.is_empty() {
             return PathBuf::from(typed);
         }
@@ -1057,7 +1046,7 @@ impl RefsPanel {
         items.push(MenuItem::separator());
         items.push(
             MenuItem::new("refs.submodule.remove", "Remove…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .on_click(show(&this, RefDialog::RemoveSubmodule { path })),
         );
         items
@@ -1120,8 +1109,7 @@ impl RefsPanel {
                 let text = self
                     .inputs
                     .as_ref()
-                    .map(|i| i.message.read(cx).value().trim().to_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|i| i.message.read(cx).value().trim().to_owned());
                 self.run(
                     format!("Describe branch {name}"),
                     move |repository| repository.set_branch_description(&name, &text),
@@ -1158,8 +1146,7 @@ impl RefsPanel {
                 let message = self
                     .inputs
                     .as_ref()
-                    .map(|i| i.stash_message.read(cx).value().trim().to_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|i| i.stash_message.read(cx).value().trim().to_owned());
                 let options = self.stash_options;
                 let paths = std::mem::take(&mut self.stash_paths);
                 let name = match paths.as_slice() {
@@ -1288,8 +1275,7 @@ impl RefsPanel {
     fn stash_message_value(&self, cx: &gpui_kit::App) -> String {
         self.inputs
             .as_ref()
-            .map(|i| i.stash_message.read(cx).value().trim().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|i| i.stash_message.read(cx).value().trim().to_owned())
     }
 
     /// Prepares the inputs when a dialog opens.
@@ -1589,7 +1575,7 @@ impl RefsPanel {
         if branch.upstream.is_some() {
             items.push(
                 MenuItem::new("refs.unset-upstream", "Stop Tracking Upstream")
-                    .icon(LucideIcon::Unlink)
+                    .icon(LucideIcon::LinkBroken)
                     .on_click(with(&this, {
                         let name = name.clone();
                         move |view, _, cx| {
@@ -1644,7 +1630,7 @@ impl RefsPanel {
         items.push(MenuItem::separator());
         items.push(
             MenuItem::new("refs.delete", "Delete…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .disabled(branch.is_head || elsewhere.is_some())
                 .on_click(show(
                     &this,
@@ -1697,7 +1683,7 @@ impl RefsPanel {
                 "refs.remote.delete",
                 format!("Delete {branch} on {remote}…"),
             )
-            .icon(LucideIcon::Trash2)
+            .icon(LucideIcon::Trash)
             .on_click(show(
                 &this,
                 RefDialog::DeleteRemoteBranch {
@@ -1768,7 +1754,7 @@ impl RefsPanel {
                 .icon(LucideIcon::Pencil)
                 .on_click(show(&this, RefDialog::RenameRemote { name: name.clone() })),
             MenuItem::new("refs.remote.remove", "Remove…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .on_click(show(&this, RefDialog::RemoveRemote { name: name.clone() })),
             MenuItem::separator(),
             MenuItem::new("refs.remote.copy-url", "Copy URL")
@@ -1865,7 +1851,7 @@ impl RefsPanel {
         items.push(MenuItem::separator());
         items.push(
             MenuItem::new("refs.tag.delete", "Delete…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .on_click(show(&this, RefDialog::DeleteTag { name: name.clone() })),
         );
         for (i, remote) in snapshot.remotes.iter().enumerate() {
@@ -1922,13 +1908,10 @@ impl RefsPanel {
         };
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let current = self
-            .snapshot(cx)
-            .map(|s| match &s.head {
-                Head::Branch { name, .. } => name.clone(),
-                Head::Detached { oid } => oid.short().to_owned(),
-            })
-            .unwrap_or_default();
+        let current = self.snapshot(cx).map_or_default(|s| match &s.head {
+            Head::Branch { name, .. } => name.clone(),
+            Head::Detached { oid } => oid.short().to_owned(),
+        });
         let (title, description, confirm, destructive) = match &open {
             RefDialog::CreateBranch { start } => (
                 "New Branch".to_owned(),
@@ -2556,7 +2539,10 @@ impl RefsPanel {
                         == worktree.path
             });
             let (icon, trailing) = if worktree.prunable {
-                (LucideIcon::TriangleAlert, Some("missing".to_owned()))
+                (
+                    LucideIcon::TriangleExclamationPoint,
+                    Some("missing".to_owned()),
+                )
             } else if worktree.locked.is_some() {
                 (LucideIcon::Lock, (!usual).then_some(folder))
             } else {
@@ -2686,7 +2672,7 @@ impl RefsPanel {
                     format!("at {}", submodule.oid.short()),
                 ),
                 SubmoduleState::Conflicted => (
-                    LucideIcon::TriangleAlert,
+                    LucideIcon::TriangleExclamationPoint,
                     c.destructive,
                     "conflicted".to_owned(),
                 ),

@@ -13,8 +13,7 @@ use crate::{Error, Repository, Result};
 pub fn archive_format(path: &Path) -> &'static str {
     let name = path
         .file_name()
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().to_ascii_lowercase());
     if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         "tar.gz"
     } else if name.ends_with(".tar") {

@@ -221,11 +221,7 @@ pub fn combined_notes(releases: &[Release]) -> String {
     releases
         .iter()
         .map(|release| {
-            let date = release
-                .date
-                .as_ref()
-                .map(|d| format!(" ({d})"))
-                .unwrap_or_default();
+            let date = release.date.as_ref().map_or_default(|d| format!(" ({d})"));
             format!(
                 "## Bonsai {}{date}\n\n{}",
                 release.version,
