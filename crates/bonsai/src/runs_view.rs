@@ -13,7 +13,9 @@
 //! [`crate::log_viewer`]). Read again every 20 seconds while a run is going.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -25,15 +27,18 @@ use bonsai_providers::{
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, list,
     prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     activity_panel::ago,
-    hosted::{HostedEnv, check_color, check_icon, parse_time, read_session},
+    hosted::{
+        HostedEnv, check_color, check_icon, parse_time, read_session,
+        rows::{Row, Rows},
+    },
     job_log::JobLog,
     log_viewer::LogViewer,
     releases_view::file_size,
@@ -52,6 +57,50 @@ use crate::{
 
 /// How often runs are read again while one is queued or running.
 const POLL: Duration = Duration::from_secs(20);
+
+/// The space around the detail pane's content.
+const PANE_PADDING: f32 = 20.;
+
+/// A row of the detail pane, which is one list so that it scrolls as one
+/// and draws only the rows on screen: a run of a hundred jobs with a
+/// thousand annotations and hundreds of artifacts costs a frame what its
+/// visible rows cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailRow {
+    /// The title, facts, approvals and actions, down to the heading over
+    /// the jobs, and what stands in for them until they're read.
+    Top,
+    /// The job at this index of the run's jobs.
+    Job(usize),
+    /// The annotation at this index of the run's annotations, under its
+    /// job.
+    Annotation(usize),
+    /// The heading over the artifacts, and that they're being read,
+    /// couldn't be, or that there are none.
+    ArtifactsHead,
+    /// The artifact at this index of the run's artifacts.
+    Artifact(usize),
+}
+
+impl DetailRow {
+    /// The space between this row and the one `above` it.
+    fn gap_above(self, above: Option<Self>) -> f32 {
+        // A job's annotations end a little above what follows them.
+        let after_annotations = if matches!(above, Some(Self::Annotation(_))) {
+            4.
+        } else {
+            0.
+        };
+        match (self, above) {
+            (Self::Top, _) => PANE_PADDING,
+            (Self::Annotation(_), Some(Self::Annotation(_))) => 1.,
+            // Under their heading.
+            (Self::Job(_), Some(Self::Top)) | (Self::Artifact(_), Some(Self::ArtifactsHead)) => 8.,
+            (Self::Job(_) | Self::Annotation(_) | Self::Artifact(_), _) => 2. + after_annotations,
+            (Self::ArtifactsHead, _) => 16. + after_annotations,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Status {
@@ -137,6 +186,8 @@ pub struct RunsView {
     approval_comment: Option<Entity<InputState>>,
     /// An approval (`true`) or rejection being sent.
     reviewing: Option<bool>,
+    /// The detail pane's rows, for the run they're of.
+    detail_list: Rows<u64>,
 }
 
 impl EventEmitter<RunsEvent> for RunsView {}
@@ -184,6 +235,7 @@ impl RunsView {
             approvals_task: None,
             approval_comment: None,
             reviewing: None,
+            detail_list: Rows::new(),
         }
     }
 
@@ -1101,396 +1153,532 @@ impl RunsView {
             .into_any_element()
     }
 
-    /// The selected run, its jobs and what can be done with it.
+    /// The selected run, its jobs and what can be done with it. The pane
+    /// is one list, so only the rows on screen are built and laid out:
+    /// see [`DetailRow`].
     pub fn render_detail(view: &Entity<Self>, cx: &mut App) -> AnyElement {
-        let entity = view.clone();
-        view.update(cx, |this, cx| {
-            let theme = UiTheme::read(cx).clone();
-            let c = &theme.colors;
-            let Some(run) = this.selected().cloned() else {
-                return Self::placeholder(
-                    LucideIcon::Workflow,
-                    "No run selected",
-                    "Pick a run to see its jobs.",
-                    cx,
+        let this = view.read(cx);
+        let Some(run) = this.selected() else {
+            return Self::placeholder(
+                LucideIcon::Workflow,
+                "No run selected",
+                "Pick a run to see its jobs.",
+                cx,
+            );
+        };
+        let id = run.id;
+        let rows = this.detail_rows(cx);
+        let state = this.detail_list.show(id, &rows);
+        let rows: Rc<Vec<DetailRow>> = Rc::new(rows.into_iter().map(|row| row.row).collect());
+        let last = rows.len().saturating_sub(1);
+        let row_view = view.clone();
+        let body = list(state, move |ix, _, cx| {
+            let Some(&row) = rows.get(ix) else {
+                return div().into_any_element();
+            };
+            let above = ix.checked_sub(1).and_then(|above| rows.get(above)).copied();
+            div()
+                .w_full()
+                .max_w(px(760.))
+                .px(px(PANE_PADDING))
+                .pt(px(row.gap_above(above)))
+                .when(ix == last, |this| this.pb(px(PANE_PADDING)))
+                .children(Self::render_detail_row(&row_view, id, row, cx))
+                .into_any_element()
+        })
+        .size_full();
+        let page = div().id("runs.detail").w_full().child(body);
+        // The open log, below the run: its list scrolls on its own, so
+        // it isn't inside the page's scrolling.
+        let log_panel = this
+            .log
+            .as_ref()
+            .filter(|(r, ..)| *r == id)
+            .map(|(_, job, log)| {
+                let name = this
+                    .jobs()
+                    .and_then(|jobs| jobs.iter().find(|j| j.job.as_ref() == Some(job)))
+                    .map_or_else(|| job.clone(), |j| j.name.clone());
+                render_log(view, job.clone(), name, log.as_ref(), UiTheme::read(cx))
+            });
+        match log_panel {
+            Some(panel) => {
+                let resized = view.clone();
+                Resizable::new("runs.log-split", "Resize run and log", px(this.log_split))
+                    .vertical()
+                    .first(page.size_full())
+                    .second(panel)
+                    .first_limits(PaneLimits::new(px(120.), px(2000.)))
+                    .second_limits(PaneLimits::new(px(200.), px(4000.)))
+                    .on_resize(move |height: &gpui_kit::Pixels, _, cx| {
+                        resized.update(cx, |this, cx| {
+                            this.log_split = f32::from(*height);
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+            }
+            None => page.h_full().into_any_element(),
+        }
+    }
+
+    /// The first row of the detail pane on screen, counted from 0, and
+    /// how many rows it was last drawn with: the top, then a row for each
+    /// job, annotation and artifact.
+    #[must_use]
+    pub fn detail_scroll(&self) -> (usize, usize) {
+        (self.detail_list.top(), self.detail_list.len())
+    }
+
+    /// The rows of the selected run's detail pane, top to bottom. Each
+    /// says which thing it is, so the pane stays where it is as a read
+    /// brings rows above it, and what its height follows from, so one
+    /// that changed off screen is measured again.
+    fn detail_rows(&self, cx: &App) -> Vec<Row<DetailRow>> {
+        let Some(run) = self.selected() else {
+            return Vec::new();
+        };
+        // The top's height follows from most of what's read, so it's
+        // measured again whenever it's near the screen; it's kept built
+        // while the approval's comment has the keyboard.
+        let mut rows = vec![
+            Row::new(DetailRow::Top, "top").restless().focusable(
+                self.approval_comment
+                    .as_ref()
+                    .map(|input| input.focus_handle(cx)),
+            ),
+        ];
+        if let Some(jobs) = self.jobs() {
+            // Each job's annotations, by where they are among them all.
+            let annotations = self.annotations();
+            let mut notes: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (at, annotation) in annotations.iter().enumerate() {
+                notes.entry(annotation.job.as_str()).or_default().push(at);
+            }
+            for (index, job) in jobs.iter().enumerate() {
+                rows.push(
+                    Row::new(DetailRow::Job(index), ("job", index))
+                        .stamped((job.name.len(), job.state == CheckState::Manual)),
                 );
-            };
-            let approvals = this.pending_approvals().to_vec();
-            let waiting = run.awaiting_approval || !approvals.is_empty();
-            let color = if waiting {
-                c.info.into()
-            } else {
-                check_color(run.state, cx)
-            };
-            let gitlab = this.kind == Some(ProviderKind::GitLab);
-            // Bitbucket starts a whole new pipeline on the same commit.
-            let bitbucket = this.kind == Some(ProviderKind::Bitbucket);
-            let finished = run.state != CheckState::Pending;
-            let failed = matches!(run.state, CheckState::Failure | CheckState::Skipped);
-            let meta = |label: &'static str, value: String| {
+                let of_job = job.job.as_deref().and_then(|id| notes.get(id));
+                for &at in of_job.into_iter().flatten() {
+                    let annotation = &annotations[at];
+                    rows.push(
+                        Row::new(DetailRow::Annotation(at), ("annotation", at)).stamped((
+                            annotation.path.len(),
+                            annotation.title.as_ref().map(String::len),
+                            annotation.message.len(),
+                        )),
+                    );
+                }
+            }
+        }
+        // Shown once the host has been asked, so not for hosts with no
+        // artifacts API.
+        if self.artifacts.is_some() || self.artifacts_task.is_some() {
+            rows.push(Row::new(DetailRow::ArtifactsHead, "artifacts").restless());
+            if let Some((_, Ok(artifacts))) =
+                self.artifacts.as_ref().filter(|(id, _)| *id == run.id)
+            {
+                for (index, artifact) in artifacts.iter().enumerate() {
+                    rows.push(
+                        Row::new(DetailRow::Artifact(index), ("artifact", &artifact.id))
+                            .stamped((artifact.name.len(), artifact.expired)),
+                    );
+                }
+            }
+        }
+        rows
+    }
+
+    /// One row of run `id`'s detail pane.
+    fn render_detail_row(
+        view: &Entity<Self>,
+        id: u64,
+        row: DetailRow,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let this = view.read(cx);
+        // What's selected can't change between a render and its layout,
+        // but a row for another run would be wrong, so nothing is drawn.
+        let run = this.selected().filter(|run| run.id == id)?;
+        let theme = UiTheme::read(cx);
+        Some(match row {
+            DetailRow::Top => this.render_top(view, run, theme, cx),
+            DetailRow::Job(index) => {
+                this.render_job(view, index, this.jobs()?.get(index)?, theme, cx)
+            }
+            DetailRow::Annotation(at) => {
+                render_annotation(view, at, this.annotations().get(at)?, theme)
+            }
+            DetailRow::ArtifactsHead => {
+                let note = |text: SharedString, color| {
+                    div()
+                        .text_sm()
+                        .text_color(color)
+                        .child(text)
+                        .into_any_element()
+                };
+                let c = &theme.colors;
+                let note = match this.artifacts.as_ref().filter(|(run, _)| *run == id) {
+                    None => Some(note("Reading artifacts…".into(), c.muted_foreground)),
+                    Some((_, Err(error))) => Some(note(error.clone(), c.destructive)),
+                    Some((_, Ok(artifacts))) if artifacts.is_empty() => Some(note(
+                        "This run kept no artifacts.".into(),
+                        c.muted_foreground,
+                    )),
+                    Some((_, Ok(_))) => None,
+                };
                 div()
                     .flex()
+                    .flex_col()
                     .gap(px(8.))
-                    .text_sm()
                     .child(
                         div()
-                            .w(px(96.))
-                            .flex_shrink_0()
-                            .text_color(c.muted_foreground)
-                            .child(label),
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Artifacts"),
                     )
-                    .child(div().min_w_0().child(value))
-            };
-            let short: String = run.sha.chars().take(7).collect();
-            let url = run.url.clone();
-            let mut actions = div().flex().flex_wrap().items_center().gap(px(8.));
-            if failed && !gitlab && !bitbucket {
-                let entity = entity.clone();
-                actions = actions.child(
-                    Button::new("runs.rerun-failed")
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Sm)
-                        .label("Re-run Failed Jobs")
-                        .disabled(this.acting)
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |this, cx| this.rerun(true, cx));
-                        }),
-                );
+                    .children(note)
+                    .into_any_element()
             }
-            if finished && (!gitlab || failed) {
-                let entity = entity.clone();
-                actions = actions.child(
-                    Button::new("runs.rerun")
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Sm)
-                        .label(if gitlab {
-                            "Retry"
-                        } else if bitbucket {
-                            "Run Again"
-                        } else {
-                            "Re-run All Jobs"
-                        })
-                        .disabled(this.acting)
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |this, cx| this.rerun(false, cx));
-                        }),
-                );
-            }
-            if !finished {
-                let entity = entity.clone();
-                actions = actions.child(
-                    Button::new("runs.cancel")
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Sm)
-                        .label("Cancel Run")
-                        .disabled(this.acting)
-                        .on_click(move |_, _, cx| entity.update(cx, Self::cancel)),
-                );
-            }
+            DetailRow::Artifact(index) => render_artifact(
+                view,
+                index,
+                this.artifacts()?.get(index)?,
+                this.downloading.as_deref(),
+                theme,
+            ),
+        })
+    }
+
+    /// The top of run `run`'s detail pane: its title, facts, approvals
+    /// and actions, down to the heading over its jobs.
+    fn render_top(
+        &self,
+        entity: &Entity<Self>,
+        run: &CiRun,
+        theme: &UiTheme,
+        cx: &App,
+    ) -> AnyElement {
+        let this = self;
+        let c = &theme.colors;
+        let approvals = this.pending_approvals();
+        let waiting = run.awaiting_approval || !approvals.is_empty();
+        let color = if waiting {
+            c.info.into()
+        } else {
+            check_color(run.state, cx)
+        };
+        let gitlab = this.kind == Some(ProviderKind::GitLab);
+        // Bitbucket starts a whole new pipeline on the same commit.
+        let bitbucket = this.kind == Some(ProviderKind::Bitbucket);
+        let finished = run.state != CheckState::Pending;
+        let failed = matches!(run.state, CheckState::Failure | CheckState::Skipped);
+        let meta = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .gap(px(8.))
+                .text_sm()
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_shrink_0()
+                        .text_color(c.muted_foreground)
+                        .child(label),
+                )
+                .child(div().min_w_0().child(value))
+        };
+        let short: String = run.sha.chars().take(7).collect();
+        let url = run.url.clone();
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(8.));
+        if failed && !gitlab && !bitbucket {
+            let entity = entity.clone();
             actions = actions.child(
-                Button::new("runs.browser")
+                Button::new("runs.rerun-failed")
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
-                    .child(
-                        lucide(LucideIcon::ExternalLink)
-                            .size(px(14.))
-                            .text_color(c.foreground),
-                    )
-                    .label("Open in Browser")
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                    .label("Re-run Failed Jobs")
+                    .disabled(this.acting)
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |this, cx| this.rerun(true, cx));
+                    }),
             );
-            let jobs: AnyElement = match &this.jobs {
-                Some((id, Ok(jobs))) if *id == run.id && jobs.is_empty() => div()
+        }
+        if finished && (!gitlab || failed) {
+            let entity = entity.clone();
+            actions = actions.child(
+                Button::new("runs.rerun")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .label(if gitlab {
+                        "Retry"
+                    } else if bitbucket {
+                        "Run Again"
+                    } else {
+                        "Re-run All Jobs"
+                    })
+                    .disabled(this.acting)
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |this, cx| this.rerun(false, cx));
+                    }),
+            );
+        }
+        if !finished {
+            let entity = entity.clone();
+            actions = actions.child(
+                Button::new("runs.cancel")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .label("Cancel Run")
+                    .disabled(this.acting)
+                    .on_click(move |_, _, cx| entity.update(cx, Self::cancel)),
+            );
+        }
+        actions = actions.child(
+            Button::new("runs.browser")
+                .variant(ButtonVariant::Outline)
+                .size(ButtonSize::Sm)
+                .child(
+                    lucide(LucideIcon::ExternalLink)
+                        .size(px(14.))
+                        .text_color(c.foreground),
+                )
+                .label("Open in Browser")
+                .on_click(move |_, _, cx| cx.open_url(&url)),
+        );
+        // What stands in for the jobs until they're read, or if there
+        // are none.
+        let jobs: Option<AnyElement> = match &this.jobs {
+            Some((id, Ok(jobs))) if *id == run.id && jobs.is_empty() => Some(
+                div()
                     .text_sm()
                     .text_color(c.muted_foreground)
                     .child("No jobs yet.")
                     .into_any_element(),
-                Some((id, Ok(jobs))) if *id == run.id => {
-                    let annotations = this.annotations().to_vec();
-                    let mut list = div().flex().flex_col().gap(px(2.));
-                    let open = this
-                        .log
-                        .as_ref()
-                        .filter(|(r, ..)| *r == run.id)
-                        .map(|(_, job, log)| (job.clone(), log.clone()));
-                    for (index, job) in jobs.iter().enumerate() {
-                        let job_url = job.url.clone();
-                        let is_open = open
-                            .as_ref()
-                            .is_some_and(|(id, _)| Some(id) == job.job.as_ref());
-                        let row = div()
-                            .id(("runs.job", index))
-                            .group("runs-job")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(px(8.))
-                            .py(px(6.))
-                            .rounded(px(6.))
-                            .when(is_open, |this| this.bg(c.muted))
-                            .child(
-                                lucide(check_icon(job.state))
-                                    .size(px(15.))
-                                    .text_color(check_color(job.state, cx)),
-                            )
-                            .child(div().flex_1().min_w_0().text_sm().child(job.name.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c.muted_foreground)
-                                    .child(state_label(job.state)),
-                            )
-                            .when_some(
-                                job.job.clone().filter(|_| {
-                                    this.play != Play::Unsupported
-                                        && job.state == CheckState::Manual
-                                }),
-                                |row, id| {
-                                    let entity = entity.clone();
-                                    let starting = this.playing() == Some(id.as_str());
-                                    row.child(
-                                        Button::new(("runs.job.play", index))
-                                            .variant(ButtonVariant::Outline)
-                                            .size(ButtonSize::Sm)
-                                            .child(
-                                                lucide(LucideIcon::Play)
-                                                    .size(px(12.))
-                                                    .text_color(c.foreground),
-                                            )
-                                            .label(if starting { "Starting…" } else { "Run" })
-                                            .disabled(this.acting)
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                let id = id.clone();
-                                                entity.update(cx, |this, cx| this.play(id, cx));
-                                            }),
-                                    )
-                                },
-                            )
-                            .when_some(job_url, |this, url| {
-                                this.child(
-                                    div()
-                                        .id(("runs.job.web", index))
-                                        .flex_none()
-                                        .p(px(2.))
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(c.accent))
-                                        .tooltip(|_, cx| {
-                                            crate::ui::tooltip::text_tooltip(
-                                                "Open job in browser".into(),
-                                                cx,
-                                            )
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.open_url(&url);
-                                        })
-                                        .child(
-                                            lucide(LucideIcon::ExternalLink)
-                                                .size(px(12.))
-                                                .text_color(c.muted_foreground),
-                                        ),
-                                )
-                            });
-                        let row = match job.job.clone() {
-                            Some(id) => {
-                                let entity = entity.clone();
-                                row.cursor_pointer()
-                                    .hover(|s| s.bg(c.muted))
-                                    .child(
-                                        div()
-                                            .id(("runs.job.log", index))
-                                            .flex_none()
-                                            .tooltip(move |_, cx| {
-                                                crate::ui::tooltip::text_tooltip(
-                                                    if is_open { "Hide log" } else { "Show log" }
-                                                        .into(),
-                                                    cx,
-                                                )
-                                            })
-                                            .child(
-                                                lucide(if is_open {
-                                                    LucideIcon::ChevronDown
-                                                } else {
-                                                    LucideIcon::ChevronRight
-                                                })
-                                                .size(px(14.))
-                                                .text_color(c.muted_foreground),
-                                            ),
-                                    )
-                                    .on_click(move |_, _, cx| {
-                                        let id = id.clone();
-                                        entity.update(cx, |this, cx| this.toggle_log(id, cx));
-                                    })
-                            }
-                            None => row,
-                        };
-                        list = list.child(row);
-                        let notes: Vec<&CiAnnotation> = annotations
-                            .iter()
-                            .filter(|a| job.job.as_ref() == Some(&a.job))
-                            .collect();
-                        if !notes.is_empty() {
-                            list = list.child(render_annotations(&entity, index, &notes, &theme));
-                        }
-                    }
-                    list.into_any_element()
-                }
-                Some((id, Err(error))) if *id == run.id => div()
+            ),
+            Some((id, Ok(_))) if *id == run.id => None,
+            Some((id, Err(error))) if *id == run.id => Some(
+                div()
                     .text_sm()
                     .text_color(c.destructive)
                     .child(error.clone())
                     .into_any_element(),
-                _ => div()
+            ),
+            _ => Some(
+                div()
                     .text_sm()
                     .text_color(c.muted_foreground)
                     .child("Reading jobs…")
                     .into_any_element(),
-            };
-            // Shown once the host has been asked, so not for hosts with
-            // no artifacts API.
-            let listed = this.artifacts.is_some() || this.artifacts_task.is_some();
-            let artifacts = listed.then(|| {
-                render_artifacts(
-                    &entity,
-                    this.artifacts
-                        .as_ref()
-                        .filter(|(id, _)| *id == run.id)
-                        .map(|(_, artifacts)| artifacts),
-                    this.downloading.as_deref(),
-                    &theme,
-                )
-            });
-            // The open log, below the run: its list scrolls on its own, so
-            // it isn't inside the page's scrolling.
-            let log_panel =
-                this.log
-                    .as_ref()
-                    .filter(|(r, ..)| *r == run.id)
-                    .map(|(_, job, log)| {
-                        let name = this
-                            .jobs()
-                            .and_then(|jobs| jobs.iter().find(|j| j.job.as_ref() == Some(job)))
-                            .map_or_else(|| job.clone(), |j| j.name.clone());
-                        render_log(&entity, job.clone(), name, log.as_ref(), &theme)
-                    });
-            let page = div().id("runs.detail").w_full().overflow_y_scroll().child(
+            ),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        lucide(if waiting {
+                            LucideIcon::ShieldAlert
+                        } else {
+                            check_icon(run.state)
+                        })
+                        .size(px(20.))
+                        .text_color(color),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_lg()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(run.title.clone()),
+                    ),
+            )
+            .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(16.))
-                    .p(px(20.))
-                    .max_w(px(760.))
+                    .gap(px(6.))
+                    .child(meta("Status", run_label(run, approvals)))
+                    .child(meta(
+                        if gitlab { "Pipeline" } else { "Workflow" },
+                        run.name.clone(),
+                    ))
+                    .child(meta("Branch", run.branch.clone()))
+                    .child(meta("Commit", short))
+                    .child(meta("Trigger", trigger(&run.event)))
+                    .when_some(run.actor.clone(), |this, actor| {
+                        this.child(meta("Started by", actor))
+                    })
+                    .child(meta("Started", when(&run.created_at))),
+            )
+            .when(!approvals.is_empty(), |page| {
+                page.child(render_approvals(
+                    entity,
+                    approvals,
+                    this.approval_comment.as_ref(),
+                    this.reviewing,
+                    this.acting,
+                    theme,
+                ))
+            })
+            .child(actions)
+            .when_some(this.notice.clone(), |this, (ok, text)| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(if ok {
+                            c.muted_foreground
+                        } else {
+                            c.destructive
+                        })
+                        .child(text),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Jobs"),
+                    )
+                    .children(jobs),
+            )
+            .into_any_element()
+    }
+
+    /// The row of the job at `index` of the selected run's jobs.
+    fn render_job(
+        &self,
+        entity: &Entity<Self>,
+        index: usize,
+        job: &Check,
+        theme: &UiTheme,
+        cx: &App,
+    ) -> AnyElement {
+        let this = self;
+        let c = &theme.colors;
+        // The job whose log is open.
+        let open = this
+            .log
+            .as_ref()
+            .filter(|(run, ..)| Some(*run) == this.selected)
+            .map(|(_, job, _)| job);
+        let job_url = job.url.clone();
+        let is_open = open.is_some() && open == job.job.as_ref();
+        let row = div()
+            .id(("runs.job", index))
+            .group("runs-job")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .when(is_open, |this| this.bg(c.muted))
+            .child(
+                lucide(check_icon(job.state))
+                    .size(px(15.))
+                    .text_color(check_color(job.state, cx)),
+            )
+            .child(div().flex_1().min_w_0().text_sm().child(job.name.clone()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .child(state_label(job.state)),
+            )
+            .when_some(
+                job.job
+                    .clone()
+                    .filter(|_| this.play != Play::Unsupported && job.state == CheckState::Manual),
+                |row, id| {
+                    let entity = entity.clone();
+                    let starting = this.playing() == Some(id.as_str());
+                    row.child(
+                        Button::new(("runs.job.play", index))
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
                             .child(
-                                lucide(if waiting {
-                                    LucideIcon::ShieldAlert
-                                } else {
-                                    check_icon(run.state)
-                                })
-                                .size(px(20.))
-                                .text_color(color),
+                                lucide(LucideIcon::Play)
+                                    .size(px(12.))
+                                    .text_color(c.foreground),
                             )
+                            .label(if starting { "Starting…" } else { "Run" })
+                            .disabled(this.acting)
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let id = id.clone();
+                                entity.update(cx, |this, cx| this.play(id, cx));
+                            }),
+                    )
+                },
+            )
+            .when_some(job_url, |this, url| {
+                this.child(
+                    div()
+                        .id(("runs.job.web", index))
+                        .flex_none()
+                        .p(px(2.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c.accent))
+                        .tooltip(|_, cx| {
+                            crate::ui::tooltip::text_tooltip("Open job in browser".into(), cx)
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&url);
+                        })
+                        .child(
+                            lucide(LucideIcon::ExternalLink)
+                                .size(px(12.))
+                                .text_color(c.muted_foreground),
+                        ),
+                )
+            });
+        let row = match job.job.clone() {
+            Some(id) => {
+                let entity = entity.clone();
+                row.cursor_pointer()
+                    .hover(|s| s.bg(c.muted))
+                    .child(
+                        div()
+                            .id(("runs.job.log", index))
+                            .flex_none()
+                            .tooltip(move |_, cx| {
+                                crate::ui::tooltip::text_tooltip(
+                                    if is_open { "Hide log" } else { "Show log" }.into(),
+                                    cx,
+                                )
+                            })
                             .child(
-                                div()
-                                    .min_w_0()
-                                    .text_lg()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(run.title.clone()),
+                                lucide(if is_open {
+                                    LucideIcon::ChevronDown
+                                } else {
+                                    LucideIcon::ChevronRight
+                                })
+                                .size(px(14.))
+                                .text_color(c.muted_foreground),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(meta("Status", run_label(&run, &approvals)))
-                            .child(meta(
-                                if gitlab { "Pipeline" } else { "Workflow" },
-                                run.name.clone(),
-                            ))
-                            .child(meta("Branch", run.branch.clone()))
-                            .child(meta("Commit", short))
-                            .child(meta("Trigger", trigger(&run.event)))
-                            .when_some(run.actor.clone(), |this, actor| {
-                                this.child(meta("Started by", actor))
-                            })
-                            .child(meta("Started", when(&run.created_at))),
-                    )
-                    .when(!approvals.is_empty(), |page| {
-                        page.child(render_approvals(
-                            &entity,
-                            &approvals,
-                            this.approval_comment.as_ref(),
-                            this.reviewing,
-                            this.acting,
-                            &theme,
-                        ))
+                    .on_click(move |_, _, cx| {
+                        let id = id.clone();
+                        entity.update(cx, |this, cx| this.toggle_log(id, cx));
                     })
-                    .child(actions)
-                    .when_some(this.notice.clone(), |this, (ok, text)| {
-                        this.child(
-                            div()
-                                .text_sm()
-                                .text_color(if ok {
-                                    c.muted_foreground
-                                } else {
-                                    c.destructive
-                                })
-                                .child(text),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Jobs"),
-                            )
-                            .child(jobs),
-                    )
-                    .when_some(artifacts, |this, artifacts| {
-                        this.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child("Artifacts"),
-                                )
-                                .child(artifacts),
-                        )
-                    }),
-            );
-            match log_panel {
-                Some(panel) => {
-                    Resizable::new("runs.log-split", "Resize run and log", px(this.log_split))
-                        .vertical()
-                        .first(page.size_full())
-                        .second(panel)
-                        .first_limits(PaneLimits::new(px(120.), px(2000.)))
-                        .second_limits(PaneLimits::new(px(200.), px(4000.)))
-                        .on_resize(cx.listener(|this, height: &gpui_kit::Pixels, _, cx| {
-                            this.log_split = f32::from(*height);
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                }
-                None => page.h_full().into_any_element(),
             }
-        })
+            None => row,
+        };
+        row.into_any_element()
     }
 }
 
@@ -1720,45 +1908,40 @@ pub(crate) fn downloads_dir() -> PathBuf {
     if downloads.is_dir() { downloads } else { home }
 }
 
-/// A failed job's annotations: each a level icon, `path:line` and the
-/// message. Clicking one opens its file at the line.
-fn render_annotations(
+/// One of a failed job's annotations: a level icon, `path:line` and the
+/// message, set in under its job. Clicking it opens its file at the line.
+fn render_annotation(
     entity: &Entity<RunsView>,
-    job: usize,
-    annotations: &[&CiAnnotation],
+    index: usize,
+    annotation: &CiAnnotation,
     theme: &UiTheme,
-) -> gpui_kit::Div {
+) -> AnyElement {
     let c = &theme.colors;
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .gap(px(1.))
+    let (icon, color) = match annotation.level {
+        AnnotationLevel::Failure => (LucideIcon::CircleX, c.destructive),
+        AnnotationLevel::Warning => (LucideIcon::TriangleAlert, c.warning),
+        AnnotationLevel::Notice => (LucideIcon::Info, c.muted_foreground),
+    };
+    let place = if annotation.start_line > 0 {
+        format!("{}:{}", annotation.path, annotation.start_line)
+    } else {
+        annotation.path.clone()
+    };
+    let message = match &annotation.title {
+        Some(title) if !annotation.message.starts_with(title.as_str()) => {
+            format!("{title}: {}", annotation.message)
+        }
+        _ => annotation.message.clone(),
+    };
+    let entity = entity.clone();
+    let path = annotation.path.clone();
+    let line = annotation.start_line;
+    div()
         .ml(px(31.))
         .mr(px(8.))
-        .mb(px(4.));
-    for (index, annotation) in annotations.iter().enumerate() {
-        let (icon, color) = match annotation.level {
-            AnnotationLevel::Failure => (LucideIcon::CircleX, c.destructive),
-            AnnotationLevel::Warning => (LucideIcon::TriangleAlert, c.warning),
-            AnnotationLevel::Notice => (LucideIcon::Info, c.muted_foreground),
-        };
-        let place = if annotation.start_line > 0 {
-            format!("{}:{}", annotation.path, annotation.start_line)
-        } else {
-            annotation.path.clone()
-        };
-        let message = match &annotation.title {
-            Some(title) if !annotation.message.starts_with(title.as_str()) => {
-                format!("{title}: {}", annotation.message)
-            }
-            _ => annotation.message.clone(),
-        };
-        let entity = entity.clone();
-        let path = annotation.path.clone();
-        let line = annotation.start_line;
-        list = list.child(
+        .child(
             div()
-                .id(("runs.annotation", job * 1000 + index))
+                .id(("runs.annotation", index))
                 .flex()
                 .items_start()
                 .gap(px(8.))
@@ -1794,103 +1977,84 @@ fn render_annotations(
                         )
                         .child(div().text_sm().child(message)),
                 ),
-        );
-    }
-    list
+        )
+        .into_any_element()
 }
 
-/// A run's artifacts: name, size, and Download, or Expired once the host
-/// deleted it.
-fn render_artifacts(
+/// One of a run's artifacts: name, size, and Download, or Expired once
+/// the host deleted it.
+fn render_artifact(
     entity: &Entity<RunsView>,
-    artifacts: Option<&Result<Vec<CiArtifact>, SharedString>>,
+    index: usize,
+    artifact: &CiArtifact,
     downloading: Option<&str>,
     theme: &UiTheme,
 ) -> AnyElement {
     let c = &theme.colors;
-    let note = |text: SharedString, color| {
-        div()
-            .text_sm()
-            .text_color(color)
-            .child(text)
-            .into_any_element()
-    };
-    let artifacts = match artifacts {
-        None => return note("Reading artifacts…".into(), c.muted_foreground),
-        Some(Err(error)) => return note(error.clone(), c.destructive),
-        Some(Ok(artifacts)) if artifacts.is_empty() => {
-            return note("This run kept no artifacts.".into(), c.muted_foreground);
-        }
-        Some(Ok(artifacts)) => artifacts,
-    };
-    let mut list = div().flex().flex_col().gap(px(2.));
-    for (index, artifact) in artifacts.iter().enumerate() {
-        let mut details = Vec::new();
-        if let Some(size) = artifact.size {
-            details.push(file_size(size));
-        }
-        if artifact.expired {
-            details.push("Expired".to_owned());
-        } else if let Some(date) = artifact.expires_at.as_deref() {
-            details.push(format!("Kept until {}", date.get(..10).unwrap_or(date)));
-        }
-        let busy = downloading == Some(artifact.id.as_str());
-        let row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(8.))
-            .py(px(5.))
-            .rounded(px(6.))
-            .child(
-                lucide(LucideIcon::Package)
-                    .size(px(15.))
-                    .text_color(c.muted_foreground),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_sm()
-                            .when(artifact.expired, |this| this.text_color(c.muted_foreground))
-                            .child(artifact.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c.muted_foreground)
-                            .child(details.join(" · ")),
-                    ),
-            );
-        let row = if artifact.expired {
-            row
-        } else {
-            let entity = entity.clone();
-            let artifact = artifact.clone();
-            row.child(
-                Button::new(("runs.artifact.download", index))
-                    .variant(ButtonVariant::Outline)
-                    .size(ButtonSize::Sm)
-                    .child(
-                        lucide(LucideIcon::Download)
-                            .size(px(14.))
-                            .text_color(c.foreground),
-                    )
-                    .label(if busy { "Downloading…" } else { "Download" })
-                    .disabled(downloading.is_some())
-                    .on_click(move |_, _, cx| {
-                        let artifact = artifact.clone();
-                        entity.update(cx, |this, cx| this.download(artifact, cx));
-                    }),
-            )
-        };
-        list = list.child(row);
+    let mut details = Vec::new();
+    if let Some(size) = artifact.size {
+        details.push(file_size(size));
     }
-    list.into_any_element()
+    if artifact.expired {
+        details.push("Expired".to_owned());
+    } else if let Some(date) = artifact.expires_at.as_deref() {
+        details.push(format!("Kept until {}", date.get(..10).unwrap_or(date)));
+    }
+    let busy = downloading == Some(artifact.id.as_str());
+    let row = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(6.))
+        .child(
+            lucide(LucideIcon::Package)
+                .size(px(15.))
+                .text_color(c.muted_foreground),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_sm()
+                        .when(artifact.expired, |this| this.text_color(c.muted_foreground))
+                        .child(artifact.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(details.join(" · ")),
+                ),
+        );
+    let row = if artifact.expired {
+        row
+    } else {
+        let entity = entity.clone();
+        let artifact = artifact.clone();
+        row.child(
+            Button::new(("runs.artifact.download", index))
+                .variant(ButtonVariant::Outline)
+                .size(ButtonSize::Sm)
+                .child(
+                    lucide(LucideIcon::Download)
+                        .size(px(14.))
+                        .text_color(c.foreground),
+                )
+                .label(if busy { "Downloading…" } else { "Download" })
+                .disabled(downloading.is_some())
+                .on_click(move |_, _, cx| {
+                    let artifact = artifact.clone();
+                    entity.update(cx, |this, cx| this.download(artifact, cx));
+                }),
+        )
+    };
+    row.into_any_element()
 }
 
 /// What started a run, in words: GitHub's and Gitea's event names, and

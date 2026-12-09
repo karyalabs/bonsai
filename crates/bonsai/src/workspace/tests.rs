@@ -1249,6 +1249,7 @@ mod hosted {
 
     mod detail_rows;
     mod open_requests;
+    mod open_screens;
 
     /// Answers each request with the first body whose key the URL contains.
     struct Canned(Vec<(&'static str, String)>);

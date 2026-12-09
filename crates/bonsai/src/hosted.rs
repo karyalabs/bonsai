@@ -49,7 +49,7 @@ mod merge_blockers;
 mod merge_options;
 mod review;
 mod reviewers;
-mod rows;
+pub(crate) mod rows;
 mod search;
 mod unsent;
 

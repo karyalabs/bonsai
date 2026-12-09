@@ -16,10 +16,10 @@ const OVERDRAW: f32 = 300.;
 /// One row of a list: what to draw, and what the list keeps of it from
 /// one frame to the next.
 #[derive(Clone, Debug)]
-pub(super) struct Row<R> {
+pub(crate) struct Row<R> {
     /// What the row draws. It may say where its data is (a comment's
     /// index), which changes as rows come and go above it.
-    pub(super) row: R,
+    pub(crate) row: R,
     mark: Mark,
 }
 
@@ -39,7 +39,7 @@ struct Mark {
 }
 
 /// A number that stands for `value`.
-pub(super) fn hash_of(value: impl Hash) -> u64 {
+pub(crate) fn hash_of(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
@@ -47,7 +47,7 @@ pub(super) fn hash_of(value: impl Hash) -> u64 {
 
 impl<R> Row<R> {
     /// A row that draws `row` and is the thing `id` names.
-    pub(super) fn new(row: R, id: impl Hash) -> Self {
+    pub(crate) fn new(row: R, id: impl Hash) -> Self {
         Self {
             row,
             mark: Mark {
@@ -61,14 +61,14 @@ impl<R> Row<R> {
 
     /// The row with what its height follows from: when `stamp` differs
     /// from the last frame's, the row is measured again.
-    pub(super) fn stamped(mut self, stamp: impl Hash) -> Self {
+    pub(crate) fn stamped(mut self, stamp: impl Hash) -> Self {
         self.mark.stamp = hash_of(stamp);
         self
     }
 
     /// The row, measured again whenever it's near the screen: for the
     /// few rows whose height follows from too much to stamp.
-    pub(super) fn restless(mut self) -> Self {
+    pub(crate) fn restless(mut self) -> Self {
         self.mark.restless = true;
         self
     }
@@ -76,7 +76,7 @@ impl<R> Row<R> {
     /// The row with the input it holds. While that input has the
     /// keyboard the row is built even when scrolled out of view, so
     /// what's typed still reaches it.
-    pub(super) fn focusable(mut self, focus: Option<FocusHandle>) -> Self {
+    pub(crate) fn focusable(mut self, focus: Option<FocusHandle>) -> Self {
         self.mark.focus = focus;
         self
     }
@@ -84,7 +84,7 @@ impl<R> Row<R> {
 
 /// Of `inputs`, the one with the keyboard, or else the first: the one
 /// a row holding them all is kept for.
-pub(super) fn focused_of(
+pub(crate) fn focused_of(
     inputs: impl IntoIterator<Item = FocusHandle>,
     window: &Window,
 ) -> Option<FocusHandle> {
@@ -100,13 +100,13 @@ pub(super) fn focused_of(
 
 /// A [`ListState`] and what it was last told it lists: which thing (a
 /// pull request's Files, say), and its rows.
-pub(super) struct Rows<K> {
+pub(crate) struct Rows<K> {
     state: ListState,
     shown: RefCell<Option<(K, Vec<Mark>)>>,
 }
 
 impl<K: PartialEq> Rows<K> {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             shown: RefCell::new(None),
@@ -120,7 +120,7 @@ impl<K: PartialEq> Rows<K> {
     /// same things at the start and at the end, are replaced; of the
     /// rest, those with another stamp are measured again and keep their
     /// place.
-    pub(super) fn show<R>(&self, key: K, rows: &[Row<R>]) -> ListState {
+    pub(crate) fn show<R>(&self, key: K, rows: &[Row<R>]) -> ListState {
         let mut shown = self.shown.borrow_mut();
         let marks = || rows.iter().map(|row| row.mark.clone()).collect::<Vec<_>>();
         match &mut *shown {
@@ -216,7 +216,7 @@ impl<K: PartialEq> Rows<K> {
 
     /// Scrolls just far enough that row `at` shows: to the top of the
     /// pane when it's above, or isn't near what's drawn.
-    pub(super) fn reveal(&self, at: usize) {
+    pub(crate) fn reveal(&self, at: usize) {
         let top = self.state.logical_scroll_top();
         if at < top.item_ix || (at == top.item_ix && top.offset_in_item > Pixels::ZERO) {
             self.state.scroll_to(ListOffset {
@@ -236,19 +236,19 @@ impl<K: PartialEq> Rows<K> {
     }
 
     /// The first row on screen, counted from 0.
-    pub(super) fn top(&self) -> usize {
+    pub(crate) fn top(&self) -> usize {
         self.state.logical_scroll_top().item_ix
     }
 
     /// How far the first row on screen is scrolled past the pane's top.
     #[cfg(test)]
-    pub(super) fn top_offset(&self) -> f32 {
+    pub(crate) fn top_offset(&self) -> f32 {
         self.state.logical_scroll_top().offset_in_item.into()
     }
 
     /// Scrolls to `offset` into row `row`.
     #[cfg(test)]
-    pub(super) fn scroll_to(&self, row: usize, offset: f32) {
+    pub(crate) fn scroll_to(&self, row: usize, offset: f32) {
         self.state.scroll_to(ListOffset {
             item_ix: row,
             offset_in_item: px(offset),
@@ -257,7 +257,7 @@ impl<K: PartialEq> Rows<K> {
 
     /// Whether row `at` was wholly within the list when last drawn.
     #[cfg(test)]
-    pub(super) fn shows(&self, at: usize) -> bool {
+    pub(crate) fn shows(&self, at: usize) -> bool {
         let within = self.state.viewport_bounds();
         self.state
             .bounds_for_item(at)
@@ -265,7 +265,7 @@ impl<K: PartialEq> Rows<K> {
     }
 
     /// How many rows the list was last given.
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.shown
             .borrow()
             .as_ref()
@@ -274,7 +274,7 @@ impl<K: PartialEq> Rows<K> {
 
     /// Whether row `at` is kept built for the input `focus`.
     #[cfg(test)]
-    pub(super) fn holds_focus(&self, at: usize, focus: &FocusHandle) -> bool {
+    pub(crate) fn holds_focus(&self, at: usize, focus: &FocusHandle) -> bool {
         self.shown
             .borrow()
             .as_ref()

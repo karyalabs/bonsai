@@ -30,6 +30,10 @@ use crate::{
 /// How long a read stays fresh before the next change reads it again.
 const STALE: Duration = Duration::from_mins(5);
 
+/// How long after a read showing the Inbox reads it again: the age at
+/// which Pull Requests reads its list again, too.
+const SHOWN_STALE: Duration = Duration::from_mins(1);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Status {
     Loading,
@@ -174,6 +178,26 @@ impl InboxView {
             }
             _ => self.load(cx),
         }
+    }
+
+    /// The Inbox is shown: reads the list, unless it's being read or was
+    /// read in the last minute, as it is in the background when the
+    /// repository opens. Reload reads it whenever it's asked.
+    pub fn activate(&mut self, cx: &mut Context<Self>) {
+        self.activate_at(Instant::now(), cx);
+    }
+
+    /// [`Self::activate`] at `now`.
+    pub fn activate_at(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let reading = self.task.is_some();
+        let read = self.status == Status::Ready
+            && self
+                .read_at
+                .is_some_and(|at| now.saturating_duration_since(at) < SHOWN_STALE);
+        if reading || read {
+            return;
+        }
+        self.load(cx);
     }
 
     /// Reads the list again when `force` is set or the last read is stale,

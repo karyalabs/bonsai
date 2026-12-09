@@ -146,6 +146,23 @@ list and its first issue, the repository already open):
 | Show Issues, GitHub | 3, 1 of them a 304 | 2 |
 | Show Issues, GitLab | 5, 1 of them a 304 | 4 |
 
+A fourth pass, by `workspace::tests::hosted::open_screens`, which counts
+what showing CI Runs, Releases and the Inbox asks for (GitHub, the
+repository already open):
+
+| What | Before | After |
+|---|---|---|
+| Show the Inbox | 1, the list the repository's opening just read, whole | 0 |
+| Show the Inbox again within a minute | 1, whole | 0 |
+| Show CI Runs (the runs, the workflows, and a failed run's jobs, artifacts, annotations and log) | 6 | the same |
+| A poll while a run is going | 2 to 4 answers of 304 | the same |
+| Show Releases | 1 | the same |
+| Show Releases again | 1 answer of 304 | the same |
+
+CI Runs and Releases already read each thing once: a run's jobs are
+asked for twice (for the list and for its annotations), at once, so
+they go out once.
+
 - **GETs are conditional.** `ConditionalClient` (bonsai-providers) keeps
   each answer that carries an `ETag` or `Last-Modified` and asks again
   with `If-None-Match`, or `If-Modified-Since` where there is no `ETag`
@@ -156,7 +173,10 @@ list and its first issue, the repository already open):
   sends weak ETags and answers 304 to them, as do the others where they
   send validators. The answers are kept in memory, up to 32 MB in all,
   least recently used out first, keyed by the URL and every header sent
-  (so by account). Requests with a body, or their own conditions or
+  (so by account). The images comments show are kept apart, up to 16 MB
+  of them: they were in the same 32 MB, where five screenshots of 7 MB
+  pushed out every list and conversation kept, each then read whole
+  again. Now an image only ever makes way for another image. Requests with a body, or their own conditions or
   `Cache-Control` (GitHub's notifications, whose "not modified" misses a
   read on its website), go as they are. Identical GETs in flight at once
   go out once: GitLab's merge request, read for its merge and its branch
@@ -186,6 +206,17 @@ list and its first issue, the repository already open):
   opens. Where the host gives names with the people (not GitHub), they
   are still read with an item whose assignees have no name yet, so its
   assignees read as before.
+- **The Inbox shows what was just read.** The repository's
+  notifications are read as it opens, for the sidebar's count, and
+  showing the Inbox read them again, whole (GitHub's notifications
+  aren't asked about conditionally), dropping a read still on its way
+  to start another. It now reads when the last read is a minute old
+  (the age at which Pull Requests reads its list again) or failed, and
+  leaves a read that's going alone. Reload reads whenever it's asked.
+- **Who is asked to review is read in pages.** GitHub's
+  `requested_reviewers` was read as one page, GitHub's 30 by default,
+  so those asked past it didn't show as asked. It is read 100 at a time
+  now, following `Link` as the reviews are.
 - **The files for `CODEOWNERS` wait for the reviewer menu.** They put code
   owners first in that menu and nowhere else, so they are read when it
   opens on a pull request (or when Files shows), not with each pull
@@ -276,12 +307,53 @@ the pull request. Check real frames on a Mac as for History, above.
   `uniform_list` and searches off the main thread; the measurements are
   there to keep it so.
 
+### CI Runs, Releases and the Inbox
+
+Measured on 2026-12-09 by `screens::large_other_screens`, the same way:
+a fake GitHub, a 1400 × 900 window with the list beside what's selected,
+and the median of 40 frames.
+
+| What | Before | After | Budget |
+|---|---|---|---|
+| Open a failed run of 100 jobs, 1,000 annotations and 300 artifacts | 343 ms | 17 to 40 ms | 250 ms |
+| Scroll that run, a frame | 36.7 ms | 1.1 ms | 8 ms |
+| Scroll the list of 30 runs beside it, a frame | 35.2 ms | 1.0 ms | 8 ms |
+| Open a release of 300 files and 600 lines of notes | 130 ms | 7 to 9 ms | 250 ms |
+| Scroll that release's files, a frame | 14.4 ms | 0.8 to 0.9 ms | 8 ms |
+| Scroll the list of 30 releases beside them, a frame | 14.1 ms | 0.8 ms | 8 ms |
+| Scroll its 600 lines of notes, a frame | 14.4 ms | 7.9 to 8.8 ms | none (see the limits) |
+| Open an inbox of 50 notifications | 9.5 ms | the same | 250 ms |
+| Scroll that inbox, a frame | 1.1 ms | the same | 8 ms |
+
+- **A run's and a release's detail panes are lists of rows**, as the
+  pull request's is, kept in step by the same `hosted::rows::Rows`. Each
+  was one scrolling box that built everything in it on every frame, so
+  a frame of the whole window cost that even when only the list beside
+  it moved. A run is its top (title, facts, approvals, actions), then a
+  row for each job, each annotation under its job, and each artifact; a
+  release is its top, a row for each file, and its notes. A job's
+  annotations were found by comparing every annotation with every job
+  on each frame, and the annotations were copied each frame; they are
+  now grouped once a frame and read in place.
+- **The lists needed nothing.** Hosts give 30 runs, 30 releases and 50
+  notifications at most, and none of these lists pages, so each builds
+  at most that many rows: about 1 ms a frame.
+
+What this changes for the reader: another run or release starts at the
+top (the old box kept the last one's scroll offset).
+
 What this changes for the reader: opening another pull request or
 section starts at the top (the old box kept the last one's scroll
 offset), and a pull request selected from elsewhere (a `#12` in a
 comment, the inbox) has its row in the list scrolled into view.
 
 ## Known limits
+
+- A release's notes are one row, as a comment is, built whole while any
+  of it is on screen: 600 lines of them cost 7.9 to 8.8 ms a frame
+  in the test window, over the 8 ms a frame is held to. Splitting
+  Markdown into rows would have to keep lists, link definitions and
+  HTML blocks whole, which the text view doesn't offer.
 
 - The first History page waits on `git log --topo-order` over every branch
   and tag: 130 ms here. With a ref on an old commit, Git has to walk down to

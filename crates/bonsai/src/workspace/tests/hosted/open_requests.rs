@@ -57,11 +57,11 @@ impl Host {
     }
 
     /// Answers the next request whose path ends with `path` with an error.
-    fn fail_once(&self, path: &'static str) {
+    pub(super) fn fail_once(&self, path: &'static str) {
         self.failing.lock().unwrap().push(path);
     }
 
-    fn take(&self) -> Vec<Seen> {
+    pub(super) fn take(&self) -> Vec<Seen> {
         std::mem::take(&mut *self.seen.lock().unwrap())
     }
 }
@@ -181,6 +181,31 @@ fn open_section<'a>(
     tempfile::TempDir,
     Vec<Seen>,
 ) {
+    let (workspace, cx, dir, _) = open_repository(cx, remote, gitlab, host);
+    if issues {
+        cx.dispatch_action(commands::ShowIssues);
+    } else {
+        cx.dispatch_action(commands::ShowPullRequests);
+    }
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    (view, cx, dir, host.take())
+}
+
+/// Opens a repository cloned from `remote` with `host` answering, as the
+/// app sends requests, and waits for what opening it reads: the branch
+/// badges' open pull requests and the commit composer's open issues.
+pub(super) fn open_repository<'a>(
+    cx: &'a mut TestAppContext,
+    remote: &str,
+    gitlab: bool,
+    host: &Arc<Host>,
+) -> (
+    gpui_kit::Entity<crate::workspace::Workspace>,
+    &'a mut gpui_kit::VisualTestContext,
+    tempfile::TempDir,
+    Vec<Seen>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let local = root.join("engine");
@@ -231,14 +256,7 @@ fn open_section<'a>(
         1,
         "{opening:?}"
     );
-    if issues {
-        cx.dispatch_action(commands::ShowIssues);
-    } else {
-        cx.dispatch_action(commands::ShowPullRequests);
-    }
-    settle(cx);
-    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
-    (view, cx, dir, host.take())
+    (workspace, cx, dir, opening)
 }
 
 /// Runs everything started, drawing the window in between so what the
@@ -253,7 +271,7 @@ pub(super) fn settle(cx: &mut gpui_kit::VisualTestContext) {
 
 /// What was asked, as `GET path` (`POST` for any other method), the host
 /// and query left out, sorted, with ` 304` on those answered so.
-fn asked(seen: &[Seen], api: &str) -> Vec<String> {
+pub(super) fn asked(seen: &[Seen], api: &str) -> Vec<String> {
     let mut asked: Vec<String> = seen
         .iter()
         .map(|s| {

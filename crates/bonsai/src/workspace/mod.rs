@@ -3565,7 +3565,7 @@ impl Workspace {
         if section == Section::Inbox
             && let Some(inbox) = self.inbox_view()
         {
-            inbox.update(cx, InboxView::load);
+            inbox.update(cx, InboxView::activate);
         }
         if let Some(view) = self.ensure_hosted(cx) {
             view.update(cx, HostedView::activate);
