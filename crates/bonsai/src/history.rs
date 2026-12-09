@@ -65,9 +65,9 @@ pub enum HistoryEvent {
     EditCommits(EditCommits),
     /// Show this commit's files in Files.
     BrowseFiles(Oid),
-    /// Mark this commit good or bad in a bisect, starting one for the goal
-    /// if needed.
-    Bisect(Oid, BisectVerdict, BisectGoal),
+    /// Marks a commit, starting a bisect over `BisectScope`'s commits when
+    /// none is running.
+    Bisect(Oid, BisectVerdict, BisectGoal, bonsai_git::BisectScope),
     /// Open Compare with the newer commit (second) against the older.
     Compare(Oid, Oid),
     /// Show Changes: a split commit's changes wait there.
@@ -1940,6 +1940,16 @@ impl HistoryView {
             .is_some_and(|head| on_linear_line(&self.commits, &head.oid, oid))
     }
 
+    /// What a new bisect looks at: what History shows, the branch's own
+    /// line in First Parent Only, and only the filtered path's commits.
+    #[must_use]
+    pub fn bisect_scope(&self) -> bonsai_git::BisectScope {
+        bonsai_git::BisectScope {
+            first_parent: self.first_parent,
+            paths: self.search.filter.path.iter().cloned().collect(),
+        }
+    }
+
     /// Push Up to Here, for an unpushed commit before the tip of the
     /// current branch, when its upstream has nothing the branch lacks.
     /// Like Sign Commits from Here, only on the branch's own line: a merge
@@ -2317,17 +2327,34 @@ impl HistoryView {
             &self.model.downgrade(),
             cx,
         ));
+        let scope = self.bisect_scope();
+        let bisecting = self
+            .model
+            .read(cx)
+            .snapshot()
+            .is_some_and(|s| s.operation == Some(bonsai_git::InProgress::Bisect));
+        let scope_note = scope.describe().filter(|_| !bisecting);
         let bisect =
             |id: &'static str, label: &'static str, verdict: BisectVerdict, goal: BisectGoal| {
                 let this = this.clone();
                 let oid = oid.clone();
+                let scope = scope.clone();
                 MenuItem::new(id, label).on_click(move |_, _, cx| {
                     let _ = this.update(cx, |_, cx| {
-                        cx.emit(HistoryEvent::Bisect(oid.clone(), verdict, goal));
+                        cx.emit(HistoryEvent::Bisect(
+                            oid.clone(),
+                            verdict,
+                            goal,
+                            scope.clone(),
+                        ));
                     });
                 })
             };
-        items.push(
+        let scoped = |item: MenuItem| match &scope_note {
+            Some(note) => item.description(note.clone()),
+            None => item,
+        };
+        items.push(scoped(
             MenuItem::submenu(
                 "history.bisect",
                 "Find a Bad Commit",
@@ -2347,8 +2374,8 @@ impl HistoryView {
                 ],
             )
             .icon(LucideIcon::Crosshair),
-        );
-        items.push(
+        ));
+        items.push(scoped(
             MenuItem::submenu(
                 "history.bisect-fix",
                 "Find the Fix",
@@ -2368,7 +2395,7 @@ impl HistoryView {
                 ],
             )
             .icon(LucideIcon::Wrench),
-        );
+        ));
         if let Some(current) = self.current_branch(cx) {
             let merge = commit.parents.len() > 1;
             let reset = |id: &'static str, label: &'static str, mode: ResetMode| {
