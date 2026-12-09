@@ -51,7 +51,15 @@ impl Repository {
 
     /// Commits the index with `message` and the given options.
     pub fn commit_with_options(&self, message: &str, options: CommitOptions) -> Result<Oid> {
-        let mut args = vec!["commit", "--file=-", "--cleanup=strip"];
+        // Lines starting with `#`, such as `#123 Fix` or a Markdown heading,
+        // are the user's: the composer drops a template's comments itself.
+        let mut args = vec!["commit", "--file=-", "--cleanup=whitespace"];
+        // `--signoff` puts its trailer above trailing comment lines, which
+        // stay now; a comment character no line starts with keeps it last.
+        let unused = format!("core.commentChar={}", unused_comment_char(message));
+        if options.sign_off {
+            args.splice(0..0, ["-c", unused.as_str()]);
+        }
         if options.amend {
             args.push("--amend");
         }
@@ -187,11 +195,36 @@ impl Repository {
             .filter(|text| !text.is_empty()))
     }
 
+    /// What starts a comment line in a commit message: `core.commentString`
+    /// or `core.commentChar`, `#` when neither is set or Git picks one
+    /// (`auto`).
+    #[must_use]
+    pub fn comment_prefix(&self) -> String {
+        ["core.commentString", "core.commentChar"]
+            .iter()
+            .find_map(|key| {
+                let output = self
+                    .git()
+                    .run_unchecked(
+                        &self
+                            .git()
+                            .command(["config", "--get", key])
+                            .cwd(self.root()),
+                    )
+                    .ok()?;
+                let value = output.stdout_lossy().trim_end_matches('\n').to_owned();
+                (output.status.success() && !value.is_empty()).then_some(value)
+            })
+            .filter(|value| value != "auto")
+            .unwrap_or_else(|| "#".to_owned())
+    }
+
     /// The message Git prepared for the next commit: a merge's (`MERGE_MSG`,
     /// with its conflict notes as comments) or a squash merge's
     /// (`SQUASH_MSG`). `None` when there is none.
     #[must_use]
     pub fn prepared_message(&self) -> Option<String> {
+        let comment = self.comment_prefix();
         ["MERGE_MSG", "SQUASH_MSG"].iter().find_map(|name| {
             std::fs::read_to_string(self.git_dir().join(name))
                 .ok()
@@ -200,7 +233,7 @@ impl Repository {
                 // only; its message is in SQUASH_MSG.
                 .filter(|text| {
                     text.lines()
-                        .any(|line| !line.starts_with('#') && !line.trim().is_empty())
+                        .any(|line| !line.starts_with(&comment) && !line.trim().is_empty())
                 })
         })
     }
@@ -260,4 +293,13 @@ impl Repository {
             _ => Signing::OpenPgp,
         }))
     }
+}
+
+/// A comment character no line of `message` starts with, so Git treats
+/// none of them as comments.
+fn unused_comment_char(message: &str) -> char {
+    "#;!@$%&|:~^*=+"
+        .chars()
+        .find(|c| !message.lines().any(|line| line.starts_with(*c)))
+        .unwrap_or('#')
 }

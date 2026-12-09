@@ -37,18 +37,48 @@ const NEEDS_STAGED: &str = "Stage a file to commit";
 const NEEDS_SUMMARY: &str = "Write a summary to commit";
 const NEEDS_TEMPLATE: &str = "Fill in the commit template to commit";
 
-/// A message with Git's comment lines removed and spacing trimmed, as
-/// `--cleanup=strip` leaves it.
+/// A message with its comment lines (starting with `comment`) removed and
+/// spacing trimmed, as `--cleanup=strip` leaves it. For messages Git wrote,
+/// such as a merge's, whose comments are notes to the reader.
 #[must_use]
-pub fn strip_comments(message: &str) -> String {
+pub fn strip_comments(message: &str, comment: &str) -> String {
+    tidy(
+        &message
+            .lines()
+            .filter(|line| !line.starts_with(comment))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// `message` with trailing spaces and surrounding blank lines trimmed.
+fn tidy(message: &str) -> String {
     message
         .lines()
-        .filter(|line| !line.starts_with('#'))
         .map(str::trim_end)
         .collect::<Vec<_>>()
         .join("\n")
         .trim()
         .to_owned()
+}
+
+/// `message` without the comment lines it still has from `template`, so
+/// Git can keep every other line, ones starting with `#` included.
+#[must_use]
+pub fn drop_template_comments(message: &str, template: Option<&str>, comment: &str) -> String {
+    let Some(template) = template else {
+        return message.to_owned();
+    };
+    let comments: Vec<&str> = template
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| line.starts_with(comment))
+        .collect();
+    message
+        .lines()
+        .filter(|line| !(line.starts_with(comment) && comments.contains(&line.trim_end())))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Adds a trailer such as `Co-authored-by: …` to the end of a commit body,
@@ -223,6 +253,8 @@ pub struct CommitComposer {
     recent_menu: Entity<MenuState>,
     /// The `commit.template` text each new message starts from.
     template: Option<String>,
+    /// What starts a comment line, from `core.commentChar`.
+    comment: String,
     /// The message Git prepared after a merge or squash merge, which a new
     /// message starts from instead.
     prepared: Option<String>,
@@ -364,6 +396,7 @@ impl CommitComposer {
             recent: Vec::new(),
             recent_menu,
             template: None,
+            comment: "#".to_owned(),
             offer_prepared: false,
             prepared: None,
             authors: Vec::new(),
@@ -477,27 +510,37 @@ impl CommitComposer {
     /// Whether the message is empty, or the template or Git's prepared
     /// message as it was filled in.
     fn is_untouched(&self, cx: &gpui_kit::App) -> bool {
-        let message = strip_comments(&self.message(cx));
+        let message = self.written(cx);
         message.is_empty()
             || self.is_template(cx)
             || self
                 .prepared
                 .as_deref()
-                .is_some_and(|prepared| message == strip_comments(prepared))
+                .is_some_and(|prepared| message == strip_comments(prepared, &self.comment))
+    }
+
+    /// The message as it would be committed: without the template's
+    /// comments, but with any line the user wrote, `#` ones too.
+    fn written(&self, cx: &gpui_kit::App) -> String {
+        tidy(&drop_template_comments(
+            &self.message(cx),
+            self.template.as_deref(),
+            &self.comment,
+        ))
     }
 
     /// Whether the message is the commit template, not yet filled in.
     fn is_template(&self, cx: &gpui_kit::App) -> bool {
         self.template
             .as_deref()
-            .is_some_and(|template| strip_comments(&self.message(cx)) == strip_comments(template))
+            .is_some_and(|template| self.written(cx) == strip_comments(template, &self.comment))
     }
 
     /// Empties the message, or fills it with Git's prepared message or the
     /// commit template.
     fn reset_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let start = match &self.prepared {
-            Some(prepared) => strip_comments(prepared),
+            Some(prepared) => strip_comments(prepared, &self.comment),
             None => self.template.clone().unwrap_or_default(),
         };
         self.set_message(&start, window, cx);
@@ -556,7 +599,7 @@ impl CommitComposer {
     /// Replaces the draft with Git's prepared message.
     pub fn use_prepared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prepared) = self.prepared.clone() {
-            self.set_message(&strip_comments(&prepared), window, cx);
+            self.set_message(&strip_comments(&prepared, &self.comment), window, cx);
         }
         self.offer_prepared = false;
         cx.notify();
@@ -582,10 +625,11 @@ impl CommitComposer {
                     .unwrap_or_default(),
                 repository.commit_template().ok().flatten(),
                 repository.prepared_message(),
+                repository.comment_prefix(),
             )
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (signing, sign_off, recent, authors, template, prepared) = task.await;
+            let (signing, sign_off, recent, authors, template, prepared, comment) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.signing = signing;
                 if this.sign_off != sign_off {
@@ -597,6 +641,7 @@ impl CommitComposer {
                 // A new template fills an untouched message box.
                 let untouched = this.is_untouched(cx);
                 this.template = template;
+                this.comment = comment;
                 this.prepared = prepared;
                 if untouched && !this.amend {
                     this.reset_message(window, cx);
@@ -1057,7 +1102,8 @@ impl CommitComposer {
         if self.blocker(cx).is_some() {
             return;
         }
-        let message = self.message(cx);
+        let message =
+            drop_template_comments(&self.message(cx), self.template.as_deref(), &self.comment);
         let options = CommitOptions {
             amend: self.amend,
             sign_off: self.sign_off,
@@ -1288,7 +1334,9 @@ impl Render for CommitComposer {
                 let summary = self
                     .prepared
                     .as_deref()
-                    .map_or_default(|prepared| split_message(&strip_comments(prepared)).0);
+                    .map_or_default(|prepared| {
+                        split_message(&strip_comments(prepared, &self.comment)).0
+                    });
                 this.child(
                     div()
                         .flex()
@@ -1685,12 +1733,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn drops_only_the_templates_comment_lines() {
+        assert_eq!(
+            drop_template_comments(
+                "#123 Fix\n\n# Why?\nBecause.",
+                Some("Area:\n\n# Why?  \n"),
+                "#"
+            ),
+            "#123 Fix\n\nBecause."
+        );
+        assert_eq!(drop_template_comments("# Heading", None, "#"), "# Heading");
+        assert_eq!(
+            drop_template_comments("Fix\n; Why?", Some("; Why?"), ";"),
+            "Fix",
+            "core.commentChar is followed"
+        );
+    }
+
+    #[test]
     fn strips_comments_like_git() {
         assert_eq!(
-            strip_comments("Area: fix\n\n# Why?\nBecause.  \n"),
+            strip_comments("Area: fix\n\n# Why?\nBecause.  \n", "#"),
             "Area: fix\n\nBecause."
         );
-        assert_eq!(strip_comments("# only a comment\n"), "");
+        assert_eq!(strip_comments("# only a comment\n", "#"), "");
     }
 
     #[test]
@@ -2224,7 +2290,13 @@ mod tests {
             assert_eq!(composer.blocker(cx), Some(NEEDS_TEMPLATE));
         });
         composer.update_in(cx, |composer, window, cx| {
-            composer.set_message("Mill: add a\n\n# Why?\nIt grinds.", window, cx);
+            composer.set_message("Area:\n\n# Why?\n# Fixes #42", window, cx);
+            assert!(
+                !composer.is_untouched(cx),
+                "a line the user wrote is a change, even one starting with #"
+            );
+            assert_eq!(composer.blocker(cx), None);
+            composer.set_message("Mill: add a\n\n# Why?\nIt grinds.\n# Fixes #42", window, cx);
             composer.commit(cx);
         });
         cx.run_until_parked();
@@ -2235,7 +2307,8 @@ mod tests {
         let repository = model.read_with(cx, |model, _| model.repository().clone());
         assert_eq!(
             repository.recent_messages(5).unwrap(),
-            ["Mill: add a\n\nIt grinds."]
+            ["Mill: add a\n\nIt grinds.\n# Fixes #42"],
+            "the template's comment goes, a line the user wrote stays"
         );
     }
 

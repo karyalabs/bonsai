@@ -29,11 +29,14 @@ fn commits_amends_and_lists_recent_messages() {
     std::fs::write(dir.path().join("a.txt"), "a").unwrap();
     repository.stage_all().unwrap();
     let first = repository
-        .commit("Add a\n\nThe first file.\n# a comment is stripped\n", false)
+        .commit(
+            "Add a\n\nThe first file.\n# Kept, as the user wrote it\n\n\n",
+            false,
+        )
         .unwrap();
     assert_eq!(
         repository.last_commit_message().unwrap().as_deref(),
-        Some("Add a\n\nThe first file.")
+        Some("Add a\n\nThe first file.\n# Kept, as the user wrote it")
     );
 
     std::fs::write(dir.path().join("b.txt"), "b").unwrap();
@@ -43,7 +46,10 @@ fn commits_amends_and_lists_recent_messages() {
     assert_ne!(amended, first);
     assert_eq!(
         repository.recent_messages(5).unwrap(),
-        ["Add b, better", "Add a\n\nThe first file."]
+        [
+            "Add b, better",
+            "Add a\n\nThe first file.\n# Kept, as the user wrote it"
+        ]
     );
     assert_eq!(repository.snapshot().unwrap().changes.len(), 0);
 }
@@ -166,4 +172,34 @@ fn signs_off_and_skips_hooks_when_asked() {
         repository.commit_message("HEAD").unwrap(),
         "Add a\n\nSigned-off-by: Bonsai <bonsai@example.com>"
     );
+}
+
+#[test]
+fn a_sign_off_goes_last_even_after_a_line_starting_with_a_hash() {
+    let (dir, repository) = repository();
+    std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+    repository.stage_all().unwrap();
+    repository
+        .commit_with_options(
+            "Fix\n\nBody.\n# Fixes #42",
+            bonsai_git::CommitOptions {
+                sign_off: true,
+                ..bonsai_git::CommitOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        repository.last_commit_message().unwrap().as_deref(),
+        Some("Fix\n\nBody.\n# Fixes #42\n\nSigned-off-by: Bonsai <bonsai@example.com>")
+    );
+}
+
+#[test]
+fn reads_the_comment_prefix() {
+    let (dir, repository) = repository();
+    assert_eq!(repository.comment_prefix(), "#");
+    config(dir.path(), "core.commentChar", "auto");
+    assert_eq!(repository.comment_prefix(), "#");
+    config(dir.path(), "core.commentChar", ";");
+    assert_eq!(repository.comment_prefix(), ";");
 }
