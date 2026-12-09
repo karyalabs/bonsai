@@ -48,6 +48,9 @@ step on every screen.
   author" in History's menu) has an Author field above the message,
   prefilled with `Name <email>`. Leave it as it is to keep the author.
   (#258)
+- **Change a commit's date, or make it yours.** Reword's editor has a
+  Date field, which sets both the author and committer date, and a Use
+  Mine button that fills in your own name and email. (#285)
 - **Search filters.** History's search now says "Search commits". A filter
   button beside it lists `author:`, `path:`, `since:` and `code:`, and
   adds the one you pick to the search. (#253)
