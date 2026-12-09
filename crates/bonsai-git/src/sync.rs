@@ -172,6 +172,9 @@ fn with_progress(
     command
 }
 
+/// Tags named per push or fetch, to stay under the argument limit.
+const TAG_BATCH: usize = 200;
+
 impl Repository {
     fn network(
         &self,
@@ -622,22 +625,30 @@ impl Repository {
                 })
                 .collect()
         };
-        if !push.is_empty() {
-            let mut args: Vec<OsString> = vec!["push".into(), "--".into(), remote.into()];
-            args.extend(refs(push, false));
-            self.network(args, None, None)?;
-        }
-        if !fetch.is_empty() {
+        // Fetch first: a push the remote refuses (no rights, a protected
+        // tag) shouldn't also keep the remote's new tags away. Names go in
+        // batches so thousands of tags stay under the argument limit.
+        let mut failure = None;
+        for names in fetch.chunks(TAG_BATCH) {
             let mut args: Vec<OsString> = vec![
                 "fetch".into(),
                 "--no-tags".into(),
                 "--".into(),
                 remote.into(),
             ];
-            args.extend(refs(fetch, true));
-            self.network(args, None, None)?;
+            args.extend(refs(names, true));
+            if let Err(error) = self.network(args, None, None) {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        for names in push.chunks(TAG_BATCH) {
+            let mut args: Vec<OsString> = vec!["push".into(), "--".into(), remote.into()];
+            args.extend(refs(names, false));
+            if let Err(error) = self.network(args, None, None) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     /// Deletes a tag on a remote; the local tag stays.

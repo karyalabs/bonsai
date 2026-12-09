@@ -262,6 +262,9 @@ pub struct RefsPanel {
     branch_merges: Option<(String, bonsai_git::BranchMerges)>,
     /// For Sync Tags: how the tags differ from the remote's, once asked.
     tag_sync: Option<(String, Result<bonsai_git::TagSync, String>)>,
+    /// Bumped on each Sync Tags load, so a slow answer for a dialog that
+    /// was closed and opened again can't replace the fresh one.
+    tag_sync_load: u64,
     keep_merges: bool,
     /// The revision merges are being counted against, so a second count
     /// doesn't start or overwrite the user's choice.
@@ -400,6 +403,7 @@ impl RefsPanel {
             integrate_mode: IntegrateMode::Merge,
             branch_merges: None,
             tag_sync: None,
+            tag_sync_load: 0,
             keep_merges: false,
             counting_merges: None,
             stash_options: bonsai_git::StashOptions {
@@ -454,6 +458,8 @@ impl RefsPanel {
             return;
         };
         self.tag_sync = None;
+        self.tag_sync_load += 1;
+        let load = self.tag_sync_load;
         let remote = remote.clone();
         let repository = self.model.read(cx).repository().clone();
         cx.spawn(async move |this, cx| {
@@ -463,7 +469,8 @@ impl RefsPanel {
                 .await
                 .map_err(|error| error.to_string());
             let _ = this.update(cx, |this, cx| {
-                if matches!(&this.dialog, Some(RefDialog::SyncTags { remote: open }) if *open == remote)
+                if this.tag_sync_load == load
+                    && matches!(&this.dialog, Some(RefDialog::SyncTags { remote: open }) if *open == remote)
                 {
                     this.tag_sync = Some((remote, sync));
                     cx.notify();

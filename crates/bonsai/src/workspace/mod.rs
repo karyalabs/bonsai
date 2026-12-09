@@ -1336,7 +1336,16 @@ impl Workspace {
                 .iter()
                 .find(|b| b.name == *name)
                 .and_then(|b| b.upstream.as_ref())
-                .and_then(|u| u.name.split_once('/').map(|(remote, _)| remote.to_owned())),
+                .and_then(|u| {
+                    // Remote names may hold slashes: take the longest that
+                    // prefixes the upstream.
+                    snapshot
+                        .remotes
+                        .iter()
+                        .filter(|r| u.name.starts_with(&format!("{}/", r.name)))
+                        .max_by_key(|r| r.name.len())
+                        .map(|r| r.name.clone())
+                }),
             bonsai_git::Head::Detached { .. } => None,
         };
         let remote = upstream
