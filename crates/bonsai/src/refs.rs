@@ -1819,7 +1819,7 @@ impl RefsPanel {
                 },
             )),
         ];
-        vec![
+        let mut items = vec![
             MenuItem::separator(),
             MenuItem::new("refs.compare", format!("Compare with {current}"))
                 .icon(LucideIcon::GitCompareArrows)
@@ -1888,9 +1888,59 @@ impl RefsPanel {
                 let rev = rev.clone();
                 move |view, _, cx| view.rebase(rev.clone(), None, cx)
             })),
+        ];
+        // The other way round, for a local branch: no checkout needed.
+        if self.lookups.local_branches.contains(&rev) {
+            let old_git =
+                self.model.read(cx).repository().git().version() < bonsai_git::PICK_ONTO_SINCE;
+            items.push(
+                MenuItem::new(
+                    "refs.rebase-elsewhere",
+                    format!("Rebase {rev} onto {current}"),
+                )
+                .icon(LucideIcon::GitPullRequestArrow)
+                .description(if old_git {
+                    "Needs Git 2.40 or later"
+                } else {
+                    "Without switching to it; stops before any conflict"
+                })
+                .disabled(old_git)
+                .on_click(with(&this, {
+                    let (rev, current) = (rev.clone(), current.clone());
+                    move |view, _, cx| view.rebase_elsewhere(rev.clone(), current.clone(), cx)
+                })),
+            );
+        }
+        items.push(
             MenuItem::submenu("refs.reset", format!("Reset {current} to {rev}"), reset)
                 .icon(LucideIcon::RotateCcw),
-        ]
+        );
+        items
+    }
+
+    /// Rebases `branch`, which isn't checked out, onto `onto` without
+    /// switching to it. A conflict leaves it as it was, and says where.
+    fn rebase_elsewhere(&mut self, branch: String, onto: String, cx: &mut Context<Self>) {
+        let name = format!("Rebase {branch} onto {onto}");
+        self.run(
+            name,
+            move |repository| match repository.rebase_elsewhere(&branch, &onto)? {
+                bonsai_git::RebasedElsewhere::UpToDate => Err(bonsai_git::Error::Refused(format!(
+                    "{branch} already sits on {onto}, so there's nothing to rebase."
+                ))),
+                bonsai_git::RebasedElsewhere::Done { .. } => Ok(()),
+                bonsai_git::RebasedElsewhere::Conflicts {
+                    position,
+                    summary,
+                    files,
+                    ..
+                } => Err(bonsai_git::Error::Refused(format!(
+                    "Commit {position}, “{summary}”, conflicts with {onto} in {}. {branch} didn't change: switch to it and rebase there to resolve the conflicts.",
+                    file_list(&files)
+                ))),
+            },
+            cx,
+        );
     }
 
     fn run(

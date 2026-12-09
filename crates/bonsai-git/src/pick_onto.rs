@@ -1,6 +1,7 @@
-//! Copying commits onto a branch that isn't checked out, without switching
-//! to it: each commit is merged onto the branch with `git merge-tree`,
-//! committed with `git commit-tree`, and the branch moves once at the end.
+//! Changing a branch that isn't checked out, without switching to it:
+//! copying commits onto it, or rebasing it. Each commit is merged on with
+//! `git merge-tree`, committed with `git commit-tree`, and the branch moves
+//! once at the end.
 
 use crate::merge_preview::Replayed;
 use crate::{Error, GitVersion, Oid, Repository, Result};
@@ -44,6 +45,39 @@ fn raw_message(raw: &[u8]) -> Vec<u8> {
         .map_or_else(Vec::new, |at| raw[at + 2..].to_vec())
 }
 
+/// What copying commits onto a tip made.
+enum Copied {
+    Done {
+        tip: String,
+        copied: usize,
+        skipped: usize,
+    },
+    Conflicts {
+        position: usize,
+        oid: Oid,
+        summary: String,
+        files: Vec<String>,
+    },
+}
+
+/// What rebasing a branch that isn't checked out did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RebasedElsewhere {
+    /// The branch already sits on `onto`; nothing moved.
+    UpToDate,
+    /// The branch now sits on the new base. `copied` counts its commits
+    /// replayed there; `skipped` those the base already had.
+    Done { copied: usize, skipped: usize },
+    /// A commit would conflict on the new base; the branch didn't move.
+    Conflicts {
+        /// Which commit, counting from 1, oldest first.
+        position: usize,
+        oid: Oid,
+        summary: String,
+        files: Vec<String>,
+    },
+}
+
 impl Repository {
     /// Copies `commits` (oldest first) onto the end of `branch`, a local
     /// branch that isn't checked out or being rebased or bisected
@@ -58,16 +92,152 @@ impl Repository {
     /// merge or has no parent, signing fails, or the branch moved while
     /// copying.
     pub fn pick_onto(&self, branch: &str, commits: &[&str]) -> Result<PickedOnto> {
+        let (refname, old) = self.branch_to_move(branch, "Cherry-pick there instead.")?;
+        let mut oids = Vec::with_capacity(commits.len());
+        for commit in commits {
+            if commit.starts_with('-') {
+                return Err(Error::Refused(format!("{commit} isn't a commit.")));
+            }
+            oids.push(self.text(&["rev-parse", "--verify", &format!("{commit}^{{commit}}")])?);
+        }
+        let merge_hint = format!("Switch to {branch} to cherry-pick it there.");
+        match self.copy_commits(&old, &oids, &merge_hint)? {
+            Copied::Conflicts {
+                position,
+                oid,
+                summary,
+                files,
+            } => Ok(PickedOnto::Conflicts {
+                position,
+                oid,
+                summary,
+                files,
+            }),
+            Copied::Done {
+                tip,
+                copied,
+                skipped,
+            } => {
+                if tip != old {
+                    let what = if copied == 1 {
+                        "1 commit".to_owned()
+                    } else {
+                        format!("{copied} commits")
+                    };
+                    // Only if the branch is still where it was.
+                    self.text(&[
+                        "update-ref",
+                        "-m",
+                        &format!("cherry-pick: {what} onto {branch}"),
+                        &refname,
+                        &tip,
+                        &old,
+                    ])?;
+                }
+                Ok(PickedOnto::Done { copied, skipped })
+            }
+        }
+    }
+
+    /// Rebases `branch`, a local branch that isn't checked out or in use
+    /// anywhere, onto `onto`, without switching to it: as `git rebase onto
+    /// branch` would, its commits since `onto` (merges left out, and any
+    /// whose change `onto` already has) are replayed there with their
+    /// authors and messages, and the branch moves once at the end. Nothing
+    /// moves if a commit would conflict. Hooks don't run.
+    ///
+    /// # Errors
+    /// As [`Self::pick_onto`], and when `onto` isn't a commit.
+    pub fn rebase_elsewhere(&self, branch: &str, onto: &str) -> Result<RebasedElsewhere> {
+        let (refname, old) = self.branch_to_move(branch, "Rebase it there instead.")?;
+        if onto.starts_with('-') {
+            return Err(Error::Refused(format!("{onto} isn't a commit.")));
+        }
+        let base = self.text(&["rev-parse", "--verify", &format!("{onto}^{{commit}}")])?;
+        if self.is_ancestor(&base, &old) {
+            return Ok(RebasedElsewhere::UpToDate);
+        }
+        let range = format!("{base}...{old}");
+        // Patch-equivalent commits on both sides cancel out, as in rebase.
+        let listed = self.text(&[
+            "rev-list",
+            "--reverse",
+            "--topo-order",
+            "--no-merges",
+            "--right-only",
+            "--cherry-pick",
+            &range,
+        ])?;
+        let oids: Vec<String> = listed.lines().map(str::to_owned).collect();
+        let all = self.text(&[
+            "rev-list",
+            "--count",
+            "--no-merges",
+            &format!("{base}..{old}"),
+        ])?;
+        let already = all
+            .parse::<usize>()
+            .unwrap_or_default()
+            .saturating_sub(oids.len());
+        let merge_hint = format!("Switch to {branch} to rebase it.");
+        match self.copy_commits(&base, &oids, &merge_hint)? {
+            Copied::Conflicts {
+                position,
+                oid,
+                summary,
+                files,
+            } => Ok(RebasedElsewhere::Conflicts {
+                position,
+                oid,
+                summary,
+                files,
+            }),
+            Copied::Done {
+                tip,
+                copied,
+                skipped,
+            } => {
+                if tip != old {
+                    self.text(&[
+                        "update-ref",
+                        "-m",
+                        &format!("rebase (finish): {refname} onto {base}"),
+                        &refname,
+                        &tip,
+                        &old,
+                    ])?;
+                }
+                Ok(RebasedElsewhere::Done {
+                    copied,
+                    skipped: skipped + already,
+                })
+            }
+        }
+    }
+
+    /// Git's output for `args`, trimmed.
+    fn text(&self, args: &[&str]) -> Result<String> {
+        let git = self.git();
+        Ok(git
+            .run(&git.command(args).cwd(self.root()))?
+            .stdout_lossy()
+            .trim()
+            .to_owned())
+    }
+
+    /// Checks that `branch` is a local branch this can move without
+    /// checking it out: new enough Git, a real branch, not symbolic, in use
+    /// nowhere. `in_use` ends the refusal when it's checked out somewhere.
+    /// Returns its ref name and tip.
+    fn branch_to_move(&self, branch: &str, in_use: &str) -> Result<(String, String)> {
         let git = self.git();
         if git.version() < PICK_ONTO_SINCE {
             return Err(Error::Refused(
-                "Copying commits onto another branch needs Git 2.40 or later.".into(),
+                "Changing a branch without checking it out needs Git 2.40 or later.".into(),
             ));
         }
         let refname = format!("refs/heads/{branch}");
         let run = |args: &[&str]| git.run(&git.command(args).cwd(self.root()));
-        let text =
-            |args: &[&str]| -> Result<String> { Ok(run(args)?.stdout_lossy().trim().to_owned()) };
         if branch.starts_with('-')
             || run(&["check-ref-format", "--branch", branch]).is_err()
             || run(&["show-ref", "--verify", "--quiet", &refname]).is_err()
@@ -81,7 +251,7 @@ impl Repository {
         )?;
         if symbolic.status.success() {
             return Err(Error::Refused(format!(
-                "{branch} stands for {}. Copy onto that branch instead.",
+                "{branch} stands for {}. Use that branch instead.",
                 symbolic
                     .stdout_lossy()
                     .trim()
@@ -89,34 +259,39 @@ impl Repository {
             )));
         }
         if let Some(place) = self.branch_in_use(&refname)? {
-            return Err(Error::Refused(format!(
-                "{branch} is {place}. Cherry-pick there instead."
-            )));
+            return Err(Error::Refused(format!("{branch} is {place}. {in_use}")));
         }
-        let old = text(&["rev-parse", "--verify", &format!("{refname}^{{commit}}")])?;
+        let old = self.text(&["rev-parse", "--verify", &format!("{refname}^{{commit}}")])?;
+        Ok((refname, old))
+    }
+
+    /// Copies `oids` (full ids, oldest first) onto `base`, each merged on
+    /// with `merge-tree` and committed with `commit-tree`, keeping its
+    /// author and message. Moves no ref.
+    fn copy_commits(&self, base: &str, oids: &[String], merge_hint: &str) -> Result<Copied> {
+        let git = self.git();
+        let run = |args: &[&str]| git.run(&git.command(args).cwd(self.root()));
+        let text = |args: &[&str]| self.text(args);
         let sign = text(&["config", "--type=bool", "--default=false", "commit.gpgSign"])? == "true";
-        if sign {
+        if sign && !oids.is_empty() {
             // Sign once before anything is copied, so a missing key fails
             // here and not as a failed copy. The probe is left dangling.
             run(&[
                 "commit-tree",
                 "-S",
                 "-p",
-                &old,
+                base,
                 "-m",
                 "probe",
-                &format!("{old}^{{tree}}"),
+                &format!("{base}^{{tree}}"),
             ])
             .map_err(|error| Error::Refused(format!("Git couldn't sign: {error}")))?;
         }
-        let mut tip = old.clone();
+        let mut tip = base.to_owned();
         let (mut copied, mut skipped) = (0, 0);
-        for (index, commit) in commits.iter().enumerate() {
-            if commit.starts_with('-') {
-                return Err(Error::Refused(format!("{commit} isn't a commit.")));
-            }
-            let oid = text(&["rev-parse", "--verify", &format!("{commit}^{{commit}}")])?;
-            let parents = text(&["rev-list", "--parents", "-n", "1", &oid])?;
+        for (index, oid) in oids.iter().enumerate() {
+            let oid = oid.as_str();
+            let parents = text(&["rev-list", "--parents", "-n", "1", oid])?;
             // Author and date as UTF-8, whatever the commit was stored in.
             let about = run(&[
                 "log",
@@ -124,7 +299,7 @@ impl Repository {
                 "--encoding=UTF-8",
                 "--date=raw",
                 "--format=%an%x00%ae%x00%ad%x00%s",
-                &oid,
+                oid,
             ])?
             .stdout_lossy();
             let mut fields = about.trim_end_matches('\n').splitn(4, '\0');
@@ -143,16 +318,16 @@ impl Repository {
                 }
                 _ => {
                     return Err(Error::Refused(format!(
-                        "“{summary}” is a merge. Switch to {branch} to cherry-pick it there."
+                        "“{summary}” is a merge. {merge_hint}"
                     )));
                 }
             }
-            let tree = match self.replay_commit(git, &tip, &oid, None, None)? {
+            let tree = match self.replay_commit(git, &tip, oid, None, None)? {
                 Replayed::Tree(tree) => tree,
                 Replayed::Conflicts(files) => {
-                    return Ok(PickedOnto::Conflicts {
+                    return Ok(Copied::Conflicts {
                         position: index + 1,
-                        oid: Oid::new(&oid),
+                        oid: Oid::new(oid),
                         summary,
                         files,
                     });
@@ -162,11 +337,11 @@ impl Repository {
                 skipped += 1;
                 continue;
             }
-            let raw = run(&["cat-file", "commit", &oid])?.stdout;
+            let raw = run(&["cat-file", "commit", oid])?.stdout;
             // Kept byte for byte, unless stored in another encoding:
             // then as UTF-8, as cherry-pick re-encodes it.
             let message = if legacy_encoding(&raw) {
-                run(&["log", "-1", "--encoding=UTF-8", "--format=%B", &oid])?.stdout
+                run(&["log", "-1", "--encoding=UTF-8", "--format=%B", oid])?.stdout
             } else {
                 raw_message(&raw)
             };
@@ -185,23 +360,11 @@ impl Repository {
             made.stdout_lossy().trim().clone_into(&mut tip);
             copied += 1;
         }
-        if tip != old {
-            let what = if copied == 1 {
-                "1 commit".to_owned()
-            } else {
-                format!("{copied} commits")
-            };
-            // Only if the branch is still where it was.
-            run(&[
-                "update-ref",
-                "-m",
-                &format!("cherry-pick: {what} onto {branch}"),
-                &refname,
-                &tip,
-                &old,
-            ])?;
-        }
-        Ok(PickedOnto::Done { copied, skipped })
+        Ok(Copied::Done {
+            tip,
+            copied,
+            skipped,
+        })
     }
 }
 
