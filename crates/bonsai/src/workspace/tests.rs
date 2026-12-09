@@ -5332,6 +5332,67 @@ fn resolves_a_conflicted_file_one_conflict_at_a_time(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn forgets_a_remembered_resolution_to_choose_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path(), "engine");
+    let git = |args: &[&str]| {
+        let git = Git::locate(None).unwrap();
+        git.run_unchecked(&git.command(args.iter().copied()).cwd(&path))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    for (key, value) in [
+        ("user.name", "Ada Lovelace"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+        ("rerere.enabled", "true"),
+    ] {
+        git(&["config", key, value]);
+    }
+    let commit = |text: &str, message: &str| {
+        std::fs::write(path.join("app.rs"), text).unwrap();
+        git(&["add", "app.rs"]);
+        git(&["commit", "-q", "-m", message]);
+    };
+    commit("start\n", "Start");
+    git(&["checkout", "-q", "-b", "feature"]);
+    commit("feature\n", "Feature");
+    git(&["checkout", "-q", "main"]);
+    commit("main\n", "Main");
+    // Resolved once, wrongly, and remembered.
+    git(&["merge", "-q", "feature"]);
+    commit("wrong\n", "Merge");
+    git(&["reset", "-q", "--hard", "HEAD~1"]);
+    git(&["merge", "-q", "feature"]);
+    assert_eq!(
+        std::fs::read_to_string(path.join("app.rs")).unwrap(),
+        "wrong\n"
+    );
+    let session = Session {
+        tabs: vec![path.clone()],
+        ..Session::default()
+    };
+    let (workspace, cx) = setup(cx, session, None);
+    cx.run_until_parked();
+
+    let conflict = workspace.read_with(cx, |w, _| w.tabs[w.active].conflict.clone());
+    conflict.read_with(cx, |conflict, _| {
+        assert_eq!(conflict.conflicts(), 0);
+        assert!(conflict.is_remembered());
+    });
+    conflict.update(cx, crate::conflict_view::ConflictView::forget_resolution);
+    cx.run_until_parked();
+    let text = std::fs::read_to_string(path.join("app.rs")).unwrap();
+    assert!(text.contains("<<<<<<<"), "{text}");
+    conflict.read_with(cx, |conflict, _| {
+        assert_eq!(conflict.conflicts(), 1, "the conflict is back");
+        assert!(!conflict.is_remembered());
+    });
+}
+
+#[gpui_kit::test]
 fn app_sheets_open_from_their_commands(cx: &mut TestAppContext) {
     use crate::app_sheets::AppSheet;
     let (workspace, cx) = setup(cx, Session::default(), None);

@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    repository::RepositoryModel,
+    repository::{RepositoryEvent, RepositoryModel},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         input::{Textarea, TextareaState},
@@ -52,6 +52,13 @@ pub struct ConflictView {
     editing: Option<(usize, Entity<TextareaState>)>,
     /// Why the edited text can't be used yet.
     edit_error: Option<SharedString>,
+    /// Whether Git filled the file in from a resolution it remembered.
+    remembered: bool,
+    /// The Forget operation to reread the file after: Git restores its
+    /// markers without changing what Changes lists.
+    forgetting: Option<(SharedString, PathBuf)>,
+    /// Whether the view listens for operations finishing yet.
+    listening: bool,
     load: Option<Task<()>>,
 }
 
@@ -68,6 +75,9 @@ impl ConflictView {
             shown: false,
             editing: None,
             edit_error: None,
+            remembered: false,
+            forgetting: None,
+            listening: false,
             load: None,
         }
     }
@@ -126,10 +136,19 @@ impl ConflictView {
             self.editing = None;
         }
         let repository = self.model.read(cx).repository().clone();
-        let task = cx.background_spawn(async move { repository.read_conflicts(&path) });
+        let task = cx.background_spawn(async move {
+            let segments = repository.read_conflicts(&path);
+            // Only a file with no markers left can hold one.
+            let remembered = segments
+                .as_ref()
+                .is_ok_and(|segments| !segments.iter().any(|s| matches!(s, Segment::Conflict(_))))
+                && repository.is_remembered_resolution(&path).unwrap_or(false);
+            (segments, remembered)
+        });
         self.load = Some(cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, remembered) = task.await;
             let _ = this.update(cx, |this, cx| {
+                this.remembered = remembered;
                 match result {
                     Ok(segments) => {
                         let count = segments
@@ -320,6 +339,50 @@ impl ConflictView {
                 cx,
             );
         });
+    }
+
+    /// Whether Git filled the file in from a resolution it remembered.
+    #[must_use]
+    pub fn is_remembered(&self) -> bool {
+        self.remembered
+    }
+
+    /// Forgets the resolution Git remembered for this file and puts the
+    /// conflict back, to resolve it again.
+    pub fn forget_resolution(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.remembered = false;
+        if !self.listening {
+            self.listening = true;
+            cx.subscribe(&self.model, |this, _, event: &RepositoryEvent, cx| {
+                if let RepositoryEvent::OperationFinished { name, .. } = event
+                    && this.forgetting.as_ref().is_some_and(|(n, _)| n == name)
+                {
+                    let forgotten = this.forgetting.take().map(|(_, path)| path);
+                    // Only while the same file is still on screen.
+                    if this.shown
+                        && this.path == forgotten
+                        && let (Some(path), Some(kind)) = (this.path.clone(), this.kind)
+                    {
+                        this.show(path, kind, cx);
+                    }
+                }
+            })
+            .detach();
+        }
+        let name: SharedString =
+            format!("Forget the remembered resolution of {}", path.display()).into();
+        self.forgetting = Some((name.clone(), path.clone()));
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.forget_resolution(&path),
+                cx,
+            );
+        });
+        cx.notify();
     }
 
     pub fn take_side(&mut self, side: Side, cx: &mut Context<Self>) {
@@ -1027,6 +1090,8 @@ impl ConflictView {
             Some(ConflictKind::AddedByThem) => format!("Only {theirs} added this file."),
             _ => match &error {
                 Some(error) => error.to_string(),
+                None if self.remembered => "Git filled this in the way this conflict was resolved before. Mark it resolved if that's still right, or forget that resolution to bring the conflict back and choose again; edits made since are replaced."
+                    .to_owned(),
                 None => "No conflict markers are left. Mark the file resolved when it is right."
                     .to_owned(),
             },
@@ -1061,6 +1126,8 @@ impl ConflictView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .justify_center()
                     .gap(px(8.))
                     .child(
                         Button::new("conflict.take-ours")
@@ -1080,6 +1147,17 @@ impl ConflictView {
                                 this.take_side(Side::Theirs, cx);
                             })),
                     )
+                    .when(markers_gone && self.remembered, |this| {
+                        this.child(
+                            Button::new("conflict.forget-resolution")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .label("Forget and Choose Again")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.forget_resolution(cx);
+                                })),
+                        )
+                    })
                     .when(markers_gone, |this| {
                         this.child(
                             Button::new("conflict.mark-resolved")
