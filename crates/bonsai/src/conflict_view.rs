@@ -19,6 +19,7 @@ use crate::{
         input::{Textarea, TextareaState},
         menu::{Menu, MenuItem, MenuState},
         theme::UiTheme,
+        tooltip::text_tooltip,
     },
     workspace::title_bar::ghost_trigger,
 };
@@ -200,8 +201,8 @@ impl ConflictView {
             .unwrap_or(Resolution::Both);
         let lines = conflict.resolved(&current);
         let text: String = lines.concat();
-        let rows = (lines.len() + 1).clamp(3, 16);
-        let input = cx.new(|cx| TextareaState::new(window, cx).rows(rows));
+        // Grows with the text, from 3 lines to 12, then scrolls.
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12));
         input.update(cx, |input, cx| {
             input.set_value(text, window, cx);
             input.focus(window, cx);
@@ -433,13 +434,13 @@ fn code_block(
     }
     for line in lines {
         let text = line.trim_end_matches(['\n', '\r']).replace('\t', "    ");
-        block = block.child(div().px(px(10.)).min_h(px(18.)).whitespace_nowrap().child(
-            if text.is_empty() {
-                " ".to_owned()
-            } else {
-                text
-            },
-        ));
+        // Long lines wrap: the resolver has no sideways scroll, and a line
+        // cut at the edge can't be checked.
+        block = block.child(div().px(px(10.)).min_h(px(18.)).child(if text.is_empty() {
+            " ".to_owned()
+        } else {
+            text
+        }));
     }
     block
 }
@@ -572,24 +573,35 @@ impl ConflictView {
                             Button::new(("conflict.edit-again", index))
                                 .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::Xs)
-                                .label("Edit…")
+                                .label("Edit Text")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.edit(index, window, cx);
                                 })),
                         )
                         .child(
-                            Button::new(("conflict.undo", index))
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Xs)
+                            div()
+                                .id(("conflict.undo.tip", index))
+                                .tooltip(move |_, cx| {
+                                    text_tooltip(
+                                        format!("Go back to Use {ours}, Use {theirs} or Use Both")
+                                            .into(),
+                                        cx,
+                                    )
+                                })
                                 .child(
-                                    lucide(LucideIcon::Undo2)
-                                        .size(px(12.))
-                                        .text_color(c.foreground),
-                                )
-                                .label("Change")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.resolve(index, None, cx);
-                                })),
+                                    Button::new(("conflict.undo", index))
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::Xs)
+                                        .child(
+                                            lucide(LucideIcon::Undo2)
+                                                .size(px(12.))
+                                                .text_color(c.foreground),
+                                        )
+                                        .label("Choose Again")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.resolve(index, None, cx);
+                                        })),
+                                ),
                         )
                         .into_any_element()
                 } else {
@@ -625,7 +637,7 @@ impl ConflictView {
                             Button::new(("conflict.edit", index))
                                 .variant(ButtonVariant::Outline)
                                 .size(ButtonSize::Xs)
-                                .label("Edit…")
+                                .label("Edit Text")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.edit(index, window, cx);
                                 })),
@@ -699,9 +711,12 @@ impl ConflictView {
                         .child("Write what this part of the file should say."),
                 )
                 .child(
-                    div()
+                    // Code, so the same font and size as the code around it,
+                    // where indentation can be judged.
+                    Textarea::new(&input)
+                        .aria_label("Resolved text")
                         .font_family(theme.fonts.mono.clone())
-                        .child(Textarea::new(&input).aria_label("Resolved text")),
+                        .text_xs(),
                 )
                 .when_some(self.edit_error.clone(), |this, error| {
                     this.child(div().text_xs().text_color(c.destructive).child(error))
@@ -883,6 +898,73 @@ impl Render for ConflictView {
         };
         let footer = (conflicts > 0).then(|| {
             let done = resolved == conflicts;
+            let editing = self.editing.as_ref().map(|(at, _)| *at);
+            // Why Save can't act yet, if it can't: an open editor's text
+            // isn't a choice yet, and with no choice there's nothing to save.
+            let blocker: Option<SharedString> = match editing {
+                Some(at) => Some(format!("Finish editing conflict {} to save.", at + 1).into()),
+                None if resolved == 0 => Some("Choose how to resolve a conflict first.".into()),
+                None => None,
+            };
+            let sentence: SharedString = match (editing, done) {
+                (Some(_), _) => blocker.clone().unwrap_or_default(),
+                (None, true) => {
+                    "Every conflict has a choice. Save to mark the file resolved.".into()
+                }
+                (None, false) => {
+                    let left = conflicts - resolved;
+                    format!(
+                        "{left} conflict{} left. Saving keeps their markers.",
+                        if left == 1 { "" } else { "s" }
+                    )
+                    .into()
+                }
+            };
+            let variant = if done {
+                ButtonVariant::Default
+            } else {
+                ButtonVariant::Outline
+            };
+            let label_color = match (&blocker, done) {
+                (None, true) => c.primary_foreground,
+                (None, false) => c.foreground,
+                (Some(_), true) => c.accent_foreground,
+                (Some(_), false) => c.muted_foreground,
+            };
+            let button_theme = theme.clone();
+            let inactive = blocker.is_some();
+            let save = Button::new("conflict.save")
+                .variant(variant)
+                .size(ButtonSize::Sm)
+                .when(inactive, |button| {
+                    button.style_with(move |button| {
+                        if done {
+                            crate::ui::inactive_primary(button, ButtonSize::Sm, &button_theme)
+                        } else {
+                            crate::ui::inactive_outline(
+                                button,
+                                ButtonVariant::Outline,
+                                ButtonSize::Sm,
+                                &button_theme,
+                            )
+                        }
+                    })
+                })
+                .child(
+                    lucide(LucideIcon::Check)
+                        .size(px(14.))
+                        .text_color(label_color),
+                )
+                .label(if done {
+                    "Save and Mark Resolved"
+                } else {
+                    "Save Progress"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !inactive {
+                        this.save(cx);
+                    }
+                }));
             div()
                 .flex()
                 .items_center()
@@ -898,39 +980,16 @@ impl Render for ConflictView {
                         .min_w_0()
                         .text_xs()
                         .text_color(c.muted_foreground)
-                        .child(if done {
-                            "Every conflict has a choice. Save to mark the file resolved."
-                                .to_owned()
-                        } else {
-                            let left = conflicts - resolved;
-                            format!(
-                                "{left} conflict{} left. Saving keeps their markers.",
-                                if left == 1 { "" } else { "s" }
-                            )
-                        }),
+                        .child(sentence),
                 )
                 .child(
-                    div().flex_shrink_0().child(
-                        Button::new("conflict.save")
-                            .variant(if done {
-                                ButtonVariant::Default
-                            } else {
-                                ButtonVariant::Outline
-                            })
-                            .size(ButtonSize::Sm)
-                            .disabled(resolved == 0)
-                            .child(lucide(LucideIcon::Check).size(px(14.)).text_color(if done {
-                                c.primary_foreground
-                            } else {
-                                c.foreground
-                            }))
-                            .label(if done {
-                                "Save and Mark Resolved"
-                            } else {
-                                "Save Progress"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                    ),
+                    div()
+                        .id("conflict.save.tip")
+                        .flex_shrink_0()
+                        .when_some(blocker, |this, blocker| {
+                            this.tooltip(move |_, cx| text_tooltip(blocker.clone(), cx))
+                        })
+                        .child(save),
                 )
         });
         div()

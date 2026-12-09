@@ -14,6 +14,9 @@ pub struct MergeReadiness {
     /// `None` for a branch in the same repository, or when the host
     /// doesn't say where the fork is.
     pub fork: Option<ForkHead>,
+    /// The host lets this viewer merge despite what `blockers` lists,
+    /// when it says so. Conflicts and drafts still hold.
+    pub bypass: Option<Bypass>,
 }
 
 impl MergeReadiness {
@@ -21,6 +24,18 @@ impl MergeReadiness {
     pub fn is_blocked(&self) -> bool {
         !self.blockers.is_empty()
     }
+}
+
+/// Why the host would merge a pull request whose base branch's rules
+/// aren't all met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bypass {
+    /// The viewer is an admin, or a bypass actor, whom the rules don't
+    /// bind (GitHub: `viewerCanMergeAsAdmin`).
+    Admin,
+    /// The host reports it mergeable for this viewer, whatever the rules
+    /// Bonsai read say.
+    HostAllows,
 }
 
 /// The fork a pull request's branch is in, as Git reaches it.

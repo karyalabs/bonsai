@@ -776,7 +776,7 @@ impl RefsPanel {
         if !missing {
             let reveal = path.clone();
             items.push(
-                MenuItem::new("refs.worktree.reveal", "Reveal in Finder")
+                MenuItem::new("refs.worktree.reveal", "Show in Finder")
                     .icon(LucideIcon::FolderOpen)
                     .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
             );
@@ -1262,7 +1262,7 @@ impl RefsPanel {
         items.push(MenuItem::separator());
         if initialized {
             items.push(
-                MenuItem::new("refs.submodule.reveal", "Reveal in Finder")
+                MenuItem::new("refs.submodule.reveal", "Show in Finder")
                     .icon(LucideIcon::FolderOpen)
                     .on_click(move |_, _, cx| cx.reveal_path(&absolute)),
             );

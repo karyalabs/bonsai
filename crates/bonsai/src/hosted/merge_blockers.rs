@@ -5,7 +5,7 @@
 
 use bonsai_git::{CancelToken, MergeMode, Progress, Remote, Repository};
 use bonsai_providers::{
-    CheckState, ForkHead, ItemState, MergeBlocker, MergeReadiness, ProviderKind,
+    Bypass, CheckState, ForkHead, ItemState, MergeBlocker, MergeReadiness, ProviderKind,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -63,6 +63,26 @@ impl HostedView {
         self.ask_readiness(number, CHECKING_RETRIES, cx);
     }
 
+    /// Asks again about pull request `number`'s merge a moment after
+    /// something may have changed it: a review, a resolved conversation,
+    /// an edit or a refresh. Only once it has been asked about, while it
+    /// is still the one shown; a burst of changes asks once.
+    pub(super) fn refresh_readiness(&mut self, number: u64, cx: &mut Context<Self>) {
+        // A late answer about another pull request mustn't cancel the shown
+        // one's pending ask.
+        if self.selected != Some(number) || !self.readiness.contains_key(&number) {
+            return;
+        }
+        self.readiness_refresh = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REFRESH_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected == Some(number) && this.readiness.contains_key(&number) {
+                    this.fetch_readiness(number, cx);
+                }
+            });
+        }));
+    }
+
     /// Asks the host, and again after a moment, up to `retries` times,
     /// while it is still working out whether the pull request can merge:
     /// GitHub starts working that out when first asked.
@@ -81,25 +101,18 @@ impl HostedView {
                 .flatten();
             let checking = this
                 .update(cx, |this, cx| {
-                    if let Some(readiness) = &mut result {
-                        // Gitea says "not mergeable" both for a conflict
-                        // and while it checks. A merge that is clean here
-                        // means it is probably checking, so it is asked
-                        // again before its word is taken for a conflict.
-                        let clean_here = this.selected == Some(number)
-                            && this.merge_preview().is_some_and(|p| p.conflicts.is_empty());
+                    if let Some(readiness) = &mut result
+                        && gitea
+                    {
+                        let conflicts_here = (this.selected == Some(number))
+                            .then(|| this.merge_preview().map(|p| !p.conflicts.is_empty()))
+                            .flatten();
                         let taken = matches!(
                             this.readiness.get(&number),
                             Some(Readiness::Loaded(Some(was)))
                                 if was.blockers.contains(&MergeBlocker::Conflicts)
                         );
-                        if gitea && clean_here && !taken && retries > 0 {
-                            for blocker in &mut readiness.blockers {
-                                if *blocker == MergeBlocker::Conflicts {
-                                    *blocker = MergeBlocker::Checking;
-                                }
-                            }
-                        }
+                        settle_gitea(readiness, conflicts_here, taken || retries == 0);
                     }
                     let checking = result
                         .as_ref()
@@ -259,6 +272,30 @@ impl HostedView {
 /// How many more times a host still checking is asked, a few seconds
 /// apart.
 const CHECKING_RETRIES: u8 = 5;
+
+/// How long after something here may have changed a pull request's merge
+/// its host is asked again, so a burst of changes asks once.
+const REFRESH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Gitea says "not mergeable" both while it checks, as it does after each
+/// push, and on a conflict, which its readiness reports as still checking.
+/// Its word is taken for a conflict once merging here meets conflicts too,
+/// or once it has kept saying so (`sure`): after every re-ask, or when it
+/// was already taken for one.
+pub(super) fn settle_gitea(
+    readiness: &mut MergeReadiness,
+    conflicts_here: Option<bool>,
+    sure: bool,
+) {
+    if !(sure || conflicts_here == Some(true)) {
+        return;
+    }
+    for blocker in &mut readiness.blockers {
+        if *blocker == MergeBlocker::Checking {
+            *blocker = MergeBlocker::Conflicts;
+        }
+    }
+}
 
 /// Where Resolve Locally takes a pull request's branch from, and the
 /// local branch it is resolved on.
@@ -558,13 +595,86 @@ pub fn queue_label(readiness: &MergeReadiness, busy: bool) -> Option<String> {
 /// The merge box's line for a pull request the host won't merge yet.
 #[must_use]
 pub fn summary(readiness: &MergeReadiness) -> Option<String> {
-    let blockers: Vec<_> = shown(readiness).collect();
-    match blockers.as_slice() {
-        [] => None,
-        [MergeBlocker::Checking] => Some("Checking whether it can merge…".to_owned()),
-        [_] => Some("Can't merge yet: 1 thing to do".to_owned()),
-        more => Some(format!("Can't merge yet: {} things to do", more.len())),
+    let count = blocking_count(readiness);
+    let things = match count {
+        1 => "1 thing".to_owned(),
+        n => format!("{n} things"),
+    };
+    match (count, readiness.bypass) {
+        (0, _) if shown(readiness).next().is_some() => {
+            Some("Checking whether it can merge…".to_owned())
+        }
+        (0, _) => None,
+        (_, Some(bypass)) if !blocks_merge(readiness) => Some(match bypass {
+            Bypass::Admin => format!("You can merge as an admin, with {things} still to do"),
+            Bypass::HostAllows => format!("You can merge, with {things} still to do"),
+        }),
+        (_, _) => Some(format!("Can't merge yet: {things} to do")),
     }
+}
+
+/// Whether the merge button goes inactive: while the box lists anything
+/// to do, unless the host lets this viewer merge anyway, when the box is
+/// advice. A conflict holds even then.
+#[must_use]
+pub fn blocks_merge(readiness: &MergeReadiness) -> bool {
+    blocking_count(readiness) > 0
+        && (readiness.bypass.is_none()
+            || shown(readiness).any(|b| matches!(b, MergeBlocker::Conflicts)))
+}
+
+/// The merge button's label when it merges past the rules as an admin.
+#[must_use]
+pub fn admin_label(readiness: &MergeReadiness) -> Option<&'static str> {
+    (readiness.bypass == Some(Bypass::Admin)
+        && blocking_count(readiness) > 0
+        && !blocks_merge(readiness))
+    .then_some("Merge as Admin")
+}
+
+/// Whether "Merge When Checks Pass" is offered: while checks run, or the
+/// host holds the merge only for checks and reviews still to come, such
+/// as an approval or a required check that hasn't reported. While merging
+/// itself can't, it is the merge box's primary action.
+#[must_use]
+pub fn offers_auto_merge(readiness: Option<&MergeReadiness>, checks_pending: bool) -> bool {
+    readiness.is_none_or(waits_on_others) && (checks_pending || readiness.is_some_and(blocks_merge))
+}
+
+/// How many things the "Before this can merge" box lists. While it lists
+/// any, merging can't work, so the merge button goes inactive.
+#[must_use]
+pub fn blocking_count(readiness: &MergeReadiness) -> usize {
+    shown(readiness)
+        .filter(|b| !matches!(b, MergeBlocker::Checking))
+        .count()
+}
+
+/// The inactive merge button's tooltip, pointing at the box above it.
+#[must_use]
+pub fn blocked_tip(count: usize) -> String {
+    match count {
+        1 => "Finish the 1 thing above first".to_owned(),
+        n => format!("Finish the {n} things above first"),
+    }
+}
+
+/// Whether everything in the way clears without the author's own work:
+/// checks to pass and reviews to come in. Only then is "merge when checks
+/// pass" worth offering; conflicts or open conversations need someone to
+/// act first.
+#[must_use]
+pub fn waits_on_others(readiness: &MergeReadiness) -> bool {
+    shown(readiness).all(|b| {
+        matches!(
+            b,
+            MergeBlocker::Checking
+                | MergeBlocker::ChecksFailing(_)
+                | MergeBlocker::ChecksPending(_)
+                | MergeBlocker::Approvals { .. }
+                | MergeBlocker::ChangesRequested(_)
+        )
+    })
 }
 
 /// The blockers the box lists: a draft has its own row above.
@@ -737,7 +847,13 @@ pub fn render(view: &Entity<HostedView>, item: &Item, cx: &App) -> Option<AnyEle
                 .text_sm()
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .child(lucide(LucideIcon::Lock).size(px(16.)).text_color(c.warning))
-                .child("Before this can merge"),
+                .child(
+                    match readiness.bypass.filter(|_| !blocks_merge(readiness)) {
+                        Some(Bypass::Admin) => "Not done yet, though you can merge as an admin",
+                        Some(Bypass::HostAllows) => "Not done yet, though you can merge",
+                        None => "Before this can merge",
+                    },
+                ),
         );
     for (i, blocker) in blockers.into_iter().enumerate() {
         let (title, detail) = describe(blocker, &pull.base, &failed_checks);
@@ -824,13 +940,15 @@ pub fn render(view: &Entity<HostedView>, item: &Item, cx: &App) -> Option<AnyEle
 
 #[cfg(test)]
 mod tests {
-    use bonsai_providers::{MergeBlocker, MergeQueue, MergeReadiness};
+    use bonsai_providers::{Bypass, MergeBlocker, MergeQueue, MergeReadiness};
 
     use bonsai_git::Remote;
     use bonsai_providers::ForkHead;
 
     use super::{
-        HeadBranch, describe, fork_branch, fork_note, is_fetchable_url, queue_label, summary,
+        HeadBranch, admin_label, blocked_tip, blocking_count, blocks_merge, describe, fork_branch,
+        fork_note, is_fetchable_url, offers_auto_merge, queue_label, settle_gitea, summary,
+        waits_on_others,
     };
 
     fn git(dir: &std::path::Path, args: &[&str]) {
@@ -1341,12 +1459,38 @@ mod tests {
             blockers: vec![MergeBlocker::Draft, MergeBlocker::Conflicts],
             merge_queue: None,
             fork: None,
+            bypass: None,
         };
         assert_eq!(
             summary(&readiness).as_deref(),
             Some("Can't merge yet: 1 thing to do")
         );
         assert_eq!(queue_label(&readiness, false), None);
+        assert_eq!(blocking_count(&readiness), 1);
+        assert!(!waits_on_others(&readiness));
+        assert_eq!(blocked_tip(1), "Finish the 1 thing above first");
+        assert_eq!(blocked_tip(3), "Finish the 3 things above first");
+        readiness.blockers = vec![
+            MergeBlocker::Checking,
+            MergeBlocker::ChecksPending(Vec::new()),
+            MergeBlocker::Approvals {
+                approved: 1,
+                required: Some(2),
+                requested: Vec::new(),
+            },
+        ];
+        assert_eq!(blocking_count(&readiness), 2);
+        assert!(waits_on_others(&readiness));
+        assert_eq!(
+            summary(&readiness).as_deref(),
+            Some("Can't merge yet: 2 things to do")
+        );
+        readiness.blockers = vec![MergeBlocker::Checking];
+        assert_eq!(
+            summary(&readiness).as_deref(),
+            Some("Checking whether it can merge…")
+        );
+        assert_eq!(blocking_count(&readiness), 0);
         readiness.blockers.clear();
         assert_eq!(summary(&readiness), None);
         readiness.merge_queue = Some(MergeQueue { position: None });
@@ -1359,5 +1503,109 @@ mod tests {
             queue_label(&readiness, false).as_deref(),
             Some("In Merge Queue (#2)")
         );
+    }
+
+    fn approvals() -> MergeBlocker {
+        MergeBlocker::Approvals {
+            approved: 0,
+            required: Some(1),
+            requested: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn lets_an_admin_or_a_host_that_allows_it_merge_past_the_rules() {
+        let mut readiness = MergeReadiness {
+            blockers: vec![approvals(), MergeBlocker::UnresolvedConversations(Some(1))],
+            bypass: Some(Bypass::Admin),
+            ..MergeReadiness::default()
+        };
+        assert!(!blocks_merge(&readiness));
+        assert_eq!(admin_label(&readiness), Some("Merge as Admin"));
+        assert_eq!(
+            summary(&readiness).as_deref(),
+            Some("You can merge as an admin, with 2 things still to do")
+        );
+        assert!(!offers_auto_merge(Some(&readiness), false));
+
+        readiness.bypass = Some(Bypass::HostAllows);
+        assert!(!blocks_merge(&readiness));
+        assert_eq!(admin_label(&readiness), None);
+        assert_eq!(
+            summary(&readiness).as_deref(),
+            Some("You can merge, with 2 things still to do")
+        );
+
+        // A conflict holds whoever merges.
+        readiness.blockers.push(MergeBlocker::Conflicts);
+        assert!(blocks_merge(&readiness));
+        assert_eq!(
+            summary(&readiness).as_deref(),
+            Some("Can't merge yet: 3 things to do")
+        );
+
+        // Nothing to bypass: an ordinary merge.
+        readiness.blockers.clear();
+        readiness.bypass = Some(Bypass::Admin);
+        assert!(!blocks_merge(&readiness));
+        assert_eq!(admin_label(&readiness), None);
+        assert_eq!(summary(&readiness), None);
+
+        readiness.blockers = vec![approvals()];
+        readiness.bypass = None;
+        assert!(blocks_merge(&readiness));
+        assert_eq!(admin_label(&readiness), None);
+    }
+
+    #[test]
+    fn offers_auto_merge_while_only_reviews_or_unreported_checks_hold_it() {
+        let only = |blockers: Vec<MergeBlocker>| MergeReadiness {
+            blockers,
+            ..MergeReadiness::default()
+        };
+        // Reviews alone, with every reported check done.
+        assert!(offers_auto_merge(Some(&only(vec![approvals()])), false));
+        // A required check that hasn't reported yet.
+        assert!(offers_auto_merge(
+            Some(&only(vec![MergeBlocker::ChecksPending(vec!["ci".into()])])),
+            false
+        ));
+        assert!(offers_auto_merge(None, true));
+        assert!(offers_auto_merge(Some(&only(Vec::new())), true));
+        // Nothing in the way: merge now instead.
+        assert!(!offers_auto_merge(None, false));
+        assert!(!offers_auto_merge(Some(&only(Vec::new())), false));
+        assert!(!offers_auto_merge(
+            Some(&only(vec![MergeBlocker::Checking])),
+            false
+        ));
+        // Something only the author can clear.
+        let conflicts = only(vec![approvals(), MergeBlocker::Conflicts]);
+        assert!(!offers_auto_merge(Some(&conflicts), false));
+        assert!(!offers_auto_merge(Some(&conflicts), true));
+    }
+
+    #[test]
+    fn takes_giteas_lasting_no_for_a_conflict() {
+        let checking = || MergeReadiness {
+            blockers: vec![MergeBlocker::Checking, approvals()],
+            ..MergeReadiness::default()
+        };
+        // A first "no", whether it merges cleanly here or that isn't known
+        // yet, is asked again.
+        for here in [None, Some(false)] {
+            let mut readiness = checking();
+            settle_gitea(&mut readiness, here, false);
+            assert_eq!(readiness, checking());
+        }
+        let conflicts = vec![MergeBlocker::Conflicts, approvals()];
+        // Merging here meets conflicts too.
+        let mut readiness = checking();
+        settle_gitea(&mut readiness, Some(true), false);
+        assert_eq!(readiness.blockers, conflicts);
+        // Still "no" after every re-ask, or already taken for a conflict.
+        let mut readiness = checking();
+        settle_gitea(&mut readiness, Some(false), true);
+        assert_eq!(readiness.blockers, conflicts);
     }
 }

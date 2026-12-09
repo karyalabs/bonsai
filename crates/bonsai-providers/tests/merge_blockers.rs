@@ -4,7 +4,7 @@
 mod recorded;
 
 use bonsai_providers::{
-    AzureDevOps, Bitbucket, ForkHead, GitHub, GitLab, Gitea, MergeBlocker, MergeQueue,
+    AzureDevOps, Bitbucket, Bypass, ForkHead, GitHub, GitLab, Gitea, MergeBlocker, MergeQueue,
     MergeReadiness, Method, Provider,
 };
 use futures::executor::block_on;
@@ -62,6 +62,7 @@ fn github_names_what_blocks_a_merge() {
             ],
             merge_queue: None,
             fork: None,
+            bypass: None,
         }
     );
     let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
@@ -161,6 +162,86 @@ fn github_says_when_a_branch_must_be_up_to_date_or_is_still_being_checked() {
             "You need write access to this repository to merge it.".into()
         )]
     );
+    assert!(client.finished());
+}
+
+#[test]
+fn github_says_when_the_viewer_may_merge_past_the_rules() {
+    let admin = GITHUB_BLOCKED.replace(
+        "\"isDraft\":false",
+        "\"isDraft\":false,\"viewerCanMergeAsAdmin\":true",
+    );
+    // Clean for this viewer, though the rules read say otherwise: GitHub
+    // works the merge state out for the one asking.
+    let clean = GITHUB_BLOCKED.replace("\"BLOCKED\"", "\"CLEAN\"");
+    let rules = "https://api.github.com/repos/ada/engine/rules/branches/main?per_page=100";
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(200, &admin),
+        ),
+        (Method::Get, rules, json(200, "[]")),
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(200, &clean),
+        ),
+        (Method::Get, rules, json(200, "[]")),
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(200, GITHUB_BLOCKED),
+        ),
+        (Method::Get, rules, json(200, "[]")),
+    ]);
+    let github = GitHub::new(&client);
+    let read = || {
+        block_on(github.merge_readiness("t", "ada/engine", 7))
+            .unwrap()
+            .unwrap()
+    };
+    let admin = read();
+    assert_eq!(admin.blockers.len(), 4, "the rules still show");
+    assert_eq!(admin.bypass, Some(Bypass::Admin));
+    assert_eq!(read().bypass, Some(Bypass::HostAllows));
+    assert_eq!(read().bypass, None);
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
+    assert!(
+        sent["query"]
+            .as_str()
+            .unwrap()
+            .contains("viewerCanMergeAsAdmin")
+    );
+    assert!(client.finished());
+}
+
+#[test]
+fn gitlab_lets_a_mergeable_status_through_whatever_else_it_read() {
+    let mr = "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4";
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            mr,
+            json(
+                200,
+                r#"{"iid":4,"draft":false,"has_conflicts":false,"blocking_discussions_resolved":false,"detailed_merge_status":"mergeable","reviewers":[]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &format!("{mr}/approvals"),
+            json(200, r#"{"approved":true,"approved_by":[]}"#),
+        ),
+    ]);
+    let readiness = block_on(GitLab::new(&client).merge_readiness("t", "team/engine", 4))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.blockers,
+        vec![MergeBlocker::UnresolvedConversations(None)]
+    );
+    assert_eq!(readiness.bypass, Some(Bypass::HostAllows));
     assert!(client.finished());
 }
 
@@ -406,7 +487,9 @@ fn gitea_says_it_cant_merge_cleanly_without_reading_rules_it_cant_see() {
         block_on(Gitea::new(&client, "codeberg.org").merge_readiness("t", "ada/engine", 7))
             .unwrap()
             .unwrap();
-    assert_eq!(readiness.blockers, vec![MergeBlocker::Conflicts]);
+    // Gitea says the same while it checks, so one answer isn't taken
+    // for a conflict.
+    assert_eq!(readiness.blockers, vec![MergeBlocker::Checking]);
     assert!(client.finished());
 }
 

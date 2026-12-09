@@ -5,7 +5,7 @@
 use serde::Deserialize;
 
 use super::GitLab;
-use crate::{Error, ForkHead, HttpClient, MergeBlocker, MergeReadiness, Request, Result};
+use crate::{Bypass, Error, ForkHead, HttpClient, MergeBlocker, MergeReadiness, Request, Result};
 
 impl<C: HttpClient> GitLab<C> {
     pub(super) async fn readiness(
@@ -150,6 +150,9 @@ fn readiness(
         blockers,
         merge_queue: None,
         fork: None,
+        // GitLab works out the rules for this viewer: when it says the
+        // merge request can merge, what else was read doesn't hold it.
+        bypass: (status == "mergeable").then_some(Bypass::HostAllows),
     }
 }
 

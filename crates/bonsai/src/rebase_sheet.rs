@@ -55,8 +55,10 @@ pub struct RebaseSheet {
     /// The step whose message is open in the editor.
     editing: Option<usize>,
     message: Entity<TextareaState>,
-    /// The reworded commit's author, as `Name <email>`.
-    author: Entity<InputState>,
+    /// The reworded commit's author name and email, in two fields so the
+    /// angle brackets of `Name <email>` can't be mistyped.
+    author_name: Entity<InputState>,
+    author_email: Entity<InputState>,
     /// The reworded commit's date.
     date: Entity<InputState>,
     /// Who new commits here are by, for Use Mine; `None` until read, or
@@ -124,7 +126,8 @@ impl RebaseSheet {
         })
         .detach();
         let message = cx.new(|cx| TextareaState::new(window, cx).rows(4));
-        let author = cx.new(|cx| InputState::new(window, cx).placeholder("Name <email>"));
+        let author_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        let author_email = cx.new(|cx| InputState::new(window, cx).placeholder("name@example.com"));
         let date = cx.new(|cx| InputState::new(window, cx).placeholder("2026-12-09 14:30 +0100"));
         let run = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional, such as cargo test or npm run build")
@@ -135,7 +138,7 @@ impl RebaseSheet {
             }
         })
         .detach();
-        for input in [&author, &date] {
+        for input in [&author_name, &author_email, &date] {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.sync_message(cx);
@@ -176,7 +179,8 @@ impl RebaseSheet {
             original: Vec::new(),
             editing: None,
             message,
-            author,
+            author_name,
+            author_email,
             date,
             me: None,
             run,
@@ -220,10 +224,10 @@ impl RebaseSheet {
         if let Some(step) = self.editing.and_then(|i| self.steps.get_mut(i)) {
             let text = self.message.read(cx).value().to_string();
             step.new_message = (text.trim() != step.message.trim()).then_some(text);
-            let author = self.author.read(cx).value().trim().to_owned();
-            // An empty field keeps the original author.
-            step.new_author =
-                (!author.is_empty() && author != step.author.trim()).then_some(author);
+            let name = self.author_name.read(cx).value().trim().to_owned();
+            let email = self.author_email.read(cx).value().trim().to_owned();
+            // Empty fields keep the original author.
+            step.new_author = new_author(&step.author, &name, &email);
             let date = self.date.read(cx).value().trim().to_owned();
             // So does an empty date field.
             step.new_date = (!date.is_empty() && date != step.date.trim()).then_some(date);
@@ -245,8 +249,11 @@ impl RebaseSheet {
             .unwrap_or_else(|| step.author.clone());
         let date = step.new_date.clone().unwrap_or_else(|| step.date.clone());
         self.editing = Some(index);
-        self.author
-            .update(cx, |input, cx| input.set_value(author, window, cx));
+        let (name, email) = split_identity(&author);
+        self.author_name
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        self.author_email
+            .update(cx, |input, cx| input.set_value(email, window, cx));
         self.date
             .update(cx, |input, cx| input.set_value(date, window, cx));
         self.message.update(cx, |input, cx| {
@@ -296,7 +303,9 @@ impl RebaseSheet {
                     .iter()
                     .filter_map(|s| s.new_author.as_deref())
                     .find(|a| !is_identity(a))
-                    .map(|_| "An author looks like Name <name@example.com>.".to_owned())
+                    .map(|_| {
+                        "An author needs a name and an email, such as name@example.com.".to_owned()
+                    })
             })
             .or_else(|| {
                 self.steps
@@ -506,6 +515,23 @@ impl Render for RebaseSheet {
         self.sync_message(cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
+        // Labelled like Fix Authors' fields.
+        let author_field = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(c.muted_foreground)
+                        .child(label),
+                )
+                .child(Input::new(input).aria_label(label))
+        };
         let mut body = div()
             .flex()
             .flex_col()
@@ -576,22 +602,17 @@ impl Render for RebaseSheet {
                             .child(Textarea::new(&self.message).aria_label("Commit message"))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c.muted_foreground)
-                                    .child("Author"),
-                            )
-                            .child(
-                                div()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(div().flex_1().min_w_0().child(
-                                        Input::new(&self.author).aria_label("Commit author"),
-                                    ))
+                                    .items_end()
+                                    .gap(px(8.))
+                                    .child(author_field("Author name", &self.author_name))
+                                    .child(author_field("Author email", &self.author_email))
                                     .when_some(
-                                        self.me
-                                            .clone()
-                                            .filter(|me| self.author.read(cx).value().trim() != me),
+                                        self.me.clone().filter(|me| {
+                                            let name = self.author_name.read(cx).value();
+                                            let email = self.author_email.read(cx).value();
+                                            join_identity(name.trim(), email.trim()) != *me
+                                        }),
                                         |this, me| {
                                             this.child(
                                                 Button::new("rebase.author.me")
@@ -601,13 +622,23 @@ impl Render for RebaseSheet {
                                                     .aria_label(format!("Make {me} the author"))
                                                     .on_click(cx.listener(
                                                         move |sheet, _, window, cx| {
-                                                            sheet.author.update(cx, |input, cx| {
-                                                                input.set_value(
-                                                                    me.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
+                                                            let (name, email) = split_identity(&me);
+                                                            sheet.author_name.update(
+                                                                cx,
+                                                                |input, cx| {
+                                                                    input.set_value(
+                                                                        name, window, cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            sheet.author_email.update(
+                                                                cx,
+                                                                |input, cx| {
+                                                                    input.set_value(
+                                                                        email, window, cx,
+                                                                    );
+                                                                },
+                                                            );
                                                         },
                                                     )),
                                             )
@@ -717,6 +748,39 @@ impl Render for RebaseSheet {
     }
 }
 
+/// The author to set from the Reword fields, or `None` to keep `original`.
+/// Empty fields keep it, and so do fields that still read as it: compared
+/// as parts, an original Git accepted but the sheet wouldn't write (no
+/// name, say) passes through untouched rather than blocking the plan.
+fn new_author(original: &str, name: &str, email: &str) -> Option<String> {
+    let (old_name, old_email) = split_identity(original);
+    let unchanged =
+        (name.is_empty() && email.is_empty()) || (old_name == name && old_email == email);
+    (!unchanged).then(|| join_identity(name, email))
+}
+
+/// `Name <email>` from its parts, as Git's --author takes it; empty when
+/// both are.
+fn join_identity(name: &str, email: &str) -> String {
+    if name.is_empty() && email.is_empty() {
+        String::new()
+    } else {
+        format!("{name} <{email}>")
+    }
+}
+
+/// The name and email of `Name <email>`; the whole text as the name when it
+/// has no email. An email can't hold `<`, so a name can.
+fn split_identity(text: &str) -> (String, String) {
+    match text.rsplit_once('<') {
+        Some((name, rest)) => (
+            name.trim().to_owned(),
+            rest.trim_end().trim_end_matches('>').trim().to_owned(),
+        ),
+        None => (text.trim().to_owned(), String::new()),
+    }
+}
+
 /// Whether `text` reads as `Name <email>`: a name, then an email with an
 /// @ inside angle brackets, as Git's --author takes it.
 fn is_identity(text: &str) -> bool {
@@ -736,6 +800,43 @@ fn is_identity(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use bonsai_git::{Git, Repository};
+
+    #[test]
+    fn an_author_splits_into_name_and_email_and_back() {
+        let (name, email) = super::split_identity("Sam Okafor <sam@example.com>");
+        assert_eq!(
+            (name.as_str(), email.as_str()),
+            ("Sam Okafor", "sam@example.com")
+        );
+        assert_eq!(
+            super::join_identity(&name, &email),
+            "Sam Okafor <sam@example.com>"
+        );
+        assert_eq!(super::join_identity("", ""), "");
+        assert!(!super::is_identity(&super::join_identity("Sam", "")));
+        // Identities Git allows but the sheet wouldn't write still split
+        // into the parts that join back to them.
+        for (author, parts) in [
+            (" <a@b>", ("", "a@b")),
+            ("A<B <a@b>", ("A<B", "a@b")),
+            ("Sam <>", ("Sam", "")),
+        ] {
+            let (name, email) = super::split_identity(author);
+            assert_eq!((name.as_str(), email.as_str()), parts, "{author}");
+            assert_eq!(super::join_identity(&name, &email), author);
+            // Shown unchanged in the Reword fields, it stays as it was.
+            assert_eq!(super::new_author(author, &name, &email), None);
+        }
+        assert_eq!(super::new_author(" <a@b>", "", ""), None);
+        assert_eq!(
+            super::new_author(" <a@b>", "Ada", "a@b").as_deref(),
+            Some("Ada <a@b>")
+        );
+        assert_eq!(
+            super::new_author("A<B <a@b>", "A<B", "c@d").as_deref(),
+            Some("A<B <c@d>")
+        );
+    }
     use gpui_kit::TestAppContext;
 
     use super::*;
@@ -876,20 +977,30 @@ mod tests {
             )
         });
         cx.run_until_parked();
-        let (author, date, me) = sheet.read_with(cx, |sheet, cx| {
+        let (name, email, date, me) = sheet.read_with(cx, |sheet, cx| {
             assert_eq!(sheet.me.as_deref(), Some("Ada Lovelace <ada@example.com>"));
             // Nothing changed yet: the fields hold the commit's own.
+            assert_eq!(sheet.author_name.read(cx).value().as_ref(), "Grace");
             assert_eq!(
-                sheet.author.read(cx).value().as_ref(),
-                "Grace <g@example.com>"
+                sheet.author_email.read(cx).value().as_ref(),
+                "g@example.com"
             );
             assert_eq!(sheet.date.read(cx).value().as_ref(), sheet.steps[0].date);
             assert!(!sheet.can_confirm(cx));
             (
-                sheet.author.clone(),
+                sheet.author_name.clone(),
+                sheet.author_email.clone(),
                 sheet.date.clone(),
                 sheet.me.clone().unwrap(),
             )
+        });
+        // Emptying both author fields keeps the original author.
+        for field in [&name, &email] {
+            field.update_in(cx, |input, window, cx| input.set_value("", window, cx));
+        }
+        sheet.read_with(cx, |sheet, cx| {
+            assert_eq!(sheet.steps[0].new_author, None);
+            assert!(!sheet.can_confirm(cx));
         });
         date.update_in(cx, |input, window, cx| {
             input.set_value("yesterday", window, cx);
@@ -901,7 +1012,12 @@ mod tests {
         date.update_in(cx, |input, window, cx| {
             input.set_value("2025-01-02 03:04 +0000", window, cx);
         });
-        author.update_in(cx, |input, window, cx| input.set_value(me, window, cx));
+        // What Use Mine fills in.
+        let (my_name, my_email) = super::split_identity(&me);
+        name.update_in(cx, |input, window, cx| input.set_value(my_name, window, cx));
+        email.update_in(cx, |input, window, cx| {
+            input.set_value(my_email, window, cx);
+        });
         sheet.read_with(cx, |sheet, cx| assert!(sheet.can_confirm(cx)));
         sheet.update_in(cx, RebaseSheet::confirm);
         cx.run_until_parked();

@@ -50,7 +50,7 @@ use crate::{
     branch_pull::BranchPull,
     changes::{ChangesEvent, ChangesView},
     commands,
-    compare_view::{CompareEvent, CompareView},
+    compare_view::{CompareEvent, CompareView, SinceReview},
     conflict_view::ConflictView,
     create_pull_sheet::{CreatePullEvent, CreatePullSheet},
     diff_pane::{DiffPane, DiffPaneEvent},
@@ -503,6 +503,7 @@ impl Workspace {
                             this.message = None;
                         }
                         let id = model.entity_id();
+                        let mut notice = finished_notice(name, undo, &model, cx);
                         if let Some(index) = this
                             .open_after
                             .iter()
@@ -512,8 +513,15 @@ impl Workspace {
                             if let Err(error) = this.open_path(&path, true, cx) {
                                 this.message = Some(error);
                             }
+                            // The window now shows another repository, so
+                            // say so, and where it is.
+                            notice = Some(
+                                Notice::new(past_tense(name))
+                                    .timeout(std::time::Duration::from_secs(8))
+                                    .action("Show in Finder", move |_, cx| cx.reveal_path(&path)),
+                            );
                         }
-                        if let Some(notice) = finished_notice(name, undo, &model, cx) {
+                        if let Some(notice) = notice {
                             this.toasts.update(cx, |toasts, cx| {
                                 toasts.dismiss(&SharedString::from("workspace.done"), cx);
                                 toasts.push("workspace.done", notice, cx);
@@ -1025,7 +1033,7 @@ impl Workspace {
                     let _ = this.update(cx, |this, cx| this.toggle_pin(&pin, cx));
                 }
             }),
-            MenuItem::new("tab.reveal", "Reveal in Finder")
+            MenuItem::new("tab.reveal", "Show in Finder")
                 .icon(LucideIcon::FolderOpen)
                 .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
             MenuItem::new("tab.copy-path", "Copy Path")
@@ -1437,6 +1445,11 @@ impl Workspace {
             |this, _, event: &AccountsEvent, window, cx| match event {
                 AccountsEvent::Dismissed => {
                     this.load_account_hosts(cx);
+                    // A repository that wasn't found may be private, and
+                    // visible to an account just added or signed in again.
+                    if let Some(clone) = &this.clone {
+                        clone.update(cx, |clone, cx| clone.recheck_not_found(window, cx));
+                    }
                     this.accounts_handle.close(window, cx);
                     this.accounts = None;
                     this.remote_browser = None;
@@ -3305,6 +3318,24 @@ impl Workspace {
             HostedEvent::Compare { base, head } => {
                 this.compare(base.clone(), head.clone(), cx);
             }
+            HostedEvent::CompareSinceReview {
+                number,
+                base,
+                head,
+                reviewed_at,
+            } => {
+                if let Some(compare) = this.compare_view() {
+                    let review = SinceReview {
+                        number: *number,
+                        reviewed_at: *reviewed_at,
+                    };
+                    compare.update(cx, |compare, cx| {
+                        compare.set_since_review(base.clone(), head.clone(), review, cx);
+                    });
+                }
+                this.set_section(Section::Compare, cx);
+                cx.notify();
+            }
             HostedEvent::ShowCommit(sha) => {
                 if let Some(history) = this.tabs.get(this.active).map(|tab| tab.history.clone()) {
                     let oid = Oid::new(sha.clone());
@@ -3883,10 +3914,12 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> SidebarItem {
         let theme = UiTheme::read(cx);
-        let selected = if section == Section::Tools {
-            self.section.is_tool()
-        } else {
-            self.section == section
+        // Compare opened from a pull request stays under Pull Requests.
+        let from_pull = self.compare_from_pull(cx).is_some();
+        let selected = match section {
+            Section::Tools => self.section.is_tool() && !from_pull,
+            Section::PullRequests => self.section == section || from_pull,
+            _ => self.section == section,
         };
         let color = if selected {
             theme.colors.primary
@@ -4133,13 +4166,31 @@ impl Workspace {
             )
     }
 
+    /// The pull request whose changes since your last review Compare is
+    /// showing, when it is.
+    fn compare_from_pull(&self, cx: &gpui_kit::App) -> Option<u64> {
+        if self.section != Section::Compare {
+            return None;
+        }
+        let compare = self.compare_view()?;
+        compare.read(cx).since_review().map(|review| review.number)
+    }
+
     /// The strip above a view opened from Tools: the way back, and which
-    /// tool this is.
+    /// tool this is. Compare opened from a pull request leads back to it.
     fn render_tool_bar(
         &self,
         title: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let from_pull = self.compare_from_pull(cx);
+        let (back, title): (SharedString, SharedString) = match from_pull {
+            Some(number) => (
+                format!("Pull request #{number}").into(),
+                "Changes since your review".into(),
+            ),
+            None => ("Tools".into(), title.into()),
+        };
         let theme = UiTheme::read(cx);
         let c = &theme.colors;
         div()
@@ -4164,8 +4215,14 @@ impl Workspace {
                     .cursor_pointer()
                     .text_color(c.muted_foreground)
                     .hover(|style| style.bg(c.accent).text_color(c.foreground))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_section(Section::Tools, cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // The pull request is still selected, on its Files.
+                        let back = if from_pull.is_some() {
+                            Section::PullRequests
+                        } else {
+                            Section::Tools
+                        };
+                        this.set_section(back, cx);
                         cx.notify();
                     }))
                     .child(
@@ -4173,7 +4230,7 @@ impl Workspace {
                             .size(px(14.))
                             .text_color(c.muted_foreground),
                     )
-                    .child("Tools"),
+                    .child(back),
             )
             .child(
                 lucide(LucideIcon::ChevronRight)
@@ -4825,6 +4882,8 @@ fn message_panel(
 
 /// The toast for a finished operation: one that can be undone or redone
 /// offers it, and others worth confirming, such as a push, say they're done.
+/// The title says what happened, and the shortcut goes on the same line,
+/// since the button under it already says Undo.
 fn finished_notice(
     name: &str,
     undo: &UndoNote,
@@ -4832,9 +4891,9 @@ fn finished_notice(
     cx: &gpui_kit::App,
 ) -> Option<Notice> {
     let weak = model.downgrade();
-    let (label, description): (&str, &str) = match undo {
-        UndoNote::Undoable => ("Undo", "Done. Undo with ⌘Z."),
-        UndoNote::Redoable => ("Redo", "Done. Redo with ⇧⌘Z."),
+    let (label, hint): (&str, &str) = match undo {
+        UndoNote::Undoable => ("Undo", "Undo with ⌘Z"),
+        UndoNote::Redoable => ("Redo", "Redo with ⇧⌘Z"),
         UndoNote::None => {
             return success_title(name).map(|title| {
                 Notice::new(past_tense(&title)).timeout(std::time::Duration::from_secs(3))
@@ -4842,15 +4901,12 @@ fn finished_notice(
         }
     };
     let redo = *undo == UndoNote::Redoable;
-    let (title, description) = commit_notice(name, model, description, cx).unwrap_or_else(|| {
-        (
-            past_tense(name),
-            description.trim_start_matches("Done. ").to_owned(),
-        )
-    });
+    let notice = match commit_notice(name, model, hint, cx) {
+        Some((title, description)) => Notice::new(title).description(description),
+        None => Notice::new(with_hint(&past_tense(name), hint)),
+    };
     Some(
-        Notice::new(title)
-            .description(description)
+        notice
             .timeout(std::time::Duration::from_secs(6))
             .action(label, move |_, cx| {
                 let _ = weak.update(
@@ -4861,6 +4917,17 @@ fn finished_notice(
                 );
             }),
     )
+}
+
+/// "Moved 2 commits onto main · Undo with ⌘Z". A title that is already a
+/// whole sentence, with what to do next, stands alone.
+#[must_use]
+pub fn with_hint(title: &str, hint: &str) -> String {
+    if title.ends_with('.') {
+        title.to_owned()
+    } else {
+        format!("{title} · {hint}")
+    }
 }
 
 /// Says where a commit went and which it is, instead of "Commit · Done".
@@ -4882,7 +4949,6 @@ fn commit_notice(
     else {
         return None;
     };
-    let hint = hint.trim_start_matches("Done. ");
     Some((
         format!("{verb} to {branch}"),
         format!("{} · {hint}", oid.short()),
@@ -4941,6 +5007,8 @@ pub fn past_tense(operation: &str) -> String {
         ("Restore", "Restored"),
         ("Test", "Tested"),
         ("Drop", "Dropped"),
+        ("Move", "Moved"),
+        ("Sign", "Signed"),
         ("Reset", "Reset"),
         ("Fetch all remotes", "Fetched all remotes"),
         ("Fetch", "Fetched"),
@@ -4949,6 +5017,10 @@ pub fn past_tense(operation: &str) -> String {
         ("Publish", "Published"),
         ("Force push", "Force pushed"),
     ];
+    // Applying without committing leaves work to do, so say what's next.
+    if let Some(what) = operation.strip_prefix("Apply the changes of ") {
+        return format!("Changes from {what} are staged. Edit them, then commit.");
+    }
     VERBS
         .iter()
         .find_map(|(verb, done)| {
