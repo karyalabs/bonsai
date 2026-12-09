@@ -1002,6 +1002,17 @@ impl FilesView {
             MenuItem::new("files.history", "Show History")
                 .icon(LucideIcon::FileClock)
                 .on_click(emit(&this, FilesEvent::History, &path)),
+            MenuItem::new("files.find-version", "Find Commits with This Version")
+                .icon(LucideIcon::FileSearch)
+                .description("Commits where this exact content appeared or disappeared")
+                .on_click({
+                    let this = this.clone();
+                    let path = path.clone();
+                    move |_, _, cx| {
+                        let path = path.clone();
+                        let _ = this.update(cx, |view, cx| view.find_version(path, cx));
+                    }
+                }),
             MenuItem::new("files.copy-path", "Copy Path")
                 .icon(LucideIcon::Copy)
                 .on_click(move |_, _, cx| {
@@ -1194,6 +1205,29 @@ impl FilesView {
                 cx,
             );
         });
+    }
+
+    /// Searches History for the commits that added or removed this exact
+    /// version of `path`, under any name: the one shown, or the work
+    /// tree's. If Git can't name the version, shows the file's history.
+    pub fn find_version(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let revision = self.revision.as_ref().map(|r| r.spec.clone());
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move { repository.file_version_id(revision.as_deref(), &path) }
+                })
+                .await;
+            let _ = this.update(cx, |_, cx| match found {
+                Ok(oid) if !oid.is_empty() => {
+                    cx.emit(FilesEvent::SearchHistory(format!("object:{oid}")));
+                }
+                _ => cx.emit(FilesEvent::History(path)),
+            });
+        })
+        .detach();
     }
 
     pub fn stop_tracking(&mut self, path: PathBuf, cx: &mut Context<Self>) {

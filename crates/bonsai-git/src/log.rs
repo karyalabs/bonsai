@@ -52,12 +52,24 @@ pub struct LogFilter {
     /// nearest such commit before them: a release-level outline of the
     /// history (`--simplify-by-decoration`).
     pub decorated_only: bool,
+    /// Commits that add or remove this exact object, a file version (blob)
+    /// or folder (tree), by ID, wherever it is (`--find-object`).
+    pub object: Option<String>,
+}
+
+/// Whether `text` reads as a full or abbreviated object ID.
+fn is_object_id(text: &str) -> bool {
+    ((4..=40).contains(&text.len()) || text.len() == 64)
+        && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Whether `filter` asks for only decorated commits, which it can't
 /// combine with following a path or lines.
 fn outlines(filter: &LogFilter) -> bool {
-    filter.decorated_only && filter.path.is_none() && filter.lines.is_none()
+    filter.decorated_only
+        && filter.path.is_none()
+        && filter.lines.is_none()
+        && filter.object.is_none()
 }
 
 /// Lines `start` to `end` (from 1, inclusive) of `path` as `revision` has
@@ -85,6 +97,7 @@ impl LogFilter {
             && self.since.is_none()
             && self.until.is_none()
             && !self.decorated_only
+            && self.object.is_none()
     }
 }
 
@@ -402,6 +415,14 @@ impl Repository {
                 }
             }
             args.push(format!("-G{pattern}"));
+        }
+        if let Some(object) = &filter.object {
+            if !is_object_id(object) {
+                return Err(crate::Error::Refused(format!(
+                    "{object} isn't an object ID."
+                )));
+            }
+            args.push(format!("--find-object={object}"));
         }
         if filter.first_parent {
             args.push("--first-parent".to_owned());
