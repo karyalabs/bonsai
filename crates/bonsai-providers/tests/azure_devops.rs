@@ -1187,7 +1187,10 @@ fn drafts_and_auto_completes_pull_requests() {
         "pat",
         FULL,
         22,
-        Some(&MergeOptions::new(MergeMethod::Squash)),
+        Some(&MergeOptions {
+            delete_branch: Some(false),
+            ..MergeOptions::new(MergeMethod::Squash)
+        }),
     ))
     .unwrap();
     let sent = body(3);
@@ -1427,7 +1430,7 @@ fn completes_with_a_message_keeping_the_pull_requests_own_options() {
         method: MergeMethod::Squash,
         title: Some("Merged PR 23: Tabs".into()),
         message: Some("Adds tabs".into()),
-        delete_branch: true,
+        delete_branch: Some(true),
         expected_head: Some(head.into()),
     };
     block_on(azure.merge_pull_request("pat", FULL, 23, &options)).unwrap();

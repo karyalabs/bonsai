@@ -368,9 +368,11 @@ fn merge_body(options: &MergeOptions) -> Value {
         };
         body[field] = json!(message);
     }
-    // Sent either way: left out, the merge request's own "Delete source
-    // branch" (`force_remove_source_branch`) decides.
-    body["should_remove_source_branch"] = json!(options.delete_branch);
+    // Left out, the merge request's own "Delete source branch"
+    // (`force_remove_source_branch`) decides.
+    if let Some(delete) = options.delete_branch {
+        body["should_remove_source_branch"] = json!(delete);
+    }
     if let Some(sha) = &options.expected_head {
         body["sha"] = json!(sha);
     }

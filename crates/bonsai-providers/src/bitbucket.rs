@@ -866,9 +866,11 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             {
                 body["message"] = json!(message);
             }
-            // Sent either way: left out, the pull request's own "Close
-            // source branch" (`close_source_branch`) decides.
-            body["close_source_branch"] = json!(options.delete_branch);
+            // Left out, the pull request's own "Close source branch"
+            // (`close_source_branch`) decides.
+            if let Some(delete) = options.delete_branch {
+                body["close_source_branch"] = json!(delete);
+            }
             self.send(
                 Request::post(format!("{url}/merge"), body.to_string())
                     .header("Content-Type", "application/json"),

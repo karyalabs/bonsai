@@ -5150,7 +5150,7 @@ impl HostedView {
         let options = self.merge_options(&item, cx);
         // A branch deleted on the host goes from here too, so Clean Up
         // Branches sees it gone.
-        let prune = options.delete_branch;
+        let prune = options.delete_branch == Some(true);
         self.merging = Some(number);
         self.action_error = None;
         self.tasks.push(cx.spawn(async move |this, cx| {
