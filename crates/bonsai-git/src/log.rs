@@ -232,7 +232,7 @@ impl Repository {
 
     /// Whether `path` names a file, in the work tree or at HEAD (a deleted
     /// file's history is still a file's).
-    fn is_file(&self, path: &std::path::Path) -> bool {
+    pub(crate) fn is_file(&self, path: &std::path::Path) -> bool {
         if self.root().join(path).is_file() {
             return true;
         }

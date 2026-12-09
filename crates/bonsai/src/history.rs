@@ -65,8 +65,6 @@ pub enum HistoryEvent {
     EditCommits(EditCommits),
     /// Show this commit's files in Files.
     BrowseFiles(Oid),
-    /// Mark this commit good or bad in a bisect, starting one for the goal
-    /// if needed.
     /// Marks a commit, starting a bisect over `BisectScope`'s commits when
     /// none is running.
     Bisect(Oid, BisectVerdict, BisectGoal, bonsai_git::BisectScope),
@@ -1942,6 +1940,16 @@ impl HistoryView {
             .is_some_and(|head| on_linear_line(&self.commits, &head.oid, oid))
     }
 
+    /// What a new bisect looks at: what History shows, the branch's own
+    /// line in First Parent Only, and only the filtered path's commits.
+    #[must_use]
+    pub fn bisect_scope(&self) -> bonsai_git::BisectScope {
+        bonsai_git::BisectScope {
+            first_parent: self.first_parent,
+            paths: self.search.filter.path.iter().cloned().collect(),
+        }
+    }
+
     /// Push Up to Here, for an unpushed commit before the tip of the
     /// current branch, when its upstream has nothing the branch lacks.
     /// Like Sign Commits from Here, only on the branch's own line: a merge
@@ -2319,12 +2327,7 @@ impl HistoryView {
             &self.model.downgrade(),
             cx,
         ));
-        // A new bisect looks at what History shows: the branch's own line
-        // in First Parent Only, and only the filtered path's commits.
-        let scope = bonsai_git::BisectScope {
-            first_parent: self.first_parent,
-            paths: self.search.filter.path.iter().cloned().collect(),
-        };
+        let scope = self.bisect_scope();
         let bisecting = self
             .model
             .read(cx)

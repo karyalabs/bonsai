@@ -183,7 +183,11 @@ impl Repository {
             args.push("--first-parent".into());
         }
         args.push("--".into());
-        args.extend(scope.paths.iter().map(|p| p.as_os_str().to_owned()));
+        args.extend(
+            self.bisect_paths(scope)
+                .iter()
+                .map(|p| p.as_os_str().to_owned()),
+        );
         self.bisect_git(args)?;
         Ok(())
     }
@@ -210,6 +214,39 @@ impl Repository {
         }
     }
 
+    /// The paths a bisect over `scope` looks at. History follows a single
+    /// file back through its renames, so the bisect takes every name it
+    /// had too, or it couldn't test commits from before a rename.
+    fn bisect_paths(&self, scope: &BisectScope) -> Vec<std::path::PathBuf> {
+        let [path] = scope.paths.as_slice() else {
+            return scope.paths.clone();
+        };
+        if !self.is_file(path) {
+            return scope.paths.clone();
+        }
+        let mut names = vec![path.clone()];
+        let mut args: Vec<OsString> = vec![
+            "log".into(),
+            "--follow".into(),
+            "--name-only".into(),
+            "--format=".into(),
+            "-z".into(),
+            "HEAD".into(),
+            "--".into(),
+        ];
+        args.push(path.as_os_str().to_owned());
+        if let Ok(output) = self.git().run(&self.git().command(args).cwd(self.root())) {
+            for name in output.stdout.split(|b| *b == 0) {
+                let name = String::from_utf8_lossy(name);
+                let name = name.trim_matches('\n');
+                if !name.is_empty() && !names.iter().any(|known| known.as_os_str() == name) {
+                    names.push(name.into());
+                }
+            }
+        }
+        names
+    }
+
     /// The scope of the bisect in progress: Git keeps `--first-parent` as
     /// `BISECT_FIRST_PARENT` and the paths, shell-quoted, in `BISECT_NAMES`.
     fn bisect_scope(&self) -> BisectScope {
@@ -227,7 +264,7 @@ impl Repository {
             // Git keeps the `--` it was given, too.
             paths: unquote_names(&names)
                 .into_iter()
-                .filter(|name| name != "--")
+                .skip_while(|name| name == "--")
                 .map(std::path::PathBuf::from)
                 .collect(),
         }

@@ -280,10 +280,13 @@ impl Render for BisectBar {
             let headline = format!(
                 "Bisecting · about {steps} step{} left{}",
                 if steps == 1 { "" } else { "s" },
-                state
-                    .scope
-                    .describe()
-                    .map_or_default(|note| format!(" · {note}"))
+                state.scope.describe().map_or_default(|note| {
+                    let mut note = note;
+                    if let Some(first) = note.get_mut(..1) {
+                        first.make_ascii_lowercase();
+                    }
+                    format!(" · {note}")
+                })
             );
             let detail = match &state.current {
                 Some(current) => div()

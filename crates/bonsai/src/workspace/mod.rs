@@ -1369,13 +1369,16 @@ impl Workspace {
         });
         let Some(head) = head else { return };
         let bisecting = tab.bisect.read(cx).state().is_some();
+        // The good mark comes from History, so the bisect looks at what
+        // History shows.
+        let scope = tab.history.read(cx).bisect_scope();
         if !bisecting {
             tab.bisect.update(cx, |bar, cx| {
                 bar.mark_commit(
                     head,
                     bonsai_git::BisectVerdict::Bad,
                     bonsai_git::BisectGoal::Bug,
-                    bonsai_git::BisectScope::default(),
+                    scope,
                     cx,
                 );
             });

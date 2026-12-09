@@ -264,3 +264,58 @@ fn bisects_along_first_parents_and_only_commits_touching_paths() {
     assert_eq!(state.candidates, 2);
     repository.bisect_reset().unwrap();
 }
+
+#[test]
+fn a_path_bisect_follows_the_file_back_through_renames() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    run(root, &["config", "user.name", "Ada Lovelace"]);
+    run(root, &["config", "user.email", "ada@example.com"]);
+    run(root, &["config", "commit.gpgsign", "false"]);
+    let write = |file: &str, text: &str, message: &str| {
+        std::fs::write(root.join(file), text).unwrap();
+        run(root, &["add", "-A"]);
+        run(root, &["commit", "-qm", message]);
+        run(root, &["rev-parse", "HEAD"])
+    };
+    let body = |n: u32| format!("{}value {n}\n", "a line long enough to track\n".repeat(8));
+    let base = write("old.txt", &body(1), "base");
+    let broke = write("old.txt", &body(2).replace("value 2", "broken"), "break it");
+    run(root, &["mv", "old.txt", "new.txt"]);
+    run(root, &["commit", "-qm", "rename"]);
+    write(
+        "new.txt",
+        &body(3).replace("value 3", "broken still"),
+        "later",
+    );
+
+    let scope = BisectScope {
+        first_parent: false,
+        paths: vec!["new.txt".into()],
+    };
+    repository
+        .bisect_mark_commit_in("main", BisectVerdict::Bad, BisectGoal::Bug, &scope)
+        .unwrap();
+    let mut state = repository
+        .bisect_mark_commit_in(&base, BisectVerdict::Good, BisectGoal::Bug, &scope)
+        .unwrap();
+    assert_eq!(
+        state.scope.paths,
+        [std::path::PathBuf::from("new.txt"), "old.txt".into()]
+    );
+    while state.found.is_none() {
+        let broken = ["new.txt", "old.txt"]
+            .iter()
+            .any(|f| std::fs::read_to_string(root.join(f)).is_ok_and(|t| t.contains("broken")));
+        state = repository
+            .bisect_mark(if broken {
+                BisectVerdict::Bad
+            } else {
+                BisectVerdict::Good
+            })
+            .unwrap();
+    }
+    assert_eq!(state.found.unwrap().oid.as_str(), broke);
+    repository.bisect_reset().unwrap();
+}
