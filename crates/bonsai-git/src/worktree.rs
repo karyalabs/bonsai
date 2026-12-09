@@ -2,6 +2,7 @@
 
 use std::{
     ffi::OsString,
+    fmt::Write as _,
     io::Write as _,
     path::{Path, PathBuf},
 };
@@ -126,6 +127,197 @@ impl Repository {
         Ok(())
     }
 
+    /// Moves or renames the tracked file or folder `from` to `to` (both
+    /// relative to the work tree), staged as a rename, making the folders
+    /// `to` needs. A change of case alone goes through a temporary name, so
+    /// it also works on a disk that ignores case, as macOS's usually does.
+    ///
+    /// # Errors
+    /// When `to` is outside the work tree, the same as `from`, already
+    /// taken, or Git can't move it.
+    pub fn move_path(&self, from: &Path, to: &Path) -> Result<()> {
+        if let Some(problem) = move_problem(from, to) {
+            return Err(Error::Refused(problem));
+        }
+        let (from, to) = (tidy_path(from), tidy_path(to));
+        let root = self.work_tree()?;
+        // On a disk that ignores case, a name that differs only in case
+        // (or in Unicode form) is the same entry as `from`.
+        let target = std::fs::symlink_metadata(root.join(&to));
+        let same_entry = target
+            .as_ref()
+            .is_ok_and(|meta| same_file(meta, &root.join(&from)));
+        if target.is_ok() && !same_entry {
+            return Err(Error::Refused(format!("{} already exists.", to.display())));
+        }
+        let mut folder = root.to_path_buf();
+        let mut made = Vec::new();
+        for part in to.parent().into_iter().flat_map(Path::components) {
+            folder.push(part);
+            match std::fs::symlink_metadata(&folder) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(Error::Refused(format!(
+                        "{} is a link; give a path in a real folder.",
+                        folder.strip_prefix(root).unwrap_or(&folder).display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    std::fs::create_dir(&folder).map_err(|source| Error::Io {
+                        path: folder.clone(),
+                        source,
+                    })?;
+                    made.push(folder.clone());
+                }
+            }
+        }
+        let moved = if self.has_case_twin(&from)? {
+            self.move_in_index(&from, &to)
+        } else if same_entry || is_case_change(&from, &to) {
+            self.move_via_temporary(&from, &to)
+        } else {
+            self.git_mv(&from, &to)
+        };
+        if moved.is_err() {
+            // Only the folders made here, and only while empty.
+            for folder in made.iter().rev() {
+                let _ = std::fs::remove_dir(folder);
+            }
+        }
+        moved
+    }
+
+    fn git_mv(&self, from: &Path, to: &Path) -> Result<()> {
+        self.git().run(
+            &self
+                .git()
+                .command([
+                    OsString::from("mv"),
+                    "--".into(),
+                    from.as_os_str().to_owned(),
+                    to.as_os_str().to_owned(),
+                ])
+                .cwd(self.work_tree()?),
+        )?;
+        Ok(())
+    }
+
+    /// A case-only rename, through a free temporary name.
+    fn move_via_temporary(&self, from: &Path, to: &Path) -> Result<()> {
+        let root = self.work_tree()?;
+        let temporary = (0..100)
+            .map(|n| {
+                let mut name = from.as_os_str().to_owned();
+                name.push(format!(".bonsai-move-{n}"));
+                PathBuf::from(name)
+            })
+            .find(|name| std::fs::symlink_metadata(root.join(name)).is_err())
+            .ok_or_else(|| Error::Refused("Couldn't find a free temporary name.".to_owned()))?;
+        self.git_mv(from, &temporary)?;
+        if let Err(error) = self.git_mv(&temporary, to) {
+            if self.git_mv(&temporary, from).is_err() {
+                return Err(Error::Refused(format!(
+                    "The move stopped halfway: it's now at {}. {error}",
+                    temporary.display()
+                )));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Whether Git tracks another path that differs from `from` only in
+    /// case, on a disk that ignores case: the two share one file there, so
+    /// moving that file would take the other one's place too.
+    fn has_case_twin(&self, from: &Path) -> Result<bool> {
+        let root = self.work_tree()?;
+        let ignores_case = self
+            .git()
+            .run(
+                &self
+                    .git()
+                    .command(["config", "--type=bool", "core.ignorecase"])
+                    .cwd(root),
+            )
+            .is_ok_and(|out| out.stdout_lossy().trim() == "true");
+        if !ignores_case {
+            return Ok(false);
+        }
+        let tracked = self.files_at(None)?;
+        Ok(case_collisions(&tracked)
+            .iter()
+            .any(|group| group.iter().any(|path| path == from)))
+    }
+
+    /// Moves `from`'s index entries to `to` without touching the shared
+    /// file on disk, then writes both out.
+    fn move_in_index(&self, from: &Path, to: &Path) -> Result<()> {
+        let root = self.work_tree()?;
+        let listed = self.git().run(
+            &self
+                .git()
+                .command([
+                    OsString::from("ls-files"),
+                    "-s".into(),
+                    "-z".into(),
+                    "--".into(),
+                    from.as_os_str().to_owned(),
+                ])
+                .cwd(root),
+        )?;
+        let mut info = String::new();
+        for entry in listed.stdout_lossy().split('\0').filter(|e| !e.is_empty()) {
+            let Some((meta, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let rest = Path::new(path)
+                .strip_prefix(from)
+                .map_err(|_| Error::Parse(path.to_owned()))?;
+            let moved = if rest.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(rest)
+            };
+            let mut fields = meta.split(' ');
+            let (Some(mode), Some(oid), Some("0")) = (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(Error::Refused(format!(
+                    "{path} has a conflict; resolve it first."
+                )));
+            };
+            let _ = write!(
+                info,
+                "0 {} 0\t{path}\0{mode} {oid} 0\t{}\0",
+                "0".repeat(oid.len()),
+                moved.display()
+            );
+        }
+        if info.is_empty() {
+            return Err(Error::Refused(format!(
+                "Git doesn't track {}.",
+                from.display()
+            )));
+        }
+        self.git().run(
+            &self
+                .git()
+                .command(["update-index", "-z", "--index-info"])
+                .cwd(root)
+                .stdin(info.into_bytes()),
+        )?;
+        self.git().run(
+            &self
+                .git()
+                .command([
+                    OsString::from("checkout"),
+                    "--".into(),
+                    to.as_os_str().to_owned(),
+                ])
+                .cwd(root),
+        )?;
+        Ok(())
+    }
+
     /// Unstages everything.
     pub fn unstage_all(&self) -> Result<()> {
         let root = self.work_tree()?;
@@ -238,6 +430,107 @@ fn append_ignore_rule(path: PathBuf, pattern: &str) -> Result<()> {
     };
     writeln!(file, "{separator}{pattern}").map_err(|source| Error::Io { path, source })?;
     Ok(())
+}
+
+/// `path` without `./` parts.
+fn tidy_path(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir))
+        .collect()
+}
+
+/// Why `from` can't move to `to`, judging by the paths alone.
+#[must_use]
+pub fn move_problem(from: &Path, to: &Path) -> Option<String> {
+    let (from, to) = (tidy_path(from), tidy_path(to));
+    let inside = |path: &Path| {
+        !path.as_os_str().is_empty()
+            && path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+    };
+    if to.as_os_str().is_empty() {
+        return Some("Type the new path.".to_owned());
+    }
+    if !inside(&from) || !inside(&to) {
+        return Some("Give a path inside the repository, without `..`.".to_owned());
+    }
+    if to
+        .components()
+        .next()
+        .is_some_and(|first| first.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        return Some("Git keeps its own files in .git.".to_owned());
+    }
+    if from == to {
+        return Some("That's where it is already.".to_owned());
+    }
+    if to.starts_with(&from) {
+        return Some("A folder can't go inside itself.".to_owned());
+    }
+    None
+}
+
+/// Whether `meta` is the entry at `path`, as on a disk that ignores case.
+fn same_file(meta: &std::fs::Metadata, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|other| other.dev() == meta.dev() && other.ino() == meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (meta, path);
+        false
+    }
+}
+
+/// Whether `to` differs from `from` only in case.
+fn is_case_change(from: &Path, to: &Path) -> bool {
+    let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+    from != to && from.to_lowercase() == to.to_lowercase()
+}
+
+/// Paths in `paths` (such as Git's tracked files) that differ only in case,
+/// in groups. On a disk that ignores case, as macOS's usually does, only
+/// one of each group can be checked out, and the others show as changed.
+/// Folders that differ only in case are a group of their own; the files
+/// in them aren't listed again.
+#[must_use]
+pub fn case_collisions(paths: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    // Keyed by the exact folder, so files in folders that themselves
+    // collide count once, as the folders.
+    let mut groups: BTreeMap<(String, String), Vec<PathBuf>> = BTreeMap::new();
+    let mut folders: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in paths {
+        let path = path.to_string_lossy();
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", &path));
+        groups
+            .entry((folder.to_owned(), name.to_lowercase()))
+            .or_default()
+            .push(PathBuf::from(path.as_ref()));
+        for (end, _) in path.match_indices('/') {
+            let folder = &path[..end];
+            folders
+                .entry(folder.to_lowercase())
+                .or_default()
+                .insert(folder.to_owned());
+        }
+    }
+    let mut collisions: Vec<Vec<PathBuf>> = groups
+        .into_values()
+        .filter(|paths| paths.len() > 1)
+        .collect();
+    collisions.extend(
+        folders
+            .into_values()
+            .filter(|names| names.len() > 1)
+            .map(|names| names.into_iter().map(PathBuf::from).collect()),
+    );
+    collisions.sort();
+    collisions
 }
 
 #[cfg(test)]

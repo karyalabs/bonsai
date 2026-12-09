@@ -150,6 +150,8 @@ pub enum FilesEvent {
     Purge(PathBuf),
     /// Split into New Repository was chosen for this folder.
     Split(PathBuf),
+    /// Move or Rename was chosen for this file or folder.
+    Move(PathBuf),
     /// Show the commits that changed this path.
     History(PathBuf),
     /// Blame asked to show this commit in History.
@@ -208,6 +210,8 @@ pub struct FilesView {
     revision: Option<Revision>,
     revisions: Entity<MenuState>,
     paths: Arc<Vec<PathBuf>>,
+    /// Tracked paths that differ only in case, in groups.
+    collisions: Vec<Vec<PathBuf>>,
     tree: TreeState,
     filter: Option<(Entity<InputState>, Subscription)>,
     filter_text: String,
@@ -477,6 +481,7 @@ impl FilesView {
             revision: None,
             revisions: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(260.))),
             paths: Arc::default(),
+            collisions: Vec::new(),
             tree,
             filter: None,
             filter_text: String::new(),
@@ -551,7 +556,12 @@ impl FilesView {
         }
         let repository = self.model.read(cx).repository().clone();
         let rev = self.revision.as_ref().map(|r| r.spec.clone());
-        let task = cx.background_spawn(async move { repository.files_at(rev.as_deref()) });
+        let task = cx.background_spawn(async move {
+            repository.files_at(rev.as_deref()).map(|paths| {
+                let collisions = bonsai_git::case_collisions(&paths);
+                (paths, collisions)
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -559,8 +569,9 @@ impl FilesView {
                     return;
                 }
                 match result {
-                    Ok(paths) => {
+                    Ok((paths, collisions)) => {
                         this.paths = Arc::new(paths);
+                        this.collisions = collisions;
                         this.status = ListStatus::Ready;
                         // A pending reveal waits for the tree.
                         this.sync(cx);
@@ -900,7 +911,9 @@ impl FilesView {
         let copy = folder.to_string_lossy().into_owned();
         let reveal = self.model.read(cx).repository().root().join(folder);
         let split = folder.to_path_buf();
-        vec![
+        let moved = folder.to_path_buf();
+        let at_work_tree = self.revision.is_none();
+        let mut items = vec![
             MenuItem::new("files.folder.copy-path", "Copy Path")
                 .icon(LucideIcon::Copy)
                 .on_click(move |_, _, cx| {
@@ -912,11 +925,26 @@ impl FilesView {
             MenuItem::new("files.folder.split", "Split into New Repository…")
                 .icon(LucideIcon::FolderOutput)
                 .description("A repository with just this folder's history")
-                .on_click(move |_, _, cx| {
-                    let path = split.clone();
-                    let _ = this.update(cx, |_, cx| cx.emit(FilesEvent::Split(path)));
+                .on_click({
+                    let this = this.clone();
+                    move |_, _, cx| {
+                        let path = split.clone();
+                        let _ = this.update(cx, |_, cx| cx.emit(FilesEvent::Split(path)));
+                    }
                 }),
-        ]
+        ];
+        if at_work_tree {
+            items.insert(
+                2,
+                MenuItem::new("files.folder.move", "Move or Rename\u{2026}")
+                    .icon(LucideIcon::FolderInput)
+                    .on_click(move |_, _, cx| {
+                        let path = moved.clone();
+                        let _ = this.update(cx, |_, cx| cx.emit(FilesEvent::Move(path)));
+                    }),
+            );
+        }
+        items
     }
 
     /// Opens Blame for the shown file, or closes it.
@@ -981,6 +1009,11 @@ impl FilesView {
                 }),
         ];
         if at_work_tree {
+            items.push(
+                MenuItem::new("files.move", "Move or Rename\u{2026}")
+                    .icon(LucideIcon::FileInput)
+                    .on_click(emit(&this, FilesEvent::Move, &path)),
+            );
             let untrack = path.clone();
             items.push(
                 MenuItem::new("files.stop-tracking", "Stop Tracking and Ignore")
@@ -2057,7 +2090,68 @@ impl Render for FilesView {
                         },
                     ),
             )
+            .when_some(self.render_collisions(&theme, cx), |this, banner| {
+                this.child(banner)
+            })
             .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+impl FilesView {
+    /// Says which tracked names differ only in case, with a way to rename
+    /// one, in the work tree.
+    fn render_collisions(&self, theme: &UiTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let first = self
+            .collisions
+            .first()
+            .filter(|_| self.revision.is_none())?;
+        let c = &theme.colors;
+        let names = first
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let more = self.collisions.len() - 1;
+        let text = format!(
+            "{names} differ only in case{}. On a Mac or Windows they share one file, so one of them always shows as changed.",
+            match more {
+                0 => String::new(),
+                1 => ", and so does 1 more name".to_owned(),
+                n => format!(", and so do {n} more names"),
+            }
+        );
+        let rename = first.last().cloned()?;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(c.border)
+                .text_sm()
+                .child(
+                    lucide(LucideIcon::CaseSensitive)
+                        .size(px(16.))
+                        .flex_none()
+                        .text_color(c.warning),
+                )
+                .child(div().flex_1().min_w_0().child(text))
+                .child(
+                    Button::new("files.collision.rename")
+                        .size(ButtonSize::Sm)
+                        .variant(ButtonVariant::Outline)
+                        .label(format!(
+                            "Rename {}\u{2026}",
+                            rename.file_name().unwrap_or_default().to_string_lossy()
+                        ))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(FilesEvent::Move(rename.clone()));
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 }
 

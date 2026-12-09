@@ -73,6 +73,10 @@ pub enum RefDialog {
     DeleteTag {
         name: String,
     },
+    /// Move or rename a tracked file or folder, staged as a rename.
+    MovePath {
+        from: std::path::PathBuf,
+    },
     /// Reset the current branch to a revision, discarding changes.
     ResetHard {
         target: String,
@@ -2131,6 +2135,7 @@ impl RefsPanel {
                 let new = self.message_value(cx);
                 !new.is_empty() && new != message.trim()
             }
+            Some(RefDialog::MovePath { .. }) => self.move_problem(cx).is_none(),
             Some(RefDialog::RenameStash { message, .. }) => {
                 let new = self.stash_message_value(cx);
                 !new.is_empty() && new != bonsai_git::stash_title(message)
@@ -2284,6 +2289,26 @@ impl RefsPanel {
     }
 
     /// Why the Add Worktree dialog can't create its worktree yet.
+    /// Why the Move dialog's path won't do, or an empty string while it's
+    /// still the old path.
+    fn move_problem(&self, cx: &gpui_kit::App) -> Option<String> {
+        let Some(RefDialog::MovePath { from }) = &self.dialog else {
+            return None;
+        };
+        let to = std::path::PathBuf::from(self.name_value(cx));
+        if to == *from {
+            return Some(String::new());
+        }
+        if let Some(problem) = bonsai_git::move_problem(from, &to) {
+            return Some(problem);
+        }
+        let root = self.model.read(cx).repository().root();
+        let taken = std::fs::symlink_metadata(root.join(&to)).is_ok();
+        let case_only =
+            from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
+        (taken && !case_only).then(|| format!("{} already exists.", to.display()))
+    }
+
     fn worktree_problem(&self, cx: &gpui_kit::App) -> Option<String> {
         let name = self.name_value(cx);
         if !is_valid_ref_name(&name) {
@@ -2551,6 +2576,11 @@ impl RefsPanel {
                     cx,
                 );
             }
+            RefDialog::MovePath { from } => self.run(
+                format!("Move {} to {value}", from.display()),
+                move |repository| repository.move_path(&from, std::path::Path::new(&value)),
+                cx,
+            ),
             RefDialog::RenameRemote { name } => self.run(
                 format!("Rename remote {name} to {value}"),
                 move |repository| repository.rename_remote(&name, &value),
@@ -2674,6 +2704,9 @@ impl RefsPanel {
                 (name.clone(), String::new())
             }
             Some(RefDialog::EditRemoteUrl { url, .. }) => (String::new(), url.clone()),
+            Some(RefDialog::MovePath { from }) => {
+                (from.to_string_lossy().into_owned(), String::new())
+            }
             Some(RefDialog::AddWorktree {
                 branch: Some(branch),
             }) => (branch.clone(), String::new()),
@@ -4192,6 +4225,15 @@ impl RefsPanel {
                 "Save",
                 false,
             ),
+            RefDialog::MovePath { from } => (
+                format!(
+                    "Move {}",
+                    from.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                "Type its new path in the repository. Git stages the move as a rename, so history follows it. Changing only the case works too, even on a disk that ignores case.".to_owned(),
+                "Move",
+                false,
+            ),
             RefDialog::RenameRemote { name } => (
                 format!("Rename {name}"),
                 "Remote branches and upstreams follow the new name.".to_owned(),
@@ -4409,13 +4451,16 @@ impl RefsPanel {
                 | RefDialog::AddRemote
                 | RefDialog::RenameRemote { .. }
                 | RefDialog::AddWorktree { .. }
+                | RefDialog::MovePath { .. }
         );
         let with_url = matches!(
             open,
             RefDialog::AddRemote | RefDialog::EditRemoteUrl { .. } | RefDialog::AddSubmodule
         );
         let name_value = self.name_value(cx);
-        let invalid = with_name && !name_value.is_empty() && !is_valid_ref_name(&name_value);
+        let moving = matches!(open, RefDialog::MovePath { .. });
+        let invalid =
+            with_name && !moving && !name_value.is_empty() && !is_valid_ref_name(&name_value);
         let taken =
             matches!(open, RefDialog::PullFromHere { .. }) && self.branch_taken(&name_value);
         let can_confirm = self.can_confirm(cx);
@@ -4491,7 +4536,11 @@ impl RefsPanel {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(Input::new(&name).aria_label("Name"))
+                        .child(Input::new(&name).aria_label(if moving {
+                            "New path"
+                        } else {
+                            "Name"
+                        }))
                         .when(invalid, |this| {
                             this.child(
                                 div()
@@ -4500,6 +4549,12 @@ impl RefsPanel {
                                     .child("Names can't contain spaces, `..`, or ~ ^ : ? * [ \\."),
                             )
                         })
+                        .when_some(
+                            self.move_problem(cx).filter(|p| !p.is_empty()),
+                            |this, problem| {
+                                this.child(div().text_xs().text_color(c.destructive).child(problem))
+                            },
+                        )
                         .when(taken, |this| {
                             this.child(
                                 div()
