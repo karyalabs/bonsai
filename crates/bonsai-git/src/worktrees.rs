@@ -136,6 +136,82 @@ impl Repository {
         Ok(())
     }
 
+    /// Locks the linked worktree at `path`, so Git won't prune, move or
+    /// remove it: for one on a removable drive or a network share.
+    ///
+    /// # Errors
+    /// When Git refuses, for example because it's already locked.
+    pub fn lock_worktree(&self, path: &Path) -> Result<()> {
+        self.worktree_command(&["lock"], &[path])
+    }
+
+    /// Unlocks the worktree at `path`.
+    ///
+    /// # Errors
+    /// When Git refuses, for example because it isn't locked.
+    pub fn unlock_worktree(&self, path: &Path) -> Result<()> {
+        self.worktree_command(&["unlock"], &[path])
+    }
+
+    /// Moves the linked worktree at `from` to `to`, which must not exist,
+    /// keeping Git's records of it right.
+    ///
+    /// # Errors
+    /// When `to` exists, or Git refuses: for the main worktree, a locked
+    /// one, or one with submodules.
+    pub fn move_worktree(&self, from: &Path, to: &Path) -> Result<()> {
+        if to.exists() {
+            return Err(crate::Error::Refused(format!(
+                "{} already exists. Choose a new folder name.",
+                to.display()
+            )));
+        }
+        self.worktree_command(&["move"], &[from, to])
+    }
+
+    /// Reconnects a worktree whose folder was moved or renamed outside
+    /// Bonsai, given its new location.
+    ///
+    /// # Errors
+    /// When `path` isn't a worktree of this repository, or Git fails.
+    pub fn repair_worktree(&self, path: &Path) -> Result<()> {
+        let link = std::fs::read_to_string(path.join(".git")).unwrap_or_default();
+        let Some(gitdir) = link.strip_prefix("gitdir:").map(str::trim) else {
+            return Err(crate::Error::Refused(format!(
+                "{} isn't a linked worktree: its .git isn't a link to a repository.",
+                path.display()
+            )));
+        };
+        let git = self.git();
+        let common = git.run(
+            &git.command(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .cwd(self.root()),
+        )?;
+        let common = PathBuf::from(common.stdout_lossy().trim());
+        let gitdir = Path::new(gitdir);
+        let ours = gitdir.parent().is_some_and(|parent| {
+            parent.ends_with("worktrees")
+                && parent.parent().and_then(|p| p.canonicalize().ok()) == common.canonicalize().ok()
+        });
+        if !ours {
+            return Err(crate::Error::Refused(format!(
+                "{} is a worktree of another repository.",
+                path.display()
+            )));
+        }
+        self.worktree_command(&["repair"], &[path])
+    }
+
+    fn worktree_command(&self, args: &[&str], paths: &[&Path]) -> Result<()> {
+        let mut command: Vec<std::ffi::OsString> = vec!["worktree".into()];
+        command.extend(args.iter().map(std::ffi::OsString::from));
+        command.push("--".into());
+        command.extend(paths.iter().map(|path| path.as_os_str().to_owned()));
+        let git = self.git();
+        git.run(&git.command(command).cwd(self.root()))?;
+        Ok(())
+    }
+
     /// Forgets worktrees whose folders were deleted.
     ///
     /// # Errors
