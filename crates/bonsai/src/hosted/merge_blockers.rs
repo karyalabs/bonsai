@@ -538,6 +538,10 @@ mod tests {
         git(&origin, &["commit", "-q", "-am", "main"]);
 
         let work = dir.path().join("work");
+        // The merge commits as the repository's user, so CI machines with
+        // no global identity can run it.
+        git(&work, &["config", "user.name", "Ada"]);
+        git(&work, &["config", "user.email", "ada@example.com"]);
         let repository = Repository::open(&Git::locate(None).unwrap(), &work).unwrap();
         let run = || {
             super::merge_base_into_head(
