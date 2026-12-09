@@ -924,6 +924,12 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         Box::pin(self.list_pulls(token, full_name, query))
     }
 
+    /// Work items can be searched with WIQL; pull requests have no text
+    /// search, so the app filters the loaded ones.
+    fn searches_items(&self, kind: ItemKind) -> bool {
+        kind == ItemKind::Issue
+    }
+
     /// The project's Azure Boards work items, most recently changed first.
     fn issues<'a>(
         &'a self,

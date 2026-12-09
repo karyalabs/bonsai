@@ -144,6 +144,7 @@ impl BranchPull {
             let query = ItemQuery {
                 state: StateFilter::Open,
                 cursor: None,
+                search: None,
             };
             let Ok(page) = provider.pull_requests(&api, &full_name, &query).await else {
                 let _ = this.update(cx, |this, _| this.task = None);

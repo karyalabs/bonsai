@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod readiness;
+mod search;
 
 const PER_PAGE: u32 = 50;
 /// How many comments' reactions are read at once.
@@ -233,6 +234,9 @@ impl<C: HttpClient> Gitea<C> {
         full_name: &str,
         query: &ItemQuery,
     ) -> Result<Page<PullRequest>> {
+        if let Some(search) = &query.search {
+            return self.search_pulls(token, full_name, query, search).await;
+        }
         let first = format!(
             "{}/pulls?state={}&sort=recentupdate&limit={PER_PAGE}",
             self.repo_url(full_name)?,
@@ -256,6 +260,9 @@ impl<C: HttpClient> Gitea<C> {
         full_name: &str,
         query: &ItemQuery,
     ) -> Result<Page<Issue>> {
+        if let Some(search) = &query.search {
+            return self.search_issues(token, full_name, query, search).await;
+        }
         let first = format!(
             "{}/issues?state={}&type=issues&limit={PER_PAGE}",
             self.repo_url(full_name)?,
@@ -466,6 +473,19 @@ impl<C: HttpClient> Provider for Gitea<C> {
         query: &'a ItemQuery,
     ) -> BoxFuture<'a, Result<Page<Issue>>> {
         Box::pin(self.list_issues(token, full_name, query))
+    }
+
+    fn searches_items(&self, _: ItemKind) -> bool {
+        true
+    }
+
+    fn pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<PullRequest>> {
+        Box::pin(self.pull(token, full_name, number))
     }
 
     fn create_pull_request<'a>(

@@ -1945,6 +1945,129 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn searches_the_host_from_the_filter(cx: &mut TestAppContext) {
+        use crate::hosted::SearchStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let loaded = pull(2, "crash-guard", "ada/engine", false).replace("Pull 2", "Crash guard");
+        // The search finds #2 again, which is loaded, and #12, an old
+        // merged pull request that isn't, matched in its description.
+        let found = r#"{"total_count":2,"incomplete_results":false,"items":[
+ {"repository_url":"https://api.github.com/repos/ada/engine","html_url":"https://github.com/ada/engine/pull/2","number":2,
+  "title":"Crash guard","user":{"login":"grace"},"labels":[],"state":"open","comments":0,"created_at":"2026-11-10T09:00:00Z",
+  "updated_at":"2026-11-12T09:00:00Z","pull_request":{"merged_at":null},"body":""},
+ {"repository_url":"https://api.github.com/repos/ada/engine","html_url":"https://github.com/ada/engine/pull/12","number":12,
+  "title":"Guard start-up","user":{"login":"grace"},"labels":[],"state":"closed","comments":3,"created_at":"2023-02-01T09:00:00Z",
+  "updated_at":"2023-02-03T09:00:00Z","pull_request":{"merged_at":"2023-02-03T09:00:00Z"},"body":"Fixes the crash on start."}
+]}"#;
+        let full = pull(12, "fix/crash", "ada/engine", false)
+            .replace(r#""state":"open""#, r#""state":"closed""#)
+            .replace(
+                r#""merged_at":null"#,
+                r#""merged_at":"2023-02-03T09:00:00Z""#,
+            )
+            .replace("Pull 12", "Guard start-up");
+        let client = Canned(vec![
+            ("/search/issues", found.to_owned()),
+            ("/repos/ada/engine/pulls/12", full),
+            (
+                "/repos/ada/engine/pulls?",
+                format!("[{},{loaded}]", pull(3, "docs", "ada/engine", false)),
+            ),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: Arc::new(client),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| {
+            view.set_filter(bonsai_providers::StateFilter::All, cx);
+        });
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.shown().iter().map(|i| i.number).collect::<Vec<_>>()
+            })
+        };
+        let status = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| view.search_status().clone())
+        };
+        assert_eq!(shown(cx), [3, 2]);
+
+        // The loaded match shows at once; the host is asked once typing
+        // pauses.
+        view.update(cx, |view, cx| view.set_query("crash", cx));
+        assert_eq!(shown(cx), [2]);
+        assert_eq!(status(cx), SearchStatus::Searching);
+        cx.run_until_parked();
+        assert_eq!(status(cx), SearchStatus::Searching);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        cx.run_until_parked();
+        assert_eq!(shown(cx), [2, 12]);
+        assert_eq!(status(cx), SearchStatus::Found(1));
+        view.read_with(cx, |view, _| {
+            assert!(view.found_on_host(12) && !view.found_on_host(2));
+            assert_eq!(view.items().iter().filter(|i| i.number == 2).count(), 1);
+            let old = view.items().iter().find(|i| i.number == 12).unwrap();
+            assert_eq!(old.state, ItemState::Merged);
+            assert_eq!(old.pull.as_ref().unwrap().head, "");
+        });
+
+        // Opening it reads its branches.
+        view.update(cx, |view, cx| {
+            view.select(12, cx);
+            view.load_conversation(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let pull = view.selected().unwrap().pull.clone().unwrap();
+            assert_eq!(
+                (pull.head.as_str(), pull.base.as_str()),
+                ("fix/crash", "main")
+            );
+        });
+
+        // Clearing the filter drops what the search found, but the one
+        // shown stays.
+        view.update(cx, |view, cx| view.set_query("", cx));
+        assert_eq!(shown(cx), [3, 2, 12]);
+        assert_eq!(status(cx), SearchStatus::Idle);
+        view.update(cx, |view, cx| {
+            view.select(3, cx);
+            view.set_query("docs", cx);
+        });
+        assert_eq!(shown(cx), [3]);
+        view.update(cx, |view, cx| view.set_query("", cx));
+        assert_eq!(shown(cx), [3, 2]);
+    }
+
+    #[gpui_kit::test]
     fn asks_someone_to_review_a_pull_request(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

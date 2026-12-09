@@ -262,6 +262,9 @@ clone. New Pull Request can also ask for reviewers (the code owners of the
 files the branch changes first), assign it, label it and put it in a
 milestone, as far as the provider allows; they are set right after it
 opens, and any that don't apply are named with Try Again.
+The list's filter matches the loaded ones at once and, once typing
+pauses, searches the host for more of the same state (every host but Azure
+DevOps pull requests, which filter only what is loaded).
 _Avoid_: PR (in UI text), merge request (except on GitLab)
 
 **Merge blocker**:

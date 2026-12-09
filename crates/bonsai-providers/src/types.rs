@@ -191,7 +191,8 @@ pub struct PullRequest {
     pub body: String,
     pub author: Person,
     pub state: ItemState,
-    /// The branch with the changes.
+    /// The branch with the changes. Empty when a host search left the
+    /// branches out: [`Provider::pull_request`] reads them.
     pub head: String,
     /// The repository the head branch is in, when it is a fork.
     pub head_fork: Option<String>,
@@ -262,6 +263,9 @@ pub struct ItemQuery {
     pub state: StateFilter,
     /// The page to fetch, from [`Page::next`].
     pub cursor: Option<String>,
+    /// Search the host for these, rather than list everything, where
+    /// [`Provider::searches_items`] says it can; ignored where it can't.
+    pub search: Option<crate::ItemSearch>,
 }
 
 /// Whether a number names a pull request or an issue; their comments live
@@ -832,7 +836,8 @@ pub struct ReleaseAsset {
 pub struct NewPullRequest {
     pub title: String,
     pub body: String,
-    /// The branch with the changes.
+    /// The branch with the changes. Empty when a host search left the
+    /// branches out: [`Provider::pull_request`] reads them.
     pub head: String,
     /// The fork the head branch is in (`owner/name`), when it isn't in the
     /// repository itself.
@@ -948,6 +953,24 @@ pub trait Provider: Send + Sync {
         full_name: &'a str,
         query: &'a ItemQuery,
     ) -> BoxFuture<'a, Result<Page<Issue>>>;
+
+    /// Whether [`Self::pull_requests`] or [`Self::issues`] search the host
+    /// for [`ItemQuery::search`]. One that can't lists as if there were no
+    /// search, and the app filters what it has loaded.
+    fn searches_items(&self, _kind: ItemKind) -> bool {
+        false
+    }
+
+    /// Pull request `number`, in full: for a search result whose branches
+    /// the host left out.
+    fn pull_request<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<PullRequest>> {
+        Box::pin(async { Err(Error::NotFound) })
+    }
 
     fn create_pull_request<'a>(
         &'a self,

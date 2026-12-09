@@ -721,6 +721,7 @@ impl CommitComposer {
             let query = ItemQuery {
                 state: StateFilter::Open,
                 cursor: None,
+                search: None,
             };
             let Ok(page) = provider.issues(&api, &full_name, &query).await else {
                 return;

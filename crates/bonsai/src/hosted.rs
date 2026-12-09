@@ -47,6 +47,9 @@ use crate::{
 };
 
 mod merge_blockers;
+mod search;
+
+pub use search::SearchStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostedKind {
@@ -652,11 +655,16 @@ struct ListCache {
 }
 
 impl ListCache {
-    fn new(items: &[Item], me: Option<&str>, involves: Involves, query: &str) -> Self {
+    fn new(
+        items: &[Item],
+        me: Option<&str>,
+        involves: Involves,
+        matches: impl Fn(&Item) -> bool,
+    ) -> Self {
         let mut cache = Self::default();
         for (i, item) in items.iter().enumerate() {
             cache.positions.entry(item.number).or_insert(i);
-            if involves_me(item, me, involves) && matches_query(item, query) {
+            if involves_me(item, me, involves) && matches(item) {
                 cache.shown.push(i);
             }
             cache.to_review += usize::from(involves_me(item, me, Involves::ReviewRequested));
@@ -926,6 +934,8 @@ pub struct HostedView {
     progress: ReviewProgress,
     saved_replies: SavedReplies,
     replies_menu: Entity<MenuState>,
+    /// Searching the host from the filter.
+    host_search: search::HostSearch,
 }
 
 /// The pull request a merge preview is for, and the base and head
@@ -1366,6 +1376,7 @@ impl HostedView {
             progress,
             saved_replies,
             replies_menu,
+            host_search: search::HostSearch::default(),
         }
     }
 
@@ -1425,7 +1436,9 @@ impl HostedView {
     /// Works out again what the list shows, after the items, whose they are
     /// or the query change.
     fn relist(&mut self) {
-        self.list = ListCache::new(&self.items, self.me(), self.involves, &self.query);
+        self.list = ListCache::new(&self.items, self.me(), self.involves, |item| {
+            self.matches_filter(item)
+        });
     }
 
     fn accounts(&self) -> Accounts {
@@ -1463,17 +1476,23 @@ impl HostedView {
                 .items
                 .iter()
                 .filter(|item| involves_me(item, me, self.involves))
-                .filter(|item| matches_query(item, &self.query))
+                .filter(|item| self.matches_filter(item))
                 .collect();
         }
         self.list.shown.iter().map(|&i| &self.items[i]).collect()
     }
 
-    /// Shows only the loaded items that match `query`: see
-    /// [`matches_query`].
+    /// Shows only the loaded items that match `query` (see
+    /// [`matches_query`]), and once typing pauses, searches the host for
+    /// more: see [`search`].
     pub fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
-        query.trim().clone_into(&mut self.query);
+        let query = query.trim();
+        if query == self.query {
+            return;
+        }
+        query.clone_into(&mut self.query);
         self.relist();
+        self.search_host(true, cx);
         cx.notify();
     }
 
@@ -1592,10 +1611,15 @@ impl HostedView {
         self.relist();
         self.next = None;
         self.fetch(None, cx);
+        self.search_host(false, cx);
     }
 
+    /// Reads the next page: of the host search while the filter searches
+    /// the host, otherwise of the list.
     pub fn load_more(&mut self, cx: &mut Context<Self>) {
-        if let Some(next) = self.next.take() {
+        if self.pages_search() {
+            self.load_more_found(cx);
+        } else if let Some(next) = self.next.take() {
             self.fetch(Some(next), cx);
         }
     }
@@ -1972,6 +1996,7 @@ impl HostedView {
 
     /// Loads the selected item's comments the first time it is shown.
     pub fn load_conversation(&mut self, cx: &mut Context<Self>) {
+        self.complete_selected(cx);
         self.load_merge_preview(cx);
         self.load_checks(cx);
         self.load_readiness(cx);
@@ -4544,6 +4569,7 @@ impl HostedView {
         let query = ItemQuery {
             state: self.filter,
             cursor,
+            search: None,
         };
         let kind = self.kind;
         self.tasks.push(cx.spawn(async move |this, cx| {
@@ -4564,8 +4590,7 @@ impl HostedView {
                 this.loading = false;
                 match result {
                     Ok((items, next)) => {
-                        let items: Vec<Item> = items;
-                        this.items.extend(items);
+                        this.add_listed(items);
                         this.relist();
                         this.next = next;
                         if this.selected.is_none() {
@@ -4966,16 +4991,20 @@ impl HostedView {
                             .text_color(c.muted_foreground)
                             .child(meta),
                     )
-                    .when_some(item.pull.as_ref(), |this, pull| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .truncate()
-                                .font_family(theme.fonts.mono.clone())
-                                .text_color(c.muted_foreground)
-                                .child(format!("{} → {}", pull.head, pull.base)),
-                        )
-                    }),
+                    // A host search's result has its branches once opened.
+                    .when_some(
+                        item.pull.as_ref().filter(|pull| !pull.head.is_empty()),
+                        |this, pull| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .font_family(theme.fonts.mono.clone())
+                                    .text_color(c.muted_foreground)
+                                    .child(format!("{} → {}", pull.head, pull.base)),
+                            )
+                        },
+                    ),
             )
             .when(unsent, |this| {
                 this.child(
@@ -8151,7 +8180,8 @@ impl Render for HostedView {
                     .child(filter)
                     .child(involves),
             )
-            .child(Input::new(&search).aria_label("Filter"));
+            .child(Input::new(&search).aria_label("Filter"))
+            .children(self.render_search_note(cx));
         let status = self.render_status(cx);
         let mut list = div()
             .id("hosted.list")
@@ -8178,7 +8208,7 @@ impl Render for HostedView {
                     }),
             );
         }
-        if self.next.is_some() && !self.loading {
+        if self.can_load_more() {
             list = list.child(
                 div().p(px(12.)).child(
                     Button::new("hosted.more")
@@ -8714,26 +8744,36 @@ mod tests {
             list_item(2, "grace", ItemState::Draft),
             list_item(1, "linus", ItemState::Closed),
         ];
-        let list = ListCache::new(&items, Some("ada"), Involves::Everyone, "");
+        let list = ListCache::new(&items, Some("ada"), Involves::Everyone, |item| {
+            matches_query(item, "")
+        });
         assert_eq!(list.shown, [0, 1, 2]);
         assert_eq!((list.open, list.assigned, list.to_review), (2, 0, 0));
         assert_eq!(list.positions[&1], 2);
 
-        let list = ListCache::new(&items, Some("ada"), Involves::Everyone, "#2");
+        let list = ListCache::new(&items, Some("ada"), Involves::Everyone, |item| {
+            matches_query(item, "#2")
+        });
         assert_eq!(list.shown, [1]);
-        let list = ListCache::new(&items, Some("ada"), Involves::Mine, "");
+        let list = ListCache::new(&items, Some("ada"), Involves::Mine, |item| {
+            matches_query(item, "")
+        });
         assert_eq!(list.shown, [0]);
-        let list = ListCache::new(&items, None, Involves::Mine, "");
+        let list = ListCache::new(&items, None, Involves::Mine, |item| matches_query(item, ""));
         assert_eq!(list.shown, [] as [usize; 0]);
 
         items[1].assignees.push("Ada".into());
         items[2].state = ItemState::Open;
         items.push(list_item(9, "ada", ItemState::Merged));
-        let list = ListCache::new(&items, Some("ada"), Involves::Assigned, "");
+        let list = ListCache::new(&items, Some("ada"), Involves::Assigned, |item| {
+            matches_query(item, "")
+        });
         assert_eq!(list.shown, [1]);
         assert_eq!((list.open, list.assigned), (3, 1));
         assert_eq!(list.positions[&9], 3);
-        let list = ListCache::new(&items, Some("ada"), Involves::Mine, "item");
+        let list = ListCache::new(&items, Some("ada"), Involves::Mine, |item| {
+            matches_query(item, "item")
+        });
         assert_eq!(list.shown, [0, 3]);
     }
 }

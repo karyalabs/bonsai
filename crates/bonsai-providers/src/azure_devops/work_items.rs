@@ -73,6 +73,19 @@ impl<C: HttpClient> AzureDevOps<C> {
             .transpose()
             .map_err(|_| Error::Rejected("That page link is not from Azure DevOps.".to_owned()))?
             .unwrap_or(0);
+        // Work items have no milestone here, so nothing matches one.
+        let searched = match &query.search {
+            Some(search) => match crate::search::wiql_conditions(search) {
+                Some(conditions) => conditions,
+                None => {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next: None,
+                    });
+                }
+            },
+            None => String::new(),
+        };
         let states = States::of(&self.work_item_types(token, full_name).await?);
         let done = states
             .done
@@ -80,11 +93,12 @@ impl<C: HttpClient> AzureDevOps<C> {
             .map(|s| quote(s))
             .collect::<Vec<_>>()
             .join(", ");
-        let filter = match query.state {
+        let mut filter = match query.state {
             StateFilter::Open => format!(" AND [System.State] NOT IN ({done})"),
             StateFilter::Closed => format!(" AND [System.State] IN ({done})"),
             StateFilter::All => String::new(),
         };
+        filter.push_str(&searched);
         // Leaves out the types boards hide, such as test cases and code
         // review requests.
         let hidden = " AND [System.WorkItemType] NOT IN GROUP 'Microsoft.HiddenCategory'";

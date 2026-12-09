@@ -173,6 +173,7 @@ fn lists_pull_requests_by_state() {
         &ItemQuery {
             state: StateFilter::Closed,
             cursor: None,
+            search: None,
         },
     ))
     .unwrap();
@@ -757,6 +758,7 @@ fn pages_closed_work_items() {
     let query = ItemQuery {
         state: StateFilter::Closed,
         cursor: Some("50".into()),
+        search: None,
     };
     let page = block_on(azure.issues("pat", FULL, &query)).unwrap();
     assert_eq!(page.next, None);
@@ -996,6 +998,7 @@ fn signs_in_to_a_server_collection_and_falls_back_to_its_rest_version() {
         &ItemQuery {
             state: StateFilter::Open,
             cursor: None,
+            search: None,
         },
     ))
     .unwrap();

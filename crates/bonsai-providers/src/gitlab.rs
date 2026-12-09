@@ -1,6 +1,8 @@
 //! GitLab.com and self-managed GitLab: OAuth with PKCE through a loopback
 //! redirect, or a personal access token, and REST v4.
 
+use std::fmt::Write as _;
+
 use futures::stream::{self, StreamExt as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -443,8 +445,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 StateFilter::Closed | StateFilter::All => "all",
             };
             let first = format!(
-                "{}/merge_requests?state={state}&order_by=updated_at&sort=desc&per_page={PER_PAGE}",
-                self.project_url(full_name)
+                "{}/merge_requests?state={state}&order_by=updated_at&sort=desc&per_page={PER_PAGE}{}",
+                self.project_url(full_name),
+                search_params(query, true)
             );
             let url = self.page_url(first, query.cursor.as_ref())?;
             let response = self.send(Request::get(url), Some(token)).await?;
@@ -473,8 +476,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 StateFilter::All => "all",
             };
             let first = format!(
-                "{}/issues?state={state}&order_by=updated_at&sort=desc&per_page={PER_PAGE}",
-                self.project_url(full_name)
+                "{}/issues?state={state}&order_by=updated_at&sort=desc&per_page={PER_PAGE}{}",
+                self.project_url(full_name),
+                search_params(query, false)
             );
             let url = self.page_url(first, query.cursor.as_ref())?;
             let response = self.send(Request::get(url), Some(token)).await?;
@@ -484,6 +488,10 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 next: response.header("link").and_then(next_link),
             })
         })
+    }
+
+    fn searches_items(&self, _: ItemKind) -> bool {
+        true
     }
 
     fn create_pull_request<'a>(
@@ -2405,6 +2413,32 @@ fn labels(names: Vec<String>) -> Vec<Label> {
         .into_iter()
         .map(|name| Label { name, color: None })
         .collect()
+}
+
+/// The list parameters for a search from the list's filter: words in the
+/// title or description, the author, every label, and the milestone.
+fn search_params(query: &ItemQuery, merge_requests: bool) -> String {
+    let Some(search) = &query.search else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if !search.text.is_empty() {
+        let _ = write!(out, "&search={}", percent_encode(&search.text));
+        // The project issue list has no `in`, and searches both anyway.
+        if merge_requests {
+            out.push_str("&in=title%2Cdescription");
+        }
+    }
+    if let Some(author) = &search.author {
+        let _ = write!(out, "&author_username={}", percent_encode(author));
+    }
+    if !search.labels.is_empty() {
+        let _ = write!(out, "&labels={}", percent_encode(&search.labels.join(",")));
+    }
+    if let Some(milestone) = &search.milestone {
+        let _ = write!(out, "&milestone={}", percent_encode(milestone));
+    }
+    out
 }
 
 #[derive(Deserialize)]
