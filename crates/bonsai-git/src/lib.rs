@@ -98,7 +98,7 @@ pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, par
 pub use purge::{
     AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, HistoryScan, Identity, PurgeBlocker,
     PurgeReport, PurgeScan, PurgeStep, PurgeTarget, RefChange, ScanFinding, ScanOptions,
-    ScanReason, credentials_in, format_bytes, sensitive_name,
+    ScanReason, SplitReport, credentials_in, format_bytes, sensitive_name,
 };
 pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
 pub use reach::CommitReach;

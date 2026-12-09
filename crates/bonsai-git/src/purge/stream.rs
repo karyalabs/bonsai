@@ -88,8 +88,44 @@ fn push_line(out: &mut Vec<u8>, parts: &[&[u8]]) {
     out.push(b'\n');
 }
 
+/// Which file changes a filter keeps.
+#[derive(Clone, Copy)]
+pub(crate) enum PathRule<'t> {
+    /// Drop every path a target matches.
+    Purge(&'t [PurgeTarget]),
+    /// Keep only paths inside this folder (given with its trailing `/`), and
+    /// move them up so the folder becomes the root.
+    Subdirectory(&'t [u8]),
+}
+
+/// Writes `path` as fast-import reads it, quoting it when it starts with a
+/// quote or holds a byte that would end or confuse the line.
+fn quote_path(path: &[u8]) -> Vec<u8> {
+    if !path.starts_with(b"\"")
+        && !path
+            .iter()
+            .any(|&b| b == b'\n' || b == b'\\' || b < 0x20 || b == 0x7f)
+    {
+        return path.to_vec();
+    }
+    let mut out = vec![b'"'];
+    for &b in path {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b if b < 0x20 || b == 0x7f => {
+                out.extend_from_slice(format!("\\{b:03o}").as_bytes());
+            }
+            b => out.push(b),
+        }
+    }
+    out.push(b'"');
+    out
+}
+
 struct Filter<'t> {
-    targets: &'t [PurgeTarget],
+    rule: PathRule<'t>,
     /// What each pruned commit's mark now resolves to.
     remap: HashMap<String, Option<String>>,
     /// Whether each ref last pointed at something.
@@ -105,37 +141,53 @@ impl Filter<'_> {
         }
     }
 
-    fn purged(&mut self, path_field: &[u8]) -> Result<bool, String> {
+    /// The path a change to `path_field` lands on, or `None` when the
+    /// change is dropped.
+    fn map_path(&mut self, path_field: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let path = unquote(path_field).ok_or_else(|| format!("bad path {}", lossy(path_field)))?;
-        if self.targets.iter().any(|t| t.matches(&path)) {
-            self.result.paths.insert(path);
-            Ok(true)
-        } else {
-            Ok(false)
+        match self.rule {
+            PathRule::Purge(targets) => {
+                if targets.iter().any(|t| t.matches(&path)) {
+                    self.result.paths.insert(path);
+                    Ok(None)
+                } else {
+                    Ok(Some(path_field.to_vec()))
+                }
+            }
+            PathRule::Subdirectory(folder) => Ok(path
+                .strip_prefix(folder)
+                .filter(|inner| !inner.is_empty())
+                .map(quote_path)),
         }
     }
 
-    /// Whether a file change line survives.
-    fn keep_change(&mut self, line: &[u8]) -> Result<bool, String> {
+    /// The line a file change becomes, or `None` when it is dropped.
+    fn keep_change(&mut self, line: &[u8]) -> Result<Option<Vec<u8>>, String> {
         if let Some(rest) = line.strip_prefix(b"M ") {
             // M <mode> <dataref> <path>
             let mut fields = rest.splitn(3, |&b| b == b' ');
-            let (Some(_mode), Some(dataref), Some(path)) =
+            let (Some(mode), Some(dataref), Some(path)) =
                 (fields.next(), fields.next(), fields.next())
             else {
                 return Err(format!("bad change {}", lossy(line)));
             };
-            if self.purged(path)? {
+            let Some(path) = self.map_path(path)? else {
                 if !dataref.starts_with(b":") {
                     self.result.blobs.insert(lossy(dataref));
                 }
-                return Ok(false);
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(line.len());
+            for part in [&b"M "[..], mode, b" ", dataref, b" ", &path] {
+                out.extend_from_slice(part);
             }
-            Ok(true)
+            Ok(Some(out))
         } else if let Some(path) = line.strip_prefix(b"D ") {
-            Ok(!self.purged(path)?)
+            Ok(self
+                .map_path(path)?
+                .map(|path| [&b"D "[..], &path].concat()))
         } else if line == b"deleteall" || line.starts_with(b"N ") {
-            Ok(true)
+            Ok(Some(line.to_vec()))
         } else {
             // Copies and renames only appear with -C/-M, which Bonsai never passes.
             Err(format!("unsupported change {}", lossy(line)))
@@ -236,8 +288,8 @@ impl Filter<'_> {
             }
             lines.next();
             had_changes = true;
-            if self.keep_change(line)? {
-                push_line(&mut changes, &[line]);
+            if let Some(kept) = self.keep_change(line)? {
+                push_line(&mut changes, &[&kept]);
             }
         }
 
@@ -328,8 +380,14 @@ impl Filter<'_> {
 
 /// Filters a `git fast-export --no-data --show-original-ids` stream.
 pub(crate) fn filter(stream: &[u8], targets: &[PurgeTarget]) -> Result<Filtered, String> {
+    filter_paths(stream, PathRule::Purge(targets))
+}
+
+/// Filters a `git fast-export --no-data --show-original-ids` stream by
+/// `rule`, pruning commits left with no changes.
+pub(crate) fn filter_paths(stream: &[u8], rule: PathRule<'_>) -> Result<Filtered, String> {
     let mut filter = Filter {
-        targets,
+        rule,
         remap: HashMap::new(),
         refs: BTreeMap::new(),
         result: Filtered::default(),
@@ -384,6 +442,25 @@ mod tests {
     }
 
     const HEAD: &str = "author A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n";
+
+    #[test]
+    fn keeps_one_folder_and_moves_it_to_the_root() {
+        let stream = format!(
+            "feature done\nreset refs/heads/main\n\
+             commit refs/heads/main\nmark :1\noriginal-oid aaa\n{HEAD}data 5\nroot\nM 100644 b1 README\n\n\
+             commit refs/heads/main\nmark :2\noriginal-oid bbb\n{HEAD}data 4\nlib\nfrom :1\nM 100644 b2 lib/a.rs\nM 100644 b3 \"lib/\\\"q\\\".rs\"\nM 100644 b4 libx/b.rs\n\n\
+             commit refs/heads/main\nmark :3\noriginal-oid ccc\n{HEAD}data 4\napp\nfrom :2\nM 100644 b5 app.rs\n\n\
+             commit refs/heads/main\nmark :4\noriginal-oid ddd\n{HEAD}data 3\nrm\nfrom :3\nD lib/a.rs\nD lib\n\n\
+             done\n"
+        );
+        let filtered = filter_paths(stream.as_bytes(), PathRule::Subdirectory(b"lib/")).unwrap();
+        let out = text(&filtered);
+        assert_eq!(filtered.pruned, 2);
+        // The first kept commit becomes a root.
+        assert!(out.contains("data 4\nlib\nM 100644 b2 a.rs\nM 100644 b3 \"\\\"q\\\".rs\"\n\n"));
+        assert!(!out.contains("README") && !out.contains("libx") && !out.contains("app.rs"));
+        assert!(out.contains("data 3\nrm\nfrom :2\nD a.rs\n\n"), "{out}");
+    }
 
     #[test]
     fn drops_changes_and_prunes_commits_that_become_empty() {

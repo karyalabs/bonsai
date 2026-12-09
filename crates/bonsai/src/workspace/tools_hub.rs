@@ -136,6 +136,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::UserPen,
             ),
             tool(
+                "repository.split-folder",
+                "Split Folder into New Repository",
+                "Make a repository from one folder, keeping only the commits that touched it.",
+                LucideIcon::FolderOutput,
+            ),
+            tool(
                 "repository.absorb",
                 "Absorb Staged Changes",
                 "Fold staged fixes into the earlier commits they belong to.",
