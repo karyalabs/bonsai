@@ -1,10 +1,14 @@
 //! Measures Bonsai on a large repository: 100,000 commits with merges, 10,000
 //! tracked files, 10,000 changes in the work tree and a 50,000-line diff.
 //!
+//! It also measures the hosted screens against a fake host: a pull request
+//! of 500 comments, a Files tab of 20,000 diff lines, a list of 1,200 pull
+//! requests and a job log of 100,000 lines (see [`screens`]).
+//!
 //! Ignored by default because it takes a few minutes. Run it with
 //!
 //! ```sh
-//! cargo test -p bonsai --release --test perf -- --ignored --nocapture
+//! cargo test -p bonsai --release --test perf -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! Set `BONSAI_PERF_REPO` to a folder to keep the generated repository
@@ -464,4 +468,470 @@ fn large_repository(cx: &mut TestAppContext) {
         .map(|(name, _, _)| name.as_str())
         .collect();
     println!("misses: {misses:?}");
+}
+
+// ---------------------------------------------------------------------
+// The hosted screens: a long conversation, a large Files tab, a long
+// list, and a 100,000-line job log.
+// ---------------------------------------------------------------------
+
+// Named to run after `large_repository` (tests run in name order), whose
+// memory figure is of this process.
+mod screens {
+    use std::{
+        fmt::Write as _,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use bonsai::{
+        accounts::{Accounts, Connected, SignInMethod, accounts_path},
+        hosted::{Conversation, DetailSection, Files, HostedEnv, HostedKind, HostedView},
+        job_log::JobLog,
+        log_viewer::LogViewer,
+        repository::RepositoryModel,
+    };
+    use bonsai_git::{Git, Repository};
+    use bonsai_keychain::{MemoryStore, Secret, TokenStore};
+    use bonsai_providers::{Account, BoxFuture, HttpClient, ProviderKind, Request, Response};
+    use gpui_kit::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, VisualTestContext, Window, div, point, px, size,
+    };
+
+    use super::{FRAME_MS, OPEN_MS, Report, git};
+
+    /// Comments in the long conversation, with [`EVENTS`] events among
+    /// them.
+    const COMMENTS: usize = 500;
+    const EVENTS: usize = 100;
+    /// Files in the large pull request, each with [`FILE_LINES`] changed
+    /// lines: 20,000 lines of diff.
+    const DIFF_FILES: usize = 50;
+    const FILE_LINES: usize = 400;
+    /// Pull requests a page of the list holds, and the pages it has.
+    const PAGE: usize = 100;
+    const PAGES: usize = 12;
+    const LOG_LINES: usize = 100_000;
+
+    /// The pull request with the long conversation, and the one with the
+    /// large diff; the first page lists them first.
+    const TALKED: usize = PAGE * PAGES;
+    const LARGE: usize = TALKED - 1;
+
+    fn pull(number: usize) -> String {
+        format!(
+            r#"{{"number":{number},"title":"Pull {number}: make the sync engine a little faster","body":"About **feature-{number}**.\n\n- one\n- two\n\nSee #12.","user":{{"login":"grace"}},"state":"open","draft":false,"merged_at":null,"head":{{"ref":"feature-{number}","sha":"abc{number}","repo":{{"full_name":"ada/engine"}}}},"base":{{"ref":"main","repo":{{"full_name":"ada/engine"}}}},"labels":[{{"name":"ui","color":"a2eeef"}}],"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/pull/{number}"}}"#
+        )
+    }
+
+    fn comments() -> String {
+        let mut out = String::from("[");
+        for n in 0..COMMENTS {
+            if n > 0 {
+                out.push(',');
+            }
+            let body = format!(
+                "Comment **{n}** on the change, with a [link](https://example.com/{n}) and `code`.\\n\\n- first point about #{n}\\n- second point\\n\\n```rust\\nfn work_{n}() -> usize {{\\n    {n}\\n}}\\n```\\n\\nA closing paragraph that runs on for a while so that it wraps over a few lines in the pane."
+            );
+            let _ = write!(
+                out,
+                r#"{{"id":{n},"user":{{"login":"user{}"}},"body":"{body}","created_at":"2026-11-{:02}T{:02}:{:02}:00Z","html_url":"https://github.com/ada/engine/pull/1#issuecomment-{n}"}}"#,
+                n % 7,
+                10 + n / 144,
+                (n % 144) / 6,
+                (n % 6) * 10,
+            );
+        }
+        out.push(']');
+        out
+    }
+
+    fn events() -> String {
+        let mut out = String::from("[");
+        for n in 0..EVENTS {
+            if n > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                r#"{{"event":"labeled","actor":{{"login":"ada"}},"created_at":"2026-11-{:02}T{:02}:05:00Z","label":{{"name":"ui-{n}"}}}}"#,
+                10 + n / 24,
+                n % 24,
+            );
+        }
+        out.push(']');
+        out
+    }
+
+    fn files() -> String {
+        let mut out = String::from("[");
+        for file in 0..DIFF_FILES {
+            if file > 0 {
+                out.push(',');
+            }
+            let mut patch = String::new();
+            let mut line = 1;
+            // Hunks of 40 lines: 10 of context, 15 removed, 15 added.
+            for hunk in 0..FILE_LINES / 40 {
+                let _ = write!(patch, "@@ -{line},25 +{line},25 @@ fn hunk_{hunk}()\\n");
+                for n in 0..10 {
+                    let _ = write!(
+                        patch,
+                        "     let context_{n} = keep(file_{file}, {line});\\n"
+                    );
+                    line += 1;
+                }
+                for n in 0..15 {
+                    let _ = write!(patch, "-    let old_{n} = before(file_{file}, {hunk});\\n");
+                }
+                for n in 0..14 {
+                    let _ = write!(patch, "+    let new_{n} = after(file_{file}, {hunk});\\n");
+                }
+                let _ = write!(patch, "+    done();");
+                if hunk + 1 < FILE_LINES / 40 {
+                    patch.push_str("\\n");
+                }
+                line += 15;
+            }
+            let _ = write!(
+                out,
+                r#"{{"sha":"f{file}","filename":"src/module_{file}/engine.rs","status":"modified","additions":{},"deletions":{},"patch":"{patch}"}}"#,
+                FILE_LINES / 40 * 15,
+                FILE_LINES / 40 * 15,
+            );
+        }
+        out.push(']');
+        out
+    }
+
+    /// GitHub, with a list of [`PAGES`] pages.
+    struct Host {
+        comments: String,
+        events: String,
+        files: String,
+    }
+
+    impl HttpClient for Host {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            let url = request.url.clone();
+            let path = url.split('?').next().unwrap_or_default().to_owned();
+            let mut headers = Vec::new();
+            let body = if path.ends_with("/repos/ada/engine/pulls") {
+                let page = url
+                    .split("&page=")
+                    .nth(1)
+                    .and_then(|p| p.parse::<usize>().ok())
+                    .unwrap_or(1);
+                if page < PAGES {
+                    let base = url.split("&page=").next().unwrap_or_default();
+                    headers.push((
+                        "Link".to_owned(),
+                        format!("<{base}&page={}>; rel=\"next\"", page + 1),
+                    ));
+                }
+                let first = TALKED - (page - 1) * PAGE;
+                let pulls: Vec<String> = (0..PAGE).map(|n| pull(first - n)).collect();
+                format!("[{}]", pulls.join(","))
+            } else if path.ends_with(&format!("/issues/{TALKED}/comments")) {
+                self.comments.clone()
+            } else if path.ends_with(&format!("/issues/{TALKED}/events")) {
+                self.events.clone()
+            } else if path.ends_with(&format!("/pulls/{LARGE}/files")) {
+                self.files.clone()
+            } else if path.ends_with("/check-runs") {
+                r#"{"total_count":0,"check_runs":[]}"#.to_owned()
+            } else if path.ends_with("/requested_reviewers") {
+                r#"{"users":[],"teams":[]}"#.to_owned()
+            } else if path.ends_with("/repos/ada/engine") {
+                r#"{"delete_branch_on_merge":false}"#.to_owned()
+            } else if path.ends_with("/graphql") {
+                r#"{"data":{}}"#.to_owned()
+            } else if let Some(number) = path
+                .rsplit_once("/pulls/")
+                .and_then(|(_, n)| n.parse::<usize>().ok())
+            {
+                pull(number)
+            } else if request.method == bonsai_providers::Method::Get {
+                "[]".to_owned()
+            } else {
+                "{}".to_owned()
+            };
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
+                })
+            })
+        }
+    }
+
+    /// The window: the list beside the selected item, as the workspace
+    /// lays them out.
+    struct Screen {
+        hosted: Entity<HostedView>,
+    }
+
+    impl Render for Screen {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .child(div().w(px(360.)).h_full().child(self.hosted.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(HostedView::render_detail(&self.hosted, window, cx)),
+                )
+        }
+    }
+
+    /// Runs what was started, drawing in between: a view reads more as it
+    /// renders.
+    fn settle(cx: &mut VisualTestContext) {
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        cx.run_until_parked();
+    }
+
+    /// Scrolls the wheel over `at` and draws the window, `frames` times:
+    /// the slowest and the median frame.
+    fn scroll_frames(
+        cx: &mut VisualTestContext,
+        at: gpui_kit::Point<gpui_kit::Pixels>,
+        frames: usize,
+    ) -> (Duration, Duration) {
+        // One to warm up: fonts, and state the first frame builds.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let mut times = Vec::new();
+        for _ in 0..frames {
+            cx.simulate_event(gpui_kit::ScrollEvent {
+                position: at,
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-90.))),
+                ..Default::default()
+            });
+            let started = Instant::now();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            times.push(started.elapsed());
+        }
+        times.sort();
+        (times[times.len() - 1], times[times.len() / 2])
+    }
+
+    fn frames(report: &mut Report, name: &str, (slowest, median): (Duration, Duration)) {
+        report.record(&format!("{name}: median frame"), median, Some(FRAME_MS));
+        report.record(&format!("{name}: slowest frame"), slowest, None);
+    }
+
+    fn job_log() -> String {
+        let mut text = String::new();
+        for n in 0..LOG_LINES {
+            if n % 5_000 == 0 {
+                if n > 0 {
+                    text.push_str("2026-12-09T10:00:00.0000000Z ##[endgroup]\n");
+                }
+                let _ = writeln!(
+                    text,
+                    "2026-12-09T10:00:00.0000000Z ##[group]Step {}",
+                    n / 5_000
+                );
+            } else if n % 9_973 == 0 {
+                let _ = writeln!(text, "2026-12-09T10:00:00.0000000Z error: test {n} failed");
+            } else {
+                let _ = writeln!(
+                    text,
+                    "2026-12-09T10:00:00.0000000Z \u{1b}[32m   Compiling\u{1b}[0m crate-{n} v0.{}.{} (/home/runner/work/engine/crates/crate-{n})",
+                    n % 10,
+                    n % 7
+                );
+            }
+        }
+        text
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "run with --ignored --release"]
+    fn large_hosted_screens(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        let git_binary = Git::locate(None).unwrap();
+        Repository::init(&git_binary, &local, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&local, &["config", key, value]);
+        }
+        std::fs::write(local.join("a.txt"), "a\n").unwrap();
+        git(&local, &["add", "--all"]);
+        git(&local, &["commit", "-q", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        Accounts::load(accounts_path(&root), store.clone())
+            .add(
+                Connected {
+                    account: Account {
+                        kind: ProviderKind::GitHub,
+                        host: "github.com".into(),
+                        api_url: "https://api.github.com".into(),
+                        username: "ada".into(),
+                        display_name: None,
+                        avatar_url: None,
+                    },
+                    method: SignInMethod::Token,
+                },
+                &Secret::new("t"),
+            )
+            .unwrap();
+        let env = HostedEnv {
+            accounts_path: accounts_path(&root),
+            store,
+            client: Arc::new(Host {
+                comments: comments(),
+                events: events(),
+                files: files(),
+            }),
+        };
+        let mut report = Report(Vec::new());
+        cx.update(bonsai::ui::theme::init);
+        let repository = Repository::open(&git_binary, &local).unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        cx.run_until_parked();
+        let hosted = cx.new(|cx| HostedView::new(HostedKind::PullRequests, model.clone(), env, cx));
+        let (_screen, cx) = cx.add_window_view({
+            let hosted = hosted.clone();
+            |_, _| Screen { hosted }
+        });
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        let in_list = point(px(180.), px(600.));
+        let in_detail = point(px(900.), px(600.));
+
+        // The list, then the pull request with the long conversation,
+        // which it opens on.
+        let started = Instant::now();
+        hosted.update(cx, HostedView::activate);
+        settle(cx);
+        report.record(
+            &format!("open a pull request of {COMMENTS} comments, {EVENTS} events"),
+            started.elapsed(),
+            Some(OPEN_MS),
+        );
+        hosted.read_with(cx, |view, _| {
+            assert_eq!(view.selected_number(), Some(TALKED as u64));
+            let Some(Conversation::Loaded(comments)) = view.conversation(TALKED as u64) else {
+                panic!("the conversation is read");
+            };
+            assert_eq!(comments.len(), COMMENTS);
+            assert_eq!(view.events(TALKED as u64).len(), EVENTS);
+        });
+        let scrolled = scroll_frames(cx, in_detail, 40);
+        frames(&mut report, "scroll that conversation", scrolled);
+        // The frames were of a pane that moved, and showed every row.
+        let (top, rows) = hosted.read_with(cx, |view, _| view.detail_scroll());
+        assert!(top > 2, "scrolled to row {top}");
+        assert_eq!(rows, 1 + COMMENTS + EVENTS + 1);
+
+        // Its neighbour's Files tab: 20,000 lines of diff.
+        let started = Instant::now();
+        hosted.update(cx, |view, cx| {
+            view.select(LARGE as u64, cx);
+            view.show_section(DetailSection::Files, cx);
+        });
+        settle(cx);
+        report.record(
+            &format!("open Files with {} lines of diff", DIFF_FILES * FILE_LINES),
+            started.elapsed(),
+            Some(OPEN_MS),
+        );
+        hosted.read_with(cx, |view, _| {
+            let Some(Files::Loaded(files)) = view.files(LARGE as u64) else {
+                panic!("the files are read");
+            };
+            assert_eq!(files.len(), DIFF_FILES);
+        });
+        let scrolled = scroll_frames(cx, in_detail, 40);
+        frames(&mut report, "scroll those files", scrolled);
+        let (top, rows) = hosted.read_with(cx, |view, _| view.detail_scroll());
+        assert!(top > 2, "scrolled to row {top}");
+        assert!(rows > DIFF_FILES, "{rows} rows");
+        hosted.update(cx, |view, cx| {
+            view.show_section(DetailSection::Conversation, cx);
+        });
+        settle(cx);
+
+        // Every page of the list.
+        let mut slowest = Duration::ZERO;
+        let started = Instant::now();
+        while hosted.read_with(cx, |view, _| view.items().len()) < PAGE * PAGES {
+            let page = Instant::now();
+            hosted.update(cx, HostedView::load_more);
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            slowest = slowest.max(page.elapsed());
+        }
+        report.record(
+            &format!("page through {} pull requests", PAGE * PAGES),
+            started.elapsed(),
+            None,
+        );
+        report.record("slowest page, read and drawn", slowest, None);
+        let scrolled = scroll_frames(cx, in_list, 40);
+        frames(&mut report, "scroll that list", scrolled);
+        let (top, rows) = hosted.read_with(cx, |view, _| view.list_scroll());
+        assert!(top > 2, "scrolled to row {top}");
+        assert_eq!(rows, PAGE * PAGES);
+
+        // A job's log.
+        let text = job_log();
+        let log = Arc::new(report.time(
+            &format!("parse a log of {LOG_LINES} lines"),
+            Some(OPEN_MS),
+            || JobLog::parse(&text),
+        ));
+        assert!(log.len() >= LOG_LINES - LOG_LINES / 5_000 - 1);
+        let started = Instant::now();
+        let (viewer, cx) = cx.add_window_view({
+            let log = log.clone();
+            |_, cx| LogViewer::new(log, "job.log".to_owned(), cx)
+        });
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        report.record("show that log", started.elapsed(), Some(OPEN_MS));
+        let scrolled = scroll_frames(cx, point(px(700.), px(500.)), 40);
+        frames(&mut report, "scroll that log", scrolled);
+        report.time("unfold every group of that log", Some(FRAME_MS), || {
+            viewer.update(cx, |viewer, cx| viewer.set_all_open(true, cx));
+        });
+        viewer.read_with(cx, |viewer, _| assert_eq!(viewer.rows().len(), log.len()));
+        let scrolled = scroll_frames(cx, point(px(700.), px(500.)), 40);
+        frames(&mut report, "scroll it unfolded", scrolled);
+        report.time("find a word in that log", None, || log.find("crate-99999"));
+
+        let misses: Vec<_> = report
+            .0
+            .iter()
+            .filter(|(_, took, budget)| budget.is_some_and(|b| *took > b))
+            .map(|(name, _, _)| name.as_str())
+            .collect();
+        println!("misses: {misses:?}");
+    }
 }

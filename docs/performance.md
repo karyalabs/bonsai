@@ -29,6 +29,9 @@ make perf
 BONSAI_PERF_REPO=/tmp/bonsai-perf make perf
 ```
 
+`make perf` runs the tests one at a time, so neither's timings include
+the other's work.
+
 The test drives the real views (`RepositoryModel`, `ChangesView`,
 `HistoryView`) in GPUI's test context, then times the Git work on its own. It
 prints each timing, whether it is within its budget, and the process's
@@ -187,6 +190,96 @@ list and its first issue, the repository already open):
   owners first in that menu and nowhere else, so they are read when it
   opens on a pull request (or when Files shows), not with each pull
   request.
+
+## Hosted screens
+
+Measured on 2026-12-09 by `screens::large_hosted_screens` in
+`crates/bonsai/tests/perf.rs`, which `make perf` runs after the repository
+test. A fake GitHub answers at once, so the times are Bonsai's own work.
+The window is 1400 × 900 and shows the list beside the selected pull
+request, as the workspace does. A frame is a whole draw of that window
+after the wheel moves 90 px; 40 are timed and the median is held to the
+budget.
+
+| What | Before | After | Budget |
+|---|---|---|---|
+| Open a pull request of 500 comments and 100 events | 1.3 s | 80 to 88 ms | 250 ms |
+| Scroll that conversation, a frame | 196 ms | 2.2 ms | 8 ms |
+| Open Files with 20,000 lines of diff (50 files of 400 lines) | 4.5 s | 34 ms | 250 ms |
+| Scroll those files, a frame | 703 ms | 1.8 to 2.6 ms | 8 ms |
+| Scroll a list of 1,200 pull requests (12 pages), a frame | 60 ms | 1.6 to 2.1 ms | 8 ms |
+| Slowest page of that list, read and drawn | 178 ms | 5 to 8 ms | none |
+| Parse a job log of 100,000 lines (off the main thread) | 55 ms | the same | 250 ms |
+| Show that log | 6 ms | the same | 250 ms |
+| Scroll that log, a frame | 0.8 ms | the same | 8 ms |
+| Unfold every group of that log | 1.9 ms | the same | 8 ms |
+
+Opening includes the four draws the test makes while the answers arrive.
+The test window measures text with GPUI's test text system, which doesn't
+shape glyphs, so a real frame costs more than these; what the figures
+guard is that a frame's work follows the rows on screen, not the size of
+the pull request. Check real frames on a Mac as for History, above.
+
+- **The detail pane is one list of rows.** It was one scrolling box that
+  built and laid out everything in it on every frame: each comment's
+  Markdown, and a row for each of a diff's lines. It is now a GPUI `list`
+  (`HostedView::render_detail`): the top (title, description, actions, the
+  section switch), then a row for each comment and event and the reply
+  box, or the review bar and the files. GPUI builds and measures only the
+  rows on screen and 300 px either side, so a comment's Markdown is parsed
+  when it scrolls into view.
+- **A file's diff is a row for every 40 lines.** A file shows up to 400
+  lines, so a file a row would still build 400 to 800 lines a frame; in
+  parts it builds about 80. The parts join into one bordered box. Which
+  line each comment shows under is worked out over the whole diff
+  (`lines::comment_rows`), so every part agrees and a comment is placed
+  once, as before.
+- **The list of pull requests or issues is a list too**, with Load More
+  as its last row. A page appended keeps the scroll position and the
+  heights already measured.
+- **Rows stay in step by comparing.** `hosted::rows::Rows` keeps what the
+  list last showed. Another pull request or section starts from the top.
+  The same one stays where it's scrolled to, whatever a read brought:
+  each row says which thing it is (a comment by the host's id, a file by
+  its path, a pull request by its number), so rows that came or went
+  above are counted out and the row at the top of the pane stays there.
+  At its very top, the list shows what comes first instead.
+- **A row that changed off screen is measured again.** GPUI measures the
+  rows on screen every frame but trusts the heights of those it measured
+  before. Each row carries a stamp of what its height follows from (a
+  comment's length and reactions, a file's diff and its line comments);
+  when the stamp differs, the row is measured again in place. The few
+  rows that follow from too much to stamp (the top, the reply box, the
+  review bar) are measured again whenever they're within 300 px of the
+  screen. A comment's stamp is its length, not its text: reading every
+  body on every frame would cost more than the rare edit that keeps the
+  length and changes the wrapping, which is put right once it's on
+  screen.
+- **A row with the keyboard is kept built.** Each row tells the list
+  which input it holds (the reply box, a comment's editor, the box under
+  a diff line, the title and description being edited), and GPUI builds
+  the row whose input has the keyboard even when it's out of view, so
+  what's typed reaches it.
+- **A comment's Markdown is parsed again when it scrolls back.** GPUI
+  Kit's text view keeps its parsed text and selection in state keyed to
+  the element, which the window drops once a frame doesn't draw it.
+  Keeping it would mean holding a text state for every comment and
+  building the view from that state, which gpuicn's `markdown` doesn't
+  take: its typography would have to be copied here, and a long
+  conversation would hold every parsed body. Parsing is inside the frame
+  figures above, so it was left. What it costs the reader: a selection in
+  a comment is lost once the comment is 300 px off screen.
+- **A conversation's order reads each time once.** Sorting comments and
+  events parsed two timestamps for every comparison; it now parses each
+  once (`sort_by_cached_key`).
+- **The job log needed nothing.** `LogViewer` already draws its lines with
+  `uniform_list` and searches off the main thread; the measurements are
+  there to keep it so.
+
+What this changes for the reader: opening another pull request or
+section starts at the top (the old box kept the last one's scroll
+offset), and a pull request selected from elsewhere (a `#12` in a
+comment, the inbox) has its row in the list scrolled into view.
 
 ## Known limits
 

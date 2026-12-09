@@ -2,23 +2,28 @@
 //! each, marking files viewed, comparing since the last review, and
 //! drawing the Files section.
 
+use std::collections::HashMap;
+
 use bonsai_providers::{ChangedFile, FileChange, LineComment};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     review_progress::{HostMark, ReviewProgress},
-    ui::{checkbox::Checkbox, menu::Menu, theme::UiTheme},
+    ui::{checkbox::Checkbox, theme::UiTheme},
 };
 
 use super::{
-    Availability, DetailSection, HostedEvent, HostedView, fresh, line_text,
-    lines::{FileFacts, PATCH_LINES},
+    Availability, DetailSection, HostedEvent, HostedView,
+    detail::DetailRow,
+    fresh, line_text,
+    lines::{FILE_CHUNK, FileFacts, PATCH_LINES, comment_rows, part_of},
     parse_time,
+    rows::{Row, focused_of, hash_of},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,7 +379,10 @@ impl HostedView {
         });
     }
 
-    pub(super) fn render_files(view: &Entity<Self>, number: u64, cx: &App) -> AnyElement {
+    /// What leads the Files section: the review bar and how many files
+    /// are viewed, or that the files are loading, failed or none. Each
+    /// file is its own row of the detail pane: see [`Self::render_file`].
+    pub(super) fn render_files_head(view: &Entity<Self>, number: u64, cx: &App) -> AnyElement {
         let this = view.read(cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
@@ -395,90 +403,244 @@ impl HostedView {
             }
             Some(Files::Loaded(files)) => files,
         };
+        let mut list = div()
+            .id("hosted.files")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .children(Self::render_review_bar(view, number, &theme, cx));
+        if files.is_empty() {
+            return list
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(c.muted_foreground)
+                        .child("No changed files."),
+                )
+                .into_any_element();
+        }
+        let key = this.viewed_key(number);
+        let viewed_count = key.as_ref().map_or(0, |key| {
+            let worked_out;
+            let facts = match this.file_facts.get(&number) {
+                Some(facts) if facts.len() == files.len() => facts.as_slice(),
+                _ => {
+                    worked_out = files.iter().map(FileFacts::new).collect::<Vec<_>>();
+                    worked_out.as_slice()
+                }
+            };
+            files
+                .iter()
+                .zip(facts)
+                .filter(|(file, facts)| {
+                    this.progress
+                        .is_viewed_at(key, number, &file.path, &facts.mark)
+                })
+                .count()
+        });
+        list = list.child(crate::review_progress::render_summary(
+            view,
+            number,
+            viewed_count,
+            files.len(),
+            cx,
+        ));
+        list.into_any_element()
+    }
+
+    /// The rows of the detail pane the changed files of pull request
+    /// `number` take: one for a viewed file or one with no diff, else
+    /// one for every [`FILE_CHUNK`] lines shown. Each is the file's by
+    /// its path, is measured again when what's under its lines changes,
+    /// and holds the comment box that's open in it.
+    pub(super) fn file_rows(&self, number: u64, window: &Window, cx: &App) -> Vec<Row<DetailRow>> {
+        let Some(Files::Loaded(files)) = self.files(number) else {
+            return Vec::new();
+        };
+        let key = self.viewed_key(number);
         let worked_out;
-        let facts = match this.file_facts.get(&number) {
+        let facts = match self.file_facts.get(&number) {
             Some(facts) if facts.len() == files.len() => facts.as_slice(),
             _ => {
                 worked_out = files.iter().map(FileFacts::new).collect::<Vec<_>>();
                 worked_out.as_slice()
             }
         };
-        let key = this.viewed_key(number);
-        let is_viewed = |(file, facts): (&ChangedFile, &FileFacts)| {
-            key.as_ref().is_some_and(|key| {
-                this.progress
-                    .is_viewed_at(key, number, &file.path, &facts.mark)
-            })
-        };
-        let mut comments_by_path: std::collections::HashMap<&str, Vec<&LineComment>> =
-            std::collections::HashMap::new();
-        for comment in this.line_comments(number) {
-            comments_by_path
-                .entry(comment.path.as_str())
-                .or_default()
-                .push(comment);
-        }
-        let release = view.clone();
-        let release_out = view.clone();
-        let mut list = div()
-            .id("hosted.files")
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                release.update(cx, |this, cx| {
-                    if this.picking_lines {
-                        this.picking_lines = false;
-                        cx.notify();
-                    }
-                });
-            })
-            // A drag let go of outside the files ends the picking too, or
-            // the comment box would stay hidden.
-            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                release_out.update(cx, |this, cx| {
-                    if this.picking_lines {
-                        this.picking_lines = false;
-                        cx.notify();
-                    }
-                });
-            })
-            // Where the menu a right click on diff lines opens is drawn.
-            .child(
-                div()
-                    .absolute()
-                    .size_0()
-                    .child(Menu::new(&this.line_menu, "Line actions").context_area(div())),
-            )
-            .children(Self::render_review_bar(view, number, &theme, cx));
-        let viewed_count = files
+        let parts: Vec<usize> = files
             .iter()
             .zip(facts)
-            .filter(|pair| is_viewed(*pair))
-            .count();
-        if !files.is_empty() {
-            list = list.child(crate::review_progress::render_summary(
-                view,
-                number,
-                viewed_count,
-                files.len(),
-                cx,
-            ));
-        }
-        for (i, (file, facts)) in files.iter().zip(facts).enumerate() {
-            let viewed = is_viewed((file, facts));
-            let changed_since = !viewed
-                && key.as_ref().is_some_and(|key| {
-                    this.progress
-                        .changed_since_viewed_at(key, number, &file.path, &facts.mark)
+            .map(|(file, facts)| {
+                let viewed = key.as_ref().is_some_and(|key| {
+                    self.progress
+                        .is_viewed_at(key, number, &file.path, &facts.mark)
                 });
-            let mark = view.clone();
-            let marked = file.path.clone();
-            let shown_path = match &file.old_path {
-                Some(old) => format!("{old} → {}", file.path),
-                None => file.path.clone(),
-            };
-            let header = div()
+                if viewed || file.patch.is_none() {
+                    1
+                } else {
+                    facts.numbers.len().div_ceil(FILE_CHUNK).max(1)
+                }
+            })
+            .collect();
+        // What a file's comments add to its height: how many, how long,
+        // how many folded as resolved.
+        let mut commented: HashMap<&str, (usize, usize, usize)> = HashMap::new();
+        for comment in self.line_comments(number) {
+            let (count, length, resolved) = commented.entry(comment.path.as_str()).or_default();
+            *count += 1;
+            *length += comment.comment.body.len();
+            *resolved += usize::from(comment.resolved);
+        }
+        // What's open under the lines, wherever it is: boxes come and go
+        // with it, in rows that are on screen or soon measured anyway.
+        let open = hash_of((
+            self.line_target.as_ref().filter(|(n, _)| *n == number),
+            self.reply_thread.as_ref().filter(|(n, _)| *n == number),
+            self.comment_edit.as_ref().map(|(_, id, _)| id),
+            self.confirm_delete_comment.as_ref(),
+            self.expanded_threads.len(),
+            self.drafts(number).len(),
+            self.picking_lines,
+        ));
+        let inputs = self.file_inputs(number, files, facts, &parts, cx);
+        let mut rows = Vec::with_capacity(parts.iter().sum());
+        for (i, ((file, facts), &parts)) in files.iter().zip(facts).zip(&parts).enumerate() {
+            let id = hash_of(&file.path);
+            let stamp = hash_of((
+                &facts.mark,
+                facts.lines,
+                commented.get(file.path.as_str()),
+                open,
+            ));
+            for part in 0..parts {
+                let held = inputs
+                    .iter()
+                    .filter(|(file, at, _)| (*file, *at) == (i, part))
+                    .map(|(_, _, input)| input.clone());
+                rows.push(
+                    Row::new(DetailRow::File(i, part), ("file", id, part))
+                        .stamped(stamp)
+                        .focusable(focused_of(held, window)),
+                );
+            }
+        }
+        rows
+    }
+
+    /// The inputs open under the lines of pull request `number`'s files,
+    /// each with the file and the part of it that holds it: the box for
+    /// a new line comment or a reply, and a line comment being edited.
+    fn file_inputs(
+        &self,
+        number: u64,
+        files: &[ChangedFile],
+        facts: &[FileFacts],
+        parts: &[usize],
+        cx: &App,
+    ) -> Vec<(usize, usize, FocusHandle)> {
+        let mut inputs = Vec::new();
+        let file_at = |path: &str| files.iter().position(|file| file.path == path);
+        // The part of its file a line comment shows in.
+        let comment_at = |found: &dyn Fn(&LineComment) -> bool| {
+            let comment = self.line_comments(number).iter().find(|c| found(c))?;
+            let i = file_at(&comment.path)?;
+            let on_file: Vec<&LineComment> = self
+                .line_comments(number)
+                .iter()
+                .filter(|c| c.path == comment.path)
+                .collect();
+            let at = on_file.iter().position(|c| std::ptr::eq(*c, comment))?;
+            let row = comment_rows(files[i].patch.as_deref()?, &facts[i].numbers, &on_file)[at];
+            Some((i, part_of(row, parts[i])))
+        };
+        if let Some(composer) = &self.line_composer {
+            let under_line = self
+                .line_target
+                .as_ref()
+                .filter(|(n, _)| *n == number)
+                .and_then(|(_, target)| {
+                    let i = file_at(&target.path)?;
+                    let row = facts[i]
+                        .numbers
+                        .iter()
+                        .position(|at| *at == (target.old_line, target.new_line))?;
+                    Some((i, part_of(Some(row), parts[i])))
+                });
+            let under_thread = self
+                .reply_thread
+                .as_ref()
+                .filter(|(n, _)| *n == number)
+                .and_then(|(_, thread)| comment_at(&|c| c.thread == *thread));
+            if let Some((i, part)) = under_line.or(under_thread) {
+                inputs.push((i, part, composer.focus_handle(cx)));
+            }
+        }
+        if let Some((n, id, editor)) = &self.comment_edit
+            && *n == number
+            && let Some((i, part)) = comment_at(&|c| c.comment.id == *id)
+        {
+            inputs.push((i, part, editor.focus_handle(cx)));
+        }
+        inputs
+    }
+
+    /// Part `part` of the changed file at `i` of pull request `number`:
+    /// the first is its header and, unless it's viewed, the first
+    /// [`FILE_CHUNK`] lines of its diff; each later one the next lines,
+    /// with the comments on them. Each is a row of the detail pane, so
+    /// lines off screen aren't built at all.
+    pub(super) fn render_file(
+        view: &Entity<Self>,
+        number: u64,
+        i: usize,
+        part: usize,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let this = view.read(cx);
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let Some(Files::Loaded(files)) = this.files(number) else {
+            return None;
+        };
+        let file = files.get(i)?;
+        let worked_out;
+        let facts = match this.file_facts.get(&number) {
+            Some(facts) if facts.len() == files.len() => &facts[i],
+            _ => {
+                worked_out = FileFacts::new(file);
+                &worked_out
+            }
+        };
+        let key = this.viewed_key(number);
+        let viewed = key.as_ref().is_some_and(|key| {
+            this.progress
+                .is_viewed_at(key, number, &file.path, &facts.mark)
+        });
+        let parts = if viewed || file.patch.is_none() {
+            1
+        } else {
+            facts.numbers.len().div_ceil(FILE_CHUNK).max(1)
+        };
+        // The last part draws whatever is left, so no line goes missing
+        // should the pane have counted fewer parts.
+        let (first, last) = (part == 0, part + 1 >= parts);
+        let drawn = part * FILE_CHUNK..if last {
+            usize::MAX
+        } else {
+            (part + 1) * FILE_CHUNK
+        };
+        let changed_since = !viewed
+            && key.as_ref().is_some_and(|key| {
+                this.progress
+                    .changed_since_viewed_at(key, number, &file.path, &facts.mark)
+            });
+        let mark = view.clone();
+        let marked = file.path.clone();
+        let shown_path = match &file.old_path {
+            Some(old) => format!("{old} → {}", file.path),
+            None => file.path.clone(),
+        };
+        let header = first.then(|| {
+            div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -566,201 +728,204 @@ impl HostedView {
                                 }),
                         )
                         .child("Viewed"),
-                );
-            if viewed {
-                list = list.child(
-                    div()
-                        .id(("hosted.file", i))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(c.border)
-                        .overflow_hidden()
-                        .opacity(0.7)
-                        .child(header),
-                );
-                continue;
-            }
-            let comments = comments_by_path
-                .get(file.path.as_str())
-                .cloned()
-                .unwrap_or_default();
-            let mut placed = vec![false; comments.len()];
-            let body = match &file.patch {
-                Some(patch) => {
-                    let mut lines = div()
-                        .flex()
-                        .flex_col()
-                        .py(px(4.))
-                        .font_family(theme.fonts.mono.clone())
-                        .text_xs();
-                    let total = facts.lines;
-                    let numbers = facts.numbers.iter().copied();
-                    let picked = this.selected_rows(number, &file.path);
-                    let rows = patch.lines().zip(numbers).take(PATCH_LINES).enumerate();
-                    for (row, (line, (old, new))) in rows {
-                        // Hunk headers read as noise: like History's diff,
-                        // a hairline between hunks stands in for them.
-                        if line.starts_with("@@") {
-                            if row > 0 {
-                                lines =
-                                    lines.child(div().my(px(4.)).h(px(1.)).w_full().bg(c.border));
-                            }
-                            continue;
-                        }
-                        let mut here = Vec::new();
-                        for (k, comment) in comments.iter().enumerate() {
-                            let matches = match (comment.line, comment.old_line) {
-                                (Some(n), _) => new == Some(n) && !line.starts_with('-'),
-                                (None, Some(n)) => old == Some(n) && line.starts_with('-'),
-                                (None, None) => false,
-                            };
-                            if matches && !placed[k] {
-                                placed[k] = true;
-                                here.push(*comment);
-                            }
-                        }
-                        let commentable = old.is_some() || new.is_some();
-                        let open_here = this.line_target.as_ref().is_some_and(|(n, t)| {
-                            *n == number
-                                && t.path == file.path
-                                && (t.old_line, t.new_line) == (old, new)
-                        });
-                        let is_picked = picked.is_some_and(|(a, b)| (a..=b).contains(&row));
-                        let row_element = div()
-                            .id(SharedString::from(format!(
-                                "hosted.line.{i}.{}.{}",
-                                old.unwrap_or(0),
-                                new.unwrap_or(0)
-                            )))
-                            .px(px(10.))
-                            .whitespace_nowrap()
-                            .when(commentable, |element| {
-                                Self::pickable_line(element, view, &file.path, row, picked, &theme)
-                            });
-                        let (bar, row) = if is_picked {
-                            (
-                                None,
-                                row_element.bg(gpui_kit::Hsla::from(c.primary).opacity(0.24)),
-                            )
-                        } else if line.starts_with('+') {
-                            (
-                                Some(c.success),
-                                row_element.bg(gpui_kit::Hsla::from(c.success).opacity(0.12)),
-                            )
-                        } else if line.starts_with('-') {
-                            (
-                                Some(c.destructive),
-                                row_element.bg(gpui_kit::Hsla::from(c.destructive).opacity(0.12)),
-                            )
-                        } else {
-                            (None, row_element)
-                        };
-                        // The leading +, - or space is the bar's job now.
-                        let text = line_text(line);
-                        let line_number = |n: Option<u32>| {
-                            div()
-                                .w(px(36.))
-                                .flex_shrink_0()
-                                .pr(px(6.))
-                                .flex()
-                                .justify_end()
-                                .text_color(c.muted_foreground)
-                                .child(n.map_or_else(String::new, |n| n.to_string()))
-                        };
-                        lines = lines.child(
-                            row.flex()
-                                .child(line_number(old))
-                                .child(line_number(new))
-                                .child(
-                                    div()
-                                        .w(px(3.))
-                                        .flex_shrink_0()
-                                        .mr(px(8.))
-                                        .when_some(bar, gpui_kit::Styled::bg),
-                                )
-                                .child(if text.is_empty() {
-                                    " ".to_owned()
-                                } else {
-                                    text.to_owned()
-                                }),
-                        );
-                        lines = lines.children(Self::render_threads(view, &here, &theme, cx));
-                        if old.is_some() || new.is_some() {
-                            lines = lines.children(Self::render_drafts(
-                                view,
-                                number,
-                                &file.path,
-                                (old, new),
-                                &theme,
-                                cx,
-                            ));
-                        }
-                        // While lines are being picked the box waits, so
-                        // the lines under the pointer stay put.
-                        if open_here && !this.picking_lines {
-                            lines = lines.children(Self::render_line_composer(view, &theme, cx));
-                        }
-                    }
-                    if total > PATCH_LINES {
-                        lines = lines.child(
-                            div()
-                                .px(px(10.))
-                                .py(px(4.))
-                                .text_color(c.muted_foreground)
-                                .child(format!(
-                                    "{} more lines. Open in Browser to see them.",
-                                    total - PATCH_LINES
-                                )),
-                        );
-                    }
-                    lines.into_any_element()
-                }
-                None => div()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .text_xs()
-                    .text_color(c.muted_foreground)
-                    .child("No diff here. Open in Browser to see this file.")
-                    .into_any_element(),
-            };
-            let unplaced: Vec<&LineComment> = comments
-                .iter()
-                .zip(&placed)
-                .filter(|(_, placed)| !**placed)
-                .map(|(c, _)| *c)
-                .collect();
-            let leftovers = (!unplaced.is_empty()).then(|| {
-                let mut rest = div()
-                    .flex()
-                    .flex_col()
-                    .py(px(4.))
-                    .border_t_1()
-                    .border_color(c.border);
-                rest = rest.children(Self::render_threads(view, &unplaced, &theme, cx));
-                rest
-            });
-            list = list.child(
+                )
+        });
+        if viewed {
+            return Some(
                 div()
                     .id(("hosted.file", i))
-                    .flex()
-                    .flex_col()
                     .rounded(px(8.))
                     .border_1()
                     .border_color(c.border)
                     .overflow_hidden()
-                    .child(header)
-                    .child(body)
-                    .children(leftovers),
+                    .opacity(0.7)
+                    .children(header)
+                    .into_any_element(),
             );
         }
-        if files.is_empty() {
-            list = list.child(
-                div()
-                    .text_sm()
-                    .text_color(c.muted_foreground)
-                    .child("No changed files."),
-            );
-        }
-        list.into_any_element()
+        let comments: Vec<&LineComment> = this
+            .line_comments(number)
+            .iter()
+            .filter(|comment| comment.path == file.path)
+            .collect();
+        // Where each comment shows is worked out over the whole diff, so
+        // that every part agrees and each comment shows once.
+        let placed = file.patch.as_deref().map_or_else(
+            || vec![None; comments.len()],
+            |patch| comment_rows(patch, &facts.numbers, &comments),
+        );
+        let body = match &file.patch {
+            Some(patch) => {
+                let mut lines = div()
+                    .flex()
+                    .flex_col()
+                    .when(first, |lines| lines.pt(px(4.)))
+                    .when(last, |lines| lines.pb(px(4.)))
+                    .font_family(theme.fonts.mono.clone())
+                    .text_xs();
+                let total = facts.lines;
+                let numbers = facts.numbers.iter().copied();
+                let picked = this.selected_rows(number, &file.path);
+                // Only this part's lines are walked.
+                let rows = patch
+                    .lines()
+                    .zip(numbers)
+                    .take(PATCH_LINES)
+                    .enumerate()
+                    .skip(drawn.start)
+                    .take_while(|(row, _)| *row < drawn.end);
+                for (row, (line, (old, new))) in rows {
+                    // Hunk headers read as noise: like History's diff,
+                    // a hairline between hunks stands in for them.
+                    if line.starts_with("@@") {
+                        if row > 0 {
+                            lines = lines.child(div().my(px(4.)).h(px(1.)).w_full().bg(c.border));
+                        }
+                        continue;
+                    }
+                    let here: Vec<&LineComment> = comments
+                        .iter()
+                        .zip(&placed)
+                        .filter(|(_, at)| **at == Some(row))
+                        .map(|(comment, _)| *comment)
+                        .collect();
+                    let commentable = old.is_some() || new.is_some();
+                    let open_here = this.line_target.as_ref().is_some_and(|(n, t)| {
+                        *n == number
+                            && t.path == file.path
+                            && (t.old_line, t.new_line) == (old, new)
+                    });
+                    let is_picked = picked.is_some_and(|(a, b)| (a..=b).contains(&row));
+                    let row_element = div()
+                        .id(SharedString::from(format!(
+                            "hosted.line.{i}.{}.{}",
+                            old.unwrap_or(0),
+                            new.unwrap_or(0)
+                        )))
+                        .px(px(10.))
+                        .whitespace_nowrap()
+                        .when(commentable, |element| {
+                            Self::pickable_line(element, view, &file.path, row, picked, &theme)
+                        });
+                    let (bar, row) = if is_picked {
+                        (
+                            None,
+                            row_element.bg(gpui_kit::Hsla::from(c.primary).opacity(0.24)),
+                        )
+                    } else if line.starts_with('+') {
+                        (
+                            Some(c.success),
+                            row_element.bg(gpui_kit::Hsla::from(c.success).opacity(0.12)),
+                        )
+                    } else if line.starts_with('-') {
+                        (
+                            Some(c.destructive),
+                            row_element.bg(gpui_kit::Hsla::from(c.destructive).opacity(0.12)),
+                        )
+                    } else {
+                        (None, row_element)
+                    };
+                    // The leading +, - or space is the bar's job now.
+                    let text = line_text(line);
+                    let line_number = |n: Option<u32>| {
+                        div()
+                            .w(px(36.))
+                            .flex_shrink_0()
+                            .pr(px(6.))
+                            .flex()
+                            .justify_end()
+                            .text_color(c.muted_foreground)
+                            .child(n.map_or_else(String::new, |n| n.to_string()))
+                    };
+                    lines = lines.child(
+                        row.flex()
+                            .child(line_number(old))
+                            .child(line_number(new))
+                            .child(
+                                div()
+                                    .w(px(3.))
+                                    .flex_shrink_0()
+                                    .mr(px(8.))
+                                    .when_some(bar, gpui_kit::Styled::bg),
+                            )
+                            .child(if text.is_empty() {
+                                " ".to_owned()
+                            } else {
+                                text.to_owned()
+                            }),
+                    );
+                    lines = lines.children(Self::render_threads(view, &here, &theme, cx));
+                    if old.is_some() || new.is_some() {
+                        lines = lines.children(Self::render_drafts(
+                            view,
+                            number,
+                            &file.path,
+                            (old, new),
+                            &theme,
+                            cx,
+                        ));
+                    }
+                    // While lines are being picked the box waits, so
+                    // the lines under the pointer stay put.
+                    if open_here && !this.picking_lines {
+                        lines = lines.children(Self::render_line_composer(view, &theme, cx));
+                    }
+                }
+                if total > PATCH_LINES && last {
+                    lines = lines.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .text_color(c.muted_foreground)
+                            .child(format!(
+                                "{} more lines. Open in Browser to see them.",
+                                total - PATCH_LINES
+                            )),
+                    );
+                }
+                lines.into_any_element()
+            }
+            None => div()
+                .px(px(10.))
+                .py(px(6.))
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child("No diff here. Open in Browser to see this file.")
+                .into_any_element(),
+        };
+        let unplaced: Vec<&LineComment> = comments
+            .iter()
+            .zip(&placed)
+            .filter(|(_, at)| at.is_none())
+            .map(|(c, _)| *c)
+            .collect();
+        // Comments on lines the diff shown doesn't hold go under it.
+        let leftovers = (last && !unplaced.is_empty()).then(|| {
+            let mut rest = div()
+                .flex()
+                .flex_col()
+                .py(px(4.))
+                .border_t_1()
+                .border_color(c.border);
+            rest = rest.children(Self::render_threads(view, &unplaced, &theme, cx));
+            rest
+        });
+        // The parts of a file join into one bordered box.
+        Some(
+            div()
+                .id(SharedString::from(format!("hosted.file.{i}.{part}")))
+                .flex()
+                .flex_col()
+                .border_l_1()
+                .border_r_1()
+                .when(first, |this| this.border_t_1().rounded_t(px(8.)))
+                .when(last, |this| this.border_b_1().rounded_b(px(8.)))
+                .border_color(c.border)
+                .overflow_hidden()
+                .children(header)
+                .child(body)
+                .children(leftovers)
+                .into_any_element(),
+        )
     }
 }
