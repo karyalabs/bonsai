@@ -659,6 +659,8 @@ mod tests {
 
     use super::*;
 
+    // Replay exists only in debug builds.
+    #[cfg(debug_assertions)]
     #[test]
     fn replays_bodies_and_answers_with_headers() {
         let replay = Replay::parse(
