@@ -585,7 +585,7 @@ impl RefsPanel {
     pub fn view_stash(&mut self, stash: &Stash, cx: &mut Context<Self>) {
         cx.emit(RefsEvent::ShowDiff(
             stash_diff(&stash.oid),
-            SharedString::from(stash.message.clone()),
+            SharedString::from(stash_heading(&stash.message)),
         ));
     }
 
@@ -2383,6 +2383,15 @@ fn stash_title(message: &str) -> (String, Option<String>) {
     (message.to_owned(), None)
 }
 
+/// A stash's heading over its diff: the sidebar's name, not Git's raw
+/// `On main: notes`.
+fn stash_heading(message: &str) -> String {
+    match stash_title(message) {
+        (title, Some(branch)) => format!("{title} · stashed on {branch}"),
+        (title, None) => format!("{title} · stash"),
+    }
+}
+
 impl RefsPanel {
     fn render_worktrees(
         &self,
@@ -3219,6 +3228,11 @@ mod tests {
             ("Untitled stash".to_owned(), Some("fix/a".to_owned()))
         );
         assert_eq!(stash_title("autostash"), ("autostash".to_owned(), None));
+        assert_eq!(
+            stash_heading("On main: half-done notes"),
+            "half-done notes · stashed on main"
+        );
+        assert_eq!(stash_heading("autostash"), "autostash · stash");
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) {

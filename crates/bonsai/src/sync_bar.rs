@@ -375,30 +375,18 @@ impl SyncBar {
             pull.push(MenuItem::separator());
         }
         pull.push(
-            MenuItem::new(
-                "sync.pull.merge",
-                if self.rebase {
-                    "Merge When Diverged"
-                } else {
-                    "Merge When Diverged ✓"
-                },
-            )
-            .description("Keep both histories, joined by a merge commit")
-            .icon(LucideIcon::GitMerge)
-            .on_click(set_rebase(&this, false)),
+            MenuItem::new("sync.pull.merge", "Merge When Diverged")
+                .radio(!self.rebase)
+                .description("Keep both histories, joined by a merge commit")
+                .icon(LucideIcon::GitMerge)
+                .on_click(set_rebase(&this, false)),
         );
         pull.push(
-            MenuItem::new(
-                "sync.pull.rebase",
-                if self.rebase {
-                    "Rebase When Diverged ✓"
-                } else {
-                    "Rebase When Diverged"
-                },
-            )
-            .description("Replay your commits on top, for a straight history")
-            .icon(LucideIcon::GitCommitVertical)
-            .on_click(set_rebase(&this, true)),
+            MenuItem::new("sync.pull.rebase", "Rebase When Diverged")
+                .radio(self.rebase)
+                .description("Replay your commits on top, for a straight history")
+                .icon(LucideIcon::GitCommitVertical)
+                .on_click(set_rebase(&this, true)),
         );
         self.pull_menu
             .update(cx, |menu, cx| menu.set_items(pull, cx));

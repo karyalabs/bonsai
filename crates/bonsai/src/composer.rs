@@ -1417,7 +1417,9 @@ impl Render for CommitComposer {
                         )
                     })
                     .when(!self.amend && self.staged_count(cx) > 0, |this| {
-                        this.child(
+                        this.child(with_tip(
+                            "composer.absorb.tip",
+                            "Absorb into earlier commits",
                             Button::new("composer.absorb")
                                 .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::IconSm)
@@ -1429,11 +1431,13 @@ impl Render for CommitComposer {
                                         .text_color(c.muted_foreground),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.plan_absorb(cx))),
-                        )
+                        ))
                     })
                     .when(!self.authors.is_empty(), |this| {
                         let theme = theme.clone();
-                        this.child(
+                        this.child(with_tip(
+                            "composer.authors.tip",
+                            "Add co-author",
                             Menu::new(&self.authors_menu, "Add co-author")
                                 .trigger_style_with(move |button| {
                                     style_button(
@@ -1449,11 +1453,13 @@ impl Render for CommitComposer {
                                         .size(px(15.))
                                         .text_color(c.muted_foreground),
                                 ),
-                        )
+                        ))
                     })
                     .when(!self.issues.is_empty(), |this| {
                         let theme = theme.clone();
-                        this.child(
+                        this.child(with_tip(
+                            "composer.issues.tip",
+                            "Close an issue",
                             Menu::new(&self.issues_menu, "Close an issue")
                                 .trigger_style_with(move |button| {
                                     style_button(
@@ -1469,11 +1475,13 @@ impl Render for CommitComposer {
                                         .size(px(15.))
                                         .text_color(c.muted_foreground),
                                 ),
-                        )
+                        ))
                     })
                     .when(!self.recent.is_empty(), |this| {
                         let theme = theme.clone();
-                        this.child(
+                        this.child(with_tip(
+                            "composer.recent.tip",
+                            "Recent messages",
                             Menu::new(&self.recent_menu, "Recent messages")
                                 .trigger_style_with(move |button| {
                                     style_button(
@@ -1489,7 +1497,7 @@ impl Render for CommitComposer {
                                         .size(px(15.))
                                         .text_color(c.muted_foreground),
                                 ),
-                        )
+                        ))
                     })
                     .child(
                         div()
@@ -1543,6 +1551,15 @@ impl Render for CommitComposer {
                     ),
             )
     }
+}
+
+/// Names an icon-only control on hover, as its accessible label does for
+/// screen readers.
+fn with_tip(id: &'static str, tip: &'static str, control: impl IntoElement) -> impl IntoElement {
+    div()
+        .id(id)
+        .child(control)
+        .tooltip(move |_, cx| text_tooltip(tip.into(), cx))
 }
 
 #[cfg(test)]

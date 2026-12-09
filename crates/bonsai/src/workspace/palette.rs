@@ -191,7 +191,7 @@ fn group_rank(group: &str) -> u8 {
 /// The heading a command's group shows in the palette.
 fn group_title(group: &'static str) -> &'static str {
     match group {
-        "View" => "Go To",
+        "View" => "Go to",
         "Repository" => "Actions",
         "Bonsai" => "App",
         other => other,

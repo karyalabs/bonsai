@@ -519,11 +519,32 @@ impl Render for ActivityPanel {
             );
         let detail = match &selected {
             Some(record) => self.render_detail(record, cx).into_any_element(),
+            // The same empty pane as Files and the diff, not a bare line.
             None => div()
-                .p(px(16.))
-                .text_sm()
-                .text_color(c.muted_foreground)
-                .child("Select a command to see its full output.")
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .p(px(24.))
+                .child(
+                    lucide(LucideIcon::Logs)
+                        .size(px(20.))
+                        .text_color(c.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child("No command selected"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(c.muted_foreground)
+                        .child("Choose a command to see its full output."),
+                )
                 .into_any_element(),
         };
         div()
