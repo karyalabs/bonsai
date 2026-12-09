@@ -463,7 +463,7 @@ fn reads_dates_and_the_current_identity() {
 }
 
 #[test]
-fn removes_a_file_from_an_earlier_commit_keeping_it_uncommitted() {
+fn removes_lines_from_an_earlier_commit_leaving_the_files_alone() {
     let f = Fixture::new();
     let lines = |changed: &[usize]| -> String {
         (1..=12)
@@ -502,7 +502,7 @@ fn removes_a_file_from_an_earlier_commit_keeping_it_uncommitted() {
     assert_eq!(f.run(&["show", "HEAD~1:base.txt"]), "base");
     assert_eq!(f.run(&["show", "HEAD~1:long.txt"]), lines(&[11]));
     assert_eq!(f.run(&["show", "HEAD~1:two.txt"]), "two");
-    // The lines wait in the work tree, beside what was there already.
+    // The files aren't touched: the lines wait there, staged.
     assert_eq!(
         std::fs::read_to_string(f.root.join("base.txt")).unwrap(),
         "base, changed in two"
@@ -515,11 +515,20 @@ fn removes_a_file_from_an_earlier_commit_keeping_it_uncommitted() {
         std::fs::read_to_string(f.root.join("three.txt")).unwrap(),
         "three, not committed"
     );
+    assert_eq!(
+        f.run(&["diff", "--cached", "--name-only"]),
+        "base.txt\nlong.txt\n"
+    );
     assert!(
-        !f.repository
-            .git_dir()
-            .join("bonsai-removed-lines.patch")
-            .exists()
+        f.run(&["reflog", "-1", "--format=%gs"])
+            .starts_with("amend earlier commit"),
+        "undoes like an amend"
+    );
+    assert_eq!(
+        f.run(&["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
     );
 }
 
@@ -577,5 +586,50 @@ fn removing_everything_drops_the_commit_and_leaves_its_file_untracked() {
         std::fs::read_to_string(f.root.join("five.txt")).unwrap(),
         "five"
     );
-    assert_eq!(f.run(&["status", "--short"]), "?? five.txt\n");
+    assert_eq!(f.run(&["status", "--short"]), "A  five.txt\n");
+}
+
+#[test]
+fn refuses_lines_later_commits_build_on_and_changes_nothing() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("five.txt"), "a\nb\n").unwrap();
+    f.run(&["commit", "-qam", "b"]);
+    let b = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(f.root.join("five.txt"), "a\nB\n").unwrap();
+    f.run(&["commit", "-qam", "B"]);
+    let head = f.run(&["rev-parse", "HEAD"]);
+    let patch = f.run(&["show", "--format=", &b]);
+
+    let error = f.repository.remove_from_commit(&b, &patch).unwrap_err();
+
+    assert!(error.to_string().contains("build on"), "{error}");
+    assert_eq!(f.run(&["rev-parse", "HEAD"]), head);
+    assert_eq!(f.run(&["status", "--short"]), "");
+}
+
+#[test]
+fn keeps_a_rename_when_removing_lines_of_the_renamed_file() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("five.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+    f.run(&["commit", "-qam", "longer"]);
+    f.run(&["mv", "five.txt", "renamed.txt"]);
+    std::fs::write(
+        f.root.join("renamed.txt"),
+        "1\n2\n3\n4\n5\n6\n7\n8\nextra\n",
+    )
+    .unwrap();
+    f.run(&["add", "."]);
+    f.run(&["commit", "-qm", "rename"]);
+    let rename = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    let patch = f.run(&["show", "-M", "--format=", &rename]);
+    assert!(patch.contains("rename from"), "{patch}");
+
+    f.repository.remove_from_commit(&rename, &patch).unwrap();
+
+    assert_eq!(
+        f.run(&["show", "-M", "--name-status", "--format=", "HEAD"])
+            .split_whitespace()
+            .next(),
+        Some("R100")
+    );
 }

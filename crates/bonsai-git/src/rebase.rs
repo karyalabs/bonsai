@@ -144,6 +144,75 @@ pub fn is_commit_date(text: &str) -> bool {
 /// name, as `git rebase --autosquash` does: each moves to just after its
 /// target (after any earlier ones for the same target) and becomes a Fixup
 /// or a Squash. A target is named by its summary or a hash prefix. Returns
+/// The header lines of each file in a patch: those before its first hunk.
+fn patch_header_lines(patch: &str) -> impl Iterator<Item = &str> {
+    let mut header = false;
+    patch.lines().filter(move |line| {
+        if line.starts_with("diff --git ") {
+            header = true;
+        } else if line.starts_with("@@") {
+            header = false;
+        }
+        header
+    })
+}
+
+/// `patch` with each file's header made a plain edit of the file under its
+/// new name: no rename, copy, mode or new-file lines, so applying it
+/// touches only the lines.
+fn plain_headers(patch: &str) -> String {
+    let mut out = String::with_capacity(patch.len());
+    let mut header: Vec<&str> = Vec::new();
+    let mut in_header = false;
+    let flush = |header: &mut Vec<&str>, out: &mut String| {
+        let new = header
+            .iter()
+            .find_map(|line| line.strip_prefix("+++ "))
+            .filter(|name| *name != "/dev/null");
+        if let Some(new) = new {
+            let old = if let Some(rest) = new.strip_prefix("\"b/") {
+                format!("\"a/{rest}")
+            } else if let Some(rest) = new.strip_prefix("b/") {
+                format!("a/{rest}")
+            } else {
+                new.to_owned()
+            };
+            let _ = write!(out, "diff --git {old} {new}\n--- {old}\n+++ {new}\n");
+        } else {
+            for line in header.iter() {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        header.clear();
+    };
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            if in_header {
+                flush(&mut header, &mut out);
+            }
+            in_header = true;
+            header.push(line);
+            continue;
+        }
+        if in_header {
+            if line.starts_with("@@") {
+                flush(&mut header, &mut out);
+                in_header = false;
+            } else {
+                header.push(line);
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if in_header {
+        flush(&mut header, &mut out);
+    }
+    out
+}
+
 /// how many commits were lined up.
 pub fn autosquash(steps: &mut Vec<RebaseStep>) -> usize {
     /// The action and the target text of a `fixup!` or `squash!` summary,
@@ -712,17 +781,15 @@ impl Repository {
 
     /// Takes the changes in `patch` (some of `target`'s own diff, as the
     /// diff view selects them) out of `target`, an earlier commit on the
-    /// current branch, and leaves them in the work tree as uncommitted
-    /// changes. A fixup commit undoing them is folded into `target` by an
-    /// interactive rebase, so the commits after it are replayed. A stop
-    /// with conflicts leaves the rebase in progress, and the removed lines
-    /// wait in a patch file in the Git directory.
+    /// current branch. The commits from `target` on are rewritten in a
+    /// scratch worktree, so the files here are never touched: the removed
+    /// lines stay in them, as staged changes. Undo puts the branch back.
+    /// A commit left with nothing in it is dropped.
     ///
     /// # Errors
     /// When `target` is the first commit or isn't on the current branch, a
-    /// merge follows it, the patch isn't part of the commit, or Git fails.
-    /// [`Error::Refused`] naming the patch file when the commit changed but
-    /// the lines couldn't be put back in the work tree.
+    /// merge follows it, the lines aren't part of the commit, later commits
+    /// build on the removed lines, or Git fails. Nothing changes then.
     pub fn remove_from_commit(&self, target: &str, patch: &str) -> Result<Integration> {
         let git = self.git();
         let run = |args: &[&str]| git.run(&git.command(args).cwd(self.root()));
@@ -731,6 +798,9 @@ impl Repository {
                 .stdout_lossy()
                 .trim(),
         );
+        let branch = run(&["symbolic-ref", "-q", "HEAD"])
+            .map(|o| o.stdout_lossy().trim().to_owned())
+            .map_err(|_| Error::Refused("Switch to a branch first.".to_owned()))?;
         if run(&["merge-base", "--is-ancestor", target.as_str(), "HEAD"]).is_err() {
             return Err(Error::Refused(
                 "That commit isn't on the current branch.".to_owned(),
@@ -742,38 +812,13 @@ impl Repository {
             ));
         };
         let parent = parent.stdout_lossy().trim().to_owned();
-        // Check before writing anything, so a refusal leaves nothing behind.
         let mut steps = self.rebase_steps(Some(&parent))?;
-        // The commit without the lines, built in a scratch index so the
-        // real index and work tree stay as they are.
-        let index = self.git_dir().join("bonsai-remove-from-commit.index");
-        let scratch = |args: &[&str]| {
-            git.run(
-                &git.command(args)
-                    .cwd(self.root())
-                    .env("GIT_INDEX_FILE", index.as_os_str()),
-            )
-        };
-        let tree = scratch(&["read-tree", target.as_str()])
-            .and_then(|_| {
-                git.run(
-                    &git.command([
-                        "apply",
-                        "--cached",
-                        "--reverse",
-                        "--whitespace=nowarn",
-                        "--recount",
-                        "-",
-                    ])
-                    .cwd(self.root())
-                    .env("GIT_INDEX_FILE", index.as_os_str())
-                    .stdin(patch.as_bytes().to_vec()),
-                )
-            })
-            .and_then(|_| scratch(&["write-tree"]));
-        let _ = std::fs::remove_file(&index);
-        let tree = tree
-            .map_err(|_| Error::Refused("Those lines aren't part of that commit.".to_owned()))?
+        let old_head = run(&["rev-parse", "HEAD"])?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        let tree = self.tree_without(&target, patch)?;
+        let parent_tree = run(&["rev-parse", &format!("{parent}^{{tree}}")])?
             .stdout_lossy()
             .trim()
             .to_owned();
@@ -781,16 +826,6 @@ impl Repository {
             .iter()
             .find(|step| step.oid == target)
             .map_or_default(|step| step.summary().to_owned());
-        // Kept until the lines are back in the work tree.
-        let saved = self.git_dir().join("bonsai-removed-lines.patch");
-        std::fs::write(&saved, patch).map_err(|source| Error::Io {
-            path: saved.clone(),
-            source,
-        })?;
-        let parent_tree = run(&["rev-parse", &format!("{parent}^{{tree}}")])?
-            .stdout_lossy()
-            .trim()
-            .to_owned();
         let position = steps.iter().position(|step| step.oid == target);
         if tree == parent_tree {
             // Nothing would be left of the commit: drop it.
@@ -798,21 +833,17 @@ impl Repository {
                 steps[index].action = RebaseAction::Drop;
             }
         } else {
-            let fixup = git
-                .run(
-                    &git.command([
-                        "commit-tree",
-                        tree.as_str(),
-                        "-p",
-                        target.as_str(),
-                        "-m",
-                        &format!("fixup! {summary}"),
-                    ])
-                    .cwd(self.root()),
-                )?
-                .stdout_lossy()
-                .trim()
-                .to_owned();
+            let fixup = run(&[
+                "commit-tree",
+                tree.as_str(),
+                "-p",
+                target.as_str(),
+                "-m",
+                &format!("fixup! {summary}"),
+            ])?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
             steps.insert(
                 position.map_or(1, |index| index + 1),
                 RebaseStep {
@@ -827,119 +858,131 @@ impl Repository {
                 },
             );
         }
-        let old_head = run(&["rev-parse", "HEAD"])?
-            .stdout_lossy()
-            .trim()
-            .to_owned();
-        let result = self.rebase_interactive(Some(&parent), &steps)?;
-        if result != Integration::Completed {
-            return Ok(result);
-        }
-        let new_head = run(&["rev-parse", "HEAD"])?
-            .stdout_lossy()
-            .trim()
-            .to_owned();
-        if !self.put_back_removed(&old_head, &new_head)? {
-            return Err(Error::Refused(format!(
-                "The lines are out of the commit, but some files changed too much to put them back, so they're saved in {}.",
-                saved.display()
-            )));
-        }
-        let _ = std::fs::remove_file(&saved);
-        Ok(result)
+        let new_head = self.rewrite_aside(&old_head, &parent, &steps)?;
+        // Logged like amending an earlier commit, so Undo is a soft reset
+        // that leaves the index (and the lines) as they are now.
+        run(&[
+            "update-ref",
+            "-m",
+            &format!(
+                "{}: remove lines from {}",
+                crate::undo::AMEND_ACTION,
+                target.short()
+            ),
+            branch.as_str(),
+            new_head.as_str(),
+            old_head.as_str(),
+        ])?;
+        Ok(Integration::Completed)
     }
 
-    /// Puts what `old_head` has and `new_head` lacks back into the work
-    /// tree, merged three ways with what's there now, so uncommitted edits
-    /// to the same files stay. False when a file couldn't be merged, such
-    /// as a binary one that was edited since.
-    fn put_back_removed(&self, old_head: &str, new_head: &str) -> Result<bool> {
-        let git = self.git();
-        let root = self.work_tree()?;
-        let paths = git
-            .run(
-                &git.command([
-                    "diff",
-                    "--name-only",
-                    "-z",
-                    "--no-renames",
-                    old_head,
-                    new_head,
-                    "--",
-                ])
-                .cwd(self.root()),
-            )?
-            .stdout_lossy();
-        let blob = |commit: &str, path: &str| -> Option<Vec<u8>> {
-            git.run(
-                &git.command(["cat-file", "blob", &format!("{commit}:{path}")])
-                    .cwd(self.root()),
-            )
-            .ok()
-            .map(|output| output.stdout)
-        };
-        let scratch = self.git_dir();
-        let mut all = true;
-        for path in paths.split('\0').filter(|p| !p.is_empty()) {
-            let file = root.join(path);
-            let base = blob(new_head, path);
-            let theirs = blob(old_head, path);
-            let ours = std::fs::read(&file).ok();
-            let io = |source| Error::Io {
-                path: file.clone(),
-                source,
-            };
-            match (&ours, &theirs) {
-                // Untouched since the rewrite: take the old version whole.
-                (ours, theirs) if *ours == base => match theirs {
-                    Some(bytes) => {
-                        if let Some(dir) = file.parent() {
-                            std::fs::create_dir_all(dir).map_err(io)?;
-                        }
-                        std::fs::write(&file, bytes).map_err(io)?;
-                    }
-                    None => std::fs::remove_file(&file).map_err(io)?,
-                },
-                (Some(_), Some(theirs)) => {
-                    let base_file = scratch.join("bonsai-put-back.base");
-                    let theirs_file = scratch.join("bonsai-put-back.theirs");
-                    let write = |at: &std::path::Path, bytes: &[u8]| {
-                        std::fs::write(at, bytes).map_err(|source| Error::Io {
-                            path: at.to_path_buf(),
-                            source,
-                        })
-                    };
-                    write(&base_file, base.as_deref().unwrap_or_default())?;
-                    write(&theirs_file, theirs)?;
-                    // Exits with the number of conflicts, which it marks in
-                    // the file; below zero when it can't merge at all.
-                    let merged = git.run_unchecked(
-                        &git.command([
-                            "merge-file".as_ref(),
-                            "-L".as_ref(),
-                            "Your changes".as_ref(),
-                            "-L".as_ref(),
-                            "Without the lines".as_ref(),
-                            "-L".as_ref(),
-                            "Removed lines".as_ref(),
-                            file.as_os_str(),
-                            base_file.as_os_str(),
-                            theirs_file.as_os_str(),
-                        ])
-                        .cwd(self.root()),
-                    );
-                    let _ = std::fs::remove_file(&base_file);
-                    let _ = std::fs::remove_file(&theirs_file);
-                    let clean = merged
-                        .is_ok_and(|o| o.status.code().is_some_and(|c| (0..128).contains(&c)));
-                    all &= clean;
-                }
-                // Deleted here, or removed lines that deleted the file but
-                // edited since: leave it for the saved patch.
-                _ => all = false,
-            }
+    /// `target`'s tree without the changes in `patch`, built in a scratch
+    /// index. Renames and mode changes in the patch's headers stay as the
+    /// commit made them; only the selected lines come out.
+    fn tree_without(&self, target: &Oid, patch: &str) -> Result<String> {
+        if patch_header_lines(patch)
+            .any(|line| line.contains(" 120000") || line.contains(" 160000"))
+        {
+            return Err(Error::Refused(
+                "Symbolic links and submodules can't be taken out of a commit line by line."
+                    .to_owned(),
+            ));
         }
-        Ok(all)
+        let git = self.git();
+        let index = self.git_dir().join("bonsai-remove-from-commit.index");
+        let attempt = |patch: &str| -> Result<String> {
+            let scratch = |command: crate::GitCommand| {
+                git.run(
+                    &command
+                        .cwd(self.root())
+                        .env("GIT_INDEX_FILE", index.as_os_str()),
+                )
+            };
+            scratch(git.command(["read-tree", target.as_str()]))?;
+            scratch(
+                git.command([
+                    "apply",
+                    "--cached",
+                    "--reverse",
+                    "--whitespace=nowarn",
+                    "--recount",
+                    "-",
+                ])
+                .stdin(patch.as_bytes().to_vec()),
+            )?;
+            Ok(scratch(git.command(["write-tree"]))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        let plain = plain_headers(patch);
+        // A whole new file comes out as is; anything renamed or re-moded,
+        // or some lines of a new file, as plain edits of the file.
+        let renamed = patch_header_lines(patch).any(|line| {
+            line.starts_with("rename from ")
+                || line.starts_with("copy from ")
+                || line.starts_with("old mode ")
+        });
+        let tree = if renamed {
+            attempt(&plain)
+        } else {
+            attempt(patch).or_else(|_| attempt(&plain))
+        };
+        let _ = std::fs::remove_file(&index);
+        tree.map_err(|_| Error::Refused("Those lines aren't part of that commit.".to_owned()))
+    }
+
+    /// Runs `steps` on a detached copy of `head` in a scratch worktree and
+    /// gives the commit it ends on. Nothing here changes.
+    fn rewrite_aside(&self, head: &str, base: &str, steps: &[RebaseStep]) -> Result<String> {
+        let git = self.git();
+        let place = std::env::temp_dir().join(format!(
+            "bonsai-rewrite-{}-{}",
+            std::process::id(),
+            &head[..head.len().min(12)]
+        ));
+        let _ = std::fs::remove_dir_all(&place);
+        git.run(
+            &git.command([
+                "worktree".as_ref(),
+                "add".as_ref(),
+                "-q".as_ref(),
+                "--detach".as_ref(),
+                place.as_os_str(),
+                head.as_ref(),
+            ])
+            .cwd(self.root()),
+        )?;
+        let result = Repository::open(git, &place).and_then(|aside| {
+            if let Ok(Integration::Completed) = aside.rebase_interactive(Some(base), steps) {
+                Ok(aside
+                    .git()
+                    .run(&aside.git().command(["rev-parse", "HEAD"]).cwd(aside.root()))?
+                    .stdout_lossy()
+                    .trim()
+                    .to_owned())
+            } else {
+                let _ = aside
+                    .git()
+                    .run(&aside.git().command(["rebase", "--abort"]).cwd(aside.root()));
+                Err(Error::Refused(
+                    "Later commits build on those lines, so they can't come out on their own."
+                        .to_owned(),
+                ))
+            }
+        });
+        let _ = git.run(
+            &git.command([
+                "worktree".as_ref(),
+                "remove".as_ref(),
+                "--force".as_ref(),
+                place.as_os_str(),
+            ])
+            .cwd(self.root()),
+        );
+        let _ = std::fs::remove_dir_all(&place);
+        let _ = git.run(&git.command(["worktree", "prune"]).cwd(self.root()));
+        result
     }
 
     /// Runs a commit that needs no message from an editor.
