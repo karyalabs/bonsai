@@ -1067,3 +1067,26 @@ fn signs_off_commits_from_one_on() {
         );
     }
 }
+
+#[test]
+fn cherry_picks_a_commit_made_empty_on_purpose() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-qc", "topic"]);
+    run(
+        root,
+        &["commit", "-q", "--allow-empty", "-m", "Run CI again"],
+    );
+    commit(root, "b.txt", "b\n", "add b");
+    let commits: Vec<String> = run(root, &["rev-list", "--reverse", "main..topic"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    run(root, &["switch", "-q", "main"]);
+    let picks: Vec<&str> = commits.iter().map(String::as_str).collect();
+    assert_eq!(
+        repository.cherry_pick(&picks).unwrap(),
+        Integration::Completed
+    );
+    assert_eq!(subjects(root)[..2], ["add b", "Run CI again"]);
+}

@@ -612,7 +612,8 @@ impl Repository {
 
     /// Applies these commits, oldest first, on the current branch. One
     /// whose change the branch already has, so it would be empty, is
-    /// skipped rather than stopping the rest.
+    /// skipped rather than stopping the rest; one that was empty to begin
+    /// with is kept.
     pub fn cherry_pick(&self, commits: &[&str]) -> Result<Integration> {
         self.cherry_pick_with(commits, CherryPick::default())
     }
@@ -631,14 +632,19 @@ impl Repository {
             }
             if options.no_commit {
                 args.push("--no-commit".into());
+            } else {
+                // A commit made empty on purpose (such as to run CI) comes
+                // along; one that becomes empty here still stops, and the
+                // loop below skips it.
+                args.push("--allow-empty".into());
             }
             args.extend(commits.iter().map(OsString::from));
             args
         };
         if !options.no_commit {
             let mut result = self.integrate(args(commits));
-            // Git before 2.45 has no --empty=drop: it stops on an empty pick
-            // with nothing unmerged and nothing staged.
+            // Git before 2.45 has no --empty=drop: it stops on a pick that
+            // became empty, with nothing unmerged and nothing staged.
             while matches!(result, Err(Error::Failed { .. }))
                 && self.in_progress() == Some(InProgress::CherryPick)
                 && !self.has_conflicts()?

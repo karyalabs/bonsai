@@ -53,3 +53,40 @@ fn exports_a_commits_files() {
     let bytes = std::fs::read(&zip).unwrap();
     assert!(bytes.starts_with(b"PK"), "a ZIP file");
 }
+
+#[test]
+fn a_bundle_keeps_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("a.txt"), "first").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "One"]);
+    git(&root, &["notes", "add", "-m", "Reviewed", "HEAD"]);
+
+    let bundle = dir.path().join("backup.bundle");
+    repository.save_bundle(&bundle).unwrap();
+    let heads = std::process::Command::new("git")
+        .args(["bundle", "list-heads"])
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&heads.stdout).contains("refs/notes/commits"));
+
+    // Cloning from the bundle brings the notes back too.
+    let copy = dir.path().join("copy");
+    Repository::clone_from(
+        &Git::locate(None).unwrap(),
+        bundle.to_str().unwrap(),
+        &copy,
+        |_| {},
+        None,
+    )
+    .unwrap();
+    let note = std::process::Command::new("git")
+        .args(["notes", "show", "HEAD"])
+        .current_dir(&copy)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&note.stdout).trim(), "Reviewed");
+}

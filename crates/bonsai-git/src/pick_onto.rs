@@ -94,7 +94,8 @@ impl Repository {
     /// anywhere, keeping each one's author and message, as cherry-picking
     /// onto it would. Nothing moves unless every commit applies cleanly,
     /// though a conflicting try leaves its objects for `git gc`. Commits
-    /// that would change nothing there are left out. Hooks don't run, and
+    /// that would change nothing there are left out, though one made empty
+    /// on purpose comes along, as cherry-pick keeps it. Hooks don't run, and
     /// merge attributes come from the checked-out tree.
     ///
     /// # Errors
@@ -114,7 +115,7 @@ impl Repository {
         let hints = CopyHints {
             root: "There's nothing to copy it from.",
             merge: &merge,
-            keep_empty: false,
+            keep_empty: true,
         };
         match self.copy_commits(&old, &oids, hints)? {
             Copied::Conflicts {
