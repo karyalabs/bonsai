@@ -152,10 +152,11 @@ impl Repository {
 
     /// Moves the local branch `name` forward to its upstream, without
     /// switching to it or touching any file. Refuses when the branch has
-    /// commits its upstream doesn't, or is checked out anywhere.
+    /// commits its upstream doesn't, or is checked out, rebased or bisected
+    /// in any worktree.
     ///
     /// # Errors
-    /// When it has no upstream, can't fast-forward, or is checked out.
+    /// When it has no upstream, can't fast-forward, or is in use.
     pub fn fast_forward_branch(&self, name: &str) -> Result<()> {
         let git = self.git();
         let read = |args: &[&str]| -> Result<String> {
@@ -166,26 +167,38 @@ impl Repository {
                 .to_owned())
         };
         let branch = format!("refs/heads/{name}");
-        let upstream = read(&[
-            "rev-parse",
-            "--symbolic-full-name",
-            &format!("{name}@{{upstream}}"),
-        ])
-        .ok()
-        .filter(|full| !full.is_empty())
-        .ok_or_else(|| Error::Refused(format!("{name} doesn't track another branch.")))?;
-        let checked_out = read(&["worktree", "list", "--porcelain"])?
-            .lines()
-            .any(|line| line.strip_prefix("branch ") == Some(branch.as_str()));
-        if checked_out {
+        // What the sidebar shows as its upstream, read without parsing the
+        // name as a revision.
+        let upstream = read(&["for-each-ref", "--format=%(upstream)", &branch])?;
+        if upstream.is_empty() {
             return Err(Error::Refused(format!(
-                "{name} is checked out, so it moves with a pull there instead."
+                "{name} doesn't track another branch."
+            )));
+        }
+        let short = short_ref(&upstream);
+        if let Some(place) = self.branch_in_use(&branch)? {
+            return Err(Error::Refused(format!(
+                "{name} is {place}. Bring it up to date there instead."
             )));
         }
         let old = read(&["rev-parse", "--verify", &format!("{branch}^{{commit}}")])?;
-        let new = read(&["rev-parse", "--verify", &format!("{upstream}^{{commit}}")])?;
+        let new = read(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{upstream}^{{commit}}"),
+        ])
+        .ok()
+        .filter(|oid| !oid.is_empty())
+        .ok_or_else(|| {
+            Error::Refused(format!(
+                "{short} isn't here. Fetch, or have {name} track another branch."
+            ))
+        })?;
         if old == new {
-            return Ok(());
+            return Err(Error::Refused(format!(
+                "{name} is already up to date with {short}."
+            )));
         }
         let ancestor = git.run_unchecked(
             &git.command(["merge-base", "--is-ancestor", &old, &new])
@@ -193,11 +206,7 @@ impl Repository {
         )?;
         if !ancestor.status.success() {
             return Err(Error::Refused(format!(
-                "{name} has commits that {} doesn't, so it can't just move forward. Switch to it and pull to merge or rebase.",
-                upstream
-                    .strip_prefix("refs/remotes/")
-                    .or_else(|| upstream.strip_prefix("refs/heads/"))
-                    .unwrap_or(&upstream)
+                "{name} has commits that {short} doesn't, so it can't just move forward. Switch to it and pull to merge or rebase."
             )));
         }
         // Only if it hasn't moved since it was read.
@@ -205,7 +214,7 @@ impl Repository {
             &git.command([
                 "update-ref",
                 "-m",
-                &format!("fast-forward: {upstream}"),
+                &format!("bonsai: fast-forward to {short}"),
                 &branch,
                 &new,
                 &old,
@@ -213,6 +222,57 @@ impl Repository {
             .cwd(self.root()),
         )?;
         Ok(())
+    }
+
+    /// Where `branch` (a full ref) is in use, as a phrase: checked out,
+    /// or being rebased or bisected, in this or another worktree. Git
+    /// shows such a worktree as detached, so its state files are read.
+    fn branch_in_use(&self, branch: &str) -> Result<Option<String>> {
+        let git = self.git();
+        let list = git
+            .run(
+                &git.command(["worktree", "list", "--porcelain"])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy();
+        let mut path = String::new();
+        for line in list.lines() {
+            if let Some(found) = line.strip_prefix("worktree ") {
+                found.clone_into(&mut path);
+            } else if line.strip_prefix("branch ") == Some(branch) {
+                return Ok(Some(format!("checked out in {path}")));
+            }
+        }
+        let common = git
+            .run(
+                &git.command(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        let common = PathBuf::from(common);
+        let mut dirs = vec![common.clone()];
+        if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+            dirs.extend(entries.flatten().map(|entry| entry.path()));
+        }
+        let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        for dir in dirs {
+            for rebase in ["rebase-merge", "rebase-apply"] {
+                if read(dir.join(rebase).join("head-name")).trim() == branch
+                    || read(dir.join(rebase).join("update-refs"))
+                        .lines()
+                        .any(|line| line.trim() == branch)
+                {
+                    return Ok(Some("being rebased".to_owned()));
+                }
+            }
+            if read(dir.join("BISECT_START")).trim() == short {
+                return Ok(Some("being bisected".to_owned()));
+            }
+        }
+        Ok(None)
     }
 
     pub fn rename_branch(&self, old: &str, new: &str) -> Result<()> {
@@ -419,6 +479,14 @@ impl Repository {
     pub fn stash_all(&self, message: &str) -> Result<()> {
         self.run_args(["stash", "push", "--include-untracked", "-m", message])
     }
+}
+
+/// `refs/remotes/origin/main` as `origin/main`, `refs/heads/main` as
+/// `main`; anything else as it is.
+fn short_ref(full: &str) -> &str {
+    full.strip_prefix("refs/remotes/")
+        .or_else(|| full.strip_prefix("refs/heads/"))
+        .unwrap_or(full)
 }
 
 #[cfg(test)]

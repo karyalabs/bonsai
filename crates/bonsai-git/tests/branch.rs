@@ -342,9 +342,12 @@ fn fast_forwards_a_branch_without_switching() {
     assert_eq!(head(&repository), "main");
     assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "3\n");
     let log = run(root, &["reflog", "-1", "--format=%gs", "refs/heads/old"]);
-    assert_eq!(log.trim(), "fast-forward: refs/heads/main");
-    // Up to date already: nothing to do.
-    repository.fast_forward_branch("old").unwrap();
+    assert_eq!(log.trim(), "bonsai: fast-forward to main");
+    let error = repository
+        .fast_forward_branch("old")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already up to date"), "{error}");
 
     // Diverged: refused, and left alone.
     let tree = rev("old^{tree}");
@@ -358,13 +361,63 @@ fn fast_forwards_a_branch_without_switching() {
     assert!(error.contains("can't just move forward"), "{error}");
     assert_eq!(rev("old"), own.trim());
 
-    // No upstream, or checked out: refused.
-    assert!(repository.fast_forward_branch("main").is_err());
-    run(root, &["branch", "-f", "old", "main~1"]);
-    run(root, &["switch", "-q", "old"]);
+    let error = repository
+        .fast_forward_branch("main")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("doesn't track"), "{error}");
+}
+
+#[test]
+fn leaves_a_branch_in_use_elsewhere_alone() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["branch", "--track", "old", "main"]);
+    run(root, &["branch", "--track", "rebasing", "main"]);
+    commit(root, "a.txt", "2\n", "second");
+    let rev = |spec: &str| run(root, &["rev-parse", spec]).trim().to_owned();
+
+    // Checked out in a linked worktree.
+    let elsewhere = dir.path().join("..").join(format!(
+        "{}-old",
+        dir.path().file_name().unwrap().to_string_lossy()
+    ));
+    run(
+        root,
+        &["worktree", "add", "-q", elsewhere.to_str().unwrap(), "old"],
+    );
     let error = repository
         .fast_forward_branch("old")
         .unwrap_err()
         .to_string();
-    assert!(error.contains("checked out"), "{error}");
+    assert!(error.contains("checked out in"), "{error}");
+    run(
+        root,
+        &["worktree", "remove", "--force", elsewhere.to_str().unwrap()],
+    );
+
+    // Mid-rebase in this worktree, which Git shows as detached.
+    let before = rev("rebasing");
+    run(root, &["switch", "-q", "rebasing"]);
+    commit(root, "b.txt", "mine\n", "mine");
+    let mine = rev("rebasing");
+    run(
+        root,
+        &[
+            "-c",
+            "sequence.editor=perl -pi -e s/^pick/edit/",
+            "rebase",
+            "-q",
+            "-i",
+            "main",
+        ],
+    );
+    let error = repository
+        .fast_forward_branch("rebasing")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("being rebased"), "{error}");
+    assert_eq!(rev("refs/heads/rebasing"), mine);
+    assert_ne!(mine, before);
+    run(root, &["rebase", "--abort"]);
 }

@@ -2495,7 +2495,13 @@ impl RefsPanel {
             items.push(
                 MenuItem::new(
                     "refs.fast-forward",
-                    format!("Fast-Forward to {}", upstream.name),
+                    format!(
+                        "Fast-Forward to {}",
+                        upstream
+                            .name
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(&upstream.name)
+                    ),
                 )
                 .icon(LucideIcon::FastForward)
                 .description(if behind == 1 {
