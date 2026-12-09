@@ -36,6 +36,11 @@ jobs:
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+      # The shared action can't lock installs on macOS; repair a toolchain
+      # that two jobs broke by installing it at once.
+      - name: Check the Rust toolchain
+        # Keep in step with the toolchain above.
+        run: script/ci/repair_toolchain.sh 1.100.1
       - if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@v2
         with:
