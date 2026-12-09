@@ -10,8 +10,8 @@ use std::{
 };
 
 use bonsai_git::{
-    BisectVerdict, CherryPick, CommitInfo, Head, LineRange, LogFilter, LogReader, LogScope, Oid,
-    RebaseAction, ResetMode, Snapshot,
+    BisectGoal, BisectVerdict, CherryPick, CommitInfo, Head, LineRange, LogFilter, LogReader,
+    LogScope, Oid, RebaseAction, ResetMode, Snapshot,
 };
 use bonsai_graph::{Commit, Layout, Row};
 use bonsai_providers::CheckState;
@@ -64,8 +64,9 @@ pub enum HistoryEvent {
     EditCommits(EditCommits),
     /// Show this commit's files in Files.
     BrowseFiles(Oid),
-    /// Mark this commit good or bad in a bisect, starting one if needed.
-    Bisect(Oid, BisectVerdict),
+    /// Mark this commit good or bad in a bisect, starting one for the goal
+    /// if needed.
+    Bisect(Oid, BisectVerdict, BisectGoal),
     /// Open Compare with the newer commit (second) against the older.
     Compare(Oid, Oid),
     /// Show Changes: a split commit's changes wait there.
@@ -2225,15 +2226,16 @@ impl HistoryView {
             &self.model.downgrade(),
             cx,
         ));
-        let bisect = |id: &'static str, label: &'static str, verdict: BisectVerdict| {
-            let this = this.clone();
-            let oid = oid.clone();
-            MenuItem::new(id, label).on_click(move |_, _, cx| {
-                let _ = this.update(cx, |_, cx| {
-                    cx.emit(HistoryEvent::Bisect(oid.clone(), verdict));
-                });
-            })
-        };
+        let bisect =
+            |id: &'static str, label: &'static str, verdict: BisectVerdict, goal: BisectGoal| {
+                let this = this.clone();
+                let oid = oid.clone();
+                MenuItem::new(id, label).on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |_, cx| {
+                        cx.emit(HistoryEvent::Bisect(oid.clone(), verdict, goal));
+                    });
+                })
+            };
         items.push(
             MenuItem::submenu(
                 "history.bisect",
@@ -2243,15 +2245,38 @@ impl HistoryView {
                         "history.bisect.bad",
                         "Mark as Bad (has the problem)",
                         BisectVerdict::Bad,
+                        BisectGoal::Bug,
                     ),
                     bisect(
                         "history.bisect.good",
                         "Mark as Good (before the problem)",
                         BisectVerdict::Good,
+                        BisectGoal::Bug,
                     ),
                 ],
             )
             .icon(LucideIcon::Crosshair),
+        );
+        items.push(
+            MenuItem::submenu(
+                "history.bisect-fix",
+                "Find the Fix",
+                vec![
+                    bisect(
+                        "history.bisect-fix.fixed",
+                        "Mark as Fixed (works here)",
+                        BisectVerdict::Bad,
+                        BisectGoal::Fix,
+                    ),
+                    bisect(
+                        "history.bisect-fix.broken",
+                        "Mark as Broken (before the fix)",
+                        BisectVerdict::Good,
+                        BisectGoal::Fix,
+                    ),
+                ],
+            )
+            .icon(LucideIcon::Wrench),
         );
         if let Some(current) = self.current_branch(cx) {
             let merge = commit.parents.len() > 1;
