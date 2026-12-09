@@ -2190,6 +2190,12 @@ impl HistoryView {
                     })
                 })),
         ];
+        items.extend(crate::custom_commands::submenu(
+            crate::custom_commands::CommandTarget::Commit,
+            &crate::custom_commands::CommandSubject::Commit(oid.as_str().to_owned()),
+            &self.model.downgrade(),
+            cx,
+        ));
         let bisect = |id: &'static str, label: &'static str, verdict: BisectVerdict| {
             let this = this.clone();
             let oid = oid.clone();

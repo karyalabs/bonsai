@@ -4620,12 +4620,19 @@ impl Workspace {
         ));
         let suggestions = self.palette_suggestions.clone();
         let hidden = self.palette_hidden.clone();
+        // Custom commands run in the open repository.
+        let open = !self.welcome && self.active_model().is_some();
         dialog_with(
             "workspace.palette",
             &self.palette,
             move |window, cx| {
                 let state = window.use_keyed_state(key.clone(), cx, |window, cx| {
-                    let items = palette::items(&suggestions, &hidden);
+                    let mut items = palette::items(&suggestions, &hidden);
+                    if open {
+                        items.extend(palette::custom_items(
+                            &crate::settings::get(cx).custom_commands,
+                        ));
+                    }
                     let state = cx.new(|cx| CommandState::new(items, window, cx));
                     let handle = handle.clone();
                     let workspace = workspace.clone();
@@ -4635,7 +4642,32 @@ impl Workspace {
                         move |_, _, event, window, cx| match event {
                             CommandEvent::Confirm(id) => {
                                 handle.close(window, cx);
-                                if let Some(command) = commands::find(palette::command_id(id)) {
+                                if let Some(index) = id
+                                    .strip_prefix(palette::CUSTOM)
+                                    .and_then(|i| i.parse::<usize>().ok())
+                                {
+                                    let command = crate::settings::get(cx)
+                                        .custom_commands
+                                        .get(index)
+                                        .cloned();
+                                    let model = workspace
+                                        .upgrade()
+                                        .and_then(|w| w.read(cx).active_model().cloned());
+                                    if let Some(workspace) = workspace.upgrade() {
+                                        let focus = workspace.read(cx).focus.clone();
+                                        window.focus(&focus, cx);
+                                    }
+                                    if let (Some(command), Some(model)) = (command, model) {
+                                        crate::custom_commands::run_in(
+                                            &model,
+                                            command,
+                                            crate::custom_commands::CommandSubject::Repository,
+                                            cx,
+                                        );
+                                    }
+                                } else if let Some(command) =
+                                    commands::find(palette::command_id(id))
+                                {
                                     if let Some(workspace) = workspace.upgrade() {
                                         let focus = workspace.read(cx).focus.clone();
                                         window.focus(&focus, cx);
@@ -4763,7 +4795,8 @@ fn commit_notice(
 /// small, frequent ones (staging) show nothing.
 #[must_use]
 pub fn success_title(operation: &str) -> Option<String> {
-    const CONFIRMED: [&str; 16] = [
+    const CONFIRMED: [&str; 17] = [
+        "Run",
         "Test",
         "Export",
         "Split",
@@ -4792,6 +4825,7 @@ pub fn success_title(operation: &str) -> Option<String> {
 #[must_use]
 pub fn past_tense(operation: &str) -> String {
     const VERBS: &[(&str, &str)] = &[
+        ("Run", "Ran"),
         ("Export", "Exported"),
         ("Save", "Saved"),
         ("Split", "Split"),

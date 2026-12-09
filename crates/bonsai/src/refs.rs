@@ -1790,6 +1790,12 @@ impl RefsPanel {
             &name,
             cx,
         ));
+        items.extend(crate::custom_commands::submenu(
+            crate::custom_commands::CommandTarget::Branch,
+            &crate::custom_commands::CommandSubject::Branch(name.clone()),
+            &self.model.downgrade(),
+            cx,
+        ));
         items.push(MenuItem::separator());
         items.push(
             MenuItem::new("refs.rename", "Rename…")
