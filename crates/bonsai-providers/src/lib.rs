@@ -4,6 +4,7 @@
 
 mod azure_devops;
 mod bitbucket;
+mod conditional;
 mod gitea;
 mod github;
 mod gitlab;
@@ -21,6 +22,7 @@ mod web_links;
 
 pub use azure_devops::AzureDevOps;
 pub use bitbucket::{Bitbucket, BitbucketCredential};
+pub use conditional::ConditionalClient;
 pub use gitea::Gitea;
 pub use github::{DeviceCode, DevicePoll, GitHub};
 pub use gitlab::GitLab;
