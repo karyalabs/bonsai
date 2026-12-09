@@ -624,7 +624,7 @@ fn bytes_to_path(bytes: Vec<u8>) -> std::path::PathBuf {
 fn without_empty_sections(patch: &str) -> String {
     let mut out = String::with_capacity(patch.len());
     let mut start = 0;
-    let mut keep = |section: &str, out: &mut String| {
+    let keep = |section: &str, out: &mut String| {
         let shows_something = section.lines().any(|line| {
             line.starts_with("@@")
                 || line.starts_with("Binary files")
