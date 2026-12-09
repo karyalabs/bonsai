@@ -333,3 +333,91 @@ fn gitea_and_azure_report_unknown_but_gitea_names_a_missing_scope() {
     // Neither asked the host anything.
     assert!(client.finished());
 }
+
+#[test]
+fn github_doesnt_call_a_rate_limit_or_a_public_repo_refusal_a_missing_scope() {
+    let scoped = |response, granted: &str, accepted: &str| {
+        with_header(
+            with_header(response, "X-OAuth-Scopes", granted),
+            "X-Accepted-OAuth-Scopes",
+            accepted,
+        )
+    };
+    let client = Recorded::new(vec![
+        // A secondary rate limit: requests left, and when to retry.
+        (
+            Method::Get,
+            "https://api.github.com/repos/acme/engine",
+            with_header(
+                with_header(
+                    scoped(
+                        json(
+                            403,
+                            r#"{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}"#,
+                        ),
+                        "read:org",
+                        "repo",
+                    ),
+                    "Retry-After",
+                    "60",
+                ),
+                "X-RateLimit-Remaining",
+                "4990",
+            ),
+        ),
+        // `public_repo` is enough on a public repository, though GitHub
+        // names `repo`: the refusal is about something else.
+        (
+            Method::Get,
+            "https://api.github.com/repos/acme/web",
+            scoped(
+                json(
+                    403,
+                    r#"{"message":"Must have admin rights to Repository."}"#,
+                ),
+                "public_repo",
+                "repo",
+            ),
+        ),
+        // A fine-grained token's empty scopes header isn't "no scopes".
+        (
+            Method::Get,
+            "https://api.github.com/user",
+            with_header(json(200, USER), "X-OAuth-Scopes", ""),
+        ),
+        // A sign-in with Bonsai's scopes has nothing to add; `user` lists
+        // organizations as `read:org` does.
+        (
+            Method::Get,
+            "https://api.github.com/user",
+            with_header(json(200, USER), "X-OAuth-Scopes", "repo, read:org"),
+        ),
+        (
+            Method::Get,
+            "https://api.github.com/user",
+            with_header(json(200, USER), "X-OAuth-Scopes", "repo, user, workflow"),
+        ),
+    ]);
+    let github = GitHub::new(&client);
+    assert!(matches!(
+        block_on(github.repository("t", "acme/engine")),
+        Err(Error::RateLimited(_, Some(_)))
+    ));
+    assert_eq!(
+        block_on(github.repository("t", "acme/web")),
+        Err(Error::Rejected(
+            "Must have admin rights to Repository.".into()
+        ))
+    );
+    let fine = block_on(github.token_info("github_pat_abc")).unwrap();
+    assert_eq!(fine.scopes, None);
+    assert_eq!(scopes(&fine), Vec::<String>::new());
+    let signed_in = block_on(github.token_info("gho_abc")).unwrap();
+    assert_eq!(scopes(&signed_in), Vec::<String>::new());
+    let classic = block_on(github.token_info("ghp_abc")).unwrap();
+    assert_eq!(
+        scopes(&classic),
+        ["write:public_key", "write:ssh_signing_key"]
+    );
+    assert!(client.finished());
+}

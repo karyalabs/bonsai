@@ -161,6 +161,22 @@ impl<C: HttpClient> GitHub<C> {
                     .header("x-ratelimit-reset")
                     .and_then(|r| r.parse().ok()),
             ),
+            // A secondary rate limit is a 403 with requests still left: it
+            // says when to retry, or says so in words. Never a missing scope.
+            403 if response.header("retry-after").is_some()
+                || message.as_ref().is_some_and(|body| {
+                    let text = body.message.to_ascii_lowercase();
+                    text.contains("rate limit") || text.contains("abuse detection")
+                }) =>
+            {
+                Error::RateLimited(
+                    "GitHub".to_owned(),
+                    response
+                        .header("retry-after")
+                        .and_then(|after| after.trim().parse::<u64>().ok())
+                        .map(|after| token::now() + after),
+                )
+            }
             403 if response.header("x-github-sso").is_some() => Error::SsoRequired {
                 host: self.host.clone(),
                 url: response.header("x-github-sso").and_then(sso_url),
@@ -996,8 +1012,13 @@ impl<C: HttpClient> Provider for GitHub<C> {
             let response = self
                 .send(Request::get(format!("{}/user", self.api)), Some(token))
                 .await?;
-            let scopes = response.header("x-oauth-scopes").map(token::scope_list);
             let kind = token_kind(token);
+            // A fine-grained or GitHub App token has permissions, not
+            // scopes: an empty scopes header from one isn't "no scopes".
+            let scopes = response
+                .header("x-oauth-scopes")
+                .filter(|_| !matches!(kind, TokenKind::FineGrained | TokenKind::GitHubApp))
+                .map(token::scope_list);
             let expiry = match response
                 .header("github-authentication-token-expiration")
                 .and_then(token::parse_timestamp)
@@ -1022,7 +1043,17 @@ impl<C: HttpClient> Provider for GitHub<C> {
             };
             Ok(TokenInfo {
                 kind,
-                shortfalls: scopes.as_deref().map_or_default(token::github_shortfalls),
+                shortfalls: scopes.as_deref().map_or_default(|scopes| {
+                    let mut shortfalls = token::github_shortfalls(scopes);
+                    if kind == TokenKind::OAuth {
+                        // A sign-in's scopes can't be added to: only what
+                        // signing in with Bonsai again would grant counts.
+                        shortfalls.retain(|shortfall| {
+                            SCOPES.split(' ').any(|scope| scope == shortfall.scope)
+                        });
+                    }
+                    shortfalls
+                }),
                 scopes,
                 expiry,
                 note,
@@ -2981,6 +3012,14 @@ struct TokenResponse {
 fn missing_scopes(response: &Response) -> Option<Vec<String>> {
     let granted = token::scope_list(response.header("x-oauth-scopes")?);
     let accepted = token::scope_list(response.header("x-accepted-oauth-scopes")?);
+    // GitHub names only `repo` for a repository's endpoints, though
+    // `public_repo` is enough on a public one: a refusal there is about
+    // something else, such as a protected branch or the account's role.
+    if accepted.iter().any(|scope| scope == "repo")
+        && granted.iter().any(|scope| scope == "public_repo")
+    {
+        return None;
+    }
     (!accepted.is_empty()
         && !accepted
             .iter()

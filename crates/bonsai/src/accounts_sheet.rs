@@ -413,6 +413,8 @@ impl AccountsSheet {
                 Tone::Error,
                 if days == -1 {
                     "Expired today. Create a new token and sign in again.".to_owned()
+                } else if days == -2 {
+                    "Expired yesterday. Create a new token and sign in again.".to_owned()
                 } else {
                     format!(
                         "Expired {} days ago. Create a new token and sign in again.",

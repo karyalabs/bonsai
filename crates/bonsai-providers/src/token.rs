@@ -258,6 +258,14 @@ const GITHUB_INCLUDES: &[(&str, &str)] = &[
     ("user", "user:follow"),
     ("project", "read:project"),
     ("write:packages", "read:packages"),
+    ("write:discussion", "read:discussion"),
+    ("admin:org_hook", "read:org_hook"),
+    ("admin:enterprise", "read:enterprise"),
+    ("admin:enterprise", "manage_runners:enterprise"),
+    ("admin:enterprise", "manage_billing:enterprise"),
+    ("codespace", "codespace:secrets"),
+    ("audit_log", "read:audit_log"),
+    ("copilot", "manage_billing:copilot"),
 ];
 
 /// Whether GitHub's classic `granted` scopes allow `needed`.
@@ -283,7 +291,8 @@ pub(crate) fn github_shortfalls(scopes: &[String]) -> Vec<Shortfall> {
             )
         });
     }
-    if !github_covers(scopes, "read:org") {
+    // Listing organizations takes `read:org` or `user`.
+    if !github_covers(scopes, "read:org") && !github_covers(scopes, "user") {
         out.push(Shortfall::new(
             "Can't list your organizations' repositories",
             "read:org",

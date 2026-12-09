@@ -478,11 +478,13 @@ impl<C: HttpClient> Provider for GitLab<C> {
             match own {
                 Ok(response) => {
                     let body: AccessTokenBody = self.parse(&response.body)?;
-                    let expiry = body
-                        .expires_at
-                        .as_deref()
-                        .and_then(crate::token::parse_date)
-                        .map_or(Expiry::Never, Expiry::At);
+                    let expiry = match body.expires_at.as_deref() {
+                        None => Expiry::Never,
+                        // A date Bonsai can't read isn't "never".
+                        Some(date) => {
+                            crate::token::parse_date(date).map_or(Expiry::Unknown, Expiry::At)
+                        }
+                    };
                     return Ok(gitlab_token_info(TokenKind::Personal, body.scopes, expiry));
                 }
                 Err(error @ (Error::Network { .. } | Error::RateLimited(..))) => {
