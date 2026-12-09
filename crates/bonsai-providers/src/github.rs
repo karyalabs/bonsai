@@ -16,6 +16,8 @@ use crate::{
     RepositoryScope, Request, Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict,
     Workflow, form_encode, percent_encode,
     token::{self, Expiry, TokenInfo, TokenKind},
+    types::image_bytes,
+    url_on_host,
 };
 
 /// The most inputs a `workflow_dispatch` takes.
@@ -1339,6 +1341,31 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 )
                 .await?;
             Ok(self.parse::<GeneratedNotes>(&response.body)?.body)
+        })
+    }
+
+    // GitHub has no API to attach a file to a comment, so nothing uploads;
+    // images people attached on the web are shown. They're kept on
+    // `/user-attachments/` (older ones on `user-images.githubusercontent.com`)
+    // and read without the token: a private repository's need the
+    // browser's sign-in, and show as a link.
+    fn fetch_image<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let attachment = url_on_host(url, &self.host)
+                && url
+                    .split_once("://")
+                    .and_then(|(_, rest)| rest.split_once('/'))
+                    .is_some_and(|(_, path)| path.starts_with("user-attachments/"));
+            if !attachment && !url_on_host(url, "user-images.githubusercontent.com") {
+                return Err(Error::NotFound);
+            }
+            let response = self.send(Request::get(url), None).await?;
+            image_bytes(response.body)
         })
     }
 

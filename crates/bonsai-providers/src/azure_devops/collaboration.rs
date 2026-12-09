@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::{
     AzureDevOps, IdentityRef, List, PER_PAGE, Pull, VERSION, parts,
-    work_items::{COMMENTS_VERSION, escape_html},
+    work_items::{COMMENTS_VERSION, comment_html},
 };
 use crate::{
     Error, HttpClient, InvolvedPull, Involvement, MergeMethod, MergeOptions, Person, Request,
@@ -403,7 +403,7 @@ impl<C: HttpClient> AzureDevOps<C> {
         let (format, text) = if markdown {
             ("markdown", body.to_owned())
         } else {
-            ("html", escape_html(body).replace('\n', "<br>"))
+            ("html", comment_html(body))
         };
         let _: serde_json::Value = self
             .send_json(

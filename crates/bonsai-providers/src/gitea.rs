@@ -6,14 +6,15 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment,
-    DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull, Involvement,
-    Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget,
-    MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository,
-    Notification, NotificationPoll, NotificationSubject, Page, Person, Provider, ProviderKind,
-    PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
-    RepositoryScope, Request, Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict,
-    Workflow, count_lines, draft_title, github::next_link, percent_encode,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
+    Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull,
+    Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
+    LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease,
+    NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person, Provider,
+    ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
+    RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs, StateFilter,
+    TimelineEvent, Verdict, Workflow, attachment_markdown, count_lines, draft_title,
+    github::next_link, percent_encode, types::image_bytes, url_on_host,
 };
 
 mod readiness;
@@ -809,6 +810,72 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 .await?;
             let release: ReleaseBody = self.parse(&response.body)?;
             Ok(release.into())
+        })
+    }
+
+    // An attachment belongs to an issue or pull request (`POST
+    // /repos/{owner}/{repo}/issues/{index}/assets`), so one being written
+    // has nowhere to put a file yet.
+    fn can_upload_attachments(&self, to: AttachTo) -> bool {
+        matches!(to, AttachTo::Item(..))
+    }
+
+    // `[attachment] MAX_SIZE`'s default since Gitea 1.21 (4 MB before);
+    // a server that takes less says so.
+    fn attachment_limit(&self) -> Option<u64> {
+        Some(2048 * 1024 * 1024)
+    }
+
+    fn upload_attachment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        to: AttachTo,
+        file: AssetUpload,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let AttachTo::Item(_, number) = to else {
+                return Err(Error::Rejected(
+                    "Gitea attaches files once the pull request or issue exists.".to_owned(),
+                ));
+            };
+            let url = format!(
+                "{}/issues/{number}/assets?name={}",
+                self.repo_url(full_name)?,
+                percent_encode(&file.name)
+            );
+            let body = FileBody::Multipart {
+                field: "attachment".to_owned(),
+                file_name: file.name.clone(),
+                content_type: file.content_type,
+                path: file.path,
+            };
+            let response = self
+                .send(Request::post(url, Vec::new()).file(body), Some(token))
+                .await?;
+            let asset: ReleaseAssetBody = self.parse(&response.body)?;
+            let name = if asset.name.is_empty() {
+                file.name
+            } else {
+                asset.name
+            };
+            Ok(attachment_markdown(&name, &asset.browser_download_url))
+        })
+    }
+
+    // Attachments live at `/attachments/<uuid>` on the host.
+    fn fetch_image<'a>(
+        &'a self,
+        token: &'a str,
+        _full_name: &'a str,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            if !url_on_host(url, &self.host) {
+                return Err(Error::NotFound);
+            }
+            let response = self.send(Request::get(url), Some(token)).await?;
+            image_bytes(response.body)
         })
     }
 

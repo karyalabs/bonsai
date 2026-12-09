@@ -8,18 +8,20 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiArtifact,
-    CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull,
-    Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
-    LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease,
-    NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person, Provider,
-    ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
-    RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs, StateFilter,
-    TimelineEvent, Verdict, Workflow, draft_title, form_encode,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
+    CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient,
+    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
+    LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
+    NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person,
+    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
+    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs,
+    StateFilter, TimelineEvent, Verdict, Workflow, draft_title, form_encode,
     github::next_link,
     oauth::Tokens,
     percent_encode,
     token::{Expiry, TokenInfo, TokenKind},
+    types::image_bytes,
+    url_on_host,
 };
 
 mod readiness;
@@ -1029,6 +1031,68 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     .await
                     .map(|_| ()),
             }
+        })
+    }
+
+    fn can_upload_attachments(&self, _to: AttachTo) -> bool {
+        true
+    }
+
+    // The default maximum attachment size (Admin > Settings > Account and
+    // limit), and GitLab.com's.
+    fn attachment_limit(&self) -> Option<u64> {
+        Some(100 * 1024 * 1024)
+    }
+
+    // A project upload (`POST /projects/:id/uploads`) needs no pull request
+    // or issue, and answers with the Markdown to show it.
+    fn upload_attachment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _to: AttachTo,
+        file: AssetUpload,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let body = FileBody::Multipart {
+                field: "file".to_owned(),
+                file_name: file.name,
+                content_type: file.content_type,
+                path: file.path,
+            };
+            let response = self
+                .send(
+                    Request::post(
+                        format!("{}/uploads", self.project_url(full_name)),
+                        Vec::new(),
+                    )
+                    .file(body),
+                    Some(token),
+                )
+                .await?;
+            let upload: UploadBody = self.parse(&response.body)?;
+            Ok(upload.markdown)
+        })
+    }
+
+    // An upload's page (`/group/project/uploads/<secret>/<name>`, or
+    // `/-/project/<id>/uploads/…`) needs a browser's sign-in on a private
+    // project; the API serves the same file to a token (GitLab 17.4).
+    fn fetch_image<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            if !url_on_host(url, &self.host) {
+                return Err(Error::NotFound);
+            }
+            let api = self
+                .upload_api_url(full_name, url)
+                .unwrap_or_else(|| url.to_owned());
+            let response = self.send(Request::get(api), Some(token)).await?;
+            image_bytes(response.body)
         })
     }
 
@@ -2641,6 +2705,34 @@ impl<C: HttpClient> GitLab<C> {
             .ok_or_else(|| Error::Rejected(format!("There's no GitLab user named {username}.")))
     }
 
+    /// The API's address for an upload's web `url`: its secret and file
+    /// name, under this project or the project with the id it names.
+    fn upload_api_url(&self, full_name: &str, url: &str) -> Option<String> {
+        let path = url.split_once("://")?.1.split_once('/')?.1;
+        let path = path.split(['?', '#']).next()?;
+        let (project, rest) = if let Some(rest) = path.strip_prefix("-/project/") {
+            let (id, rest) = rest.split_once('/')?;
+            (id.to_owned(), rest)
+        } else {
+            let own = format!("{full_name}/");
+            let rest = path.strip_prefix(&own).or_else(|| {
+                // The project's path in any case, as GitLab takes it.
+                let head = path.get(..own.len())?;
+                head.eq_ignore_ascii_case(&own).then(|| &path[own.len()..])
+            })?;
+            (percent_encode(full_name), rest)
+        };
+        let rest = rest.strip_prefix("-/").unwrap_or(rest);
+        let (secret, name) = rest.strip_prefix("uploads/")?.split_once('/')?;
+        if secret.is_empty() || name.is_empty() || name.contains('/') {
+            return None;
+        }
+        Some(format!(
+            "{}/projects/{project}/uploads/{secret}/{name}",
+            self.api
+        ))
+    }
+
     fn project_url(&self, full_name: &str) -> String {
         format!("{}/projects/{}", self.api, percent_encode(full_name))
     }
@@ -2697,6 +2789,12 @@ fn search_params(query: &ItemQuery, merge_requests: bool) -> String {
         let _ = write!(out, "&milestone={}", percent_encode(milestone));
     }
     out
+}
+
+/// What `POST /projects/:id/uploads` answers.
+#[derive(Deserialize)]
+struct UploadBody {
+    markdown: String,
 }
 
 #[derive(Deserialize)]
