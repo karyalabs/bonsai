@@ -1196,6 +1196,7 @@ mod hosted {
         create_pull_sheet::Phase as CreatePhase,
         hosted::{HostedEnv, HostedView, Involves},
         inbox_view::InboxView,
+        job_log::LineKind,
         session::Session,
     };
 
@@ -2193,7 +2194,7 @@ mod hosted {
         cx.dispatch_action(commands::ShowRuns);
         cx.run_until_parked();
         let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
-        view.read_with(cx, |view, _| {
+        view.read_with(cx, |view, cx| {
             assert_eq!(view.runs().len(), 2);
             assert_eq!(view.selected().unwrap().title, "Fix the build");
             let jobs: Vec<_> = view
@@ -2203,19 +2204,37 @@ mod hosted {
                 .map(|j| j.name.as_str())
                 .collect();
             assert_eq!(jobs, ["core", "macos"]);
-            // The failed job's log opens on its own, cleaned up.
+            // The failed job's log opens on its own, cleaned up, at its
+            // first error.
             let (job, log) = view.open_log().unwrap();
             assert_eq!(job, "22");
-            let lines: Vec<(&str, bool)> = log
-                .unwrap()
-                .lines
-                .iter()
-                .map(|line| (line.text.as_str(), line.error))
-                .collect();
+            let viewer = log.unwrap().read(cx);
+            let log = viewer.log();
+            let lines: Vec<(&str, LineKind)> =
+                (0..log.len()).map(|i| (log.line(i), log.kind(i))).collect();
             assert_eq!(
                 lines,
-                [("▸ Run cargo test", false), ("error: 1 test failed", true)]
+                [
+                    ("Run cargo test", LineKind::Group),
+                    ("error: 1 test failed", LineKind::Error)
+                ]
             );
+            assert_eq!(viewer.target(), Some(1));
+            assert_eq!(viewer.error_position(), (Some(0), 1));
+        });
+        // Find searches the whole log and counts its matches.
+        let viewer = view.read_with(cx, |view, _| view.open_log().unwrap().1.unwrap().clone());
+        assert!(view.update_in(cx, crate::runs_view::RunsView::find_in_log));
+        viewer.update(cx, |viewer, cx| viewer.search("test".into(), cx));
+        cx.run_until_parked();
+        viewer.read_with(cx, |viewer, _| {
+            // From the error it was at.
+            assert_eq!(viewer.match_position(), Some((Some(1), 2)));
+        });
+        viewer.update(cx, |viewer, cx| viewer.go_to_match(true, cx));
+        viewer.read_with(cx, |viewer, _| {
+            assert_eq!(viewer.match_position(), Some((Some(0), 2)));
+            assert_eq!(viewer.target(), Some(0));
         });
         view.read_with(cx, |view, _| {
             let artifacts: Vec<_> = view

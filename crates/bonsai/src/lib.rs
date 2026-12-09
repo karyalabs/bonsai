@@ -27,6 +27,8 @@ pub mod hosted;
 pub mod http;
 pub mod inbox_view;
 pub mod insights_view;
+pub mod job_log;
+pub mod log_viewer;
 pub mod new_issue_sheet;
 pub mod publish_sheet;
 pub mod purge_sheet;

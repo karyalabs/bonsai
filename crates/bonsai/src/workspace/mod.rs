@@ -5144,6 +5144,23 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    // ⌘F finds in an open CI job log, wherever the focus is,
+                    // before a list takes the letter to select by name.
+                    let keys = &event.keystroke;
+                    if this.section == Section::Runs
+                        && keys.key == "f"
+                        && keys.modifiers.secondary(cx)
+                        && !keys.modifiers.shift
+                        && !keys.modifiers.alt
+                        && let Some(runs) = this.runs_view()
+                        && runs.update(cx, |runs, cx| runs.find_in_log(window, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::on_open))
             .on_action(cx.listener(Self::on_new))
             .on_action(cx.listener(Self::on_clone))

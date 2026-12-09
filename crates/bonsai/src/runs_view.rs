@@ -3,10 +3,12 @@
 //! with each run's jobs, buttons to run one again or stop it, and a Run menu
 //! that starts a workflow or pipeline on the current branch. A run's
 //! artifacts can be downloaded, and a failed GitHub job's annotations open
-//! their file at the line. Read again every 20 seconds while a run is going.
+//! their file at the line. A job's whole log opens below the run (see
+//! [`crate::log_viewer`]). Read again every 20 seconds while a run is going.
 
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -16,19 +18,22 @@ use bonsai_providers::{
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Task, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     activity_panel::ago,
     hosted::{HostedEnv, check_color, check_icon, parse_time, read_session},
+    job_log::JobLog,
+    log_viewer::LogViewer,
     releases_view::file_size,
     repository::RepositoryModel,
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         menu::{Menu, MenuItem, MenuState},
+        resizable::{PaneLimits, Resizable},
         switch::Switch,
         theme::UiTheme,
     },
@@ -76,6 +81,8 @@ pub struct RunsView {
     /// read.
     log: Option<(u64, String, Option<LogResult>)>,
     log_task: Option<Task<()>>,
+    /// The run's height above an open log.
+    log_split: f32,
     /// The workflows that can be started by hand, once read, and the menu
     /// that lists them.
     workflows: Option<Vec<Workflow>>,
@@ -98,108 +105,7 @@ pub struct RunsView {
 impl EventEmitter<RunsEvent> for RunsView {}
 
 /// A job log once read, or why it couldn't be.
-type LogResult = Result<JobLog, SharedString>;
-
-/// How many of a log's last lines are shown.
-const LOG_TAIL: usize = 300;
-
-/// The end of a CI job's log, cleaned up to read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JobLog {
-    pub lines: Vec<LogLine>,
-    /// How many lines the whole log has.
-    pub total: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogLine {
-    pub text: String,
-    /// Reads as an error, so it stands out.
-    pub error: bool,
-}
-
-/// Cleans a CI log for reading: drops colour codes, GitHub's timestamps and
-/// group markers (`##[group]`, or `::group::` from Gitea and Forgejo
-/// runners) and GitLab's section markers, marks error lines, and keeps the
-/// last [`LOG_TAIL`] lines.
-#[must_use]
-pub fn job_log(text: &str) -> JobLog {
-    let mut lines = Vec::new();
-    for raw in text.lines() {
-        // A carriage return redraws the line: only the last part shows.
-        let shown = raw.rsplit('\r').next().unwrap_or(raw);
-        let mut line = strip_ansi(shown);
-        if let Some(rest) = timestamped(&line).map(str::to_owned) {
-            line = rest;
-        }
-        if line.starts_with("##[endgroup]")
-            || line.starts_with("::endgroup::")
-            || (line.is_empty() && raw.contains("section_"))
-        {
-            continue;
-        }
-        let (line, marked) = if let Some(rest) = line
-            .strip_prefix("##[group]")
-            .or_else(|| line.strip_prefix("::group::"))
-        {
-            (format!("▸ {rest}"), false)
-        } else if let Some(rest) = line
-            .strip_prefix("##[error]")
-            .or_else(|| line.strip_prefix("::error::"))
-        {
-            (rest.to_owned(), true)
-        } else if let Some(rest) = line.strip_prefix("##[warning]") {
-            (rest.to_owned(), false)
-        } else {
-            (line, false)
-        };
-        let lower = line.trim_start().to_ascii_lowercase();
-        let error = marked
-            || lower.starts_with("error")
-            || lower.starts_with("fatal:")
-            || lower.contains("panicked at")
-            || line.contains("FAILED");
-        lines.push(LogLine { text: line, error });
-    }
-    let total = lines.len();
-    let lines = lines.split_off(total.saturating_sub(LOG_TAIL));
-    JobLog { lines, total }
-}
-
-/// `line` without terminal escape sequences, such as colours.
-fn strip_ansi(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        if chars.peek() == Some(&'[') {
-            chars.next();
-            // Parameters, then one final letter.
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The rest of a line GitHub starts with a timestamp, such as
-/// `2026-12-01T09:00:01.1234567Z `.
-fn timestamped(line: &str) -> Option<&str> {
-    let (stamp, rest) = line.split_once(' ')?;
-    let bytes = stamp.as_bytes();
-    (bytes.len() >= 20
-        && bytes[4] == b'-'
-        && bytes[10] == b'T'
-        && stamp.ends_with('Z')
-        && bytes[..4].iter().all(u8::is_ascii_digit))
-    .then_some(rest)
-}
+type LogResult = Result<Entity<LogViewer>, SharedString>;
 
 impl RunsView {
     #[must_use]
@@ -222,6 +128,7 @@ impl RunsView {
             poll: None,
             log: None,
             log_task: None,
+            log_split: 440.,
             workflows: None,
             workflows_menu: None,
             workflows_task: None,
@@ -721,12 +628,14 @@ impl RunsView {
         else {
             return;
         };
+        let file_name = self.log_file_name(&job);
         self.log = Some((run, job.clone(), None));
         self.log_task = Some(cx.spawn(async move |this, cx| {
             let result = provider.ci_job_log(&api, &full_name, run, &job).await;
+            // Read once, off the main thread: a log can be tens of MB.
             let log = cx
                 .background_executor()
-                .spawn(async move { result.map(|text| job_log(&text)) })
+                .spawn(async move { result.map(|text| Arc::new(JobLog::parse(&text))) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.log_task = None;
@@ -734,7 +643,10 @@ impl RunsView {
                     && *r == run
                     && *j == job
                 {
-                    *slot = Some(log.map_err(|e| e.to_string().into()));
+                    *slot = Some(match log {
+                        Ok(log) => Ok(cx.new(|cx| LogViewer::new(log, file_name, cx))),
+                        Err(error) => Err(error.to_string().into()),
+                    });
                 }
                 cx.notify();
             });
@@ -742,12 +654,46 @@ impl RunsView {
         cx.notify();
     }
 
-    /// The open log's job id and its lines, once read.
+    /// The name Save Log… offers for a job's log: the run's and the job's
+    /// names, made safe for a file name.
+    fn log_file_name(&self, job: &str) -> String {
+        let job_name = self
+            .jobs()
+            .and_then(|jobs| jobs.iter().find(|j| j.job.as_deref() == Some(job)))
+            .map_or_else(|| job.to_owned(), |j| j.name.clone());
+        let run = self.selected().map_or_default(|run| run.name.clone());
+        let name = if run.is_empty() {
+            job_name
+        } else {
+            format!("{run} - {job_name}")
+        };
+        let safe: String = name
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+                c if c.is_control() => '-',
+                c => c,
+            })
+            .collect();
+        format!("{}.log", safe.trim())
+    }
+
+    /// The open log's job id and its viewer, once read.
     #[must_use]
-    pub fn open_log(&self) -> Option<(&str, Option<&JobLog>)> {
+    pub fn open_log(&self) -> Option<(&str, Option<&Entity<LogViewer>>)> {
         let (run, job, log) = self.log.as_ref()?;
         (Some(*run) == self.selected)
             .then(|| (job.as_str(), log.as_ref().and_then(|log| log.as_ref().ok())))
+    }
+
+    /// Opens Find in the open log, for ⌘F.
+    pub fn find_in_log(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((_, Some(viewer))) = self.open_log() else {
+            return false;
+        };
+        let viewer = viewer.clone();
+        viewer.update(cx, |viewer, cx| viewer.open_find(window, cx));
+        true
     }
 
     /// Runs the selected run again: only its failed jobs, or all of them.
@@ -1027,9 +973,6 @@ impl RunsView {
                         if !notes.is_empty() {
                             list = list.child(render_annotations(&entity, index, &notes, &theme));
                         }
-                        if is_open && let Some((_, log)) = &open {
-                            list = list.child(render_log(log.as_ref(), &theme));
-                        }
                     }
                     list.into_any_element()
                 }
@@ -1058,67 +1001,90 @@ impl RunsView {
                     &theme,
                 )
             });
-            div()
-                .id("runs.detail")
-                .size_full()
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(16.))
-                        .p(px(20.))
-                        .max_w(px(760.))
-                        .child(
+            // The open log, below the run: its list scrolls on its own, so
+            // it isn't inside the page's scrolling.
+            let log_panel =
+                this.log
+                    .as_ref()
+                    .filter(|(r, ..)| *r == run.id)
+                    .map(|(_, job, log)| {
+                        let name = this
+                            .jobs()
+                            .and_then(|jobs| jobs.iter().find(|j| j.job.as_ref() == Some(job)))
+                            .map_or_else(|| job.clone(), |j| j.name.clone());
+                        render_log(&entity, job.clone(), name, log.as_ref(), &theme)
+                    });
+            let page = div().id("runs.detail").w_full().overflow_y_scroll().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .p(px(20.))
+                    .max_w(px(760.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                lucide(check_icon(run.state))
+                                    .size(px(20.))
+                                    .text_color(color),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_lg()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(run.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(meta("Status", state_label(run.state).to_owned()))
+                            .child(meta(
+                                if gitlab { "Pipeline" } else { "Workflow" },
+                                run.name.clone(),
+                            ))
+                            .child(meta("Branch", run.branch.clone()))
+                            .child(meta("Commit", short))
+                            .child(meta("Trigger", run.event.replace('_', " ")))
+                            .when_some(run.actor.clone(), |this, actor| {
+                                this.child(meta("Started by", actor))
+                            })
+                            .child(meta("Started", when(&run.created_at))),
+                    )
+                    .child(actions)
+                    .when_some(this.notice.clone(), |this, (ok, text)| {
+                        this.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(
-                                    lucide(check_icon(run.state))
-                                        .size(px(20.))
-                                        .text_color(color),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_lg()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child(run.title.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(meta("Status", state_label(run.state).to_owned()))
-                                .child(meta(
-                                    if gitlab { "Pipeline" } else { "Workflow" },
-                                    run.name.clone(),
-                                ))
-                                .child(meta("Branch", run.branch.clone()))
-                                .child(meta("Commit", short))
-                                .child(meta("Trigger", run.event.replace('_', " ")))
-                                .when_some(run.actor.clone(), |this, actor| {
-                                    this.child(meta("Started by", actor))
+                                .text_sm()
+                                .text_color(if ok {
+                                    c.muted_foreground
+                                } else {
+                                    c.destructive
                                 })
-                                .child(meta("Started", when(&run.created_at))),
+                                .child(text),
                         )
-                        .child(actions)
-                        .when_some(this.notice.clone(), |this, (ok, text)| {
-                            this.child(
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
                                 div()
                                     .text_sm()
-                                    .text_color(if ok {
-                                        c.muted_foreground
-                                    } else {
-                                        c.destructive
-                                    })
-                                    .child(text),
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Jobs"),
                             )
-                        })
-                        .child(
+                            .child(jobs),
+                    )
+                    .when_some(artifacts, |this, artifacts| {
+                        this.child(
                             div()
                                 .flex()
                                 .flex_col()
@@ -1127,94 +1093,102 @@ impl RunsView {
                                     div()
                                         .text_sm()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child("Jobs"),
+                                        .child("Artifacts"),
                                 )
-                                .child(jobs),
+                                .child(artifacts),
                         )
-                        .when_some(artifacts, |this, artifacts| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child("Artifacts"),
-                                    )
-                                    .child(artifacts),
-                            )
-                        }),
-                )
-                .into_any_element()
+                    }),
+            );
+            match log_panel {
+                Some(panel) => {
+                    Resizable::new("runs.log-split", "Resize run and log", px(this.log_split))
+                        .vertical()
+                        .first(page.size_full())
+                        .second(panel)
+                        .first_limits(PaneLimits::new(px(120.), px(2000.)))
+                        .second_limits(PaneLimits::new(px(200.), px(4000.)))
+                        .on_resize(cx.listener(|this, height: &gpui_kit::Pixels, _, cx| {
+                            this.log_split = f32::from(*height);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
+                None => page.h_full().into_any_element(),
+            }
         })
     }
 }
 
-/// An open job log: its last lines in a monospaced block, errors in red.
-fn render_log(log: Option<&Result<JobLog, SharedString>>, theme: &UiTheme) -> gpui_kit::Div {
+/// The open job's log: its name and a close button over the log, or a
+/// note while it's read or if it can't be.
+fn render_log(
+    entity: &Entity<RunsView>,
+    job: String,
+    name: String,
+    log: Option<&LogResult>,
+    theme: &UiTheme,
+) -> gpui_kit::Div {
     let c = &theme.colors;
-    let block = div()
-        .mx(px(8.))
-        .mb(px(6.))
-        .p(px(10.))
-        .rounded(px(6.))
-        .border_1()
+    let entity = entity.clone();
+    let header = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(6.))
+        .border_b_1()
         .border_color(c.border)
-        .bg(c.muted.opacity(0.5))
-        .text_xs();
-    match log {
-        None => block
+        .child(
+            lucide(LucideIcon::ScrollText)
+                .size(px(14.))
+                .text_color(c.muted_foreground),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(format!("{name} log")),
+        )
+        .child(
+            Button::new("runs.log.close")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::IconSm)
+                .aria_label("Close Log")
+                .child(lucide(LucideIcon::X).size(px(14.)).text_color(c.foreground))
+                .on_click(move |_, _, cx| {
+                    let job = job.clone();
+                    entity.update(cx, |this, cx| this.toggle_log(job, cx));
+                }),
+        );
+    let body = match log {
+        None => div()
+            .p(px(12.))
+            .text_xs()
             .text_color(c.muted_foreground)
-            .child("Reading the log…"),
-        Some(Err(error)) => block.text_color(c.destructive).child(error.clone()),
-        Some(Ok(log)) if log.lines.is_empty() => block
-            .text_color(c.muted_foreground)
-            .child("The log is empty."),
-        Some(Ok(log)) => block
-            .flex()
-            .flex_col()
-            .when(log.total > log.lines.len(), |this| {
-                this.child(
-                    div()
-                        .pb(px(6.))
-                        .text_color(c.muted_foreground)
-                        .child(format!(
-                            "The last {} of {} lines. Open in Browser for the rest.",
-                            log.lines.len(),
-                            log.total
-                        )),
-                )
-            })
-            .child(
-                // Long lines scroll sideways rather than wrap, as in a
-                // terminal.
-                div()
-                    .id("runs.log.lines")
-                    .overflow_x_scroll()
-                    .font_family(theme.fonts.mono.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .children(log.lines.iter().map(|line| {
-                                div()
-                                    .whitespace_nowrap()
-                                    .when(line.error, |this| this.text_color(c.destructive))
-                                    .child(if line.text.is_empty() {
-                                        " ".to_owned()
-                                    } else {
-                                        line.text.clone()
-                                    })
-                            })),
-                    ),
-            ),
-    }
+            .child("Reading the log…")
+            .into_any_element(),
+        Some(Err(error)) => div()
+            .p(px(12.))
+            .text_xs()
+            .text_color(c.destructive)
+            .child(error.clone())
+            .into_any_element(),
+        Some(Ok(viewer)) => viewer.clone().into_any_element(),
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .border_t_1()
+        .border_color(c.border)
+        .child(header)
+        .child(div().flex_1().min_h_0().child(body))
 }
 
 /// `~/Downloads`, where the save panel starts.
-fn downloads_dir() -> PathBuf {
+pub(crate) fn downloads_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
     let downloads = home.join("Downloads");
     if downloads.is_dir() { downloads } else { home }
@@ -1621,65 +1595,5 @@ impl Render for RunsView {
             .flex_col()
             .child(toolbar)
             .child(div().flex_1().min_h_0().child(body))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{LOG_TAIL, job_log};
-
-    #[test]
-    fn cleans_gitlab_sections_and_keeps_the_tail() {
-        let text = "\u{1b}[0Ksection_start:1700000000:step_script\r\u{1b}[0K\u{1b}[36;1m$ cargo test\u{1b}[0;m\n\
-                    thread 'main' panicked at src/lib.rs:4:5\n\
-                    \u{1b}[0Ksection_end:1700000001:step_script\r\u{1b}[0K\n\
-                    fatal: not a git repository\n";
-        let log = job_log(text);
-        let lines: Vec<(&str, bool)> = log
-            .lines
-            .iter()
-            .map(|line| (line.text.as_str(), line.error))
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                ("$ cargo test", false),
-                ("thread 'main' panicked at src/lib.rs:4:5", true),
-                ("fatal: not a git repository", true),
-            ]
-        );
-
-        let many = (0..LOG_TAIL + 5).fold(String::new(), |mut text, n| {
-            text.push_str("line ");
-            text.push_str(&n.to_string());
-            text.push('\n');
-            text
-        });
-        let log = job_log(&many);
-        assert_eq!(log.total, LOG_TAIL + 5);
-        assert_eq!(log.lines.len(), LOG_TAIL);
-        assert_eq!(log.lines[0].text, "line 5");
-    }
-
-    #[test]
-    fn cleans_gitea_and_forgejo_runner_groups() {
-        let text = "2026-12-08T21:58:01.1234567Z ::group::Run pytest -q\n\
-                    2026-12-08T21:58:02.1234567Z 1 failed, 14 passed in 0.42s\n\
-                    2026-12-08T21:58:03.1234567Z ::endgroup::\n\
-                    2026-12-08T21:58:04.1234567Z ::error::Process completed with exit code 1.\n";
-        let log = job_log(text);
-        let lines: Vec<(&str, bool)> = log
-            .lines
-            .iter()
-            .map(|line| (line.text.as_str(), line.error))
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                ("▸ Run pytest -q", false),
-                ("1 failed, 14 passed in 0.42s", false),
-                ("Process completed with exit code 1.", true),
-            ]
-        );
     }
 }
