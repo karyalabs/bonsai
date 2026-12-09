@@ -63,6 +63,9 @@ pub struct RepoSettings {
     /// `rebase.updateRefs`: rebasing a branch also moves the branches
     /// stacked inside it, whose tips are among its commits.
     pub update_refs: ConfigValue,
+    /// `merge.conflictStyle`: `merge` marks only the two sides of a
+    /// conflict; `diff3` and `zdiff3` also show the original lines.
+    pub conflict_style: ConfigValue,
     /// `core.fsmonitor`: a background process watches the working tree so
     /// status doesn't have to look at every file.
     pub fsmonitor: ConfigValue,
@@ -93,6 +96,19 @@ impl RepoSettings {
     pub fn inherits_signing(&self) -> bool {
         self.sign.inherited.as_deref().is_some_and(is_true)
     }
+
+    /// Whether this repository's own conflict style shows the original
+    /// lines; `None` when it leaves the style to the global config.
+    #[must_use]
+    pub fn shows_base(&self) -> Option<bool> {
+        self.conflict_style.local.as_deref().map(shows_base)
+    }
+
+    /// Whether conflicts show the original lines, whoever set the style.
+    #[must_use]
+    pub fn effectively_shows_base(&self) -> bool {
+        self.conflict_style.effective().is_some_and(shows_base)
+    }
 }
 
 /// Changes to make; `None` fields clear the repository's own value, so the
@@ -107,7 +123,18 @@ pub struct RepoSettingsEdit {
     pub rerere: Option<bool>,
     pub update_refs: Option<bool>,
     pub fsmonitor: Option<bool>,
+    /// Conflicts show the lines as they were before either side changed
+    /// them (`zdiff3`, or `diff3` on older Git), or only the two sides.
+    pub show_base: Option<bool>,
 }
+
+fn shows_base(style: &str) -> bool {
+    matches!(style.to_ascii_lowercase().as_str(), "diff3" | "zdiff3")
+}
+
+/// The first Git with `zdiff3`, which leaves lines both sides changed the
+/// same way out of the marked region; older Git gets `diff3`.
+const ZDIFF3_SINCE: crate::GitVersion = crate::GitVersion::new(2, 35, 0);
 
 fn is_true(value: &str) -> bool {
     matches!(
@@ -189,6 +216,7 @@ impl Repository {
             rerere: config_value(&list, "rerere.enabled"),
             update_refs: config_value(&list, "rebase.updateRefs"),
             fsmonitor: config_value(&list, "core.fsmonitor"),
+            conflict_style: config_value(&list, "merge.conflictStyle"),
             maintained: self.is_maintained(),
             hooks: list_hooks(&hooks_dir),
             hooks_dir,
@@ -242,6 +270,12 @@ impl Repository {
             Some(false) => (Some("false"), None),
         };
         self.set_local_config("core.fsmonitor", fsmonitor)?;
+        let style = edit.show_base.map(|on| match on {
+            false => "merge",
+            true if self.git().version() >= ZDIFF3_SINCE => "zdiff3",
+            true => "diff3",
+        });
+        self.set_local_config("merge.conflictStyle", style)?;
         self.set_local_config("core.untrackedCache", untracked)?;
         Ok(())
     }
