@@ -2,7 +2,7 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
-use crate::{Error, Repository, Result};
+use crate::{Error, Repository, Result, scratch_objects::ScratchObjects};
 
 /// The first Git whose `merge-tree` can merge without a work tree.
 const MERGE_TREE_SINCE: crate::GitVersion = crate::GitVersion::new(2, 38, 0);
@@ -40,59 +40,6 @@ struct LandingTarget {
     short: String,
     /// Its tree, which merging an already-landed branch leaves as it is.
     tree: String,
-}
-
-/// A temporary object directory for trial merges, reading the
-/// repository's objects through an alternate, so nothing is left behind.
-struct ScratchObjects {
-    dir: PathBuf,
-    objects: String,
-}
-
-impl ScratchObjects {
-    fn new(repository: &Repository) -> Result<Self> {
-        let objects = repository
-            .git()
-            .run(
-                &repository
-                    .git()
-                    .command([
-                        "rev-parse",
-                        "--path-format=absolute",
-                        "--git-path",
-                        "objects",
-                    ])
-                    .cwd(repository.root()),
-            )?
-            .stdout_lossy()
-            .trim()
-            .to_owned();
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "bonsai-trial-objects-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(dir.join("info")).map_err(|source| Error::Io {
-            path: dir.clone(),
-            source,
-        })?;
-        Ok(Self { dir, objects })
-    }
-
-    fn apply(&self, command: crate::GitCommand) -> crate::GitCommand {
-        command
-            .env("GIT_OBJECT_DIRECTORY", self.dir.as_os_str())
-            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.objects)
-    }
-}
-
-impl Drop for ScratchObjects {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 /// Whether `name` is a valid branch or tag name under Git's ref rules
@@ -301,7 +248,7 @@ impl Repository {
     /// Where `branch` (a full ref) is in use, as a phrase: checked out,
     /// or being rebased or bisected, in this or another worktree. Git
     /// shows such a worktree as detached, so its state files are read.
-    fn branch_in_use(&self, branch: &str) -> Result<Option<String>> {
+    pub(crate) fn branch_in_use(&self, branch: &str) -> Result<Option<String>> {
         let git = self.git();
         let list = git
             .run(
@@ -473,7 +420,7 @@ impl Repository {
             }
         }
         // Trial merges write objects; keep them out of the repository.
-        let scratch = ScratchObjects::new(self).ok();
+        let scratch = ScratchObjects::new(self, self.git()).ok();
         let partial = self.is_partial().unwrap_or(true);
         let mut stale = Vec::new();
         for line in output.stdout_lossy().lines() {

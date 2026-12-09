@@ -252,6 +252,16 @@ impl Git {
         self
     }
 
+    /// This Git without its log, for background checks that run many
+    /// commands no one needs to read.
+    #[must_use]
+    pub fn without_log(&self) -> Self {
+        Self {
+            log: None,
+            ..self.clone()
+        }
+    }
+
     /// Starts building a command.
     pub fn command<I, S>(&self, args: I) -> GitCommand
     where

@@ -1647,6 +1647,118 @@ impl HistoryView {
         });
     }
 
+    /// Copies `oids` (newest first) onto `branch` without switching to it.
+    fn pick_onto(&mut self, oids: Vec<Oid>, branch: String, cx: &mut Context<Self>) {
+        let what = match oids.as_slice() {
+            [oid] => short(oid),
+            _ => format!("{} commits", oids.len()),
+        };
+        let name = format!("Cherry-pick {what} onto {branch}");
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    let hashes: Vec<&str> = oids.iter().rev().map(Oid::as_str).collect();
+                    match repository.pick_onto(&branch, &hashes)? {
+                        bonsai_git::PickedOnto::Done { copied: 0, .. } => {
+                            Err(bonsai_git::Error::Refused(format!(
+                                "{branch} already has these changes, so nothing was copied."
+                            )))
+                        }
+                        bonsai_git::PickedOnto::Done { .. } => Ok(()),
+                        bonsai_git::PickedOnto::Conflicts {
+                            position,
+                            summary,
+                            files,
+                            ..
+                        } => {
+                            let which = if hashes.len() == 1 {
+                                format!("“{summary}”")
+                            } else {
+                                format!("Commit {position} of {}, “{summary}”,", hashes.len())
+                            };
+                            Err(bonsai_git::Error::Refused(format!(
+                                "{which} conflicts with {branch} in {}. {branch} didn't change: switch to it and cherry-pick there to resolve the conflicts.",
+                                crate::refs::file_list(&files)
+                            )))
+                        }
+                    }
+                },
+                cx,
+            );
+        });
+    }
+
+    /// The "Onto Another Branch" submenu: the local branches other than
+    /// the current one, to copy `oids` onto without switching.
+    fn pick_onto_menu(&self, oids: &[Oid], current: &str, cx: &Context<Self>) -> MenuItem {
+        const SHOWN: usize = 25;
+        let this = cx.entity().downgrade();
+        let mut branches: Vec<String> = self.model.read(cx).snapshot().map_or_default(|s| {
+            s.branches
+                .iter()
+                .filter(|b| b.name != current)
+                .map(|b| b.name.clone())
+                .collect()
+        });
+        // Main lines first, then release branches, then the rest by name.
+        let rank = |name: &str| match name {
+            "main" | "master" | "develop" | "trunk" => 0,
+            _ if name.starts_with("release") || name.starts_with("hotfix") => 1,
+            _ => 2,
+        };
+        branches.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+        let hidden = branches.len().saturating_sub(SHOWN);
+        let old_git =
+            self.model.read(cx).repository().git().version() < bonsai_git::PICK_ONTO_SINCE;
+        let merge = oids.iter().any(|oid| self.is_merge(oid));
+        let root = oids.iter().any(|oid| {
+            self.commit(oid.as_str())
+                .is_some_and(|c| c.parents.is_empty())
+        });
+        let mut items: Vec<MenuItem> = branches
+            .into_iter()
+            .take(SHOWN)
+            .enumerate()
+            .map(|(index, branch)| {
+                let this = this.clone();
+                let oids = oids.to_vec();
+                MenuItem::new(("history.cherry-pick.onto-branch", index), branch.clone())
+                    .icon(LucideIcon::GitBranch)
+                    .on_click(move |_, _, cx| {
+                        let (oids, branch) = (oids.clone(), branch.clone());
+                        let _ = this.update(cx, |view, cx| view.pick_onto(oids, branch, cx));
+                    })
+            })
+            .collect();
+        let empty = items.is_empty();
+        if hidden > 0 {
+            items.push(MenuItem::label(
+                "history.cherry-pick.hidden",
+                format!("{hidden} more: cherry-pick from those branches"),
+            ));
+        }
+        let item = MenuItem::submenu(
+            "history.cherry-pick.other",
+            "Onto Another Branch".to_owned(),
+            items,
+        );
+        if old_git {
+            item.disabled(true).description("Needs Git 2.40 or later")
+        } else if merge {
+            item.disabled(true)
+                .description("Switch to the branch to cherry-pick a merge")
+        } else if root {
+            item.disabled(true)
+                .description("The first commit has nothing to copy it from")
+        } else if empty {
+            item.disabled(true)
+                .description("There's no other local branch")
+        } else {
+            item.description("Without switching to it or touching your files")
+        }
+    }
+
     /// The Cherry-pick submenu, for `oids`: onto the current branch as
     /// they are, noting the original in the message, or applying the
     /// changes without committing. `onto` is the first row's hint, for a
@@ -1700,6 +1812,8 @@ impl HistoryView {
                     },
                 )
                 .description("Stages them in Changes, to edit before you commit"),
+                MenuItem::separator(),
+                self.pick_onto_menu(oids, current, cx),
             ],
         )
         .icon(LucideIcon::Cherry)
