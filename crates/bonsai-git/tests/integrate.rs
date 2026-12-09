@@ -666,3 +666,133 @@ fn cherry_pick_skips_commits_the_branch_already_has() {
     assert_eq!(repository.in_progress(), None);
     assert_eq!(subjects(root)[0], "add y");
 }
+
+#[test]
+fn merges_several_branches_in_one_merge_commit() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    for name in ["docs", "tests", "ci"] {
+        run(root, &["switch", "-qc", name, "main"]);
+        commit(root, &format!("{name}.txt"), name, &format!("Add {name}"));
+    }
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "main.txt", "main", "main moves on");
+
+    let result = repository
+        .merge_all(&["docs", "tests", "ci"], MergeMode::Default, false)
+        .unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    let parents = run(root, &["show", "-s", "--format=%P", "HEAD"]);
+    assert_eq!(parents.split_whitespace().count(), 4, "main and all three");
+    for name in ["docs", "tests", "ci", "main"] {
+        assert!(root.join(format!("{name}.txt")).exists());
+    }
+    assert!(
+        repository
+            .merge_all(&["docs", "ci"], MergeMode::Squash, false)
+            .is_err(),
+        "several can't be squashed together"
+    );
+}
+
+#[test]
+fn stops_without_changes_when_several_branches_conflict() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    for name in ["left", "right", "other"] {
+        run(root, &["switch", "-qc", name, "main"]);
+        if name == "other" {
+            commit(root, "other.txt", name, name);
+        } else {
+            commit(root, "a.txt", name, name);
+        }
+    }
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "main.txt", "main", "main moves on");
+    let head = run(root, &["rev-parse", "HEAD"]);
+
+    let error = repository
+        .merge_all(&["left", "right", "other"], MergeMode::Default, false)
+        .unwrap_err();
+
+    assert_eq!(error.to_string(), bonsai_git::OCTOPUS_CONFLICT);
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(run(root, &["status", "--porcelain"]), "");
+    assert_eq!(repository.in_progress(), None);
+}
+
+#[test]
+fn joins_unrelated_histories_only_when_asked() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-q", "--orphan", "imported"]);
+    commit(
+        root,
+        "imported.txt",
+        "imported",
+        "Start the imported project",
+    );
+    run(root, &["switch", "-q", "main"]);
+
+    let error = repository
+        .merge("imported", MergeMode::Default)
+        .unwrap_err();
+    assert_eq!(error.to_string(), bonsai_git::UNRELATED_HISTORIES);
+    assert!(!root.join("imported.txt").exists());
+
+    let result = repository
+        .merge_all(&["imported"], MergeMode::Default, true)
+        .unwrap();
+    assert_eq!(result, Integration::Completed);
+    assert!(root.join("imported.txt").exists() && root.join("a.txt").exists());
+    assert_eq!(
+        run(root, &["show", "-s", "--format=%P", "HEAD"])
+            .split_whitespace()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn leaves_nothing_half_done_when_several_branches_stop() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    // Only the last branch conflicts: Git would stop with a merge in
+    // progress; Bonsai puts it back and says to go one at a time.
+    run(root, &["switch", "-qc", "docs", "main"]);
+    commit(root, "docs.txt", "docs", "docs");
+    run(root, &["switch", "-qc", "late", "main"]);
+    commit(root, "a.txt", "late\n", "late");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "a.txt", "main\n", "main edit");
+    let head = run(root, &["rev-parse", "HEAD"]);
+    let error = repository
+        .merge_all(&["docs", "late"], MergeMode::Default, false)
+        .unwrap_err();
+    assert_eq!(error.to_string(), bonsai_git::OCTOPUS_CONFLICT);
+    assert_eq!(repository.in_progress(), None);
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(run(root, &["status", "--porcelain"]), "");
+
+    // An unrelated branch among several is refused up front, and named.
+    run(root, &["switch", "-q", "--orphan", "imported"]);
+    commit(root, "imported.txt", "imported", "imported");
+    run(root, &["switch", "-q", "main"]);
+    for unrelated in [false, true] {
+        let error = repository
+            .merge_all(&["docs", "imported"], MergeMode::Default, unrelated)
+            .unwrap_err();
+        assert_eq!(error.to_string(), bonsai_git::UNRELATED_IN_SEVERAL);
+        assert_eq!(repository.in_progress(), None);
+        assert_eq!(run(root, &["status", "--porcelain"]), "");
+    }
+
+    // Changes in the way aren't called a conflict.
+    std::fs::write(root.join("main.txt"), "staged").unwrap();
+    run(root, &["add", "main.txt"]);
+    let error = repository
+        .merge_all(&["docs", "late"], MergeMode::Default, false)
+        .unwrap_err();
+    assert_ne!(error.to_string(), bonsai_git::OCTOPUS_CONFLICT);
+}

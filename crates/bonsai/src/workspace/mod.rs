@@ -3658,6 +3658,13 @@ impl Workspace {
         }
     }
 
+    fn active_refs(&self) -> Option<Entity<RefsPanel>> {
+        self.tabs
+            .get(self.active)
+            .filter(|_| !self.welcome)
+            .map(|tab| tab.refs.clone())
+    }
+
     fn active_sync(&self) -> Option<Entity<SyncBar>> {
         self.tabs
             .get(self.active)
@@ -3813,6 +3820,14 @@ impl Workspace {
             let sync = sync.downgrade();
             notice = notice.action("Overwrite…", move |window, cx| {
                 let _ = sync.update(cx, |sync, cx| sync.confirm_overwrite(window, cx));
+            });
+        } else if message.starts_with(bonsai_git::UNRELATED_HISTORIES)
+            && let Some(refs) = self.active_refs()
+            && refs.read(cx).can_merge_anyway()
+        {
+            let refs = refs.downgrade();
+            notice = notice.action("Merge Anyway", move |_, cx| {
+                let _ = refs.update(cx, RefsPanel::merge_anyway);
             });
         } else if self.message_details.as_ref() == Some(&message) {
             let this = this.clone();

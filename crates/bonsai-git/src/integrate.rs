@@ -29,6 +29,19 @@ pub enum ResetMode {
     Hard,
 }
 
+/// Why a merge was refused: the histories share no commit. Retrying with
+/// `unrelated` set joins them.
+pub const UNRELATED_HISTORIES: &str = "These histories share no commit, so Git won't join them on its own. Merge Anyway joins them, keeping both sets of files.";
+
+/// Why a merge of several branches stopped: they conflict, and Git merges
+/// several at once only when nothing needs resolving by hand. Nothing was
+/// changed.
+pub const OCTOPUS_CONFLICT: &str = "These branches conflict, so they can't be merged in one go. Nothing was changed: merge them one at a time to resolve the conflicts.";
+
+/// Why a merge of several branches was refused: one of them shares no
+/// history with the branch, which Git can only join one at a time.
+pub const UNRELATED_IN_SEVERAL: &str = "One of these branches shares no history with this one, and Git can only join such a branch on its own. Merge it by itself first, then the others.";
+
 /// How an integration ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Integration {
@@ -114,6 +127,18 @@ impl Repository {
         sequence_editor: &str,
         reflog_action: Option<&str>,
     ) -> Result<Integration> {
+        self.integrate_in(args, sequence_editor, reflog_action, false)
+    }
+
+    /// [`Self::integrate_with`], with Git's messages in English when
+    /// `english`, for a caller that reads them.
+    fn integrate_in(
+        &self,
+        args: Vec<OsString>,
+        sequence_editor: &str,
+        reflog_action: Option<&str>,
+        english: bool,
+    ) -> Result<Integration> {
         let mut command = self
             .git()
             .command(args)
@@ -123,6 +148,9 @@ impl Repository {
             .env("GIT_SEQUENCE_EDITOR", sequence_editor);
         if let Some(action) = reflog_action {
             command = command.env("GIT_REFLOG_ACTION", action);
+        }
+        if english {
+            command = command.env("LC_MESSAGES", "C").env("LANGUAGE", "C");
         }
         match self.git().run(&command) {
             Ok(_) => Ok(Integration::Completed),
@@ -149,6 +177,39 @@ impl Repository {
 
     /// Merges `revision` into the current branch.
     pub fn merge(&self, revision: &str, mode: MergeMode) -> Result<Integration> {
+        self.merge_all(&[revision], mode, false)
+    }
+
+    /// Merges every one of `revisions` into the current branch: one merge
+    /// commit with them all as parents (an octopus merge) when there are
+    /// several. `unrelated` joins histories that share no commit.
+    ///
+    /// # Errors
+    /// [`UNRELATED_HISTORIES`] when a revision shares no history with the
+    /// branch and `unrelated` is false; [`OCTOPUS_CONFLICT`] when several
+    /// revisions conflict, which Git gives up on without changing anything.
+    pub fn merge_all(
+        &self,
+        revisions: &[&str],
+        mode: MergeMode,
+        unrelated: bool,
+    ) -> Result<Integration> {
+        if revisions.is_empty() {
+            return Err(Error::Refused("Choose a branch to merge.".to_owned()));
+        }
+        let several = revisions.len() > 1;
+        if several && matches!(mode, MergeMode::FastForwardOnly | MergeMode::Squash) {
+            return Err(Error::Refused(
+                "Several branches are merged with a merge commit; they can't be fast-forwarded or squashed together."
+                    .to_owned(),
+            ));
+        }
+        // Git's octopus merge can't join an unrelated history: it would
+        // stop half done, with that branch named a parent but none of its
+        // files staged.
+        if several && unrelated {
+            return Err(Error::Refused(UNRELATED_IN_SEVERAL.to_owned()));
+        }
         let mut args: Vec<OsString> = vec!["merge".into(), "--no-edit".into()];
         match mode {
             MergeMode::Default => {}
@@ -156,8 +217,59 @@ impl Repository {
             MergeMode::NoFastForward => args.push("--no-ff".into()),
             MergeMode::Squash => args.push("--squash".into()),
         }
-        args.push(revision.into());
-        match self.integrate(args) {
+        if unrelated {
+            args.push("--allow-unrelated-histories".into());
+        }
+        args.extend(revisions.iter().map(OsString::from));
+        // Git prints some of these on stdout and some on stderr.
+        let said = |record: &crate::CommandRecord, text: &str| {
+            record.stderr.contains(text) || record.stdout.contains(text)
+        };
+        let result = self.integrate_in(args, "true", None, true);
+        if several {
+            // Whatever stopped it, leave nothing half done: Git can leave
+            // an octopus merge in progress with no conflict to resolve,
+            // and resolving one with several heads at once is a puzzle.
+            // Merging one at a time is the way through either way.
+            let stopped = match &result {
+                Ok(Integration::Conflicts) => true,
+                Err(Error::Failed { .. }) => self.in_progress().is_some(),
+                _ => false,
+            };
+            if stopped {
+                self.git()
+                    .run(&self.git().command(["merge", "--abort"]).cwd(self.root()))?;
+                if !matches!(&result, Err(Error::Failed { record }) if said(record, "Unable to find common commit"))
+                {
+                    return Err(Error::Refused(OCTOPUS_CONFLICT.to_owned()));
+                }
+                return Err(Error::Refused(UNRELATED_IN_SEVERAL.to_owned()));
+            }
+        }
+        match result {
+            Err(Error::Failed { record })
+                if said(&record, "refusing to merge unrelated histories") =>
+            {
+                Err(Error::Refused(
+                    if several {
+                        UNRELATED_IN_SEVERAL
+                    } else {
+                        UNRELATED_HISTORIES
+                    }
+                    .to_owned(),
+                ))
+            }
+            // Git gives up on several branches that conflict and puts
+            // everything back as it was. The same last line also follows
+            // local changes in the way, which aren't a conflict.
+            Err(Error::Failed { record })
+                if several
+                    && (said(&record, "Should not be doing an octopus")
+                        || (said(&record, "Merge with strategy octopus failed")
+                            && said(&record, "conflict"))) =>
+            {
+                Err(Error::Refused(OCTOPUS_CONFLICT.to_owned()))
+            }
             // A squash merge records no merge in progress, so its conflicts
             // are only in the work tree.
             Err(error @ Error::Failed { .. }) if mode == MergeMode::Squash => {

@@ -131,6 +131,11 @@ pub enum RefDialog {
     Integrate {
         revision: String,
     },
+    /// Merge several branches into the current one in one merge commit.
+    MergeSeveral {
+        /// The branches to choose from, local ones first.
+        candidates: Vec<String>,
+    },
 }
 
 /// How a dropped branch comes into the current one.
@@ -241,6 +246,9 @@ struct Inputs {
     _subscriptions: Vec<Subscription>,
 }
 
+/// A merge to try again: the revisions and how to merge them.
+type RefusedMerge = (Vec<String>, MergeMode);
+
 pub struct RefsPanel {
     model: Entity<RepositoryModel>,
     menu: Entity<MenuState>,
@@ -257,6 +265,12 @@ pub struct RefsPanel {
     checkout_new: bool,
     /// How the Integrate dialog brings a dropped branch in.
     integrate_mode: IntegrateMode,
+    /// The branches ticked in Merge Branches, in the order ticked.
+    merge_chosen: Vec<String>,
+    /// A merge Git refused because the histories share no commit, for
+    /// Merge Anyway. Set by the merge itself, so it is only ever the one
+    /// whose refusal the notice shows.
+    unrelated: Arc<Mutex<Option<RefusedMerge>>>,
     /// For a rebase in the Integrate dialog: the branch's merges, for the
     /// revision they were counted against, and whether to keep them.
     branch_merges: Option<(String, bonsai_git::BranchMerges)>,
@@ -401,6 +415,8 @@ impl RefsPanel {
             inputs: None,
             checkout_new: true,
             integrate_mode: IntegrateMode::Merge,
+            merge_chosen: Vec::new(),
+            unrelated: Arc::default(),
             branch_merges: None,
             tag_sync: None,
             tag_sync_load: 0,
@@ -966,23 +982,101 @@ impl RefsPanel {
     }
 
     pub fn merge(&mut self, revision: String, cx: &mut Context<Self>) {
-        let name = format!("Merge {revision}");
-        self.run(
-            name,
-            move |repository| repository.merge(&revision, MergeMode::Default).map(|_| ()),
-            cx,
-        );
+        self.merge_revisions(vec![revision], MergeMode::Default, false, cx);
     }
 
     /// Stages everything `revision` would merge in as one change, ready to
     /// commit, without recording a merge.
     pub fn squash_merge(&mut self, revision: String, cx: &mut Context<Self>) {
-        let name = format!("Squash merge {revision}");
+        self.merge_revisions(vec![revision], MergeMode::Squash, false, cx);
+    }
+
+    /// Merges `revisions` into the current branch, in one merge commit
+    /// when there are several; `unrelated` joins unrelated histories.
+    fn merge_revisions(
+        &mut self,
+        revisions: Vec<String>,
+        mode: MergeMode,
+        unrelated: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let name = match (mode, revisions.as_slice()) {
+            (MergeMode::Squash, [one]) => format!("Squash merge {one}"),
+            (_, [one]) => format!("Merge {one}"),
+            (_, many) => format!("Merge {}", list_names(many)),
+        };
+        if let Ok(mut slot) = self.unrelated.lock() {
+            *slot = None;
+        }
+        let refused = self.unrelated.clone();
         self.run(
             name,
-            move |repository| repository.merge(&revision, MergeMode::Squash).map(|_| ()),
+            move |repository| {
+                let names: Vec<&str> = revisions.iter().map(String::as_str).collect();
+                let result = repository.merge_all(&names, mode, unrelated).map(|_| ());
+                if let Err(bonsai_git::Error::Refused(message)) = &result
+                    && message == bonsai_git::UNRELATED_HISTORIES
+                    && let Ok(mut slot) = refused.lock()
+                {
+                    *slot = Some((revisions, mode));
+                }
+                result
+            },
             cx,
         );
+    }
+
+    /// Whether the last merge can be tried again joining unrelated
+    /// histories.
+    #[must_use]
+    pub fn can_merge_anyway(&self) -> bool {
+        self.unrelated.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    /// Tries the last merge again, joining histories that share no commit.
+    pub fn merge_anyway(&mut self, cx: &mut Context<Self>) {
+        let retry = self.unrelated.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((revisions, mode)) = retry {
+            self.merge_revisions(revisions, mode, true, cx);
+        }
+    }
+
+    /// Opens Merge Branches with `revision` ticked: the other branches to
+    /// merge into the current one alongside it.
+    pub fn merge_several(&mut self, revision: Option<String>, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot(cx) else {
+            return;
+        };
+        let current = self.current_branch(cx);
+        let mut candidates: Vec<String> = snapshot
+            .branches
+            .iter()
+            .map(|branch| branch.name.clone())
+            .filter(|name| Some(name) != current.as_ref())
+            .chain(
+                snapshot
+                    .remote_branches
+                    .iter()
+                    .filter(|branch| branch.name != "HEAD")
+                    .map(|branch| format!("{}/{}", branch.remote, branch.name)),
+            )
+            .collect();
+        if let Some(revision) = &revision
+            && !candidates.contains(revision)
+        {
+            candidates.insert(0, revision.clone());
+        }
+        self.merge_chosen = revision.into_iter().collect();
+        self.show(RefDialog::MergeSeveral { candidates }, cx);
+    }
+
+    /// Ticks or unticks `name` in Merge Branches.
+    pub fn choose_for_merge(&mut self, name: &str, chosen: bool, cx: &mut Context<Self>) {
+        self.merge_chosen.retain(|other| other != name);
+        if chosen {
+            self.merge_chosen.push(name.to_owned());
+        }
+        cx.notify();
     }
 
     /// Rebases onto `onto`, keeping merges as `keep_merges` says, or as
@@ -1092,6 +1186,16 @@ impl RefsPanel {
                 let rev = rev.clone();
                 move |view, _, cx| view.squash_merge(rev.clone(), cx)
             })),
+            MenuItem::new(
+                "refs.merge-several",
+                format!("Merge with Other Branches into {current}…"),
+            )
+            .icon(LucideIcon::GitMerge)
+            .description("One merge commit for several branches")
+            .on_click(with(&this, {
+                let rev = rev.clone();
+                move |view, _, cx| view.merge_several(Some(rev.clone()), cx)
+            })),
             MenuItem::new("refs.rebase", format!("Rebase {current} onto {rev}"))
                 .icon(LucideIcon::GitPullRequestArrow)
                 .on_click(with(&this, {
@@ -1148,6 +1252,7 @@ impl RefsPanel {
                 !new.is_empty() && new != bonsai_git::stash_title(message)
             }
             Some(RefDialog::AddWorktree { .. }) => self.worktree_problem(cx).is_none(),
+            Some(RefDialog::MergeSeveral { .. }) => !self.merge_chosen.is_empty(),
             Some(RefDialog::AddSubmodule) => self.submodule_problem(cx).is_none(),
             Some(RefDialog::SyncTags { remote }) => {
                 matches!(self.loaded_tag_sync(remote), Some(Ok(sync)) if !sync.only_here.is_empty() || !sync.only_there.is_empty())
@@ -1415,6 +1520,15 @@ impl RefsPanel {
                 cx,
             ),
             RefDialog::ResetHard { target } => self.reset(target, ResetMode::Hard, cx),
+            RefDialog::MergeSeveral { candidates } => {
+                // In the list's order, so the merge commit's parents read
+                // as the sidebar does.
+                let chosen: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|name| self.merge_chosen.contains(name))
+                    .collect();
+                self.merge_revisions(chosen, MergeMode::Default, false, cx);
+            }
             RefDialog::Integrate { revision } => match self.integrate_mode {
                 IntegrateMode::Merge => self.merge(revision, cx),
                 IntegrateMode::SquashMerge => self.squash_merge(revision, cx),
@@ -2411,6 +2525,18 @@ impl RefsPanel {
                 "Remove",
                 true,
             ),
+            RefDialog::MergeSeveral { .. } => (
+                format!("Merge Branches into {current}"),
+                "Every branch you choose comes in through one merge commit, with each as a parent. If they conflict, nothing changes, and you can merge them one at a time instead."
+                    .to_owned(),
+                match self.merge_chosen.len() {
+                    0 | 1 => "Merge",
+                    2 => "Merge 2 Branches",
+                    3 => "Merge 3 Branches",
+                    _ => "Merge Branches",
+                },
+                false,
+            ),
             RefDialog::Integrate { revision } => match self.integrate_mode {
                 IntegrateMode::Merge => (
                     format!("Merge {revision} into {current}?"),
@@ -2709,6 +2835,53 @@ impl RefsPanel {
                         .children(paths),
                 )
             })
+            .when_some(
+                match &open {
+                    RefDialog::MergeSeveral { candidates } => Some(candidates.clone()),
+                    _ => None,
+                },
+                |this, candidates| {
+                    let rows = candidates.into_iter().enumerate().map(|(i, name)| {
+                        let checked = self.merge_chosen.contains(&name);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .text_sm()
+                            .child(
+                                Checkbox::new(SharedString::from(format!("refs.dialog.merge.{i}")))
+                                    .checked(checked)
+                                    .aria_label(name.clone())
+                                    .on_change(cx.listener({
+                                        let name = name.clone();
+                                        move |this, checked: &bool, _, cx| {
+                                            this.choose_for_merge(&name, *checked, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme.fonts.mono.clone())
+                                    .child(name),
+                            )
+                    });
+                    this.child(
+                        div()
+                            .id("refs.dialog.merge.list")
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(c.border)
+                            .py(px(4.))
+                            .children(rows),
+                    )
+                },
+            )
             .when(matches!(open, RefDialog::Integrate { .. }), |this| {
                 let selected = INTEGRATE_MODES
                     .iter()
@@ -3703,6 +3876,15 @@ fn tag_sync_description(
     }
 }
 
+/// `a`, `a and b`, or `a, b and c`.
+fn list_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bonsai_git::{Git, Remote, RemoteBranch, Repository};
@@ -4068,6 +4250,90 @@ mod tests {
         model.read_with(cx, |model, _| {
             assert_eq!(model.snapshot().unwrap().changes.len(), 0);
         });
+    }
+
+    #[gpui_kit::test]
+    fn merges_several_branches_and_unrelated_histories(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        for name in ["docs", "tests", "ci"] {
+            git(root, &["switch", "-qc", name, "main"]);
+            std::fs::write(root.join(name), name).unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", name]);
+        }
+        git(root, &["switch", "-q", "--orphan", "imported"]);
+        std::fs::write(root.join("imported"), "imported").unwrap();
+        git(root, &["add", "imported"]);
+        git(root, &["commit", "-qm", "imported"]);
+        git(root, &["switch", "-q", "main"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| {
+            panel.merge_several(Some("tests".into()), cx);
+        });
+        panel.read_with(cx, |panel, cx| {
+            let Some(RefDialog::MergeSeveral { candidates }) = panel.dialog() else {
+                panic!("Merge Branches is open");
+            };
+            assert_eq!(candidates, &["ci", "docs", "imported", "tests"]);
+            assert_eq!(panel.merge_chosen, ["tests"]);
+            assert!(panel.can_confirm(cx));
+        });
+        panel.update(cx, |panel, cx| {
+            panel.choose_for_merge("tests", false, cx);
+        });
+        panel.read_with(cx, |panel, cx| assert!(!panel.can_confirm(cx)));
+        panel.update(cx, |panel, cx| {
+            panel.choose_for_merge("tests", true, cx);
+            panel.choose_for_merge("ci", true, cx);
+            panel.choose_for_merge("docs", true, cx);
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert!(
+            ["ci", "docs", "tests"]
+                .iter()
+                .all(|f| root.join(f).exists())
+        );
+        let parents = std::process::Command::new("git")
+            .args(["show", "-s", "--format=%P", "HEAD"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        // main had nothing of its own, so Git fast-forwards to the first
+        // and merges the other two.
+        assert_eq!(
+            String::from_utf8_lossy(&parents.stdout)
+                .split_whitespace()
+                .count(),
+            3
+        );
+
+        // An unrelated history is refused, then joined on Merge Anyway.
+        panel.update(cx, |panel, cx| panel.merge("imported".into(), cx));
+        cx.run_until_parked();
+        assert!(!root.join("imported").exists());
+        panel.read_with(cx, |panel, _| assert!(panel.can_merge_anyway()));
+        panel.update(cx, RefsPanel::merge_anyway);
+        cx.run_until_parked();
+        assert!(root.join("imported").exists());
+        panel.read_with(cx, |panel, _| assert!(!panel.can_merge_anyway()));
     }
 
     #[gpui_kit::test]

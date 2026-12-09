@@ -88,7 +88,8 @@ pub use insights::{
     days_from_civil,
 };
 pub use integrate::{
-    BranchMerges, CherryPick, Integration, MergeMode, OperationAction, ResetMode, Side,
+    BranchMerges, CherryPick, Integration, MergeMode, OCTOPUS_CONFLICT, OperationAction, ResetMode,
+    Side, UNRELATED_HISTORIES, UNRELATED_IN_SEVERAL,
 };
 pub use lfs::{
     LfsLock, LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_locks, parse_lfs_patch,
