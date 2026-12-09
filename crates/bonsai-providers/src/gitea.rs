@@ -6,19 +6,28 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment,
-    DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull, Involvement,
-    Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget,
-    MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification,
-    NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
-    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
-    Response, Result, StateFilter, TimelineEvent, Verdict, Workflow, count_lines, draft_title,
-    github::next_link, percent_encode,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
+    CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient,
+    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
+    LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
+    NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person,
+    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
+    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, ReviewState,
+    Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow,
+    attachment_markdown, count_lines, draft_title,
+    github::next_link,
+    path_on_host, percent_encode,
+    types::{image_bytes, image_request},
 };
 
 mod readiness;
+mod search;
 
 const PER_PAGE: u32 = 50;
+/// The most pages of one long list that are read.
+const MAX_PAGES: usize = 10;
+/// The most reviews whose line comments are read, one request each.
+const MAX_COMMENTED_REVIEWS: usize = 50;
 /// How many comments' reactions are read at once.
 const REACTIONS_AT_ONCE: usize = 8;
 
@@ -73,6 +82,13 @@ impl<C: HttpClient> Gitea<C> {
             401 => Error::Unauthorized(self.host.clone()),
             404 => Error::NotFound,
             429 => Error::RateLimited(self.host.clone(), None),
+            403 if message.as_deref().and_then(required_scopes).is_some() => Error::MissingScope {
+                host: self.host.clone(),
+                scopes: message
+                    .as_deref()
+                    .and_then(required_scopes)
+                    .unwrap_or_default(),
+            },
             403 | 405 | 409 | 422 => match message {
                 Some(message) => Error::Rejected(message),
                 None => self.status(response.status),
@@ -115,6 +131,29 @@ impl<C: HttpClient> Gitea<C> {
             ))),
             None => Ok(first),
         }
+    }
+
+    /// An oldest-first list from `first`, read a page at a time: see
+    /// [`crate::http::newest_pages`].
+    async fn newest_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        first: String,
+    ) -> Result<Vec<T>> {
+        let prefix = format!("{}/", self.api);
+        let pages = crate::http::newest_pages(first, &prefix, MAX_PAGES, |url| {
+            self.send(Request::get(url), Some(token))
+        })
+        .await?;
+        let mut items = Vec::new();
+        for page in pages {
+            // Gitea answers `null` for an empty list.
+            items.extend(
+                self.parse::<Option<Vec<T>>>(&page.body)?
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(items)
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, token: &str, url: String) -> Result<T> {
@@ -233,6 +272,9 @@ impl<C: HttpClient> Gitea<C> {
         full_name: &str,
         query: &ItemQuery,
     ) -> Result<Page<PullRequest>> {
+        if let Some(search) = &query.search {
+            return self.search_pulls(token, full_name, query, search).await;
+        }
         let first = format!(
             "{}/pulls?state={}&sort=recentupdate&limit={PER_PAGE}",
             self.repo_url(full_name)?,
@@ -256,6 +298,9 @@ impl<C: HttpClient> Gitea<C> {
         full_name: &str,
         query: &ItemQuery,
     ) -> Result<Page<Issue>> {
+        if let Some(search) = &query.search {
+            return self.search_issues(token, full_name, query, search).await;
+        }
         let first = format!(
             "{}/issues?state={}&type=issues&limit={PER_PAGE}",
             self.repo_url(full_name)?,
@@ -287,7 +332,8 @@ impl<C: HttpClient> Gitea<C> {
             .collect())
     }
 
-    /// The review comments of a pull request's first 50 reviews.
+    /// The review comments of a pull request's reviews: of the newest
+    /// [`MAX_COMMENTED_REVIEWS`] that have any, when there are more.
     async fn review_comments(
         &self,
         token: &str,
@@ -295,7 +341,7 @@ impl<C: HttpClient> Gitea<C> {
         number: u64,
     ) -> Result<Vec<ReviewComment>> {
         let reviews: Vec<Review> = self
-            .get(
+            .newest_pages(
                 token,
                 format!(
                     "{}/pulls/{number}/reviews?limit={PER_PAGE}",
@@ -303,8 +349,10 @@ impl<C: HttpClient> Gitea<C> {
                 ),
             )
             .await?;
+        let commented: Vec<&Review> = reviews.iter().filter(|r| r.comments_count > 0).collect();
+        let newest = &commented[commented.len().saturating_sub(MAX_COMMENTED_REVIEWS)..];
         let mut comments = Vec::new();
-        for review in reviews.iter().filter(|r| r.comments_count > 0) {
+        for review in newest {
             let mut more: Vec<ReviewComment> = self
                 .get(
                     token,
@@ -316,13 +364,45 @@ impl<C: HttpClient> Gitea<C> {
                 )
                 .await?;
             comments.append(&mut more);
-            if comments.len() >= 100 {
-                break;
-            }
         }
         comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        comments.truncate(100);
         Ok(comments)
+    }
+}
+
+/// What the merge endpoint is sent. The title and message go by the names
+/// both Gitea and Forgejo read (`MergeTitleField`, `MergeMessageField`).
+fn merge_body(options: &MergeOptions) -> serde_json::Value {
+    let how = match options.method {
+        MergeMethod::Merge => "merge",
+        MergeMethod::Squash => "squash",
+        MergeMethod::Rebase => "rebase",
+    };
+    let mut body = json!({ "Do": how });
+    if options.writes_commit() {
+        if let Some(title) = options.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            body["MergeTitleField"] = json!(title.trim());
+        }
+        if let Some(message) = &options.message {
+            body["MergeMessageField"] = json!(message.trim());
+        }
+    }
+    // Left out, the repository's own default
+    // (`default_delete_branch_after_merge`) decides.
+    if let Some(delete) = options.delete_branch {
+        body["delete_branch_after_merge"] = json!(delete);
+    }
+    if let Some(sha) = &options.expected_head {
+        body["head_commit_id"] = json!(sha);
+    }
+    body
+}
+
+/// Gitea's 409 for a `head_commit_id` that is no longer the head.
+fn head_moved(error: Error) -> Error {
+    match error {
+        Error::Rejected(message) if message.contains("head out of date") => Error::HeadMoved,
+        other => other,
     }
 }
 
@@ -468,6 +548,19 @@ impl<C: HttpClient> Provider for Gitea<C> {
         Box::pin(self.list_issues(token, full_name, query))
     }
 
+    fn searches_items(&self, _: ItemKind) -> bool {
+        true
+    }
+
+    fn pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<PullRequest>> {
+        Box::pin(self.pull(token, full_name, number))
+    }
+
     fn create_pull_request<'a>(
         &'a self,
         token: &'a str,
@@ -510,7 +603,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
     ) -> BoxFuture<'a, Result<Vec<Comment>>> {
         Box::pin(async move {
             let comments: Vec<CommentBody> = self
-                .get(
+                .newest_pages(
                     token,
                     format!(
                         "{}/issues/{number}/comments?limit=100",
@@ -546,22 +639,18 @@ impl<C: HttpClient> Provider for Gitea<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>> {
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
-            let how = match method {
-                MergeMethod::Merge => "merge",
-                MergeMethod::Squash => "squash",
-                MergeMethod::Rebase => "rebase",
-            };
             self.send_json(
                 Request::post,
                 token,
                 format!("{}/pulls/{number}/merge", self.repo_url(full_name)?),
-                &json!({ "Do": how }),
+                &merge_body(options),
             )
-            .await?;
-            Ok(())
+            .await
+            .map_err(head_moved)?;
+            Ok(None)
         })
     }
 
@@ -725,6 +814,80 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 .await?;
             let release: ReleaseBody = self.parse(&response.body)?;
             Ok(release.into())
+        })
+    }
+
+    // An attachment belongs to an issue or pull request (`POST
+    // /repos/{owner}/{repo}/issues/{index}/assets`), so one being written
+    // has nowhere to put a file yet.
+    fn can_upload_attachments(&self, to: AttachTo) -> bool {
+        matches!(to, AttachTo::Item(..))
+    }
+
+    // `[attachment] MAX_SIZE`'s default since Gitea 1.21 (4 MB before);
+    // a server that takes less says so.
+    fn attachment_limit(&self) -> Option<u64> {
+        Some(2048 * 1024 * 1024)
+    }
+
+    fn upload_attachment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        to: AttachTo,
+        file: AssetUpload,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let AttachTo::Item(_, number) = to else {
+                return Err(Error::Rejected(
+                    "Gitea attaches files once the pull request or issue exists.".to_owned(),
+                ));
+            };
+            let url = format!(
+                "{}/issues/{number}/assets?name={}",
+                self.repo_url(full_name)?,
+                percent_encode(&file.name)
+            );
+            let body = FileBody::Multipart {
+                field: "attachment".to_owned(),
+                file_name: file.name.clone(),
+                content_type: file.content_type,
+                path: file.path,
+            };
+            let response = self
+                .send(Request::post(url, Vec::new()).file(body), Some(token))
+                .await?;
+            let asset: ReleaseAssetBody = self.parse(&response.body)?;
+            let name = if asset.name.is_empty() {
+                file.name
+            } else {
+                asset.name
+            };
+            Ok(attachment_markdown(&name, &asset.browser_download_url))
+        })
+    }
+
+    // Attachments live at `/attachments/<uuid>` on the host (or under the
+    // repository, `/owner/repo/attachments/<uuid>`), and are read with the
+    // token. Anything else on the host is read as anyone can, without it:
+    // the address is whatever a comment's author wrote.
+    fn fetch_image<'a>(
+        &'a self,
+        token: &'a str,
+        _full_name: &'a str,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let Some(path) = path_on_host(url, &self.host) else {
+                return Err(Error::NotFound);
+            };
+            let attachment = path.rsplit_once("/attachments/").is_some_and(|(_, id)| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+            let response = self
+                .send(image_request(url), attachment.then_some(token))
+                .await?;
+            image_bytes(response.body)
         })
     }
 
@@ -991,15 +1154,43 @@ impl<C: HttpClient> Provider for Gitea<C> {
     ) -> BoxFuture<'a, Result<Vec<TimelineEvent>>> {
         Box::pin(async move {
             let url = format!(
-                "{}/issues/{number}/timeline?limit=50",
+                "{}/issues/{number}/timeline?limit={PER_PAGE}",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let entries: Vec<TimelineEntry> = self.parse(&response.body)?;
+            let entries: Vec<TimelineEntry> = self.newest_pages(token, url).await?;
             Ok(entries
                 .into_iter()
                 .filter_map(TimelineEntry::into_event)
                 .collect())
+        })
+    }
+
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            // Gitea and Forgejo find only the pull request merged as this
+            // commit: its merge commit, or the commit a squash made.
+            let url = format!(
+                "{}/commits/{}/pull",
+                self.repo_url(full_name)?,
+                percent_encode(sha)
+            );
+            match self.send(Request::get(url), Some(token)).await {
+                Ok(response) => Ok(vec![
+                    self.parse::<Pull>(&response.body)?
+                        .into_pull_request(full_name),
+                ]),
+                Err(Error::NotFound) => Ok(Vec::new()),
+                Err(error) => Err(error),
+            }
         })
     }
 
@@ -1011,11 +1202,10 @@ impl<C: HttpClient> Provider for Gitea<C> {
     ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
         Box::pin(async move {
             let url = format!(
-                "{}/pulls/{number}/commits?limit=50",
+                "{}/pulls/{number}/commits?limit={PER_PAGE}",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let commits: Vec<HostCommit> = self.parse(&response.body)?;
+            let commits: Vec<HostCommit> = self.newest_pages(token, url).await?;
             Ok(commits.into_iter().map(HostCommit::into_commit).collect())
         })
     }
@@ -1125,6 +1315,16 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 )
                 .await?;
             }
+            // The base is the pull request's own field.
+            if let Some(base) = &edit.base {
+                self.send_json(
+                    Request::patch,
+                    token,
+                    format!("{}/pulls/{number}", self.repo_url(full_name)?),
+                    &json!({ "base": base }),
+                )
+                .await?;
+            }
             if let Some(labels) = &edit.labels {
                 // Labels are set by id.
                 let ids = self.label_ids(token, full_name, labels).await?;
@@ -1162,7 +1362,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        usernames: &'a [String],
+        reviewers: &'a [Reviewer],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.send_json(
@@ -1172,7 +1372,129 @@ impl<C: HttpClient> Provider for Gitea<C> {
                     "{}/pulls/{number}/requested_reviewers",
                     self.repo_url(full_name)?
                 ),
-                &json!({ "reviewers": usernames }),
+                &reviewers_body(reviewers),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_request_team_reviews(&self) -> bool {
+        true
+    }
+
+    /// The organization teams with access to the repository; a
+    /// repository a user owns has none.
+    fn reviewer_teams<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Reviewer>>> {
+        Box::pin(async move {
+            let teams: Option<Vec<TeamBody>> = match self
+                .get(token, format!("{}/teams", self.repo_url(full_name)?))
+                .await
+            {
+                Ok(teams) => teams,
+                Err(Error::NotFound) => None,
+                Err(error) => return Err(error),
+            };
+            Ok(teams
+                .unwrap_or_default()
+                .into_iter()
+                .map(|team| Reviewer::team(team.name))
+                .collect())
+        })
+    }
+
+    /// Each person's or team's latest review: Gitea keeps a review request
+    /// as a review too (`REQUEST_REVIEW`).
+    fn reviewer_states<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<ReviewerStatus>>>> {
+        Box::pin(async move {
+            let reviews: Vec<ReviewBody> = self
+                .newest_pages(
+                    token,
+                    format!(
+                        "{}/pulls/{number}/reviews?limit=50",
+                        self.repo_url(full_name)?
+                    ),
+                )
+                .await?;
+            Ok(Some(crate::types::fold_reviews(
+                reviews.into_iter().filter_map(ReviewBody::into_entry),
+            )))
+        })
+    }
+
+    fn can_remove_reviewers(&self) -> bool {
+        true
+    }
+
+    fn remove_reviewer<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send_json(
+                Request::delete_with,
+                token,
+                format!(
+                    "{}/pulls/{number}/requested_reviewers",
+                    self.repo_url(full_name)?
+                ),
+                &reviewers_body(std::slice::from_ref(reviewer)),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_rerequest_reviews(&self) -> bool {
+        true
+    }
+
+    /// Asking again is the same request: Gitea adds a new request for
+    /// anyone whose latest review isn't one.
+    fn rerequest_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.request_reviewers(token, full_name, number, std::slice::from_ref(reviewer))
+    }
+
+    fn can_dismiss_reviews(&self) -> bool {
+        true
+    }
+
+    fn dismiss_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        review_id: &'a str,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send_json(
+                Request::post,
+                token,
+                format!(
+                    "{}/pulls/{number}/reviews/{}/dismissals",
+                    self.repo_url(full_name)?,
+                    percent_encode(review_id)
+                ),
+                &json!({ "message": message }),
             )
             .await?;
             Ok(())
@@ -1192,24 +1514,17 @@ impl<C: HttpClient> Provider for Gitea<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: Option<MergeMethod>,
+        options: Option<&'a MergeOptions>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!("{}/pulls/{number}/merge", self.repo_url(full_name)?);
-            match method {
-                Some(method) => {
-                    let how = match method {
-                        MergeMethod::Merge => "merge",
-                        MergeMethod::Squash => "squash",
-                        MergeMethod::Rebase => "rebase",
-                    };
-                    self.send_json(
-                        Request::post,
-                        token,
-                        url,
-                        &json!({ "Do": how, "merge_when_checks_succeed": true }),
-                    )
-                    .await?;
+            match options {
+                Some(options) => {
+                    let mut body = merge_body(options);
+                    body["merge_when_checks_succeed"] = json!(true);
+                    self.send_json(Request::post, token, url, &body)
+                        .await
+                        .map_err(head_moved)?;
                 }
                 None => {
                     self.send(Request::delete(url), Some(token)).await?;
@@ -1217,6 +1532,29 @@ impl<C: HttpClient> Provider for Gitea<C> {
             }
             Ok(())
         })
+    }
+
+    /// The repository's "Delete pull request branch after merge by
+    /// default" (`default_delete_branch_after_merge`).
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async move {
+            let response = self
+                .send(Request::get(self.repo_url(full_name)?), Some(token))
+                .await?;
+            let repo: serde_json::Value = self.parse(&response.body)?;
+            Ok(repo
+                .get("default_delete_branch_after_merge")
+                .and_then(serde_json::Value::as_bool))
+        })
+    }
+
+    fn branch_setting_is_repository_wide(&self) -> bool {
+        true
     }
 
     fn merge_readiness<'a>(
@@ -1396,38 +1734,53 @@ impl<C: HttpClient> Provider for Gitea<C> {
             let threads: Vec<ThreadBody> = self.get(token, url).await?;
             Ok(threads
                 .into_iter()
-                .map(|thread| {
-                    let subject = match thread.subject.kind.as_str() {
-                        "Pull" => NotificationSubject::PullRequest,
-                        "Issue" => NotificationSubject::Issue,
-                        "Commit" => NotificationSubject::Commit,
-                        _ => NotificationSubject::Other,
-                    };
-                    let number = match subject {
-                        NotificationSubject::PullRequest | NotificationSubject::Issue => thread
-                            .subject
-                            .url
-                            .as_deref()
-                            .and_then(|url| url.rsplit('/').next())
-                            .and_then(|last| last.parse().ok()),
-                        _ => None,
-                    };
-                    let reason = match thread.subject.state.as_deref() {
-                        Some("closed") => "Closed",
-                        Some("merged") => "Merged",
-                        _ => "Updated",
-                    };
-                    Notification {
-                        id: thread.id.to_string(),
-                        title: thread.subject.title,
-                        subject,
-                        number,
-                        reason: reason.to_owned(),
-                        web_url: thread.subject.html_url.filter(|url| !url.is_empty()),
-                        updated_at: thread.updated_at,
-                    }
-                })
+                .map(|thread| thread_notification(thread, Some(full_name)))
                 .collect())
+        })
+    }
+
+    fn can_list_all_notifications(&self) -> bool {
+        true
+    }
+
+    fn all_notifications<'a>(
+        &'a self,
+        token: &'a str,
+        _last_modified: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NotificationPoll>> {
+        Box::pin(async move {
+            let url = format!("{}/notifications?status-types=unread&limit=50", self.api);
+            let threads: Vec<ThreadBody> = self.get(token, url).await?;
+            Ok(NotificationPoll {
+                notifications: Some(
+                    threads
+                        .into_iter()
+                        .map(|thread| thread_notification(thread, None))
+                        .collect(),
+                ),
+                last_modified: None,
+                poll_interval: None,
+            })
+        })
+    }
+
+    fn mark_all_notifications_read<'a>(
+        &'a self,
+        token: &'a str,
+        read_before: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut url = format!(
+                "{}/notifications?status-types=unread&to-status=read",
+                self.api
+            );
+            if let Some(at) = read_before {
+                url.push_str("&last_read_at=");
+                url.push_str(&percent_encode(at));
+            }
+            self.send(Request::put(url, Vec::new()), Some(token))
+                .await?;
+            Ok(())
         })
     }
 
@@ -1695,6 +2048,90 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn can_list_artifacts(&self) -> bool {
+        true
+    }
+
+    /// Gitea 1.24 and Forgejo 16 list a run's artifacts, like GitHub; they
+    /// list only the ones `actions/upload-artifact@v4` and later made,
+    /// which are the ones they can download.
+    fn ci_artifacts<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<CiArtifact>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/runs/{run}/artifacts?limit={PER_PAGE}",
+                self.repo_url(full_name)?
+            );
+            let list = match self.get::<ArtifactList>(token, url).await {
+                Ok(list) => list.artifacts.unwrap_or_default(),
+                Err(Error::NotFound) => return Err(no_api("list CI artifacts")),
+                Err(error) => return Err(error),
+            };
+            let mut artifacts: Vec<CiArtifact> = list
+                .into_iter()
+                .map(|artifact| CiArtifact {
+                    id: artifact.id.to_string(),
+                    file_name: format!(
+                        "{}.zip",
+                        crate::types::safe_file_name(&artifact.name, "artifact")
+                    ),
+                    name: artifact.name,
+                    size: artifact.size_in_bytes,
+                    expired: artifact.expired,
+                    expires_at: set_time(artifact.expires_at),
+                    download_url: None,
+                })
+                .collect();
+            // The ones that can still be downloaded first.
+            artifacts.sort_by(|a, b| (a.expired, &a.name).cmp(&(b.expired, &b.name)));
+            Ok(artifacts)
+        })
+    }
+
+    /// The server answers with a redirect to a signed link on itself, or
+    /// to its storage, which the client follows without the token.
+    fn download_ci_artifact<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        artifact: &'a CiArtifact,
+        dest: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/artifacts/{}/zip",
+                self.repo_url(full_name)?,
+                percent_encode(&artifact.id)
+            );
+            let request = Request::get(url)
+                .header("Accept", "*/*")
+                .header("User-Agent", "Bonsai")
+                .header("Authorization", format!("token {token}"));
+            let response = self
+                .client
+                .download(request, dest)
+                .await
+                .map_err(|message| Error::Network {
+                    host: self.host.clone(),
+                    message,
+                })?;
+            if response.is_success() {
+                Ok(())
+            } else if response.status == 404 {
+                Err(Error::Rejected(
+                    "This artifact has expired or was deleted, so the server no longer has it."
+                        .into(),
+                ))
+            } else {
+                Err(self.error(&response))
+            }
+        })
+    }
+
     fn cancel_ci_run<'a>(
         &'a self,
         token: &'a str,
@@ -1754,6 +2191,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
         full_name: &'a str,
         workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!(
@@ -1761,10 +2199,12 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 self.repo_url(full_name)?,
                 percent_encode(workflow)
             );
-            match self
-                .send_json(Request::post, token, url, &json!({ "ref": branch }))
-                .await
-            {
+            // Both take inputs as a map of strings.
+            let mut body = json!({ "ref": branch });
+            if !inputs.inputs.is_empty() {
+                body["inputs"] = serde_json::Value::Object(inputs.inputs_as_strings());
+            }
+            match self.send_json(Request::post, token, url, &body).await {
                 Ok(_) => Ok(()),
                 Err(Error::NotFound) => Err(Error::Rejected(format!(
                     "{} couldn't find {workflow} on {branch}, or can't start workflows through its API.",
@@ -1931,6 +2371,7 @@ fn runs_from_tasks(tasks: Vec<ActionTask>) -> Vec<CiRun> {
         };
         runs.push((
             CiRun {
+                awaiting_approval: false,
                 id: task.run_number,
                 name: task.workflow_id.unwrap_or_else(|| "Workflow".into()),
                 title: task.display_title.unwrap_or_default(),
@@ -1959,6 +2400,24 @@ fn runs_from_tasks(tasks: Vec<ActionTask>) -> Vec<CiRun> {
             run
         })
         .collect()
+}
+
+/// A run's artifacts, as Gitea and Forgejo list them (GitHub's shape).
+#[derive(Deserialize)]
+struct ArtifactList {
+    /// `null` when there are none.
+    artifacts: Option<Vec<ArtifactBody>>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactBody {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    size_in_bytes: Option<u64>,
+    #[serde(default)]
+    expired: bool,
+    expires_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2017,6 +2476,7 @@ impl ActionRun {
             .unwrap_or("Workflow")
             .to_owned();
         CiRun {
+            awaiting_approval: false,
             id: self.id,
             state: action_state(&self.status, self.conclusion.as_deref()),
             title: self
@@ -2152,6 +2612,68 @@ struct User {
     avatar_url: Option<String>,
 }
 
+/// An organization team, as review requests name it.
+#[derive(Deserialize)]
+struct TeamBody {
+    name: String,
+}
+
+/// One of a pull request's reviews, or a request for one.
+#[derive(Deserialize)]
+struct ReviewBody {
+    id: u64,
+    user: Option<User>,
+    team: Option<TeamBody>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    dismissed: bool,
+}
+
+impl ReviewBody {
+    fn into_entry(self) -> Option<crate::types::ReviewEntry> {
+        let state = match self.state.as_str() {
+            _ if self.dismissed => ReviewState::Dismissed,
+            "APPROVED" => ReviewState::Approved,
+            "REQUEST_CHANGES" => ReviewState::ChangesRequested,
+            "COMMENT" => ReviewState::Commented,
+            "REQUEST_REVIEW" => ReviewState::Requested,
+            // A review still being written, the account's own.
+            _ => return None,
+        };
+        let (reviewer, display_name, avatar_url) = match (self.team, self.user) {
+            (Some(team), _) => (Reviewer::team(team.name), None, None),
+            (None, Some(user)) => (
+                Reviewer::Person(user.login),
+                user.full_name.filter(|n| !n.is_empty()),
+                user.avatar_url,
+            ),
+            (None, None) => return None,
+        };
+        Some(crate::types::ReviewEntry {
+            reviewer,
+            display_name,
+            avatar_url,
+            state,
+            id: Some(self.id.to_string()),
+        })
+    }
+}
+
+/// The body that asks or stops asking `reviewers`: people by login,
+/// teams by name.
+fn reviewers_body(reviewers: &[Reviewer]) -> serde_json::Value {
+    let (teams, people): (Vec<&Reviewer>, Vec<&Reviewer>) =
+        reviewers.iter().partition(|r| r.is_team());
+    let mut body = json!({
+        "reviewers": people.iter().map(|r| r.key()).collect::<Vec<_>>(),
+    });
+    if !teams.is_empty() {
+        body["team_reviewers"] = json!(teams.iter().map(|r| r.key()).collect::<Vec<_>>());
+    }
+    body
+}
+
 #[derive(Deserialize)]
 struct Titled {
     title: String,
@@ -2260,6 +2782,7 @@ impl ReviewComment {
         let line = (self.position > 0).then_some(self.position);
         LineComment {
             start_line: None,
+            old_start_line: None,
             path: self.path,
             old_line: line
                 .is_none()
@@ -2444,6 +2967,9 @@ struct Pull {
     labels: Vec<LabelBody>,
     #[serde(default)]
     requested_reviewers: Option<Vec<User>>,
+    /// Since Gitea 1.23.
+    #[serde(default)]
+    requested_reviewers_teams: Option<Vec<TeamBody>>,
     #[serde(default)]
     assignees: Option<Vec<User>>,
     milestone: Option<MilestoneBody>,
@@ -2502,7 +3028,13 @@ impl Pull {
                 .requested_reviewers
                 .unwrap_or_default()
                 .into_iter()
-                .map(|r| r.login)
+                .map(|r| Reviewer::Person(r.login))
+                .chain(
+                    self.requested_reviewers_teams
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|team| Reviewer::team(team.name)),
+                )
                 .collect(),
             assignees: logins(self.assignees),
             milestone: self.milestone.map(MilestoneBody::into_milestone),
@@ -2679,6 +3211,55 @@ struct ThreadBody {
     id: u64,
     updated_at: String,
     subject: ThreadSubject,
+    repository: Option<ThreadRepository>,
+}
+
+/// A notification thread, about `full_name` when it's known already.
+fn thread_notification(thread: ThreadBody, full_name: Option<&str>) -> Notification {
+    let subject = match thread.subject.kind.as_str() {
+        "Pull" => NotificationSubject::PullRequest,
+        "Issue" => NotificationSubject::Issue,
+        "Commit" => NotificationSubject::Commit,
+        _ => NotificationSubject::Other,
+    };
+    let number = match subject {
+        NotificationSubject::PullRequest | NotificationSubject::Issue => thread
+            .subject
+            .url
+            .as_deref()
+            .and_then(|url| url.rsplit('/').next())
+            .and_then(|last| last.parse().ok()),
+        _ => None,
+    };
+    let reason = match thread.subject.state.as_deref() {
+        Some("closed") => "Closed",
+        Some("merged") => "Merged",
+        _ => "Updated",
+    };
+    let (repository, repository_url) = match thread.repository {
+        Some(repository) => (
+            Some(repository.full_name),
+            repository.html_url.filter(|url| !url.is_empty()),
+        ),
+        None => (full_name.map(str::to_owned), None),
+    };
+    Notification {
+        id: thread.id.to_string(),
+        title: thread.subject.title,
+        subject,
+        number,
+        reason: reason.to_owned(),
+        web_url: thread.subject.html_url.filter(|url| !url.is_empty()),
+        updated_at: thread.updated_at,
+        repository,
+        repository_url,
+    }
+}
+
+#[derive(Deserialize)]
+struct ThreadRepository {
+    full_name: String,
+    html_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2689,6 +3270,16 @@ struct ThreadSubject {
     #[serde(rename = "type")]
     kind: String,
     state: Option<String>,
+}
+
+/// The scopes in Gitea's and Forgejo's refusal of a token without them:
+/// "token does not have at least one of required scope(s), required=[write:repository], token scope=read:repository",
+/// or in older versions "…required scope(s): [write:repository]".
+fn required_scopes(message: &str) -> Option<Vec<String>> {
+    let rest = message.strip_prefix("token does not have at least one of required scope(s)")?;
+    let list = rest.split_once('[')?.1.split_once(']')?.0;
+    let scopes = crate::token::scope_list(list);
+    (!scopes.is_empty()).then_some(scopes)
 }
 
 #[cfg(test)]

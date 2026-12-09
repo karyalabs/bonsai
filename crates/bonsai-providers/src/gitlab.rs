@@ -1,19 +1,27 @@
 //! GitLab.com and self-managed GitLab: OAuth with PKCE through a loopback
 //! redirect, or a personal access token, and REST v4.
 
+use std::fmt::Write as _;
+
 use futures::stream::{self, StreamExt as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiArtifact,
-    CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull,
-    Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
-    LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository,
-    Notification, NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit,
-    PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
-    RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
-    draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
+    CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient,
+    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
+    LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
+    NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page,
+    PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
+    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
+    Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent,
+    Verdict, Workflow, draft_title, form_encode,
+    github::next_link,
+    oauth::Tokens,
+    path_on_host, percent_encode,
+    token::{Expiry, TokenInfo, TokenKind},
+    types::{image_bytes, image_request},
 };
 
 mod readiness;
@@ -52,6 +60,48 @@ impl<C: HttpClient> GitLab<C> {
             api: format!("https://{host}/api/v4"),
             host,
         }
+    }
+
+    /// The account's pending to-dos, the newest 100, as notifications.
+    async fn pending_todos(&self, token: &str) -> Result<Vec<Notification>> {
+        let url = format!("{}/todos?state=pending&per_page=100", self.api);
+        let response = self.send(Request::get(url), Some(token)).await?;
+        let todos: Vec<TodoBody> = self.parse(&response.body)?;
+        Ok(todos
+            .into_iter()
+            .map(|todo| {
+                let subject = match todo.target_type.as_str() {
+                    "MergeRequest" => NotificationSubject::PullRequest,
+                    "Issue" => NotificationSubject::Issue,
+                    "Commit" => NotificationSubject::Commit,
+                    _ => NotificationSubject::Other,
+                };
+                let target = todo.target.unwrap_or_default();
+                let number = match subject {
+                    NotificationSubject::PullRequest | NotificationSubject::Issue => target.iid,
+                    _ => None,
+                };
+                let title = target
+                    .title
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(todo.body);
+                let repository = todo.project.map(|project| project.path_with_namespace);
+                let repository_url = repository
+                    .as_ref()
+                    .map(|path| format!("https://{}/{path}", self.host));
+                Notification {
+                    id: todo.id.to_string(),
+                    title,
+                    subject,
+                    number,
+                    reason: crate::types::reason_text(&todo.action_name),
+                    web_url: todo.target_url,
+                    updated_at: todo.updated_at,
+                    repository,
+                    repository_url,
+                }
+            })
+            .collect())
     }
 
     /// The page to open in the browser to sign in. The user returns to
@@ -183,6 +233,25 @@ impl<C: HttpClient> GitLab<C> {
         Ok(pages)
     }
 
+    /// An oldest-first list from `first`, read a page at a time: see
+    /// [`crate::http::newest_pages`].
+    async fn newest_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        first: String,
+    ) -> Result<Vec<T>> {
+        let prefix = format!("{}/", self.api);
+        let pages = crate::http::newest_pages(first, &prefix, MAX_PAGES, |url| {
+            self.send(Request::get(url), Some(token))
+        })
+        .await?;
+        let mut items = Vec::new();
+        for page in pages {
+            items.extend(self.parse::<Vec<T>>(&page.body)?);
+        }
+        Ok(items)
+    }
+
     fn error(&self, response: &Response) -> Error {
         match response.status {
             401 => Error::Unauthorized(self.host.clone()),
@@ -193,6 +262,10 @@ impl<C: HttpClient> GitLab<C> {
                     .and_then(|r| r.parse().ok()),
             ),
             404 => Error::NotFound,
+            403 if insufficient_scope(&response.body).is_some() => Error::MissingScope {
+                host: self.host.clone(),
+                scopes: insufficient_scope(&response.body).unwrap_or_default(),
+            },
             400 | 403 | 409 | 422 => serde_json::from_slice::<Value>(&response.body)
                 .ok()
                 .and_then(|body| describe(&body))
@@ -280,6 +353,61 @@ impl<C: HttpClient> GitLab<C> {
     }
 }
 
+/// What the merge endpoint is sent: the project decides merge commit or
+/// fast-forward, so a request can only ask to squash.
+fn merge_body(options: &MergeOptions) -> Value {
+    let squash = options.method == MergeMethod::Squash;
+    let mut body = json!({ "squash": squash });
+    if options.writes_commit()
+        && let Some(message) = options.full_message()
+    {
+        let field = if squash {
+            "squash_commit_message"
+        } else {
+            "merge_commit_message"
+        };
+        body[field] = json!(message);
+    }
+    // Left out, the merge request's own "Delete source branch"
+    // (`force_remove_source_branch`) decides.
+    if let Some(delete) = options.delete_branch {
+        body["should_remove_source_branch"] = json!(delete);
+    }
+    if let Some(sha) = &options.expected_head {
+        body["sha"] = json!(sha);
+    }
+    body
+}
+
+/// GitLab's 409 for a `sha` that is no longer the source branch's head.
+fn head_moved(error: Error) -> Error {
+    match error {
+        Error::Rejected(message) if message.contains("SHA does not match") => Error::HeadMoved,
+        other => other,
+    }
+}
+
+/// The scopes, any one of them, that GitLab's `insufficient_scope` refusal
+/// says would allow the request: `{"error": "insufficient_scope",
+/// "scope": "api read_api"}`.
+fn insufficient_scope(body: &[u8]) -> Option<Vec<String>> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    (body.get("error")?.as_str()? == "insufficient_scope").then_some(())?;
+    let scopes = crate::token::scope_list(body.get("scope")?.as_str()?);
+    (!scopes.is_empty()).then_some(scopes)
+}
+
+/// What Bonsai can't do with these scopes, and the token's details.
+fn gitlab_token_info(kind: TokenKind, scopes: Vec<String>, expiry: Expiry) -> TokenInfo {
+    TokenInfo {
+        kind,
+        shortfalls: crate::token::gitlab_shortfalls(&scopes),
+        scopes: Some(scopes),
+        expiry,
+        note: None,
+    }
+}
+
 /// GitLab's `message` is a string, or an object of field errors such as
 /// `{"name": ["has already been taken"]}`.
 fn describe(body: &Value) -> Option<String> {
@@ -338,6 +466,58 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 display_name: user.name.filter(|n| !n.is_empty()),
                 avatar_url: user.avatar_url,
             })
+        })
+    }
+
+    /// An access token (personal, project or group) describes itself at
+    /// `personal_access_tokens/self`; an OAuth token at `/oauth/token/info`.
+    fn token_info<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<TokenInfo>> {
+        Box::pin(async move {
+            let own = self
+                .send(
+                    Request::get(format!("{}/personal_access_tokens/self", self.api)),
+                    Some(token),
+                )
+                .await;
+            match own {
+                Ok(response) => {
+                    let body: AccessTokenBody = self.parse(&response.body)?;
+                    let expiry = match body.expires_at.as_deref() {
+                        None => Expiry::Never,
+                        // A date Bonsai can't read isn't "never".
+                        Some(date) => {
+                            crate::token::parse_date(date).map_or(Expiry::Unknown, Expiry::At)
+                        }
+                    };
+                    return Ok(gitlab_token_info(TokenKind::Personal, body.scopes, expiry));
+                }
+                Err(error @ (Error::Network { .. } | Error::RateLimited(..))) => {
+                    return Err(error);
+                }
+                // Not an access token: an OAuth one, perhaps.
+                Err(_) => {}
+            }
+            let oauth = self
+                .send(
+                    Request::get(format!("https://{}/oauth/token/info", self.host)),
+                    Some(token),
+                )
+                .await;
+            match oauth {
+                Ok(response) => {
+                    let body: OAuthInfoBody = self.parse(&response.body)?;
+                    let expiry = match body.expires_in {
+                        Some(seconds) => Expiry::At(crate::token::now() + seconds),
+                        None => Expiry::Never,
+                    };
+                    Ok(gitlab_token_info(TokenKind::OAuth, body.scope, expiry))
+                }
+                Err(error @ (Error::Network { .. } | Error::RateLimited(..))) => Err(error),
+                Err(_) => Ok(TokenInfo {
+                    note: Some("GitLab didn't report this token's scopes.".to_owned()),
+                    ..TokenInfo::unknown(ProviderKind::GitLab)
+                }),
+            }
         })
     }
 
@@ -443,8 +623,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 StateFilter::Closed | StateFilter::All => "all",
             };
             let first = format!(
-                "{}/merge_requests?state={state}&order_by=updated_at&sort=desc&per_page={PER_PAGE}",
-                self.project_url(full_name)
+                "{}/merge_requests?state={state}&order_by=updated_at&sort=desc&per_page={PER_PAGE}{}",
+                self.project_url(full_name),
+                search_params(query, true)
             );
             let url = self.page_url(first, query.cursor.as_ref())?;
             let response = self.send(Request::get(url), Some(token)).await?;
@@ -473,8 +654,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 StateFilter::All => "all",
             };
             let first = format!(
-                "{}/issues?state={state}&order_by=updated_at&sort=desc&per_page={PER_PAGE}",
-                self.project_url(full_name)
+                "{}/issues?state={state}&order_by=updated_at&sort=desc&per_page={PER_PAGE}{}",
+                self.project_url(full_name),
+                search_params(query, false)
             );
             let url = self.page_url(first, query.cursor.as_ref())?;
             let response = self.send(Request::get(url), Some(token)).await?;
@@ -484,6 +666,10 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 next: response.header("link").and_then(next_link),
             })
         })
+    }
+
+    fn searches_items(&self, _: ItemKind) -> bool {
+        true
     }
 
     fn create_pull_request<'a>(
@@ -541,15 +727,20 @@ impl<C: HttpClient> Provider for GitLab<C> {
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<Comment>>> {
         Box::pin(async move {
+            // Newest first, so a long conversation that runs past the
+            // pages read keeps its latest; turned around below.
             let url = format!(
-                "{}/{}/{number}/notes?sort=asc&order_by=created_at&per_page=100",
+                "{}/{}/{number}/notes?sort=desc&order_by=created_at&per_page=100",
                 self.project_url(full_name),
                 item_path(kind)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let notes: Vec<Note> = self.parse(&response.body)?;
+            let mut notes = Vec::new();
+            for page in self.pages(token, url).await? {
+                notes.extend(self.parse::<Vec<Note>>(&page.body)?);
+            }
             let comments: Vec<Comment> = notes
                 .into_iter()
+                .rev()
                 // System notes are GitLab's own ("added 1 commit").
                 // Line comments show in Files.
                 .filter(|note| !note.system && note.position.is_none())
@@ -582,12 +773,10 @@ impl<C: HttpClient> Provider for GitLab<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>> {
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
-            // The project decides merge commit or fast-forward; a request
-            // can only ask to squash.
-            let body = json!({ "squash": method == MergeMethod::Squash });
+            let body = merge_body(options);
             self.send(
                 Request::put(
                     format!(
@@ -599,8 +788,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 .header("Content-Type", "application/json"),
                 Some(token),
             )
-            .await?;
-            Ok(())
+            .await
+            .map_err(head_moved)?;
+            Ok(None)
         })
     }
 
@@ -749,6 +939,10 @@ impl<C: HttpClient> Provider for GitLab<C> {
         true
     }
 
+    fn can_comment_on_line_ranges(&self) -> bool {
+        true
+    }
+
     fn submit_review<'a>(
         &'a self,
         token: &'a str,
@@ -839,6 +1033,70 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     .await
                     .map(|_| ()),
             }
+        })
+    }
+
+    fn can_upload_attachments(&self, _to: AttachTo) -> bool {
+        true
+    }
+
+    // The default maximum attachment size (Admin > Settings > Account and
+    // limit), and GitLab.com's.
+    fn attachment_limit(&self) -> Option<u64> {
+        Some(100 * 1024 * 1024)
+    }
+
+    // A project upload (`POST /projects/:id/uploads`) needs no pull request
+    // or issue, and answers with the Markdown to show it.
+    fn upload_attachment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _to: AttachTo,
+        file: AssetUpload,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let body = FileBody::Multipart {
+                field: "file".to_owned(),
+                file_name: file.name,
+                content_type: file.content_type,
+                path: file.path,
+            };
+            let response = self
+                .send(
+                    Request::post(
+                        format!("{}/uploads", self.project_url(full_name)),
+                        Vec::new(),
+                    )
+                    .file(body),
+                    Some(token),
+                )
+                .await?;
+            let upload: UploadBody = self.parse(&response.body)?;
+            Ok(upload.markdown)
+        })
+    }
+
+    // An upload's page (`/group/project/uploads/<secret>/<name>`, or
+    // `/-/project/<id>/uploads/…`) needs a browser's sign-in on a private
+    // project; the API serves the same file to a token (GitLab 17.4).
+    // Anything else on the host is read as anyone can, without the token:
+    // the address is whatever a comment's author wrote.
+    fn fetch_image<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let Some(path) = path_on_host(url, &self.host) else {
+                return Err(Error::NotFound);
+            };
+            let request = match self.upload_api_url(full_name, path) {
+                Some(api) => self.send(image_request(api), Some(token)),
+                None => self.send(image_request(url), None),
+            };
+            image_bytes(request.await?.body)
         })
     }
 
@@ -957,8 +1215,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 "{}/merge_requests/{number}/discussions?per_page=100",
                 self.project_url(full_name)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let discussions: Vec<Discussion> = self.parse(&response.body)?;
+            let discussions: Vec<Discussion> = self.newest_pages(token, url).await?;
             Ok(discussions
                 .into_iter()
                 .flat_map(|d| {
@@ -968,8 +1225,22 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 .filter(|(_, note)| !note.system)
                 .filter_map(|(thread, note)| {
                     let position = note.position?;
+                    // A range's first line, when it isn't its last.
+                    let start = position
+                        .line_range
+                        .as_ref()
+                        .and_then(|range| range.start.as_ref())
+                        .filter(|start| {
+                            (start.old_line, start.new_line)
+                                != (position.old_line, position.new_line)
+                        });
+                    let (start_line, old_start_line) = range_start(
+                        start.map(|s| (s.old_line, s.new_line)),
+                        position.new_line.is_none(),
+                    );
                     Some(LineComment {
-                        start_line: None,
+                        start_line,
+                        old_start_line,
                         path: position.new_path.or(position.old_path)?,
                         line: position.new_line,
                         old_line: position
@@ -1025,8 +1296,13 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     host: self.host.clone(),
                     message: "a discussion without notes".to_owned(),
                 })?;
+            let (start_line, old_start_line) = range_start(
+                target.start.map(|s| (s.old_line, s.new_line)),
+                target.new_line.is_none(),
+            );
             Ok(LineComment {
-                start_line: None,
+                start_line,
+                old_start_line,
                 path: target.path.clone(),
                 line: target.new_line,
                 old_line: target
@@ -1151,13 +1427,22 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 item_path(kind)
             );
             let mut events = Vec::new();
-            let response = self
-                .send(
-                    Request::get(format!("{base}/resource_label_events?per_page=100")),
-                    Some(token),
-                )
-                .await?;
-            let labels: Vec<LabelEvent> = self.parse(&response.body)?;
+            // Three lists, asked at once.
+            let (labels, milestones, states) = futures::join!(
+                self.newest_pages::<LabelEvent>(
+                    token,
+                    format!("{base}/resource_label_events?per_page=100")
+                ),
+                self.newest_pages::<MilestoneEvent>(
+                    token,
+                    format!("{base}/resource_milestone_events?per_page=100"),
+                ),
+                self.newest_pages::<StateEvent>(
+                    token,
+                    format!("{base}/resource_state_events?per_page=100")
+                ),
+            );
+            let labels = labels?;
             events.extend(labels.into_iter().filter_map(|e| {
                 let label = e.label?.name;
                 Some(TimelineEvent {
@@ -1170,13 +1455,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     },
                 })
             }));
-            let response = self
-                .send(
-                    Request::get(format!("{base}/resource_milestone_events?per_page=100")),
-                    Some(token),
-                )
-                .await?;
-            let milestones: Vec<MilestoneEvent> = self.parse(&response.body)?;
+            let milestones = milestones?;
             events.extend(milestones.into_iter().filter_map(|e| {
                 let title = e.milestone?.title;
                 Some(TimelineEvent {
@@ -1189,13 +1468,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     },
                 })
             }));
-            let response = self
-                .send(
-                    Request::get(format!("{base}/resource_state_events?per_page=100")),
-                    Some(token),
-                )
-                .await?;
-            let states: Vec<StateEvent> = self.parse(&response.body)?;
+            let states = states?;
             events.extend(states.into_iter().filter_map(|e| {
                 let kind = match e.state.as_str() {
                     "closed" => EventKind::Closed,
@@ -1225,9 +1498,12 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 "{}/merge_requests/{number}/commits?per_page=100",
                 self.project_url(full_name)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let commits: Vec<MergeRequestCommit> = self.parse(&response.body)?;
-            // GitLab lists the newest first.
+            // GitLab lists the newest first, so the pages read from the
+            // start are the newest.
+            let mut commits: Vec<MergeRequestCommit> = Vec::new();
+            for page in self.pages(token, url).await? {
+                commits.extend(self.parse::<Vec<MergeRequestCommit>>(&page.body)?);
+            }
             Ok(commits
                 .into_iter()
                 .rev()
@@ -1242,6 +1518,36 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     web_url: commit.web_url,
                     sha: commit.id,
                 })
+                .collect())
+        })
+    }
+
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/repository/commits/{}/merge_requests?per_page=100",
+                self.project_url(full_name),
+                percent_encode(sha)
+            );
+            let requests: Vec<MergeRequest> = match self.send(Request::get(url), Some(token)).await
+            {
+                Ok(response) => self.parse(&response.body)?,
+                // A commit GitLab hasn't seen.
+                Err(Error::NotFound) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            };
+            Ok(requests
+                .into_iter()
+                .map(MergeRequest::into_pull_request)
                 .collect())
         })
     }
@@ -1380,6 +1686,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
             if let Some(labels) = &edit.labels {
                 body.insert("labels".to_owned(), json!(labels.join(",")));
             }
+            if let Some(base) = &edit.base {
+                body.insert("target_branch".to_owned(), json!(base));
+            }
             if body.is_empty() {
                 return Ok(());
             }
@@ -1491,6 +1800,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
             Ok(pipelines
                 .into_iter()
                 .map(|pipeline| CiRun {
+                    awaiting_approval: false,
                     id: pipeline.id,
                     state: status_state(&pipeline.status),
                     name: pipeline.name.unwrap_or_else(|| "Pipeline".into()),
@@ -1564,6 +1874,29 @@ impl<C: HttpClient> Provider for GitLab<C> {
         true
     }
 
+    fn can_set_run_variables(&self) -> bool {
+        true
+    }
+
+    fn can_play_jobs(&self) -> bool {
+        true
+    }
+
+    /// Runs a manual job (`POST /projects/:id/jobs/:job_id/play`).
+    fn play_ci_job<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        job: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let job: u64 = job.parse().map_err(|_| Error::NotFound)?;
+            let url = format!("{}/jobs/{job}/play", self.project_url(full_name));
+            self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
+        })
+    }
+
     fn workflows<'a>(
         &'a self,
         _token: &'a str,
@@ -1584,12 +1917,20 @@ impl<C: HttpClient> Provider for GitLab<C> {
         full_name: &'a str,
         _workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!("{}/pipeline", self.project_url(full_name));
+            // `spec:inputs` are typed; variables are strings.
+            let mut body = json!({ "ref": branch });
+            if !inputs.inputs.is_empty() {
+                body["inputs"] = serde_json::Value::Object(inputs.inputs_as_json());
+            }
+            if !inputs.variables.is_empty() {
+                body["variables"] = serde_json::Value::Array(inputs.variables_as_list());
+            }
             self.send(
-                Request::post(url, json!({ "ref": branch }).to_string())
-                    .header("Content-Type", "application/json"),
+                Request::post(url, body.to_string()).header("Content-Type", "application/json"),
                 Some(token),
             )
             .await?;
@@ -1606,6 +1947,83 @@ impl<C: HttpClient> Provider for GitLab<C> {
         Box::pin(async move {
             let url = format!("{}/pipelines/{id}/cancel", self.project_url(full_name));
             self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
+        })
+    }
+
+    /// Deployment approvals are GitLab Premium's; elsewhere no deployment
+    /// is ever blocked, so none is listed.
+    fn can_approve_deployments(&self) -> bool {
+        true
+    }
+
+    /// The pipeline's deployments blocked on an approval
+    /// (`GET /projects/:id/deployments?status=blocked`), newest first.
+    /// GitLab doesn't say who may approve until someone tries.
+    fn pending_approvals<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<PendingApproval>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/deployments?status=blocked&order_by=id&sort=desc&per_page=100",
+                self.project_url(full_name)
+            );
+            // Every page: a busy project keeps more than a hundred blocked
+            // deployments of older pipelines above this one's.
+            let mut deployments: Vec<BlockedDeployment> = Vec::new();
+            for response in self.pages(token, url).await? {
+                deployments.extend(self.parse::<Vec<BlockedDeployment>>(&response.body)?);
+            }
+            Ok(deployments
+                .into_iter()
+                .filter(|d| {
+                    d.deployable
+                        .as_ref()
+                        .and_then(|job| job.pipeline.as_ref())
+                        .is_some_and(|pipeline| pipeline.id == run)
+                })
+                .map(|d| PendingApproval {
+                    id: d.id.to_string(),
+                    environment: d.environment.map_or_default(|e| e.name),
+                    can_approve: None,
+                    reviewers: Vec::new(),
+                })
+                .collect())
+        })
+    }
+
+    /// `POST /projects/:id/deployments/:deployment_id/approval` for each.
+    fn review_deployments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _run: u64,
+        approvals: &'a [PendingApproval],
+        approve: bool,
+        comment: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Every id is checked before any is sent, so a bad one doesn't
+            // leave some decided and some not.
+            let ids = approvals
+                .iter()
+                .map(|a| a.id.parse::<u64>().map_err(|_| Error::NotFound))
+                .collect::<Result<Vec<u64>>>()?;
+            for id in ids {
+                let url = format!("{}/deployments/{id}/approval", self.project_url(full_name));
+                let mut body = json!({ "status": if approve { "approved" } else { "rejected" } });
+                if !comment.trim().is_empty() {
+                    body["comment"] = json!(comment.trim());
+                }
+                self.send(
+                    Request::post(url, body.to_string()).header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            }
             Ok(())
         })
     }
@@ -1654,6 +2072,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         size: file.size,
                         expired: false,
                         expires_at: job.artifacts_expire_at,
+                        download_url: None,
                     })
                 })
                 .collect())
@@ -1707,28 +2126,141 @@ impl<C: HttpClient> Provider for GitLab<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        usernames: &'a [String],
+        reviewers: &'a [Reviewer],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            if reviewers.iter().any(Reviewer::is_team) {
+                return Err(no_team_reviews());
+            }
             // Reviewers are set by id, all at once, so keep the ones
             // already asked.
-            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
-            let response = self.send(Request::get(url.clone()), Some(token)).await?;
-            let current: ReviewerIds = self.parse(&response.body)?;
-            let mut ids: Vec<u64> = current.reviewers.iter().map(|user| user.id).collect();
-            for username in usernames {
+            let (url, mut ids) = self.reviewer_ids(token, full_name, number).await?;
+            for reviewer in reviewers {
+                let username = reviewer.key();
                 let id = self.user_id(token, username).await?;
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
             }
-            self.send(
-                Request::put(url, json!({ "reviewer_ids": ids }).to_string())
-                    .header("Content-Type", "application/json"),
-                Some(token),
-            )
-            .await?;
-            Ok(())
+            self.set_reviewer_ids(token, url, &ids).await
+        })
+    }
+
+    fn reviewer_states<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<ReviewerStatus>>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/merge_requests/{number}/reviewers",
+                self.project_url(full_name)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let reviewers: Vec<MergeReviewer> = self.parse(&response.body)?;
+            Ok(Some(
+                reviewers
+                    .into_iter()
+                    .map(MergeReviewer::into_status)
+                    .collect(),
+            ))
+        })
+    }
+
+    fn can_remove_reviewers(&self) -> bool {
+        true
+    }
+
+    /// Sets the reviewers to the ones there are, less `reviewer`.
+    fn remove_reviewer<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let Reviewer::Person(username) = reviewer else {
+                return Err(no_team_reviews());
+            };
+            // Their id comes from the merge request's own reviewers, so
+            // it is the one asked who goes; someone no longer among them
+            // leaves nothing to send, and the set isn't written back.
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let response = self.send(Request::get(url.clone()), Some(token)).await?;
+            let current: ReviewerIds = self.parse(&response.body)?;
+            let named = |user: &UserId| {
+                user.username
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(username))
+            };
+            if !current.reviewers.iter().any(named) {
+                return Ok(());
+            }
+            let ids: Vec<u64> = current
+                .reviewers
+                .iter()
+                .filter(|user| !named(user))
+                .map(|user| user.id)
+                .collect();
+            self.set_reviewer_ids(token, url, &ids).await
+        })
+    }
+
+    fn can_rerequest_reviews(&self) -> bool {
+        true
+    }
+
+    /// Only GraphQL asks a reviewer again (`mergeRequestReviewerRereview`):
+    /// REST has no such endpoint.
+    fn rerequest_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let Reviewer::Person(username) = reviewer else {
+                return Err(no_team_reviews());
+            };
+            let id = self.user_id(token, username).await?;
+            let query = "mutation($project: ID!, $iid: String!, $user: UserID!) { \
+                mergeRequestReviewerRereview(input: {projectPath: $project, iid: $iid, userId: $user}) { errors } }";
+            let body = json!({
+                "query": query,
+                "variables": {
+                    "project": full_name,
+                    "iid": number.to_string(),
+                    "user": format!("gid://gitlab/User/{id}"),
+                },
+            });
+            let graphql = format!("{}/graphql", self.api.trim_end_matches("/v4"));
+            let response = self
+                .send(
+                    Request::post(graphql, body.to_string())
+                        .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let answer: GraphqlAnswer = self.parse(&response.body)?;
+            let errors: Vec<String> = answer
+                .errors
+                .into_iter()
+                .map(|e| e.message)
+                .chain(
+                    answer
+                        .data
+                        .and_then(|d| d.merge_request_reviewer_rereview)
+                        .map_or_default(|r| r.errors),
+                )
+                .collect();
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::Rejected(errors.join(" ")))
+            }
         })
     }
 
@@ -1745,23 +2277,23 @@ impl<C: HttpClient> Provider for GitLab<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: Option<MergeMethod>,
+        options: Option<&'a MergeOptions>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
-            let request = match method {
-                Some(method) => Request::put(
-                    format!("{url}/merge"),
-                    json!({
-                        "merge_when_pipeline_succeeds": true,
-                        "squash": method == MergeMethod::Squash,
-                    })
-                    .to_string(),
-                )
-                .header("Content-Type", "application/json"),
+            let request = match options {
+                Some(options) => {
+                    let mut body = merge_body(options);
+                    // `auto_merge` since GitLab 17.11; older servers know
+                    // only the name it replaced.
+                    body["auto_merge"] = json!(true);
+                    body["merge_when_pipeline_succeeds"] = json!(true);
+                    Request::put(format!("{url}/merge"), body.to_string())
+                        .header("Content-Type", "application/json")
+                }
                 None => Request::post(format!("{url}/cancel_merge_when_pipeline_succeeds"), ""),
             };
-            self.send(request, Some(token)).await?;
+            self.send(request, Some(token)).await.map_err(head_moved)?;
             Ok(())
         })
     }
@@ -1790,6 +2322,29 @@ impl<C: HttpClient> Provider for GitLab<C> {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    /// The merge request's "Delete source branch when merge request is
+    /// accepted" (`force_remove_source_branch`), which starts from the
+    /// project's setting.
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async move {
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let merge: serde_json::Value = self.parse(&response.body)?;
+            // Unset (null) keeps the branch.
+            Ok(Some(
+                merge
+                    .get("force_remove_source_branch")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            ))
         })
     }
 
@@ -1950,44 +2505,44 @@ impl<C: HttpClient> Provider for GitLab<C> {
         Box::pin(async move {
             // To-dos can be filtered by a project's numeric id only, so they
             // are filtered by path here.
-            let url = format!("{}/todos?state=pending&per_page=100", self.api);
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let todos: Vec<TodoBody> = self.parse(&response.body)?;
-            Ok(todos
+            Ok(self
+                .pending_todos(token)
+                .await?
                 .into_iter()
-                .filter(|todo| {
-                    todo.project
-                        .as_ref()
-                        .is_some_and(|project| project.path_with_namespace == full_name)
-                })
+                .filter(|todo| todo.repository.as_deref() == Some(full_name))
                 .take(50)
-                .map(|todo| {
-                    let subject = match todo.target_type.as_str() {
-                        "MergeRequest" => NotificationSubject::PullRequest,
-                        "Issue" => NotificationSubject::Issue,
-                        "Commit" => NotificationSubject::Commit,
-                        _ => NotificationSubject::Other,
-                    };
-                    let target = todo.target.unwrap_or_default();
-                    let number = match subject {
-                        NotificationSubject::PullRequest | NotificationSubject::Issue => target.iid,
-                        _ => None,
-                    };
-                    let title = target
-                        .title
-                        .filter(|title| !title.is_empty())
-                        .unwrap_or(todo.body);
-                    Notification {
-                        id: todo.id.to_string(),
-                        title,
-                        subject,
-                        number,
-                        reason: crate::types::reason_text(&todo.action_name),
-                        web_url: todo.target_url,
-                        updated_at: todo.updated_at,
-                    }
-                })
                 .collect())
+        })
+    }
+
+    fn can_list_all_notifications(&self) -> bool {
+        true
+    }
+
+    fn all_notifications<'a>(
+        &'a self,
+        token: &'a str,
+        _last_modified: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NotificationPoll>> {
+        Box::pin(async move {
+            Ok(NotificationPoll {
+                notifications: Some(self.pending_todos(token).await?),
+                last_modified: None,
+                poll_interval: None,
+            })
+        })
+    }
+
+    fn mark_all_notifications_read<'a>(
+        &'a self,
+        token: &'a str,
+        _read_before: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/todos/mark_as_done", self.api);
+            self.send(Request::post(url, Vec::new()), Some(token))
+                .await?;
+            Ok(())
         })
     }
 
@@ -2356,6 +2911,30 @@ impl<C: HttpClient> GitLab<C> {
         }
     }
 
+    /// Merge request `number`'s URL, and the ids of its reviewers.
+    async fn reviewer_ids(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<(String, Vec<u64>)> {
+        let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+        let response = self.send(Request::get(url.clone()), Some(token)).await?;
+        let current: ReviewerIds = self.parse(&response.body)?;
+        Ok((url, current.reviewers.iter().map(|user| user.id).collect()))
+    }
+
+    /// Sets the reviewers of the merge request at `url` to exactly `ids`.
+    async fn set_reviewer_ids(&self, token: &str, url: String, ids: &[u64]) -> Result<()> {
+        self.send(
+            Request::put(url, json!({ "reviewer_ids": ids }).to_string())
+                .header("Content-Type", "application/json"),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// The id of the user named `username`.
     async fn user_id(&self, token: &str, username: &str) -> Result<u64> {
         let response = self
@@ -2373,6 +2952,43 @@ impl<C: HttpClient> GitLab<C> {
             .first()
             .map(|user| user.id)
             .ok_or_else(|| Error::Rejected(format!("There's no GitLab user named {username}.")))
+    }
+
+    /// The API's address for an upload's web page at `path` on this host:
+    /// its secret and file name, under this project or the project with
+    /// the id it names. Nothing else: the id is a number and the secret
+    /// letters and digits, so the address can't name another part of the
+    /// API.
+    fn upload_api_url(&self, full_name: &str, path: &str) -> Option<String> {
+        let path = path.strip_prefix('/')?;
+        let (project, rest) = if let Some(rest) = path.strip_prefix("-/project/") {
+            let (id, rest) = rest.split_once('/')?;
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (id.to_owned(), rest)
+        } else {
+            let own = format!("{full_name}/");
+            let rest = path.strip_prefix(&own).or_else(|| {
+                // The project's path in any case, as GitLab takes it.
+                let head = path.get(..own.len())?;
+                head.eq_ignore_ascii_case(&own).then(|| &path[own.len()..])
+            })?;
+            (percent_encode(full_name), rest)
+        };
+        let rest = rest.strip_prefix("-/").unwrap_or(rest);
+        let (secret, name) = rest.strip_prefix("uploads/")?.split_once('/')?;
+        if secret.is_empty()
+            || !secret.bytes().all(|b| b.is_ascii_alphanumeric())
+            || name.is_empty()
+            || name.contains('/')
+        {
+            return None;
+        }
+        Some(format!(
+            "{}/projects/{project}/uploads/{secret}/{name}",
+            self.api
+        ))
     }
 
     fn project_url(&self, full_name: &str) -> String {
@@ -2405,6 +3021,38 @@ fn labels(names: Vec<String>) -> Vec<Label> {
         .into_iter()
         .map(|name| Label { name, color: None })
         .collect()
+}
+
+/// The list parameters for a search from the list's filter: words in the
+/// title or description, the author, every label, and the milestone.
+fn search_params(query: &ItemQuery, merge_requests: bool) -> String {
+    let Some(search) = &query.search else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if !search.text.is_empty() {
+        let _ = write!(out, "&search={}", percent_encode(&search.text));
+        // The project issue list has no `in`, and searches both anyway.
+        if merge_requests {
+            out.push_str("&in=title%2Cdescription");
+        }
+    }
+    if let Some(author) = &search.author {
+        let _ = write!(out, "&author_username={}", percent_encode(author));
+    }
+    if !search.labels.is_empty() {
+        let _ = write!(out, "&labels={}", percent_encode(&search.labels.join(",")));
+    }
+    if let Some(milestone) = &search.milestone {
+        let _ = write!(out, "&milestone={}", percent_encode(milestone));
+    }
+    out
+}
+
+/// What `POST /projects/:id/uploads` answers.
+#[derive(Deserialize)]
+struct UploadBody {
+    markdown: String,
 }
 
 #[derive(Deserialize)]
@@ -2508,6 +3156,20 @@ struct NotePosition {
     new_path: Option<String>,
     old_line: Option<u32>,
     new_line: Option<u32>,
+    /// The lines a comment on several lines covers.
+    #[serde(default)]
+    line_range: Option<LineRange>,
+}
+
+#[derive(Deserialize)]
+struct LineRange {
+    start: Option<RangeLine>,
+}
+
+#[derive(Deserialize)]
+struct RangeLine {
+    old_line: Option<u32>,
+    new_line: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -2606,12 +3268,37 @@ fn file_name(name: &str) -> String {
     }
 }
 
+/// A deployment waiting on an approval, and the pipeline it is in.
+#[derive(Deserialize)]
+struct BlockedDeployment {
+    id: u64,
+    environment: Option<DeploymentEnvironment>,
+    deployable: Option<DeploymentJob>,
+}
+
+#[derive(Deserialize)]
+struct DeploymentEnvironment {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct DeploymentJob {
+    pipeline: Option<DeploymentPipeline>,
+}
+
+#[derive(Deserialize)]
+struct DeploymentPipeline {
+    id: u64,
+}
+
 /// How far a pipeline, job or commit status has got.
 fn status_state(status: &str) -> CheckState {
     match status {
         "success" => CheckState::Success,
         "failed" => CheckState::Failure,
-        "canceled" | "skipped" | "manual" => CheckState::Skipped,
+        "canceled" | "skipped" => CheckState::Skipped,
+        "manual" => CheckState::Manual,
         _ => CheckState::Pending,
     }
 }
@@ -2708,7 +3395,60 @@ fn position(refs: &DiffRefs, target: &LineTarget) -> Value {
     if let Some(line) = target.old_line {
         position["old_line"] = json!(line);
     }
+    if let Some(start) = target.start {
+        let end = (target.old_line, target.new_line, start.end_position);
+        let start = (start.old_line, start.new_line, start.start_position);
+        position["line_range"] = json!({
+            "start": range_end(&target.path, start),
+            "end": range_end(&target.path, end),
+        });
+    }
     position
+}
+
+/// A range's first line as a [`LineComment`] has it, `(start_line,
+/// old_start_line)`, from its `(old, new)` numbers. An unchanged first
+/// line is on both sides: it takes the old one when the comment's last
+/// line is a removed one (`ends_old`), so the range reads as one side's.
+fn range_start(
+    start: Option<(Option<u32>, Option<u32>)>,
+    ends_old: bool,
+) -> (Option<u32>, Option<u32>) {
+    match start {
+        Some((Some(old), _)) if ends_old => (None, Some(old)),
+        Some((_, Some(new))) => (Some(new), None),
+        Some((old, None)) => (None, old),
+        None => (None, None),
+    }
+}
+
+/// One end of a comment's range of lines: its line code, which names the
+/// file and where the line sits on both sides, whether it was added or
+/// removed, and its line numbers.
+fn range_end(
+    path: &str,
+    (old, new, (old_at, new_at)): (Option<u32>, Option<u32>, (u32, u32)),
+) -> Value {
+    let mut end = json!({ "line_code": line_code(path, old_at, new_at) });
+    match (old, new) {
+        (None, Some(_)) => end["type"] = json!("new"),
+        (Some(_), None) => end["type"] = json!("old"),
+        // Unchanged lines have no type.
+        _ => {}
+    }
+    // GitLab refuses a `null` line number, so the missing side is left out.
+    if let Some(line) = old {
+        end["old_line"] = json!(line);
+    }
+    if let Some(line) = new {
+        end["new_line"] = json!(line);
+    }
+    end
+}
+
+/// GitLab's name for a line of a file's diff: `<SHA-1 of the path>_<old>_<new>`.
+fn line_code(path: &str, old: u32, new: u32) -> String {
+    format!("{}_{old}_{new}", sha1_smol::Sha1::from(path).digest())
 }
 
 /// Why a request for changes isn't sent while other draft notes are
@@ -2833,7 +3573,11 @@ impl MergeRequest {
             base: self.target_branch,
             auto_merge: self.merge_when_pipeline_succeeds,
             labels: labels(self.labels),
-            reviewers: self.reviewers.into_iter().map(|r| r.username).collect(),
+            reviewers: self
+                .reviewers
+                .into_iter()
+                .map(|r| Reviewer::Person(r.username))
+                .collect(),
             assignees: self.assignees.into_iter().map(|a| a.username).collect(),
             milestone: self.milestone.map(MilestoneBody::into_milestone),
             comments: self.user_notes_count,
@@ -2895,6 +3639,65 @@ struct Titled {
 #[derive(Deserialize)]
 struct UserId {
     id: u64,
+    username: Option<String>,
+}
+
+/// GitLab asks people, not groups, to review.
+fn no_team_reviews() -> Error {
+    Error::Rejected("GitLab can't ask a group to review.".to_owned())
+}
+
+/// One entry of `GET /projects/:id/merge_requests/:iid/reviewers`.
+#[derive(Deserialize)]
+struct MergeReviewer {
+    user: User,
+    #[serde(default)]
+    state: String,
+}
+
+impl MergeReviewer {
+    fn into_status(self) -> ReviewerStatus {
+        let state = match self.state.as_str() {
+            "approved" => ReviewState::Approved,
+            "requested_changes" => ReviewState::ChangesRequested,
+            // Reviewed without a verdict, or took an approval back.
+            "reviewed" | "unapproved" => ReviewState::Commented,
+            // `unreviewed`, `review_started`.
+            _ => ReviewState::Requested,
+        };
+        let person = self.user.into_person();
+        ReviewerStatus {
+            reviewer: Reviewer::Person(person.username),
+            display_name: person.display_name,
+            avatar_url: person.avatar_url,
+            state,
+            review_id: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GraphqlAnswer {
+    data: Option<RereviewData>,
+    #[serde(default)]
+    errors: Vec<GraphqlError>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RereviewData {
+    merge_request_reviewer_rereview: Option<MutationErrors>,
+}
+
+#[derive(Deserialize)]
+struct MutationErrors {
+    #[serde(default)]
+    errors: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct GraphqlError {
+    message: String,
 }
 
 #[derive(Deserialize)]
@@ -3030,6 +3833,24 @@ struct StateEvent {
     state: String,
     user: Option<EventUser>,
     created_at: String,
+}
+
+/// `GET /personal_access_tokens/self`.
+#[derive(Deserialize)]
+struct AccessTokenBody {
+    #[serde(default)]
+    scopes: Vec<String>,
+    /// `YYYY-MM-DD`, or none for a token that doesn't expire.
+    expires_at: Option<String>,
+}
+
+/// `GET /oauth/token/info`.
+#[derive(Deserialize)]
+struct OAuthInfoBody {
+    #[serde(default)]
+    scope: Vec<String>,
+    /// Seconds left, or none.
+    expires_in: Option<u64>,
 }
 
 #[cfg(test)]

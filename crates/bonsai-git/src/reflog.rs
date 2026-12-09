@@ -331,9 +331,78 @@ impl RawEntry {
     }
 }
 
+/// How many of HEAD's latest moves are read for recent branches.
+const RECENT_MOVES: usize = 2_000;
+
+/// The branch names in HEAD's switches, newest first and each once, from
+/// reflog subjects such as `checkout: moving from main to feature`.
+fn recent_from_subjects<'a>(subjects: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    for subject in subjects {
+        let Some(moves) = subject.strip_prefix("checkout: moving from ") else {
+            continue;
+        };
+        // The "from" side is a branch name or a commit, never with a
+        // space, so the first " to " ends it.
+        let Some((from, to)) = moves.split_once(" to ") else {
+            continue;
+        };
+        for name in [to, from] {
+            if !name.is_empty() && seen.insert(name.to_owned()) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+impl Repository {
+    /// Names HEAD was on lately, newest first, from the reflog's branch
+    /// switches. Includes the current branch, detached commits and names
+    /// since deleted; callers keep those they want.
+    ///
+    /// # Errors
+    /// Never for a missing reflog, which gives an empty list.
+    pub fn recent_branches(&self) -> Result<Vec<String>> {
+        let git = self.git();
+        let count = format!("-n{RECENT_MOVES}");
+        let output = git.run_unchecked(
+            &git.command([
+                "reflog",
+                "show",
+                "--format=%gs",
+                count.as_str(),
+                "HEAD",
+                "--",
+            ])
+            .cwd(self.root()),
+        )?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        Ok(recent_from_subjects(output.stdout_lossy().lines()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_recent_branches_newest_first() {
+        let subjects = [
+            "checkout: moving from feature to main",
+            "commit: Work",
+            "checkout: moving from main to feature",
+            "checkout: moving from 1a2b3c4 to main",
+            "checkout: moving from fix to 1a2b3c4",
+        ];
+        assert_eq!(
+            recent_from_subjects(subjects.into_iter()),
+            ["main", "feature", "1a2b3c4", "fix"]
+        );
+    }
 
     #[test]
     fn describes_reflog_messages_in_words() {

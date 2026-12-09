@@ -1,8 +1,8 @@
 //! Fetch, pull and push, and managing remotes (CONTEXT.md: Remote, Sync).
 
-use std::{ffi::OsString, sync::Arc};
+use std::{ffi::OsString, path::Path, sync::Arc};
 
-use crate::{CancelToken, CloneProgress, Error, GitCommand, Repository, Result};
+use crate::{CancelToken, CloneProgress, Error, GitCommand, Repository, Result, branch::short_ref};
 
 /// How `pull` combines the upstream's commits with the current branch's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,6 +38,10 @@ pub enum SyncFailure {
     NoUpstream,
     /// A pull stopped on conflicting changes, which wait in Changes.
     Conflicts,
+    /// The remote doesn't accept push options.
+    NoPushOptions,
+    /// Commits being pushed point at submodule commits no remote has.
+    SubmodulesNotPushed,
 }
 
 impl SyncFailure {
@@ -65,13 +69,23 @@ impl SyncFailure {
             Self::Conflicts => {
                 "Pulled, but some files changed on both sides. Choose what to keep in Changes, then continue."
             }
+            Self::SubmodulesNotPushed => {
+                "This push points to submodule commits that aren't on the submodule's remote yet, so nobody else could check them out. Nothing was pushed. Push the submodules first."
+            }
+            Self::NoPushOptions => {
+                "This remote doesn't accept push options, so nothing was pushed. Push without them, or ask whoever runs the server to turn on receive.advertisePushOptions."
+            }
         }
     }
 
     /// Recognizes Git's output; conflicts are reported on stdout, so pass
     /// both streams.
     pub(crate) fn classify(stderr: &str) -> Option<Self> {
-        if stderr.contains("(remote ref updated since checkout)") {
+        if stderr.contains("does not support push options") {
+            Some(Self::NoPushOptions)
+        } else if stderr.contains("not be found on any remote") {
+            Some(Self::SubmodulesNotPushed)
+        } else if stderr.contains("(remote ref updated since checkout)") {
             Some(Self::NotIncluded)
         } else if stderr.contains("(stale info)") {
             Some(Self::StaleLease)
@@ -125,6 +139,12 @@ pub struct PushRequest {
     /// Overwrite the remote branch only while it is at exactly this commit,
     /// even if the branch never took it in: the user saw what gets lost.
     pub overwrite: Option<String>,
+    /// Push options for the server, such as GitLab's `ci.skip` or
+    /// `merge_request.create`, each sent with `--push-option`.
+    pub options: Vec<String>,
+    /// Push even if it points at submodule commits no remote has, after
+    /// the user chose to.
+    pub skip_submodule_check: bool,
 }
 
 impl PushRequest {
@@ -137,6 +157,8 @@ impl PushRequest {
             set_upstream: false,
             force: false,
             overwrite: None,
+            options: Vec::new(),
+            skip_submodule_check: false,
         }
     }
 
@@ -155,6 +177,20 @@ impl PushRequest {
     #[must_use]
     pub fn force_with_lease(mut self) -> Self {
         self.force = true;
+        self
+    }
+
+    /// Sends `options` to the server with the push.
+    /// Push without stopping for submodule commits no remote has.
+    #[must_use]
+    pub fn skipping_submodule_check(mut self) -> Self {
+        self.skip_submodule_check = true;
+        self
+    }
+
+    #[must_use]
+    pub fn with_options(mut self, options: Vec<String>) -> Self {
+        self.options = options;
         self
     }
 
@@ -177,10 +213,14 @@ pub struct RewrittenBranch {
     pub new: String,
 }
 
+/// How a refusal to push a submodule's commits starts, so the app can
+/// offer to push without them.
+pub const SUBMODULE_PUSH_REFUSED: &str = "The submodules weren't pushed, so nothing was.";
+
 /// Progress callback for network operations.
 pub type Progress = Arc<dyn Fn(CloneProgress) + Send + Sync>;
 
-fn with_progress(
+pub(crate) fn with_progress(
     mut command: GitCommand,
     progress: Option<Progress>,
     cancel: Option<CancelToken>,
@@ -496,10 +536,289 @@ impl Repository {
         if request.force {
             args.push(self.lease(request, target)?);
         }
+        if request.skip_submodule_check {
+            args.push("--recurse-submodules=no".into());
+        } else if self.checks_submodules_on_push() {
+            args.push("--recurse-submodules=check".into());
+        }
+        for option in &request.options {
+            if option.contains(['\n', '\0']) {
+                return Err(Error::Refused("A push option can't span lines.".to_owned()));
+            }
+            args.push(format!("--push-option={option}").into());
+        }
         args.push("--".into());
         args.push(request.remote.clone().into());
         args.push(format!("refs/heads/{}:refs/heads/{target}", request.branch).into());
         self.network(args, progress, cancel)
+    }
+
+    /// Whether a push should stop when it would publish submodule commits
+    /// that no remote has: whenever there are submodules, unless
+    /// `push.recurseSubmodules` or `submodule.recurse` says otherwise.
+    fn checks_submodules_on_push(&self) -> bool {
+        let set = |key: &str| {
+            self.git()
+                .run_unchecked(
+                    &self
+                        .git()
+                        .command(["config", "--get", key])
+                        .cwd(self.root()),
+                )
+                .is_ok_and(|output| output.status.success())
+        };
+        self.root().join(".gitmodules").is_file()
+            && !set("push.recurseSubmodules")
+            && !set("submodule.recurse")
+    }
+
+    /// Pushes, in each submodule, the commits that `branch`'s unpushed
+    /// commits point the submodule at when no remote of the submodule has
+    /// them yet, by pushing the submodule's checked-out branch where it
+    /// pushes to. Returns the submodules pushed. Never forces.
+    ///
+    /// # Errors
+    /// Refuses, with a message starting [`SUBMODULE_PUSH_REFUSED`], when a
+    /// submodule has no branch checked out or its branch lacks a commit,
+    /// since then there's no branch to push it on, or when its push fails.
+    pub fn push_submodules(
+        &self,
+        branch: &str,
+        progress: Option<Progress>,
+        cancel: Option<CancelToken>,
+    ) -> Result<Vec<String>> {
+        let git = self.git();
+        let tip = format!("refs/heads/{branch}");
+        let read_in = |folder: &Path, args: &[&str]| -> Result<Option<String>> {
+            let output = git.run_unchecked(&git.command(args).cwd(folder))?;
+            let text = output.stdout_lossy().trim().to_owned();
+            Ok((output.status.success() && !text.is_empty()).then_some(text))
+        };
+        // Every submodule commit the push points at: the tip's, and those
+        // of the commits no remote has yet, which Git checks too.
+        let mut wanted: Vec<(String, Vec<String>)> = Vec::new();
+        let mut want = |path: &str, oid: &str| match wanted.iter_mut().find(|(p, _)| p == path) {
+            Some((_, oids)) if !oids.iter().any(|o| o == oid) => oids.push(oid.to_owned()),
+            Some(_) => {}
+            None => wanted.push((path.to_owned(), vec![oid.to_owned()])),
+        };
+        let tree = git.run(&git.command(["ls-tree", "-r", "-z", &tip]).cwd(self.root()))?;
+        for entry in tree.stdout_lossy().split('\0') {
+            let Some((meta, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let fields: Vec<&str> = meta.split(' ').collect();
+            if let ["160000", _, oid] = fields[..] {
+                want(path, oid);
+            }
+        }
+        let changed = git.run(
+            &git.command([
+                "log",
+                "--format=",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+                &tip,
+                "--not",
+                "--remotes",
+            ])
+            .cwd(self.root()),
+        )?;
+        let changed = changed.stdout_lossy();
+        let mut fields = changed.split('\0').filter(|f| !f.is_empty());
+        while let Some(meta) = fields.next() {
+            let Some(path) = fields.next() else { break };
+            // `:old_mode new_mode old new status`
+            let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+            if let [_, "160000", _, oid, _] = parts[..] {
+                want(path, oid);
+            }
+        }
+        let mut pushed = Vec::new();
+        for (path, oids) in wanted {
+            let folder = self.root().join(&path);
+            // Not cloned here: nothing to push from.
+            let Ok(submodule) = Repository::open(git, &folder) else {
+                continue;
+            };
+            // Git doesn't hold a submodule with no remote to this either.
+            if read_in(&folder, &["remote"])?.is_none() {
+                continue;
+            }
+            let refuse = |why: String| Error::Refused(format!("{SUBMODULE_PUSH_REFUSED} {why}"));
+            let mut missing = Vec::new();
+            for oid in &oids {
+                let present = git
+                    .run_unchecked(
+                        &git.command(["cat-file", "-e", &format!("{oid}^{{commit}}")])
+                            .cwd(&folder),
+                    )?
+                    .status
+                    .success();
+                // Commits not here were pushed from elsewhere, or Git can't
+                // check them either.
+                if present
+                    && read_in(&folder, &["rev-list", "-n", "1", oid, "--not", "--remotes"])?
+                        .is_some()
+                {
+                    missing.push(oid.clone());
+                }
+            }
+            let Some(first) = missing.first() else {
+                continue;
+            };
+            let short = &first[..first.len().min(7)];
+            let Some(current) = read_in(&folder, &["symbolic-ref", "-q", "--short", "HEAD"])?
+            else {
+                return Err(refuse(format!(
+                    "{path} has no branch checked out, so there's no branch to push its commit {short} on. Check out a branch in it, then push again."
+                )));
+            };
+            for oid in &missing {
+                let has = git
+                    .run_unchecked(
+                        &git.command([
+                            "merge-base",
+                            "--is-ancestor",
+                            oid,
+                            &format!("refs/heads/{current}"),
+                        ])
+                        .cwd(&folder),
+                    )?
+                    .status
+                    .success();
+                if !has {
+                    return Err(refuse(format!(
+                        "{path}'s branch {current} doesn't have commit {}, so pushing it wouldn't help. Check out the branch that has it, then push again.",
+                        &oid[..oid.len().min(7)]
+                    )));
+                }
+            }
+            let config = |key: &str| read_in(&folder, &["config", "--get", key]);
+            let upstream = config(&format!("branch.{current}.remote"))?;
+            let merge = config(&format!("branch.{current}.merge"))?;
+            let push_remote = match config(&format!("branch.{current}.pushRemote"))? {
+                Some(remote) => Some(remote),
+                None => config("remote.pushDefault")?,
+            };
+            let request = match (push_remote, upstream, merge) {
+                // Where the branch pushes when it has a push remote of its own.
+                (Some(remote), _, _) if remote != "." => PushRequest::new(remote, current),
+                (None, Some(remote), Some(merge)) if remote != "." => {
+                    match merge.strip_prefix("refs/heads/") {
+                        Some(name) => PushRequest::new(remote, current).to_branch(name),
+                        None => PushRequest::new(remote, current),
+                    }
+                }
+                // Tracks something here or nothing at all: publish it to
+                // the first remote, keeping any tracking it has.
+                (_, tracking, _) => {
+                    let remotes = read_in(&folder, &["remote"])?.unwrap_or_default();
+                    let remote = remotes
+                        .lines()
+                        .find(|r| *r == "origin")
+                        .or_else(|| remotes.lines().next())
+                        .unwrap_or("origin")
+                        .to_owned();
+                    let request = PushRequest::new(remote, current);
+                    if tracking.is_none() {
+                        request.set_upstream()
+                    } else {
+                        request
+                    }
+                }
+            };
+            submodule
+                .push(&request, progress.clone(), cancel.clone())
+                .map_err(|error| refuse(format!("Pushing {path} failed: {error}")))?;
+            pushed.push(path);
+        }
+        Ok(pushed)
+    }
+
+    /// Pushes `branch`'s commits up to and including `oid` to the branch
+    /// it tracks, keeping the later ones local: `git push <remote>
+    /// <oid>:<upstream>`. Never forces. A pre-push hook sees the commit's
+    /// hash as the local ref, not the branch name.
+    ///
+    /// # Errors
+    /// Refuses when the branch tracks nothing on a remote, when `oid`
+    /// isn't on the branch, or when the upstream has commits `oid`
+    /// doesn't (pull first).
+    pub fn push_up_to(
+        &self,
+        branch: &str,
+        oid: &str,
+        progress: Option<Progress>,
+        cancel: Option<CancelToken>,
+    ) -> Result<()> {
+        let git = self.git();
+        let read = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .run_unchecked(&git.command(args.iter().copied()).cwd(self.root()))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        let is_ancestor = |a: &str, b: &str| -> Result<bool> {
+            Ok(git
+                .run_unchecked(
+                    &git.command(["merge-base", "--is-ancestor", a, b])
+                        .cwd(self.root()),
+                )?
+                .status
+                .success())
+        };
+        let local = format!("refs/heads/{branch}");
+        let remote = read(&["config", "--get", &format!("branch.{branch}.remote")])?;
+        let merge = read(&["config", "--get", &format!("branch.{branch}.merge")])?;
+        let tracking = read(&["for-each-ref", "--format=%(upstream)", &local])?;
+        if remote.is_empty()
+            || remote == "."
+            || tracking.is_empty()
+            || !merge.starts_with("refs/heads/")
+        {
+            return Err(Error::Refused(format!(
+                "{branch} doesn't track a branch on a remote. Push the whole branch to publish it."
+            )));
+        }
+        let commit = read(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{oid}^{{commit}}"),
+        ])?;
+        if commit.is_empty() || !is_ancestor(&commit, &local)? {
+            return Err(Error::Refused(format!(
+                "That commit isn't on {branch}, so it can't be pushed as part of it."
+            )));
+        }
+        let upstream = short_ref(&tracking);
+        let known = !read(&["rev-parse", "--verify", "--quiet", &tracking])?.is_empty();
+        if known && is_ancestor(&commit, &tracking)? {
+            return Err(Error::Refused(format!(
+                "{upstream} already has that commit."
+            )));
+        }
+        if known && !is_ancestor(&tracking, &commit)? {
+            return Err(Error::Refused(format!(
+                "{upstream} has commits that this one doesn't. Pull first, then push up to here."
+            )));
+        }
+        self.network(
+            vec![
+                "push".into(),
+                "--progress".into(),
+                "--".into(),
+                remote.into(),
+                format!("{commit}:{merge}").into(),
+            ],
+            progress,
+            cancel,
+        )
     }
 
     /// Force pushes several branches to one remote in a single atomic push,
@@ -641,6 +960,73 @@ impl Repository {
         )
     }
 
+    /// Where `remote`'s tag `name` points, to show before replacing it.
+    /// Asks the remote, so it needs the network.
+    ///
+    /// # Errors
+    /// When the remote can't be reached or there's no local tag `name`.
+    pub fn remote_tag(&self, remote: &str, name: &str) -> Result<RemoteTag> {
+        let refname = format!("refs/tags/{name}");
+        let git = self.git();
+        let ours = git
+            .run(
+                &git.command(["rev-parse", "--verify", &refname])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        // The peeled line, for an annotated tag's commit, only comes when
+        // asked for by name.
+        let peeled = format!("{refname}^{{}}");
+        let listed = git.run(
+            &git.command(["ls-remote", "--", remote, &refname, &peeled])
+                .cwd(self.root()),
+        )?;
+        let listed = listed.stdout_lossy();
+        let find = |wanted: &str| {
+            listed.lines().find_map(|line| {
+                let (oid, listed) = line.split_once(char::is_whitespace)?;
+                (listed.trim() == wanted).then(|| oid.to_owned())
+            })
+        };
+        let theirs = find(&refname);
+        let theirs_commit = find(&peeled).or_else(|| theirs.clone());
+        Ok(RemoteTag {
+            ours,
+            theirs,
+            theirs_commit,
+        })
+    }
+
+    /// Pushes tag `name` to `remote` over the tag of that name there, as
+    /// after moving it, but only if the remote's tag is still `theirs`
+    /// (from [`Self::remote_tag`]; `None` when it had none): a tag someone
+    /// else changed since is left alone.
+    ///
+    /// # Errors
+    /// When the remote refuses, has changed, or can't be reached.
+    pub fn replace_remote_tag(&self, remote: &str, name: &str, theirs: Option<&str>) -> Result<()> {
+        let refname = format!("refs/tags/{name}");
+        self.network(
+            vec![
+                "push".into(),
+                // Empty when the remote had no such tag: then it must not
+                // have gained one.
+                format!(
+                    "--force-with-lease={refname}:{}",
+                    theirs.unwrap_or_default()
+                )
+                .into(),
+                "--".into(),
+                remote.into(),
+                format!("{refname}:{refname}").into(),
+            ],
+            None,
+            None,
+        )
+    }
+
     /// How this repository's tags and `remote`'s differ. Asks the remote,
     /// so it needs the network.
     ///
@@ -775,6 +1161,18 @@ impl Repository {
     pub fn remove_remote(&self, name: &str) -> Result<()> {
         self.config_remote(&["remote", "remove", "--", name])
     }
+}
+
+/// Where a remote's tag points next to the local one: see
+/// [`Repository::remote_tag`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteTag {
+    /// The local tag's object.
+    pub ours: String,
+    /// The remote's tag object, if it has the tag.
+    pub theirs: Option<String>,
+    /// The commit the remote's tag points to.
+    pub theirs_commit: Option<String>,
 }
 
 /// How a repository's tags and a remote's differ: see

@@ -721,6 +721,7 @@ impl CommitComposer {
             let query = ItemQuery {
                 state: StateFilter::Open,
                 cursor: None,
+                search: None,
             };
             let Ok(page) = provider.issues(&api, &full_name, &query).await else {
                 return;
@@ -1107,11 +1108,19 @@ impl CommitComposer {
     ) -> gpui_kit::Div {
         const SHOWN: usize = 4;
         let c = &theme.colors;
-        let secret = warnings
+        let secret = warnings.iter().any(|w| {
+            matches!(
+                w,
+                CommitWarning::SensitiveFile { .. } | CommitWarning::Credential { .. }
+            )
+        });
+        let markers = warnings
             .iter()
-            .any(|w| !matches!(w, CommitWarning::LargeFile { .. }));
+            .any(|w| matches!(w, CommitWarning::ConflictMarkers { .. }));
         let title = if secret {
             "This commit may include secrets"
+        } else if markers {
+            "This commit may still have conflict markers"
         } else {
             "This commit includes very large files"
         };
@@ -1131,6 +1140,13 @@ impl CommitComposer {
                     "is {}; GitHub refuses files over 100 MB",
                     crate::releases_view::file_size(*bytes)
                 ),
+                CommitWarning::ConflictMarkers { line, count, .. } => {
+                    if *count == 1 {
+                        format!("has what looks like a conflict marker at line {line}")
+                    } else {
+                        format!("has what look like conflict markers, from line {line}")
+                    }
+                }
             };
             list = list.child(
                 div()

@@ -48,6 +48,7 @@ impl PullSetting {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools, reason = "independent preferences")]
 pub struct Settings {
     /// A specific `git`; `None` uses the one on `PATH`.
     pub git_path: Option<PathBuf>,
@@ -72,8 +73,22 @@ pub struct Settings {
     pub custom_commands: Vec<crate::custom_commands::CustomCommand>,
     /// How far Blame looks for where moved or copied lines came from.
     pub blame_moves: bonsai_git::BlameMoves,
+    /// Blame passes over commits that only changed a line's spacing.
+    pub blame_ignore_whitespace: bool,
     /// How diffs line up old and new lines.
     pub diff_algorithm: bonsai_git::DiffAlgorithm,
+    /// Diffs show the whole function around each change.
+    pub diff_function_context: bool,
+    /// Diffs mark code that moved without changing.
+    pub diff_mark_moved: bool,
+    /// The last pattern Hide Lines Matching… used, offered next time.
+    pub diff_hide_pattern: String,
+    /// A system notification when CI fails on a branch pushed from this
+    /// Mac.
+    pub notify_ci_failed: bool,
+    /// A system notification when CI passes on a branch pushed from this
+    /// Mac.
+    pub notify_ci_passed: bool,
 }
 
 impl Default for Settings {
@@ -91,7 +106,13 @@ impl Default for Settings {
             skipped_update: None,
             custom_commands: Vec::new(),
             blame_moves: bonsai_git::BlameMoves::Off,
+            blame_ignore_whitespace: false,
             diff_algorithm: bonsai_git::DiffAlgorithm::Default,
+            diff_function_context: false,
+            diff_mark_moved: true,
+            diff_hide_pattern: String::new(),
+            notify_ci_failed: true,
+            notify_ci_passed: false,
         }
     }
 }

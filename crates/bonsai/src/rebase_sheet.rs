@@ -33,6 +33,16 @@ const ACTIONS: [RebaseAction; 5] = [
     RebaseAction::Drop,
 ];
 
+/// What a paused rebase's remaining steps can do: no new messages, which
+/// Git would ask for in an editor, but a stop to change a commit by hand.
+const PAUSED_ACTIONS: [RebaseAction; 5] = [
+    RebaseAction::Pick,
+    RebaseAction::Edit,
+    RebaseAction::Squash,
+    RebaseAction::Fixup,
+    RebaseAction::Drop,
+];
+
 pub enum RebaseEvent {
     Dismissed,
 }
@@ -73,6 +83,10 @@ pub struct RebaseSheet {
     /// How many `fixup!` and `squash!` commits were lined up under their
     /// targets on load.
     lined_up: usize,
+    /// Editing the rest of a paused rebase rather than starting one.
+    paused: bool,
+    /// That rebase's plan as read, once it has loaded.
+    plan: Option<bonsai_git::RebasePlan>,
 }
 
 impl EventEmitter<RebaseEvent> for RebaseSheet {}
@@ -86,24 +100,64 @@ impl RebaseSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(model, base, preset, false, window, cx)
+    }
+
+    /// The sheet for the steps a paused rebase has still to apply.
+    pub fn paused(
+        model: Entity<RepositoryModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(model, None, Vec::new(), true, window, cx)
+    }
+
+    fn actions(&self) -> &'static [RebaseAction; 5] {
+        if self.paused {
+            &PAUSED_ACTIONS
+        } else {
+            &ACTIONS
+        }
+    }
+
+    fn build(
+        model: Entity<RepositoryModel>,
+        base: Option<Oid>,
+        preset: Vec<(Oid, RebaseAction)>,
+        paused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let repository = model.read(cx).repository().clone();
         let task_base = base.clone();
         let task = cx.background_spawn(async move {
-            repository
-                .rebase_steps(task_base.as_ref().map(Oid::as_str))
-                .map_err(|e| e.to_string())
+            if paused {
+                repository
+                    .rebase_plan()
+                    .map(|plan| (plan.steps.clone(), Some(plan)))
+                    .map_err(|e| e.to_string())
+            } else {
+                repository
+                    .rebase_steps(task_base.as_ref().map(Oid::as_str))
+                    .map(|steps| (steps, None))
+                    .map_err(|e| e.to_string())
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(steps) if steps.is_empty() => {
+                    Ok((steps, _)) if steps.is_empty() => {
                         this.status =
                             Status::Failed("There are no commits to edit after this one.".into());
                     }
-                    Ok(mut steps) => {
+                    Ok((mut steps, plan)) => {
                         this.original = steps.iter().map(|s| s.oid.clone()).collect();
-                        this.lined_up = bonsai_git::autosquash(&mut steps);
+                        if plan.is_some() {
+                            this.plan = plan;
+                        } else {
+                            this.lined_up = bonsai_git::autosquash(&mut steps);
+                        }
                         this.steps = steps;
                         this.status = Status::Ready;
                         for (oid, action) in std::mem::take(&mut this.preset) {
@@ -187,6 +241,8 @@ impl RebaseSheet {
             focus_run: false,
             preset,
             lined_up: 0,
+            paused,
+            plan: None,
         }
     }
 
@@ -277,6 +333,16 @@ impl RebaseSheet {
     /// Why the plan can't run, if it can't.
     fn problem(&self) -> Option<String> {
         let first = self.steps.iter().find(|s| s.action != RebaseAction::Drop);
+        if self.paused {
+            let can_join_first = self.plan.as_ref().is_some_and(|p| p.can_join_first);
+            return match first {
+                Some(step) if step.action.joins() && !can_join_first => Some(format!(
+                    "\u{201c}{}\u{201d} has no commit of this rebase to fold into yet. Pick it, or move it down.",
+                    step.summary()
+                )),
+                _ => None,
+            };
+        }
         match first {
             None if self.base.is_none() => {
                 return Some("A branch needs at least one commit. Keep one.".into());
@@ -334,6 +400,22 @@ impl RebaseSheet {
     /// Whether the plan rewrites any commit, rather than only running a
     /// command on each.
     fn rewrites(&self) -> bool {
+        if let Some(plan) = &self.plan {
+            // Continuing never stops for a new message, so a reword from
+            // the command line is a pick here.
+            let shown = |a: RebaseAction| {
+                if a == RebaseAction::Reword {
+                    RebaseAction::Pick
+                } else {
+                    a
+                }
+            };
+            return self
+                .steps
+                .iter()
+                .map(|s| (&s.oid, shown(s.action)))
+                .ne(plan.steps.iter().map(|s| (&s.oid, shown(s.action))));
+        }
         self.steps.iter().any(|s| {
             s.action != RebaseAction::Pick
                 && !(s.action == RebaseAction::Reword
@@ -356,6 +438,19 @@ impl RebaseSheet {
     pub fn confirm(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.sync_message(cx);
         if !self.can_confirm(cx) {
+            return;
+        }
+        if let Some(plan) = self.plan.clone() {
+            let steps = self.steps.clone();
+            self.model.update(cx, |model, cx| {
+                // Moves no refs, so nothing to undo.
+                model.run_read_only(
+                    "Change the rebase's remaining steps",
+                    move |repository| repository.set_rebase_plan(&plan, &steps),
+                    cx,
+                );
+            });
+            cx.emit(RebaseEvent::Dismissed);
             return;
         }
         let (base, steps) = (self.base.clone(), self.steps.clone());
@@ -399,6 +494,8 @@ impl RebaseSheet {
     fn render_row(&self, index: usize, cx: &mut Context<Self>) -> SortableRow {
         let step = self.steps[index].clone();
         let editing = self.editing == Some(index);
+        let actions = self.actions();
+        let paused = self.paused;
         let this = cx.entity().downgrade();
         let label = step.summary().to_owned();
         SortableRow::new(
@@ -414,16 +511,21 @@ impl RebaseSheet {
                     .and_then(|m| m.lines().next())
                     .unwrap_or_else(|| step.summary())
                     .to_owned();
-                let selected = ACTIONS
+                let shown = if paused && step.action == RebaseAction::Reword {
+                    RebaseAction::Pick
+                } else {
+                    step.action
+                };
+                let selected = actions
                     .iter()
-                    .position(|a| *a == step.action)
+                    .position(|a| *a == shown)
                     .map(|i| SharedString::from(i.to_string()));
                 let mut group =
                     ToggleGroup::new(SharedString::from(format!("rebase.action.{}", step.oid)))
                         .aria_label("What happens to this commit")
                         .segmented(true)
                         .value(selected);
-                for (i, action) in ACTIONS.iter().enumerate() {
+                for (i, action) in actions.iter().enumerate() {
                     group = group.item(
                         ToggleGroupItem::new(
                             SharedString::from(format!("rebase.action.{}.{i}", step.oid)),
@@ -438,7 +540,7 @@ impl RebaseSheet {
                     let Some(action) = next
                         .first()
                         .and_then(|i| i.parse::<usize>().ok())
-                        .and_then(|i| ACTIONS.get(i).copied())
+                        .and_then(|i| actions.get(i).copied())
                     else {
                         return;
                     };
@@ -495,7 +597,7 @@ impl RebaseSheet {
                             .when(step.new_message.is_some(), |this| {
                                 this.text_color(c.primary)
                             })
-                            .when(step.action == RebaseAction::Reword, |this| {
+                            .when(step.action == RebaseAction::Reword && !paused, |this| {
                                 this.cursor_pointer().on_click(move |_, window, cx| {
                                     let _ = on_edit.update(cx, |sheet, cx| {
                                         sheet.edit_message(index, window, cx);
@@ -536,10 +638,16 @@ impl Render for RebaseSheet {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(dialog_title("rebase.title", cx).child("Edit Commits"))
-            .child(dialog_description("rebase.description", cx).child(
-                "Drag to reorder, oldest at the top. Squash and Fixup fold a commit into the one above it. Your uncommitted changes are set aside and put back.",
-            ));
+            .child(dialog_title("rebase.title", cx).child(if self.paused {
+                "Remaining Steps"
+            } else {
+                "Edit Commits"
+            }))
+            .child(dialog_description("rebase.description", cx).child(if self.paused {
+                "The commits this rebase has still to apply, next at the top. Drag to reorder; Squash and Fixup fold a commit into the one above it, or the last one done. Other steps, such as commands to run, stay after the commit they follow."
+            } else {
+                "Drag to reorder, oldest at the top. Squash and Fixup fold a commit into the one above it. Your uncommitted changes are set aside and put back."
+            }));
         match &self.status {
             Status::Loading => {
                 body = body.child(
@@ -672,7 +780,7 @@ impl Render for RebaseSheet {
                         .text_color(c.muted_foreground)
                         .child(counts.join(" · ")),
                 );
-                body = body.child(
+                body = body.when(!self.paused, |body| body.child(
                     div()
                         .flex()
                         .flex_col()
@@ -687,7 +795,7 @@ impl Render for RebaseSheet {
                         .child(div().text_xs().text_color(c.muted_foreground).child(
                             "If it fails, the rebase stops at that commit so you can look into it. Uncommitted changes are set aside until it finishes.",
                         )),
-                );
+                ));
                 if self.lined_up > 0 {
                     let line = if self.lined_up == 1 {
                         "A fixup! or squash! commit is already lined up under the commit it names."
@@ -708,7 +816,9 @@ impl Render for RebaseSheet {
                 if let Some(problem) = self.problem() {
                     body = body.child(div().text_xs().text_color(c.destructive).child(problem));
                 }
-                if let Some((pushed, upstream)) = self.pushed(cx).filter(|_| self.rewrites()) {
+                if let Some((pushed, upstream)) =
+                    self.pushed(cx).filter(|_| self.rewrites() && !self.paused)
+                {
                     let line = format!(
                         "{pushed} of these commits {} already on {upstream}. Rewriting them means force pushing, which changes history for anyone who pulled them.",
                         if pushed == 1 { "is" } else { "are" }
@@ -723,7 +833,11 @@ impl Render for RebaseSheet {
             }
         }
         let count = self.steps.len();
-        let pushed = self.status == Status::Ready && self.rewrites() && self.pushed(cx).is_some();
+        let pushed = self.status == Status::Ready
+            && !self.paused
+            && self.rewrites()
+            && self.pushed(cx).is_some();
+        let paused = self.paused;
         let verb = if self.rewrites() || self.run_command(cx).is_none() {
             "Rewrite"
         } else {
@@ -732,7 +846,9 @@ impl Render for RebaseSheet {
         body.child(
             Confirm::new(
                 "rebase",
-                if count > 0 {
+                if paused {
+                    "Save Steps".to_owned()
+                } else if count > 0 {
                     format!("{verb} {count} Commit{}", if count == 1 { "" } else { "s" })
                 } else {
                     verb.to_owned()

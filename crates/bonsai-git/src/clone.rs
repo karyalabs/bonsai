@@ -353,12 +353,77 @@ impl Repository {
         Ok(output.stdout_lossy().trim() == "true")
     }
 
+    /// Fetches about `commits` more commits of the history a shallow clone
+    /// left out, behind each branch's oldest (`fetch --deepen`; merges can
+    /// bring more), from the remote the current branch tracks, else
+    /// `origin`, else the first. Past the first commit, the clone is no
+    /// longer shallow.
+    ///
+    /// # Errors
+    /// Refuses when there's no remote to fetch from.
+    pub fn fetch_more_history(&self, commits: u32) -> Result<()> {
+        let remote = self.history_remote()?;
+        self.git().run(
+            &self
+                .git()
+                .command([
+                    "fetch",
+                    &format!("--deepen={commits}"),
+                    "--quiet",
+                    "--",
+                    &remote,
+                ])
+                .cwd(self.root()),
+        )?;
+        Ok(())
+    }
+
+    /// The remote a shallow clone's older history comes from: the one the
+    /// current branch tracks, else `origin`, else the first.
+    fn history_remote(&self) -> Result<String> {
+        let git = self.git();
+        let read = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .run_unchecked(&git.command(args).cwd(self.root()))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        let branch = read(&["symbolic-ref", "-q", "--short", "HEAD"])?;
+        let tracked = if branch.is_empty() {
+            String::new()
+        } else {
+            read(&["config", "--get", &format!("branch.{branch}.remote")])?
+        };
+        let tracked = (!tracked.is_empty() && tracked != ".").then_some(tracked);
+        if let Some(remote) = tracked {
+            return Ok(remote);
+        }
+        let remotes = read(&["remote"])?;
+        remotes
+            .lines()
+            .find(|r| *r == "origin")
+            .or_else(|| remotes.lines().next())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                crate::Error::Refused(
+                    "This clone has no remote to fetch its older history from.".to_owned(),
+                )
+            })
+    }
+
     /// Fetches the history a shallow clone left out (`fetch --unshallow`).
     pub fn fetch_full_history(&self) -> Result<()> {
         self.git().run(
             &self
                 .git()
-                .command(["fetch", "--unshallow", "--quiet"])
+                .command([
+                    "fetch",
+                    "--unshallow",
+                    "--quiet",
+                    "--",
+                    &self.history_remote()?,
+                ])
                 .cwd(self.root()),
         )?;
         Ok(())

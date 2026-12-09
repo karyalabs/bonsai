@@ -529,8 +529,7 @@ fn asks_workspace_members_to_review_keeping_the_reviewers_asked() {
         people[1].avatar_url.as_deref(),
         Some("https://avatar.example/grace.png")
     );
-    block_on(bitbucket.request_reviewers("t", "analytical/engine", 12, &["Grace".to_owned()]))
-        .unwrap();
+    block_on(bitbucket.request_reviewers("t", "analytical/engine", 12, &["Grace".into()])).unwrap();
     let requests = client.requests();
     // Everything the pull request had goes back with the new reviewer.
     let sent: serde_json::Value = serde_json::from_slice(&requests[4].body).unwrap();
@@ -560,7 +559,7 @@ fn says_when_a_nickname_names_two_members() {
         "t",
         "analytical/engine",
         12,
-        &["grace".to_owned()],
+        &["grace".into()],
     ))
     .unwrap_err();
     assert!(matches!(error, Error::Rejected(text) if text.contains("More than one")));
@@ -578,7 +577,7 @@ fn says_when_a_reviewer_isnt_a_member() {
         "t",
         "analytical/engine",
         12,
-        &["margaret".to_owned()],
+        &["margaret".into()],
     ))
     .unwrap_err();
     assert!(matches!(error, Error::Rejected(text) if text.contains("margaret")));

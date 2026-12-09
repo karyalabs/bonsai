@@ -210,3 +210,289 @@ fn starts_a_run_where_a_commits_lines_were_apart() {
         "line 2 came from elsewhere in the file"
     );
 }
+
+fn head(root: &Path) -> String {
+    let g = git();
+    g.run(&g.command(["rev-parse", "HEAD"]).cwd(root))
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn skipping_a_commit_in_blame_credits_the_one_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("notes.txt"), "one\ntwo\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    std::fs::write(root.join("notes.txt"), "one \ntwo \n").unwrap();
+    commit(&root, "Grace", "grace@example.com", "Reformat");
+    let reformat = head(&root);
+
+    assert!(repository.skip_in_blame("HEAD").unwrap());
+    let text = std::fs::read_to_string(root.join(".git-blame-ignore-revs")).unwrap();
+    assert_eq!(text, format!("# Reformat\n{reformat}\n"));
+    // Listing it twice changes nothing.
+    assert!(!repository.skip_in_blame(&reformat[..10]).unwrap());
+
+    let blame = repository.blame(Path::new("notes.txt"), None).unwrap();
+    assert_eq!(blame.ignored_revs, 1);
+    assert_eq!(blame.commit_of(0).unwrap().author_name, "Ada");
+}
+
+#[test]
+fn skipping_adds_to_the_configured_file_after_what_it_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::create_dir(root.join("tools")).unwrap();
+    std::fs::write(
+        root.join("tools/ignore"),
+        "# Old\n0123456789abcdef0123456789abcdef01234567",
+    )
+    .unwrap();
+    std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    let g = git();
+    g.run(
+        &g.command(["config", "blame.ignoreRevsFile", "tools/ignore"])
+            .cwd(&root),
+    )
+    .unwrap();
+
+    assert_eq!(
+        repository.ignore_revs_path().unwrap(),
+        Path::new("tools/ignore")
+    );
+    repository.skip_in_blame("HEAD").unwrap();
+    let text = std::fs::read_to_string(root.join("tools/ignore")).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "# Old\n0123456789abcdef0123456789abcdef01234567\n\n# Start the notes\n{}\n",
+            head(&root)
+        )
+    );
+    assert!(!root.join(".git-blame-ignore-revs").exists());
+}
+
+#[test]
+fn refuses_to_skip_a_commit_no_remote_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    let g = git();
+    g.run(
+        &g.command(["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .cwd(&root),
+    )
+    .unwrap();
+    std::fs::write(root.join("notes.txt"), "one\ntwo\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Add two");
+
+    let error = repository.skip_in_blame("HEAD").unwrap_err();
+    assert!(
+        error.to_string().starts_with("Push this commit first"),
+        "{error}"
+    );
+    assert!(!root.join(".git-blame-ignore-revs").exists());
+}
+
+#[test]
+fn explains_a_missing_configured_ignore_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    let g = git();
+    g.run(
+        &g.command(["config", "blame.ignoreRevsFile", "missing-file"])
+            .cwd(&root),
+    )
+    .unwrap();
+
+    let error = repository.blame(Path::new("notes.txt"), None).unwrap_err();
+    assert!(error.to_string().contains("names missing-file"), "{error}");
+    // Skipping a commit creates it, and blame works again.
+    repository.skip_in_blame("HEAD").unwrap();
+    assert!(repository.blame(Path::new("notes.txt"), None).is_ok());
+}
+
+#[test]
+fn skips_when_a_remote_was_added_but_never_fetched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("notes.txt"), "one\r\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    std::fs::write(root.join(".git-blame-ignore-revs"), "# Old\r\nabc\r\n").unwrap();
+    let g = git();
+    g.run(
+        &g.command(["remote", "add", "origin", "https://example.com/x.git"])
+            .cwd(&root),
+    )
+    .unwrap();
+
+    assert!(repository.skip_in_blame("HEAD").unwrap());
+    let text = std::fs::read_to_string(root.join(".git-blame-ignore-revs")).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "# Old\r\nabc\r\n\r\n# Start the notes\r\n{}\r\n",
+            head(&root)
+        )
+    );
+}
+
+#[test]
+fn finds_the_commit_that_removed_a_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    let rev = |what: &str| {
+        let g = git();
+        g.run(&g.command(["rev-parse", what]).cwd(&root))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    std::fs::write(root.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    let start = rev("HEAD");
+    std::fs::write(root.join("other.txt"), "x\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Unrelated");
+    std::fs::write(root.join("notes.txt"), "zero\none\nthree\n").unwrap();
+    commit(&root, "Grace", "grace@example.com", "Drop two");
+    let dropped = rev("HEAD");
+    std::fs::write(root.join("other.txt"), "y\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Later");
+
+    let path = Path::new("notes.txt");
+    match repository.line_fate(path, &start, 2).unwrap() {
+        bonsai_git::LineFate::RemovedIn {
+            commit, summary, ..
+        } => {
+            assert_eq!(commit.as_str(), dropped);
+            assert_eq!(summary, "Drop two");
+        }
+        other @ bonsai_git::LineFate::StillThere { .. } => {
+            panic!("expected a removal, got {other:?}")
+        }
+    }
+    // "three" is still there, one line further down.
+    let still = |line| bonsai_git::LineFate::StillThere {
+        line,
+        path: path.to_path_buf(),
+    };
+    assert_eq!(repository.line_fate(path, &start, 3).unwrap(), still(3));
+    assert_eq!(repository.line_fate(path, &start, 1).unwrap(), still(2));
+    // At the current commit, every line is still there.
+    let head = rev("HEAD");
+    assert_eq!(repository.line_fate(path, &head, 2).unwrap(), still(2));
+}
+
+#[test]
+fn follows_a_removed_line_through_a_merge_and_a_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    let run = |args: &[&str]| {
+        let g = git();
+        g.run(
+            &g.command(
+                [
+                    "-c",
+                    "user.name=Ada",
+                    "-c",
+                    "user.email=ada@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ]
+                .iter()
+                .chain(args),
+            )
+            .cwd(&root),
+        )
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_owned()
+    };
+    std::fs::write(root.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start");
+    let start = run(&["rev-parse", "HEAD"]);
+    // Renamed on main, and the line removed on a side branch merged in.
+    run(&["switch", "-q", "-c", "side"]);
+    std::fs::write(root.join("a.txt"), "one\nthree\nfour\n").unwrap();
+    commit(&root, "Grace", "grace@example.com", "Drop two on the side");
+    let dropped = run(&["rev-parse", "HEAD"]);
+    run(&["switch", "-q", "main"]);
+    std::fs::write(root.join("other.txt"), "x\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Unrelated");
+    run(&["merge", "-q", "--no-edit", "side"]);
+    run(&["mv", "a.txt", "b.txt"]);
+    run(&["commit", "-q", "-m", "Rename"]);
+
+    let path = Path::new("a.txt");
+    match repository.line_fate(path, &start, 2).unwrap() {
+        bonsai_git::LineFate::RemovedIn { commit, .. } => assert_eq!(commit.as_str(), dropped),
+        other @ bonsai_git::LineFate::StillThere { .. } => {
+            panic!("expected a removal, got {other:?}")
+        }
+    }
+    assert_eq!(
+        repository.line_fate(path, &start, 4).unwrap(),
+        bonsai_git::LineFate::StillThere {
+            line: 3,
+            path: "b.txt".into()
+        }
+    );
+}
+
+#[test]
+fn ignoring_whitespace_passes_over_reindenting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("a.rs"), "fn a() {\nrun();\n}\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Write a");
+    let start = {
+        let g = git();
+        g.run(&g.command(["rev-parse", "HEAD"]).cwd(&root))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    std::fs::write(root.join("a.rs"), "fn a() {\n    run();\n}\n").unwrap();
+    commit(&root, "Grace", "grace@example.com", "Reindent");
+
+    let path = Path::new("a.rs");
+    let author = |ignore| {
+        let blame = repository
+            .blame_with(path, None, BlameMoves::Off, ignore)
+            .unwrap();
+        blame.commit_of(1).unwrap().author_name.clone()
+    };
+    assert_eq!(author(false), "Grace");
+    assert_eq!(author(true), "Ada");
+    // Where the line went: changed by the reindent, unless spacing is
+    // ignored, when it's still there.
+    assert!(matches!(
+        repository.line_fate_with(path, &start, 2, false).unwrap(),
+        bonsai_git::LineFate::RemovedIn { .. }
+    ));
+    assert_eq!(
+        repository.line_fate_with(path, &start, 2, true).unwrap(),
+        bonsai_git::LineFate::StillThere {
+            line: 2,
+            path: path.to_path_buf()
+        }
+    );
+}

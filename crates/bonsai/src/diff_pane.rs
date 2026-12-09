@@ -19,7 +19,9 @@ use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task, Window,
-    component::diff::{DiffFile, DiffLineRange, DiffMode, DiffSide, DiffState},
+    component::diff::{
+        DiffDecoration, DiffFile, DiffFileStatus, DiffLineRange, DiffMode, DiffSide, DiffState,
+    },
     div, img,
     prelude::FluentBuilder as _,
     px,
@@ -27,6 +29,7 @@ use gpui_kit::{
 
 use crate::{
     blame_view::{BlameEvent, BlameView},
+    commit_pulls::CommitPulls,
     confirm::{self, Confirm},
     file_icon::file_icon,
     hosted::{Checks, HostedEnv, check_color, check_icon, checks_summary},
@@ -35,9 +38,11 @@ use crate::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         dialog::{DialogHandle, dialog},
         diff::{DiffAction, DiffHunkSeparator, DiffHunks, DiffIntent, DiffView},
+        input::{Input, InputEvent, InputState},
         menu::{Menu, MenuItem, MenuState},
         textarea::{Textarea, TextareaState},
         theme::UiTheme,
+        toggle_group::{ToggleGroup, ToggleGroupItem},
         tooltip::text_tooltip,
     },
     workspace::title_bar::ghost_trigger,
@@ -154,6 +159,21 @@ fn versions(target: &DiffTarget) -> (Option<FileVersion>, FileVersion) {
 /// The whole-hunk ranges of every file in `patch`, for the gutter buttons.
 /// One pass over the patch, however many files it has. A file whose type
 /// changed is listed twice under one path, and its ranges are added once.
+/// The lines `patch` moves without changing, as decorations still to be
+/// given a color.
+fn moved_decorations(patch: &str, ignore_indent: bool) -> Vec<DiffDecoration> {
+    bonsai_git::moved_lines(patch, ignore_indent)
+        .into_iter()
+        .map(|run| {
+            let side = match run.side {
+                LineSide::Old => DiffSide::Original,
+                LineSide::New => DiffSide::Modified,
+            };
+            DiffDecoration::new(DiffLineRange::new(run.path, side, run.start, run.end))
+        })
+        .collect()
+}
+
 fn hunk_ranges(patch: &str, files: &[DiffFile]) -> DiffHunks {
     let hunks = PatchHunks::new(patch);
     let side = |side: LineSide| match side {
@@ -219,10 +239,26 @@ pub enum PaneStatus {
     Failed(SharedString),
 }
 
+#[allow(clippy::struct_excessive_bools, reason = "independent view options")]
 pub struct DiffPane {
     model: Entity<RepositoryModel>,
     /// The algorithm the shown diff was lined up with.
     algorithm: bonsai_git::DiffAlgorithm,
+    /// Whether the shown diff includes the whole function around each change.
+    function_context: bool,
+    /// For a merge commit: show how its conflicts were resolved (what
+    /// changed against Git's own merge) instead of what it brought in.
+    remerge: bool,
+    /// Leaves out changes that only add or remove blank lines.
+    hide_blank: bool,
+    /// Leaves out changes whose every line matches this regular expression.
+    hide_pattern: Option<String>,
+    /// The field for the pattern to hide lines by, while it's open.
+    pattern_editor: Option<(Entity<InputState>, Subscription)>,
+    /// Why Git refused the pattern in the field.
+    pattern_error: Option<SharedString>,
+    /// Whether the patch on screen was asked for as resolutions.
+    loaded_remerge: bool,
     state: Entity<DiffState>,
     target: Option<DiffTarget>,
     title: SharedString,
@@ -239,8 +275,29 @@ pub struct DiffPane {
     error: Option<SharedString>,
     /// The first and last changed line of every hunk on screen.
     hunks: DiffHunks,
+    /// Code the shown diff moves without changing, marked when the
+    /// setting is on.
+    /// Built once per diff; the theme's color goes on as it renders.
+    moved: Arc<Vec<DiffDecoration>>,
+    /// Bumped by each search for moved lines, so only the latest lands.
+    moved_generation: u64,
     /// The shown image's two sides, instead of a binary patch.
     preview: Option<ImagePreview>,
+    /// A single file's change of mode, such as "Made executable", and
+    /// whether that is all that changed. The pane hides a single file's
+    /// header, where a mode change is named otherwise.
+    mode_change: Option<(SharedString, bool)>,
+    /// A single file's line endings before and after, when they are all
+    /// that changed.
+    endings_only: Option<(bonsai_git::LineEndings, bonsai_git::LineEndings)>,
+    /// Whether the person asked to see the lines of an ending-only change,
+    /// kept until another target is shown.
+    show_ending_lines: bool,
+    /// Files shown converted to text by a `textconv` driver, with its
+    /// name: their lines can't be applied back.
+    converted: Vec<(PathBuf, String)>,
+    /// Shows converted files as stored instead.
+    show_raw: bool,
     /// The commits a submodule moved across, instead of its one-line patch.
     submodule: Option<SubmoduleMove>,
     /// A Git LFS file's pointers, instead of their text.
@@ -272,6 +329,11 @@ pub struct DiffPane {
     checks_stale: std::collections::HashSet<String>,
     /// The shown commit's first release and the branches that contain it.
     reach: Option<(Oid, CommitReach)>,
+    /// The pull requests that hold each commit, shared with History.
+    commit_pulls: Option<(Entity<CommitPulls>, Subscription)>,
+    /// Whether lines can be taken out of the shown commit: one on the
+    /// current branch with a single parent. Set as the pane draws.
+    removable: bool,
     /// The note being written, and the commit it is for.
     pub(crate) note_editor: Option<(Oid, Entity<TextareaState>)>,
     /// The repository's site, read each frame, so a commit's lines can be
@@ -362,8 +424,7 @@ impl DiffPane {
                 RepositoryEvent::OperationFinished {
                     name, error: None, ..
                 } => {
-                    (name.as_ref() == crate::history::FETCH_FULL_HISTORY
-                        || name.starts_with(NOTE_OPERATION))
+                    (crate::history::fetched_history(name) || name.starts_with(NOTE_OPERATION))
                         && this.target.is_some()
                 }
                 RepositoryEvent::OperationFinished { .. } => false,
@@ -380,6 +441,13 @@ impl DiffPane {
         });
         Self {
             algorithm: crate::settings::get(cx).diff_algorithm,
+            function_context: crate::settings::get(cx).diff_function_context,
+            remerge: false,
+            hide_blank: false,
+            hide_pattern: None,
+            pattern_editor: None,
+            pattern_error: None,
+            loaded_remerge: false,
             model,
             state,
             target: None,
@@ -392,7 +460,14 @@ impl DiffPane {
             pending_discard: None,
             error: None,
             hunks: DiffHunks::default(),
+            moved: Arc::default(),
+            moved_generation: 0,
             preview: None,
+            mode_change: None,
+            endings_only: None,
+            show_ending_lines: false,
+            converted: Vec::new(),
+            show_raw: false,
             submodule: None,
             lfs: None,
             wrap: false,
@@ -409,6 +484,8 @@ impl DiffPane {
             rerun_error: None,
             checks_stale: std::collections::HashSet::new(),
             reach: None,
+            commit_pulls: None,
+            removable: false,
             note_editor: None,
             web: None,
             notice: None,
@@ -421,6 +498,87 @@ impl DiffPane {
     /// Lets the pane read commits' CI checks from the repository's host.
     pub fn set_hosted_env(&mut self, env: HostedEnv) {
         self.hosted = Some(env);
+    }
+
+    /// Reads and shows the pull requests that hold the shown commit.
+    pub fn set_commit_pulls(&mut self, pulls: Entity<CommitPulls>, cx: &mut Context<Self>) {
+        let subscription = cx.observe(&pulls, |_, _, cx| cx.notify());
+        self.commit_pulls = Some((pulls, subscription));
+    }
+
+    /// Asks for the pull requests that hold `oid`.
+    fn load_pulls(&self, oid: &Oid, cx: &mut Context<Self>) {
+        if let Some((pulls, _)) = &self.commit_pulls {
+            pulls.update(cx, |pulls, cx| pulls.request(oid.as_str(), cx));
+        }
+    }
+
+    /// A row naming the pull requests that hold the shown commit, each
+    /// opening in Pull Requests.
+    fn render_pulls(
+        &self,
+        oid: &Oid,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let (pulls, _) = self.commit_pulls.as_ref()?;
+        let found = pulls.read(cx).pulls(oid.as_str()).to_vec();
+        if found.is_empty() {
+            return None;
+        }
+        let c = &theme.colors;
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child(if found.len() == 1 {
+                    "Pull request"
+                } else {
+                    "Pull requests"
+                })
+                .children(found.into_iter().enumerate().map(|(i, pull)| {
+                    let number = pull.number;
+                    let color = crate::hosted::pull_state_color(pull.state, cx);
+                    let state = crate::hosted::pull_state_label(pull.state);
+                    div()
+                        .id(("diff.commit.pull", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .min_w_0()
+                        .max_w(px(360.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(c.muted)
+                        .text_color(c.foreground)
+                        .cursor_pointer()
+                        .hover(|this| this.bg(c.accent))
+                        .tooltip(move |_, cx| {
+                            text_tooltip(format!("{state} · Show in Pull Requests").into(), cx)
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(DiffPaneEvent::ShowPullRequest(number));
+                        }))
+                        .child(
+                            lucide(crate::hosted::pull_state_icon(pull.state))
+                                .size(px(12.))
+                                .flex_none()
+                                .text_color(color),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(theme.fonts.mono.clone())
+                                .child(format!("#{number}")),
+                        )
+                        .child(div().min_w_0().truncate().child(pull.title))
+                })),
+        )
     }
 
     /// A commit's CI checks, once read.
@@ -588,8 +746,12 @@ impl DiffPane {
         }
         self.blame = None;
         self.notice = None;
+        self.pattern_editor = None;
+        self.pattern_error = None;
         // The old stash's time would show under the new one until it loads.
         self.stash_time = None;
+        self.show_ending_lines = false;
+        self.show_raw = false;
         self.target = target;
         self.title = title;
         self.rebuild_more(cx);
@@ -601,6 +763,7 @@ impl DiffPane {
         let generation = self.generation;
         if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
             self.load_checks(&oid, cx);
+            self.load_pulls(&oid, cx);
             self.load_reach(oid, generation, cx);
         }
         let Some(target) = self.target.clone() else {
@@ -615,9 +778,20 @@ impl DiffPane {
         }
         let repository = self.model.read(cx).repository().clone();
         self.algorithm = crate::settings::get(cx).diff_algorithm;
+        self.function_context = crate::settings::get(cx).diff_function_context;
+        // The viewer folds unchanged lines past three of a change; whole
+        // functions show every line git sends.
+        let context = (!self.function_context).then_some(3);
+        self.state
+            .update(cx, |state, cx| state.set_context_lines(context, cx));
         let options = DiffOptions {
             whitespace: self.whitespace,
             algorithm: self.algorithm,
+            function_context: self.function_context,
+            remerge: self.remerge,
+            ignore_blank_lines: self.hide_blank,
+            ignore_matching: self.hide_pattern.clone(),
+            no_textconv: self.show_raw,
             max_bytes: if any_size {
                 None
             } else {
@@ -643,6 +817,10 @@ impl DiffPane {
         });
         let preview_repository = repository.clone();
         let preview_target = target.clone();
+        let loaded_remerge = options.remerge;
+        let mark_moved = crate::settings::get(cx).diff_mark_moved;
+        let ignore_indent = self.whitespace != Whitespace::Show;
+        self.moved_generation += 1;
         let task = cx.background_spawn(async move {
             repository
                 .diff(&target, options)
@@ -660,7 +838,39 @@ impl DiffPane {
                         let submodule = Self::load_submodule(&preview_repository, &files, &patch);
                         let lfs = LfsDiff::read(&files, &patch);
                         let hunks = hunk_ranges(&patch, &files);
-                        (files, patch, (preview, submodule, lfs, hunks))
+                        let moved = if mark_moved {
+                            moved_decorations(&patch, ignore_indent)
+                        } else {
+                            Vec::new()
+                        };
+                        // Git converts each side by its own path.
+                        let mut paths: Vec<PathBuf> = Vec::new();
+                        for file in &files {
+                            let new = PathBuf::from(file.path().as_ref());
+                            let old = file.original_path().map(|p| PathBuf::from(p.as_ref()));
+                            for path in std::iter::once(new).chain(old) {
+                                if !paths.contains(&path) {
+                                    paths.push(path);
+                                }
+                            }
+                        }
+                        // Unsure means converted: a converted patch can't
+                        // be applied back.
+                        let converted =
+                            preview_repository
+                                .text_converters(&paths)
+                                .unwrap_or_else(|_| {
+                                    paths
+                                        .iter()
+                                        .take(1)
+                                        .map(|path| (path.clone(), "an unknown driver".to_owned()))
+                                        .collect()
+                                });
+                        (
+                            files,
+                            patch,
+                            (preview, submodule, lfs, hunks, moved, converted),
+                        )
                     })
                 })
         });
@@ -673,23 +883,52 @@ impl DiffPane {
                 }
                 this.details = details;
                 this.stash_time = stash_time;
+                this.loaded_remerge = loaded_remerge;
                 this.patch = None;
                 this.hunks = DiffHunks::default();
+                this.moved = Arc::default();
                 this.preview = None;
                 this.submodule = None;
                 this.lfs = None;
+                this.mode_change = None;
+                this.endings_only = None;
+                this.converted = Vec::new();
                 this.status = match result {
                     Ok(Ok((files, _, _))) if files.is_empty() => {
                         this.state
                             .update(cx, |state, cx| state.set_files(Vec::new(), cx));
                         PaneStatus::Empty
                     }
-                    Ok(Ok((files, patch, (preview, submodule, lfs, hunks)))) => {
+                    Ok(Ok((files, patch, (preview, submodule, lfs, hunks, moved, converted)))) => {
+                        this.converted = converted;
                         this.hunks = hunks;
+                        this.moved = Arc::new(moved);
                         this.patch = Some(patch);
                         this.preview = preview;
                         this.submodule = submodule;
                         this.lfs = lfs;
+                        this.mode_change = match files.as_slice() {
+                            [file] if this.target.as_ref().and_then(single_path).is_some() => {
+                                crate::ui::diff::mode_label(file.extended_headers())
+                                    .map(|label| (label, mode_only(file)))
+                            }
+                            _ => None,
+                        };
+                        this.endings_only = match files.as_slice() {
+                            // Hidden lines could leave only ending changes in view.
+                            [file]
+                                if this.target.as_ref().and_then(single_path).is_some()
+                                    && file.status() == DiffFileStatus::Modified
+                                    && !this.show_ending_lines
+                                    && !this.hide_blank
+                                    && this.hide_pattern.is_none() =>
+                            {
+                                bonsai_git::line_ending_only_change(
+                                    this.patch.as_deref().unwrap_or_default(),
+                                )
+                            }
+                            _ => None,
+                        };
                         this.state
                             .update(cx, |state, cx| state.set_files(files, cx));
                         PaneStatus::Ready
@@ -800,6 +1039,27 @@ impl DiffPane {
                                         cx.emit(DiffPaneEvent::ShowInHistory(oid.clone()));
                                     }))
                             }),
+                    )
+                })
+                .when_some(reach.merged_in.clone(), |this, merged| {
+                    let text =
+                        format!("Merged into {} via {}", merged.branch, merged.merge.short());
+                    let tooltip = if merged.summary.is_empty() {
+                        "Show the merge in History".to_owned()
+                    } else {
+                        format!("{}\nShow the merge in History", merged.summary)
+                    };
+                    this.child(
+                        div()
+                            .id("diff.commit.merged-in")
+                            .flex_none()
+                            .cursor_pointer()
+                            .hover(gpui_kit::Styled::underline)
+                            .tooltip(move |_, cx| text_tooltip(tooltip.clone().into(), cx))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(DiffPaneEvent::ShowInHistory(merged.merge.clone()));
+                            }))
+                            .child(item(LucideIcon::GitMerge, text, c.foreground)),
                     )
                 })
                 .child(
@@ -997,7 +1257,329 @@ impl DiffPane {
                 })
             }),
         ));
+        let whole = crate::settings::get(cx).diff_function_context;
+        items.push(
+            MenuItem::new("diff.more.function-context", "Show Whole Functions")
+                .description("Each change's whole function")
+                .checked(whole)
+                .on_click(move |_, _, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.set_function_context(!whole, cx));
+                }),
+        );
+        let mark_moved = crate::settings::get(cx).diff_mark_moved;
+        let pane = cx.entity().downgrade();
+        items.push(
+            MenuItem::new("diff.more.mark-moved", "Mark Moved Lines")
+                .description("Tints code that only moved")
+                .checked(mark_moved)
+                .on_click(move |_, _, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.set_mark_moved(!mark_moved, cx));
+                }),
+        );
+        items.push(MenuItem::separator());
+        let hide_blank = self.hide_blank;
+        let pane = cx.entity().downgrade();
+        items.push(
+            MenuItem::new("diff.more.hide-blank", "Hide Blank Line Changes")
+                .description("When every changed line is empty")
+                .checked(hide_blank)
+                .on_click(move |_, _, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.set_hide_blank(!hide_blank, cx));
+                }),
+        );
+        let pane = cx.entity().downgrade();
+        let item = match &self.hide_pattern {
+            Some(pattern) => MenuItem::new(
+                "diff.more.hide-matching",
+                format!("Hide Lines Matching {pattern}"),
+            )
+            .checked(true)
+            .on_click(move |_, _, cx| {
+                let _ = pane.update(cx, |pane, cx| pane.set_hide_pattern(None, cx));
+            }),
+            None => MenuItem::new("diff.more.hide-matching", "Hide Lines Matching…")
+                .description("When every changed line matches")
+                .on_click(move |_, window, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.edit_hide_pattern(window, cx));
+                }),
+        };
+        items.push(item);
         self.more.update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Whether some changes are left out, so the patch on screen can't be
+    /// applied back line by line.
+    fn hides_changes(&self) -> bool {
+        self.whitespace != Whitespace::Show
+            || self.hide_blank
+            || self.hide_pattern.is_some()
+            || (!self.converted.is_empty() && !self.show_raw)
+    }
+
+    /// Shows converted files as stored, or converted again.
+    pub fn set_show_raw(&mut self, raw: bool, cx: &mut Context<Self>) {
+        self.show_raw = raw;
+        self.load(false, cx);
+        cx.notify();
+    }
+
+    /// The strip about a text converter: what it does to the diff.
+    fn converted_text(&self) -> Option<String> {
+        let ((path, driver), more) = self.converted.split_first()?;
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        Some(match (self.show_raw, more.len()) {
+            (false, 0) => format!(
+                "{name} is shown converted to text by \u{201c}{driver}\u{201d}, so its lines can't be staged or applied."
+            ),
+            (false, n) => format!(
+                "{name} and {n} more are shown converted to text by their diff drivers, so no lines in this diff can be staged or applied."
+            ),
+            (true, 0) => format!("Showing {name} as stored, without \u{201c}{driver}\u{201d}."),
+            (true, _) => "Showing files as stored, without their diff drivers.".to_owned(),
+        })
+    }
+
+    /// What is left out of the diff, such as "Whitespace changes".
+    fn hidden_summary(&self) -> Option<String> {
+        let mut sentences = Vec::new();
+        if self.whitespace != Whitespace::Show {
+            sentences.push("Whitespace changes are hidden.".to_owned());
+        }
+        if let Some(only) = self.hidden_lines() {
+            sentences.push(format!("Changes made only of {only} are hidden."));
+        }
+        (!sentences.is_empty()).then(|| sentences.join(" "))
+    }
+
+    /// The lines whose changes are hidden, such as "blank lines or lines
+    /// matching ^import": Git leaves out a change only when every line of
+    /// it is one of them.
+    fn hidden_lines(&self) -> Option<String> {
+        match (self.hide_blank, &self.hide_pattern) {
+            (false, None) => None,
+            (true, None) => Some("blank lines".to_owned()),
+            (false, Some(pattern)) => Some(format!("lines matching {pattern}")),
+            (true, Some(pattern)) => Some(format!("blank lines or lines matching {pattern}")),
+        }
+    }
+
+    /// Leaves out changes that only add or remove blank lines, or stops.
+    pub fn set_hide_blank(&mut self, hide: bool, cx: &mut Context<Self>) {
+        if self.hide_blank != hide {
+            self.hide_blank = hide;
+            self.load(false, cx);
+        }
+        self.rebuild_more(cx);
+        cx.notify();
+    }
+
+    /// Leaves out changes whose every line matches `pattern`, or stops.
+    pub fn set_hide_pattern(&mut self, pattern: Option<String>, cx: &mut Context<Self>) {
+        let pattern = pattern.filter(|pattern| !pattern.trim().is_empty());
+        if let Some(pattern) = &pattern {
+            let remembered = pattern.clone();
+            let _ = crate::settings::update(cx, |settings| settings.diff_hide_pattern = remembered);
+        }
+        self.pattern_editor = None;
+        self.pattern_error = None;
+        if self.hide_pattern != pattern {
+            self.hide_pattern = pattern;
+            self.load(false, cx);
+        }
+        self.rebuild_more(cx);
+        cx.notify();
+    }
+
+    /// Hides by the pattern in the field once Git accepts it, or says
+    /// why it doesn't there.
+    fn apply_hide_pattern(&mut self, pattern: String, cx: &mut Context<Self>) {
+        if pattern.trim().is_empty() {
+            self.set_hide_pattern(None, cx);
+            return;
+        }
+        let checked = self
+            .model
+            .read(cx)
+            .repository()
+            .check_ignore_pattern(&pattern);
+        match checked {
+            Ok(()) => self.set_hide_pattern(Some(pattern), cx),
+            Err(error) => {
+                self.pattern_error = Some(error.to_string().into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Opens the field for a pattern to hide lines by, with the last one
+    /// used in it.
+    pub fn edit_hide_pattern(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let last = crate::settings::get(cx).diff_hide_pattern.clone();
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("An extended regular expression, such as ^import ");
+            state.set_value(last, window, cx);
+            state
+        });
+        let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let pattern = input.read(cx).value().to_string();
+                this.apply_hide_pattern(pattern, cx);
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.pattern_editor = Some((input, subscription));
+        cx.notify();
+    }
+
+    /// The strip under the toolbar while lines are hidden, or while the
+    /// pattern to hide them by is being written.
+    fn render_hide_strip(&self, theme: &UiTheme, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let c = &theme.colors;
+        let strip = || {
+            div()
+                .min_h(px(40.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(4.))
+                .border_b_1()
+                .border_color(c.border)
+        };
+        self.target.as_ref()?;
+        if let Some((input, _)) = &self.pattern_editor {
+            let input = input.clone();
+            let error = self.pattern_error.clone();
+            return Some(
+                strip()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child("Hide lines matching"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&input).aria_label("Pattern to hide lines by")),
+                    )
+                    .child(
+                        Button::new("diff.hide-pattern.apply")
+                            .size(ButtonSize::Sm)
+                            .label("Hide")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let pattern = input.read(cx).value().to_string();
+                                this.apply_hide_pattern(pattern, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("diff.hide-pattern.cancel")
+                            .size(ButtonSize::Sm)
+                            .variant(ButtonVariant::Ghost)
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pattern_editor = None;
+                                this.pattern_error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .when_some(error, |this, error| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_color(c.destructive)
+                                .child(error),
+                        )
+                    }),
+            );
+        }
+        let summary = format!("Hiding changes made only of {}", self.hidden_lines()?);
+        let tip = summary.clone();
+        Some(
+            strip()
+                .child(
+                    lucide(LucideIcon::EyeOff)
+                        .size(px(14.))
+                        .text_color(c.muted_foreground),
+                )
+                .child(
+                    div()
+                        .id("diff.hide.summary")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .tooltip(move |_, cx| text_tooltip(tip.clone().into(), cx))
+                        .child(summary),
+                )
+                .child(
+                    Button::new("diff.hide.show-all")
+                        .size(ButtonSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .label("Show All")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.hide_blank = false;
+                            this.hide_pattern = None;
+                            this.load(false, cx);
+                            this.rebuild_more(cx);
+                        })),
+                ),
+        )
+    }
+
+    /// The moved lines, in the theme's info color over the red or green
+    /// bar that still says which side each line is on.
+    fn moved_decorations(&self, theme: &UiTheme) -> Vec<DiffDecoration> {
+        let background = theme.colors.info.opacity(0.18);
+        self.moved
+            .iter()
+            .map(|decoration| decoration.clone().with_background(background))
+            .collect()
+    }
+
+    /// Marks code that moved without changing from now on, in every
+    /// repository, or stops. The diff on screen is searched again, not
+    /// loaded again.
+    pub fn set_mark_moved(&mut self, mark: bool, cx: &mut Context<Self>) {
+        let _ = crate::settings::update(cx, |settings| settings.diff_mark_moved = mark);
+        self.moved_generation += 1;
+        self.moved = Arc::default();
+        if mark && let Some(patch) = self.patch.clone() {
+            let generation = self.moved_generation;
+            let ignore_indent = self.whitespace != Whitespace::Show;
+            let task = cx.background_spawn(async move { moved_decorations(&patch, ignore_indent) });
+            cx.spawn(async move |this, cx| {
+                let moved = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.moved_generation == generation {
+                        this.moved = Arc::new(moved);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.rebuild_more(cx);
+        cx.notify();
+    }
+
+    /// Shows the whole function around each change from now on, in every
+    /// repository, or goes back to a few lines, and shows this diff again.
+    pub fn set_function_context(&mut self, whole: bool, cx: &mut Context<Self>) {
+        let _ = crate::settings::update(cx, |settings| settings.diff_function_context = whole);
+        if self.function_context != whole {
+            self.load(false, cx);
+        }
+        self.rebuild_more(cx);
     }
 
     /// Lines up diffs with `algorithm` from now on, in every repository,
@@ -1011,15 +1593,17 @@ impl DiffPane {
         self.rebuild_more(cx);
     }
 
-    /// The line actions the shown diff offers: none for untracked
-    /// files, or while whitespace is hidden (the patch would not apply).
+    /// The line actions the shown diff offers: none while whitespace or
+    /// lines are hidden, or a converter shows the file (the patch would not
+    /// apply).
     fn line_actions(&self) -> Vec<DiffAction> {
-        if self.whitespace != Whitespace::Show {
+        if self.hides_changes() {
             return Vec::new();
         }
         let mut actions = match self.target {
             Some(DiffTarget::Unstaged(_)) => vec![
                 DiffAction::new("stage", "Stage Lines").icon(LucideIcon::Plus),
+                DiffAction::new("stash", "Stash Lines").icon(LucideIcon::Archive),
                 DiffAction::new("discard", "Discard Lines…")
                     .icon(LucideIcon::Undo2)
                     .destructive(true),
@@ -1027,22 +1611,41 @@ impl DiffPane {
             Some(DiffTarget::Staged(_)) => {
                 vec![DiffAction::new("unstage", "Unstage Lines").icon(LucideIcon::Minus)]
             }
-            Some(DiffTarget::Commit(_)) => vec![
-                DiffAction::new("apply", "Apply Lines").icon(LucideIcon::Cherry),
-                DiffAction::new("revert", "Revert Lines").icon(LucideIcon::Undo2),
-            ],
+            // Part of a new file: the index gets it with only these lines.
+            Some(DiffTarget::Untracked(_)) => {
+                vec![DiffAction::new("stage", "Stage Lines").icon(LucideIcon::Plus)]
+            }
+            // Resolutions are against a merge Git never wrote down.
+            Some(DiffTarget::Commit(_)) if self.maybe_resolutions() => Vec::new(),
+            Some(DiffTarget::Commit(_)) => {
+                let mut actions = vec![
+                    DiffAction::new("apply", "Apply Lines").icon(LucideIcon::Cherry),
+                    DiffAction::new("revert", "Revert Lines").icon(LucideIcon::Undo2),
+                ];
+                if self.removable {
+                    actions.push(
+                        DiffAction::new("remove", "Remove from Commit").icon(LucideIcon::Scissors),
+                    );
+                }
+                actions
+            }
             // A stash, or a comparison of two commits: bring its lines over.
             Some(DiffTarget::Range { .. }) => {
                 vec![DiffAction::new("apply", "Apply Lines").icon(LucideIcon::Cherry)]
             }
             _ => Vec::new(),
         };
-        if self.target.is_some() {
+        // A new file has no history to search.
+        if self.target.is_some() && !matches!(self.target, Some(DiffTarget::Untracked(_))) {
             actions.push(
                 DiffAction::new("history", "Find Where This Changed").icon(LucideIcon::Clock),
             );
         }
-        if self.web.is_some() && matches!(self.target, Some(DiffTarget::Commit(_))) {
+        // Resolutions' removed lines number Git's own merge, not a commit.
+        if self.web.is_some()
+            && matches!(self.target, Some(DiffTarget::Commit(_)))
+            && !self.maybe_resolutions()
+        {
             actions.push(DiffAction::new("link", "Copy Link to Lines").icon(LucideIcon::Link));
         }
         actions
@@ -1065,16 +1668,18 @@ impl DiffPane {
     /// Unstage for staged ones, Revert for a commit's, Apply for a stash or
     /// comparison.
     fn hunk_action(&self) -> Option<DiffAction> {
-        if self.whitespace != Whitespace::Show {
+        if self.hides_changes() {
             return None;
         }
         match self.target {
-            Some(DiffTarget::Unstaged(_)) => {
+            // Part of a new file too.
+            Some(DiffTarget::Unstaged(_) | DiffTarget::Untracked(_)) => {
                 Some(DiffAction::new("stage", "Stage Hunk").icon(LucideIcon::Plus))
             }
             Some(DiffTarget::Staged(_)) => {
                 Some(DiffAction::new("unstage", "Unstage Hunk").icon(LucideIcon::Minus))
             }
+            Some(DiffTarget::Commit(_)) if self.maybe_resolutions() => None,
             Some(DiffTarget::Commit(_)) => {
                 Some(DiffAction::new("revert", "Revert Hunk").icon(LucideIcon::Undo2))
             }
@@ -1106,13 +1711,32 @@ impl DiffPane {
             cx.notify();
             return;
         }
+        if intent.action.as_ref() == "stash" {
+            self.stash_lines(range, cx);
+            return;
+        }
         let mode = match intent.action.as_ref() {
             "stage" => ApplyMode::Stage,
             "unstage" => ApplyMode::Unstage,
-            "discard" | "revert" => ApplyMode::Discard,
+            "discard" | "revert" | "remove" => ApplyMode::Discard,
             "apply" => ApplyMode::Apply,
             _ => return,
         };
+        // A new file's patch has no context for Git to check against, so
+        // text the diff couldn't read as UTF-8 would be staged mangled.
+        if let Some(DiffTarget::Untracked(path)) = &self.target {
+            let root = self.model.read(cx).repository().root().to_path_buf();
+            if std::fs::read(root.join(path))
+                .is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err())
+            {
+                self.error = Some(
+                    "This file isn't UTF-8 text, so Bonsai can't stage part of it. Stage the whole file instead."
+                        .into(),
+                );
+                cx.notify();
+                return;
+            }
+        }
         let Some(partial) = self.partial(range, mode) else {
             let split = self
                 .patch
@@ -1127,6 +1751,12 @@ impl DiffPane {
             return;
         };
         self.error = None;
+        if intent.action.as_ref() == "remove" {
+            if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
+                self.remove_from_commit(oid, partial, cx);
+            }
+            return;
+        }
         if matches!(intent.action.as_ref(), "revert" | "apply") {
             self.revert(partial, mode, PathBuf::from(range.path().as_ref()), cx);
             return;
@@ -1206,6 +1836,91 @@ impl DiffPane {
     /// revert of just those lines would, or with [`ApplyMode::Apply`] brings
     /// them in, as a cherry-pick of them would. The file is saved first, so
     /// ⌘Z puts it back.
+    /// Stashes the selected unstaged lines on their own and takes them out
+    /// of the file.
+    fn stash_lines(&mut self, range: &DiffLineRange, cx: &mut Context<Self>) {
+        let (Some(stage), Some(discard)) = (
+            self.partial(range, ApplyMode::Stage),
+            self.partial(range, ApplyMode::Discard),
+        ) else {
+            let split = self
+                .patch
+                .as_deref()
+                .is_some_and(|patch| ends_in_two_sections(patch, range, ApplyMode::Stage));
+            self.error = Some(if split {
+                "Select lines from one file at a time.".into()
+            } else {
+                "Select at least one added or removed line.".into()
+            });
+            cx.notify();
+            return;
+        };
+        self.error = None;
+        let path = PathBuf::from(range.path().as_ref());
+        let file = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let message = format!("Lines from {file}");
+        // Undo writes the file back as it was and drops the new stash:
+        // Git won't pop a stash into a file with other changes.
+        let hints = UndoHints {
+            backup: vec![path],
+            reset: None,
+            irreversible: false,
+        };
+        self.model.update(cx, |model, cx| {
+            model.run_with(
+                "Stash lines",
+                hints,
+                move |repository| repository.stash_lines(&message, &stage, &discard),
+                cx,
+            );
+        });
+    }
+
+    /// Whether the shown commit is on the current branch and has one
+    /// parent, so lines can be taken out of it by rewriting the branch.
+    fn commit_on_current_branch(&self, cx: &gpui_kit::App) -> bool {
+        let Some(DiffTarget::Commit(oid)) = &self.target else {
+            return false;
+        };
+        let one_parent = self
+            .details
+            .as_ref()
+            .is_some_and(|details| &details.oid == oid && details.parents.len() == 1);
+        let Some(snapshot) = self.model.read(cx).snapshot() else {
+            return false;
+        };
+        let bonsai_git::Head::Branch { name, .. } = &snapshot.head else {
+            return false;
+        };
+        if snapshot.operation.is_some() {
+            return false;
+        }
+        one_parent
+            && self
+                .reach()
+                .is_some_and(|reach| reach.branches.contains(name))
+    }
+
+    /// Takes the selected lines out of `oid`, rewriting the commits after
+    /// it, and leaves them in the work tree as uncommitted changes.
+    fn remove_from_commit(&mut self, oid: Oid, partial: String, cx: &mut Context<Self>) {
+        let name = format!("Remove lines from {}", oid.short());
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    repository
+                        .remove_from_commit(oid.as_str(), &partial)
+                        .map(drop)
+                },
+                cx,
+            );
+        });
+    }
+
     fn revert(&mut self, partial: String, mode: ApplyMode, path: PathBuf, cx: &mut Context<Self>) {
         let hints = UndoHints {
             backup: vec![path],
@@ -1279,6 +1994,95 @@ impl DiffPane {
         self.details.as_ref()
     }
 
+    /// Whether the pane shows a merge commit's conflict resolutions.
+    #[must_use]
+    pub fn showing_resolutions(&self) -> bool {
+        self.remerge && self.details.as_ref().is_some_and(|d| d.parents.len() == 2)
+    }
+
+    /// Whether the patch may be a merge's resolutions, which apply to no
+    /// real tree: true until the commit is known not to be a merge.
+    fn maybe_resolutions(&self) -> bool {
+        let Some(DiffTarget::Commit(oid)) = &self.target else {
+            return false;
+        };
+        // Either the patch on screen or the one on its way.
+        (self.remerge || self.loaded_remerge)
+            && !self
+                .details
+                .as_ref()
+                .is_some_and(|d| d.oid == *oid && d.parents.len() != 2)
+    }
+
+    /// Shows a merge commit's conflict resolutions, or what it brought in.
+    pub fn set_remerge(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.remerge != on {
+            self.remerge = on;
+            self.load(false, cx);
+        }
+    }
+
+    /// For a merge commit, when Git can tell: the choice between what the
+    /// merge brought in and how its conflicts were resolved.
+    fn render_merge_view(
+        &self,
+        details: &CommitDetails,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        // Git skips octopus merges.
+        if details.parents.len() != 2
+            || self.model.read(cx).repository().git().version() < bonsai_git::REMERGE_DIFF_SINCE
+        {
+            return None;
+        }
+        let c = &theme.colors;
+        let views = [(false, "Brought In"), (true, "Conflict Resolutions")];
+        let mut group = ToggleGroup::new("diff.merge-view")
+            .aria_label("What the merge shows")
+            .segmented(true)
+            .value(Some(SharedString::from(if self.remerge {
+                "1"
+            } else {
+                "0"
+            })));
+        for (i, (_, label)) in views.iter().enumerate() {
+            group = group.item(
+                ToggleGroupItem::new(
+                    SharedString::from(format!("diff.merge-view.{i}")),
+                    i.to_string(),
+                )
+                .aria_label(*label)
+                .child(div().text_xs().child(*label)),
+            );
+        }
+        let view = cx.entity().downgrade();
+        let group = group.on_change(move |next, _, cx| {
+            if let Some((on, _)) = next
+                .first()
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| views.get(i))
+            {
+                let on = *on;
+                let _ = view.update(cx, |view, cx| view.set_remerge(on, cx));
+            }
+        });
+        let hint = if self.remerge {
+            "What was changed by hand, against the merge Git would make on its own: how conflicts were settled, and any other edits."
+        } else {
+            "What the merge brought into the first parent."
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().flex().child(group))
+                .child(div().text_xs().text_color(c.muted_foreground).child(hint))
+                .into_any_element(),
+        )
+    }
+
     fn render_details(
         &self,
         details: &CommitDetails,
@@ -1330,6 +2134,7 @@ impl DiffPane {
         };
         let checks = self.render_checks(&details.oid, theme, cx);
         let reach = self.render_reach(theme, cx);
+        let pulls = self.render_pulls(&details.oid, theme, cx);
         let can_add_note = details.notes.is_none()
             && self
                 .note_editor
@@ -1356,6 +2161,7 @@ impl DiffPane {
         });
         let note = self.render_note(details, theme, cx);
         let files = self.state.read(cx).files().to_vec();
+        let merge_view = self.render_merge_view(details, theme, cx);
         let file_rows = files.iter().enumerate().map(|(ix, file)| {
             let path = file.path().clone();
             let (folder, name) = path
@@ -1627,7 +2433,9 @@ impl DiffPane {
                     }),
             )
             .children(reach)
+            .children(pulls)
             .children(checks)
+            .children(merge_view)
             .when(files.len() > 1, |this| {
                 this.child(
                     div()
@@ -2591,6 +3399,9 @@ pub enum DiffPaneEvent {
     /// Search History for this text, such as `code:` and the selected
     /// line, or `lines:` and a run of blamed lines.
     SearchHistory(String),
+    /// Show this pull request, which holds the shown commit, in Pull
+    /// Requests.
+    ShowPullRequest(u64),
 }
 
 impl EventEmitter<DiffPaneEvent> for DiffPane {}
@@ -2697,11 +3508,20 @@ impl Render for DiffPane {
                 .text_color(c.muted_foreground)
                 .child("Loading the diff…")
                 .into_any_element(),
+            PaneStatus::Empty if self.showing_resolutions() && !self.hides_changes() => Self::render_message(
+                LucideIcon::GitMerge,
+                "Merged cleanly",
+                Some(
+                    "Nothing was changed by hand: the result is the merge Git makes on its own."
+                        .to_owned(),
+                ),
+                &theme,
+            )
+            .into_any_element(),
             PaneStatus::Empty => Self::render_message(
                 LucideIcon::Equal,
                 "No differences",
-                (self.whitespace != Whitespace::Show)
-                    .then(|| "Whitespace changes are hidden.".to_owned()),
+                self.hidden_summary(),
                 &theme,
             )
             .into_any_element(),
@@ -2736,6 +3556,43 @@ impl Render for DiffPane {
                 Self::render_lfs(self.lfs.as_ref().expect("checked above"), &theme)
                     .into_any_element()
             }
+            PaneStatus::Ready if self.mode_change.as_ref().is_some_and(|(_, only)| *only) => {
+                let (label, _) = self.mode_change.clone().expect("checked above");
+                Self::render_message(
+                    LucideIcon::SquareTerminal,
+                    &label,
+                    Some("Only its permissions changed. The contents are the same.".to_owned()),
+                    &theme,
+                )
+                .into_any_element()
+            }
+            PaneStatus::Ready if self.endings_only.is_some() => {
+                let (before, after) = self.endings_only.expect("checked above");
+                Self::render_message(
+                    LucideIcon::CornerDownLeft,
+                    "Only line endings changed",
+                    Some(format!(
+                        "Line endings changed from {} to {}.{} Nothing else changed.",
+                        endings_name(before),
+                        endings_name(after),
+                        self.mode_change
+                            .as_ref()
+                            .map_or_default(|(label, _)| format!(" {label}.")),
+                    )),
+                    &theme,
+                )
+                .child(
+                    Button::new("diff.show-ending-lines")
+                        .variant(ButtonVariant::Outline)
+                        .label("Show Changed Lines")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.endings_only = None;
+                            this.show_ending_lines = true;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+            }
             PaneStatus::Ready if self.preview.is_some() => {
                 Self::render_preview(self.preview.as_ref().expect("checked above"), &theme)
                     .into_any_element()
@@ -2746,6 +3603,7 @@ impl Render for DiffPane {
                     .read(cx)
                     .snapshot()
                     .and_then(|s| crate::web::repository_web(s, cx));
+                self.removable = self.commit_on_current_branch(cx);
                 let actions = self.line_actions();
                 let view = cx.entity().downgrade();
                 let single = self.target.as_ref().and_then(single_path).is_some();
@@ -2756,6 +3614,7 @@ impl Render for DiffPane {
                         view.hunk_action(action, self.hunks.clone())
                     })
                     .header_visible(!single)
+                    .decorations(self.moved_decorations(&theme))
                     // Line numbers already say where a hunk is; a raw `@@`
                     // header only adds noise.
                     .hunk_separator(DiffHunkSeparator::Simple)
@@ -2781,6 +3640,9 @@ impl Render for DiffPane {
             .when_some(self.render_stash_strip(&theme, cx), |this, strip| {
                 this.child(strip)
             })
+            .when_some(self.render_hide_strip(&theme, cx), |this, strip| {
+                this.child(strip)
+            })
             .when_some(
                 self.details
                     .as_ref()
@@ -2797,6 +3659,66 @@ impl Render for DiffPane {
                         .child(error),
                 )
             })
+            .when_some(
+                self.mode_change
+                    .clone()
+                    .filter(|(_, only)| !only && matches!(self.status, PaneStatus::Ready)),
+                |this, (label, _)| {
+                    this.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_sm()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::SquareTerminal)
+                                    .size(px(14.))
+                                    .text_color(c.muted_foreground),
+                            )
+                            .child(label),
+                    )
+                },
+            )
+            .when_some(
+                self.converted_text()
+                    .filter(|_| matches!(self.status, PaneStatus::Ready)),
+                |this, text| {
+                    let raw = self.show_raw;
+                    this.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_sm()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::FileType)
+                                    .size(px(14.))
+                                    .flex_none()
+                                    .text_color(c.muted_foreground),
+                            )
+                            .child(div().flex_1().min_w_0().child(text))
+                            .child(
+                                Button::new("diff.textconv")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label(if raw {
+                                        "Show Converted"
+                                    } else {
+                                        "Show as Stored"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_show_raw(!raw, cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(
                     div()
@@ -2818,6 +3740,29 @@ impl Render for DiffPane {
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_discard(window, cx))
     }
+}
+
+/// Line endings as the diff pane names them, with the systems that use them.
+fn endings_name(endings: bonsai_git::LineEndings) -> &'static str {
+    match endings {
+        bonsai_git::LineEndings::Lf => "LF (macOS, Linux)",
+        bonsai_git::LineEndings::Crlf => "CRLF (Windows)",
+        bonsai_git::LineEndings::Mixed => "a mix of LF and CRLF",
+    }
+}
+
+/// Whether a file's change is its mode alone. Git names the blobs on an
+/// `index` line only when the contents differ, which also holds when hidden
+/// whitespace leaves no lines to show.
+fn mode_only(file: &DiffFile) -> bool {
+    !file
+        .extended_headers()
+        .iter()
+        .any(|line| line.starts_with("index "))
+        && file.additions() == 0
+        && file.deletions() == 0
+        && !file.is_binary()
+        && file.status() == DiffFileStatus::Modified
 }
 
 /// A link to lines of `oid`'s diff on the repository's site: added and
@@ -3088,6 +4033,14 @@ index 0000000..2222222
             assert_eq!(state.files()[0].additions(), 1);
         });
 
+        // Part of a new file can be staged, a line or a hunk at a time.
+        pane.read_with(cx, |pane, _| {
+            let actions = pane.line_actions();
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].id.as_ref(), "stage");
+            assert!(pane.hunk_action().is_some());
+        });
+
         // Staging the file empties the untracked diff on the next snapshot.
         model.update(cx, |model, cx| {
             model.run("Stage", |r| r.stage(&["notes.md".into()]), cx);
@@ -3099,6 +4052,71 @@ index 0000000..2222222
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| {
             assert_eq!(pane.status(), &PaneStatus::Nothing);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn shows_how_a_merge_resolved_its_conflicts(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = Git::locate(None).unwrap();
+        if git.version() < bonsai_git::REMERGE_DIFF_SINCE {
+            return;
+        }
+        let repository = Repository::init(&git, root, Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec![
+                "-c",
+                "user.name=B",
+                "-c",
+                "user.email=b@e",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            full.extend_from_slice(args);
+            git.run_unchecked(&git.command(full).cwd(root)).unwrap()
+        };
+        std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        run(&["switch", "-qc", "topic"]);
+        std::fs::write(root.join("f.txt"), "a\nT\nc\n").unwrap();
+        run(&["commit", "-qam", "topic"]);
+        run(&["switch", "-q", "main"]);
+        std::fs::write(root.join("f.txt"), "a\nM\nc\n").unwrap();
+        run(&["commit", "-qam", "main"]);
+        run(&["merge", "-q", "topic"]);
+        std::fs::write(root.join("f.txt"), "a\nM+T\nc\n").unwrap();
+        run(&["commit", "-qam", "merged"]);
+        let merge = Oid::new(run(&["rev-parse", "HEAD"]).stdout_lossy().trim());
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            pane.show(Some(DiffTarget::Commit(merge)), "merged".into(), cx);
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(!pane.showing_resolutions());
+            assert!(
+                !pane
+                    .patch
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("<<<<<<<")
+            );
+        });
+        pane.update(cx, |pane, cx| pane.set_remerge(true, cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.showing_resolutions());
+            let patch = pane.patch.as_deref().unwrap_or_default();
+            assert!(patch.contains("-<<<<<<<"), "{patch}");
+            assert!(patch.contains("+M+T"), "{patch}");
+            assert_eq!(pane.line_actions().len(), 1, "only Find Where This Changed");
+            assert!(pane.hunk_action().is_none());
         });
     }
 
@@ -3155,6 +4173,167 @@ index 0000000..2222222
     }
 
     #[gpui_kit::test]
+    fn converted_files_offer_no_line_actions_until_shown_as_stored(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin diff=hexy\n").unwrap();
+        std::fs::write(dir.path().join("f.bin"), b"A\0\x01one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        run(&["config", "diff.hexy.textconv", "od -c"]);
+        std::fs::write(dir.path().join("f.bin"), b"A\0\x01two\n").unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["f.bin".into()])),
+                "f.bin".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.converted.len(), 1, "{:?}", pane.converted);
+            assert_eq!(pane.line_actions().len(), 0);
+            assert!(pane.hunk_action().is_none());
+            assert!(pane.converted_text().unwrap().contains("hexy"));
+        });
+
+        pane.update(cx, |pane, cx| pane.set_show_raw(true, cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.patch.as_deref().unwrap().contains("GIT binary patch"));
+            assert!(
+                pane.converted_text()
+                    .unwrap()
+                    .starts_with("Showing f.bin as stored")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn shows_whole_functions_when_asked(cx: &mut TestAppContext) {
+        use std::fmt::Write as _;
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        let body = |n: &str| {
+            let mut text = String::from("struct Counter;\n\nimpl Counter {\n");
+            for name in ["first", "second", "third"] {
+                let _ = writeln!(text, "    fn {name}(&self) -> u32 {{");
+                for i in 0..8 {
+                    let _ = writeln!(text, "        let v{i} = {i};");
+                }
+                let value = if name == "second" { n } else { "1" };
+                let _ = write!(text, "        {value}\n    }}\n\n");
+            }
+            text.push_str("}\n");
+            text
+        };
+        std::fs::write(dir.path().join("a.rs"), body("1")).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        std::fs::write(dir.path().join("a.rs"), body("2")).unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["a.rs".into()])),
+                "a.rs".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let shows = |pane: &DiffPane, line: &str| pane.patch.as_deref().unwrap().contains(line);
+        pane.read_with(cx, |pane, _| {
+            assert!(!shows(pane, " fn second(&self)"), "{:?}", pane.patch);
+        });
+
+        pane.update(cx, |pane, cx| pane.set_function_context(true, cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.status(), &PaneStatus::Ready);
+            assert!(shows(pane, " fn second(&self)"), "{:?}", pane.patch);
+            let patch = pane.patch.as_deref().unwrap();
+            assert_eq!(patch.matches("let v0 = 0;").count(), 1, "{patch}");
+            assert!(crate::settings::get(cx).diff_function_context);
+            assert_eq!(pane.state.read(cx).context_lines(), None, "nothing folded");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn marks_code_that_moved(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        let helper = "fn helper() -> u32 {\n    compute_the_answer(42)\n}\n";
+        let main = "fn main() {\n    run();\n}\n";
+        std::fs::write(dir.path().join("a.rs"), format!("{helper}{main}")).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        std::fs::write(dir.path().join("a.rs"), format!("{main}{helper}")).unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["a.rs".into()])),
+                "a.rs".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, cx| {
+            let theme = crate::ui::theme::UiTheme::read(cx).clone();
+            let marks: Vec<_> = pane
+                .moved_decorations(&theme)
+                .iter()
+                .map(|mark| {
+                    let range = mark.range();
+                    (
+                        range.path().to_string(),
+                        range.side(),
+                        range.start(),
+                        range.end(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                marks,
+                [
+                    ("a.rs".to_owned(), DiffSide::Original, 1, 3),
+                    ("a.rs".to_owned(), DiffSide::Modified, 4, 6)
+                ]
+            );
+        });
+
+        pane.update(cx, |pane, cx| pane.set_mark_moved(false, cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.moved.len(), 0);
+            assert!(!crate::settings::get(cx).diff_mark_moved);
+        });
+    }
+
+    #[gpui_kit::test]
     fn stages_and_discards_selected_lines(cx: &mut TestAppContext) {
         use crate::ui::diff::DiffIntent;
         use gpui_kit::component::diff::{DiffLineRange, DiffSide};
@@ -3206,7 +4385,11 @@ index 0000000..2222222
         assert_eq!(searched.borrow().as_deref(), Some("code:Y"));
 
         pane.update_in(cx, |pane, window, cx| {
-            assert_eq!(pane.line_actions().len(), 3);
+            assert_eq!(
+                pane.line_actions().len(),
+                4,
+                "Stage, Stash, Discard and Find"
+            );
             assert_eq!(pane.hunks().len(), 1, "X and Y share a hunk");
             assert!(pane.hunk_action().is_some());
             pane.act(&intent("stage", 2), window, cx);
@@ -3287,7 +4470,11 @@ index 0000000..2222222
             range: Some(DiffLineRange::new("f.txt", DiffSide::Modified, line, line)),
         };
         pane.update_in(cx, |pane, window, cx| {
-            assert_eq!(pane.line_actions().len(), 3, "Apply, Revert Lines and Find");
+            assert_eq!(
+                pane.line_actions().len(),
+                4,
+                "Apply, Revert Lines, Remove from Commit and Find"
+            );
             assert!(pane.hunk_action().is_some());
             pane.act(&intent(4), window, cx);
         });
@@ -3678,6 +4865,7 @@ index 0000000..2222222
             has_tags,
             branches: local.iter().map(|b| (*b).to_owned()).collect(),
             remote_branches: remote.iter().map(|b| (*b).to_owned()).collect(),
+            merged_in: None,
         };
         assert_eq!(
             reach_text(&reach(Some("v1.2.0"), true, &["main"], &["origin/main"])),

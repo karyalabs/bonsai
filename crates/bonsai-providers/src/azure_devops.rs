@@ -9,6 +9,8 @@
 //! remembers one organization or collection, in its API URL, for listing
 //! repositories; everything else reads it from the full name.
 
+mod collaboration;
+mod inbox;
 mod readiness;
 mod work_items;
 
@@ -19,12 +21,21 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment,
-    LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person, Provider,
-    ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, StateFilter, Verdict, commit_title, percent_encode, remote_url,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
+    CiArtifact, CiRun, Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue,
+    ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeOptions,
+    NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page, PendingApproval,
+    Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery,
+    Request, Response, Result, RunInputs, StateFilter, Verdict, Workflow, attachment_markdown,
+    commit_title, path_on_host, percent_encode, remote_url,
+    types::{image_bytes, image_request},
 };
+
+/// What uploading an attachment answers: where it is.
+#[derive(Deserialize)]
+struct UploadedAttachment {
+    url: String,
+}
 
 /// The web and API host of Azure DevOps Services.
 pub const HOST: &str = "dev.azure.com";
@@ -128,6 +139,35 @@ impl Instance {
     #[must_use]
     pub fn is_server(&self) -> bool {
         self.host != HOST
+    }
+
+    /// Whether `url` is an HTTPS address Azure DevOps answers downloads
+    /// from, so the token may go with it: the server's own host, or for
+    /// Azure DevOps Services `dev.azure.com` and `*.visualstudio.com`
+    /// (an organization's old address and Azure Artifacts' storage, such
+    /// as `artprodcus3.artifacts.visualstudio.com`).
+    fn serves_downloads(&self, url: &str) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            return false;
+        }
+        let authority = authority.to_ascii_lowercase();
+        // A host name and maybe a port, nothing else: a `\`, which some
+        // URL readers take as a `/`, would end the host earlier than here.
+        if !authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':'))
+        {
+            return false;
+        }
+        let name = authority.strip_suffix(":443").unwrap_or(&authority);
+        if self.is_server() {
+            return name == self.host;
+        }
+        name == HOST || (name.ends_with(".visualstudio.com") && !name.contains(':'))
     }
 
     /// The organization's or collection's URL, which an account stores.
@@ -502,14 +542,16 @@ impl<C: HttpClient> AzureDevOps<C> {
         // newest it has, and remember it.
         let mut tries = 0;
         let response = loop {
-            let response =
-                self.client
-                    .send(request.clone())
-                    .await
-                    .map_err(|message| Error::Network {
-                        host: self.host(),
-                        message,
-                    })?;
+            // A file body, such as an attachment, streams from disk.
+            let sent = if request.file.is_some() {
+                self.client.upload(request.clone())
+            } else {
+                self.client.send(request.clone())
+            };
+            let response = sent.await.map_err(|message| Error::Network {
+                host: self.host(),
+                message,
+            })?;
             tries += 1;
             if tries > OLDER_VERSIONS.len() + 1 {
                 break response;
@@ -851,6 +893,81 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         }
     }
 
+    fn can_upload_attachments(&self, _to: AttachTo) -> bool {
+        true
+    }
+
+    // The most a single-request attachment upload takes: past it, Azure
+    // DevOps wants chunks.
+    fn attachment_limit(&self) -> Option<u64> {
+        Some(130 * 1024 * 1024)
+    }
+
+    // A pull request keeps its own attachments; a work item's comment, or
+    // anything not created yet, links one uploaded to the project's work
+    // item attachments, which needs nothing to exist first.
+    fn upload_attachment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        to: AttachTo,
+        file: AssetUpload,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let url = match to {
+                AttachTo::Item(ItemKind::PullRequest, number) => format!(
+                    "{}/attachments/{}?{VERSION}",
+                    self.pull_api(full_name, number)?,
+                    percent_encode(&file.name)
+                ),
+                _ => format!(
+                    "{}/wit/attachments?fileName={}&{VERSION}",
+                    self.project_api(full_name)?,
+                    percent_encode(&file.name)
+                ),
+            };
+            let response = self
+                .send(
+                    Request::post(url, Vec::new())
+                        .header("Content-Type", "application/octet-stream")
+                        .file(crate::FileBody::Raw(file.path)),
+                    token,
+                    "application/json",
+                )
+                .await?;
+            let uploaded: UploadedAttachment = self.parse(&response.body)?;
+            Ok(attachment_markdown(&file.name, &uploaded.url))
+        })
+    }
+
+    fn fetch_image<'a>(
+        &'a self,
+        token: &'a str,
+        _full_name: &'a str,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            // Only the API's attachments (a work item's
+            // `…/_apis/wit/attachments/<id>`, a pull request's
+            // `…/_apis/git/…/attachments/<name>`), never a page that would
+            // want a browser's sign-in, nor any other address a comment's
+            // author wrote, which would be asked for with the token.
+            let attachment = path_on_host(url, &self.instance.host)
+                .and_then(|path| path.split_once("/_apis/"))
+                .is_some_and(|(_, api)| {
+                    api.starts_with("wit/attachments/")
+                        || (api.starts_with("git/") && api.contains("/attachments/"))
+                });
+            if !attachment {
+                return Err(Error::NotFound);
+            }
+            let response = self
+                .send(image_request(url), token, "application/octet-stream")
+                .await?;
+            image_bytes(response.body)
+        })
+    }
+
     fn current_user<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Account>> {
         Box::pin(async move {
             let org = self.organization()?;
@@ -922,6 +1039,12 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         query: &'a ItemQuery,
     ) -> BoxFuture<'a, Result<Page<PullRequest>>> {
         Box::pin(self.list_pulls(token, full_name, query))
+    }
+
+    /// Work items can be searched with WIQL; pull requests have no text
+    /// search, so the app filters the loaded ones.
+    fn searches_items(&self, kind: ItemKind) -> bool {
+        kind == ItemKind::Issue
     }
 
     /// The project's Azure Boards work items, most recently changed first.
@@ -1001,8 +1124,8 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>> {
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
             // Completing names the head commit the merge is for.
             let pull = self.pull(token, full_name, number).await?;
@@ -1012,15 +1135,29 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                         .to_owned(),
                 ));
             };
-            let strategy = match method {
-                MergeMethod::Merge => "noFastForward",
-                MergeMethod::Squash => "squash",
-                MergeMethod::Rebase => "rebase",
-            };
+            if options
+                .expected_head
+                .as_ref()
+                .is_some_and(|expected| !expected.eq_ignore_ascii_case(&head))
+            {
+                return Err(Error::HeadMoved);
+            }
+            // The pull request's own completion options (such as its work
+            // items' transitions) stay as they are, but for those chosen
+            // here.
+            let mut completion = collaboration::completion_options(
+                pull.completion_options,
+                options,
+                pull.fork_source.is_some(),
+            );
+            if let Some(kept) = completion.as_object_mut() {
+                kept.remove("bypassPolicy");
+                kept.remove("bypassReason");
+            }
             let body = json!({
                 "status": "completed",
                 "lastMergeSourceCommit": { "commitId": head },
-                "completionOptions": { "mergeStrategy": strategy },
+                "completionOptions": completion,
             });
             let pull = self.update_pull(token, full_name, number, &body).await?;
             match pull.merge_status.as_deref() {
@@ -1031,7 +1168,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                         || "Azure DevOps could not complete the pull request.".to_owned(),
                     )))
                 }
-                _ => Ok(()),
+                _ => Ok(None),
             }
         })
     }
@@ -1113,17 +1250,29 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         Box::pin(async move {
             let position = |line: u32| json!({ "line": line, "offset": 1 });
             // A removed line is on the left side; anything else on the right.
+            // A range is all on its last line's side: a first line on the
+            // other side starts it at the line after.
             let context = match (target.new_line, target.old_line) {
-                (Some(line), _) => json!({
-                    "filePath": format!("/{}", target.path),
-                    "rightFileStart": position(line),
-                    "rightFileEnd": position(line),
-                }),
-                (None, Some(line)) => json!({
-                    "filePath": format!("/{}", target.old_path.as_ref().unwrap_or(&target.path)),
-                    "leftFileStart": position(line),
-                    "leftFileEnd": position(line),
-                }),
+                (Some(line), _) => {
+                    let start = target
+                        .start
+                        .map_or(line, |s| s.new_line.unwrap_or(s.start_position.1));
+                    json!({
+                        "filePath": format!("/{}", target.path),
+                        "rightFileStart": position(start.min(line)),
+                        "rightFileEnd": position(line),
+                    })
+                }
+                (None, Some(line)) => {
+                    let start = target
+                        .start
+                        .map_or(line, |s| s.old_line.unwrap_or(s.start_position.0));
+                    json!({
+                        "filePath": format!("/{}", target.old_path.as_ref().unwrap_or(&target.path)),
+                        "leftFileStart": position(start.min(line)),
+                        "leftFileEnd": position(line),
+                    })
+                }
                 (None, None) => {
                     return Err(Error::Rejected("Pick a line to comment on.".to_owned()));
                 }
@@ -1217,6 +1366,72 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .into_iter()
                 .filter_map(Change::into_changed_file)
                 .collect())
+        })
+    }
+
+    /// The pull request's own completion options, which auto-complete
+    /// sets: left unset, completing keeps the branch.
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async move {
+            let pull = self.pull(token, full_name, number).await?;
+            Ok(Some(
+                pull.completion_options
+                    .as_ref()
+                    .and_then(|c| c.get("deleteSourceBranch"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            ))
+        })
+    }
+
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            // The pull requests the commit was in, and the one it merged.
+            let body = json!({
+                "queries": [
+                    { "type": "commit", "items": [sha] },
+                    { "type": "lastMergeCommit", "items": [sha] },
+                ],
+            });
+            let found: PullQuery = match self
+                .send_json(
+                    Request::post,
+                    token,
+                    format!("{}/pullrequestquery?{VERSION}", self.repo_api(full_name)?),
+                    &body,
+                )
+                .await
+            {
+                Ok(found) => found,
+                Err(Error::NotFound) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            };
+            let home = self.web_home(full_name);
+            let mut pulls: Vec<PullRequest> = Vec::new();
+            for pull in found
+                .results
+                .into_iter()
+                .flat_map(|by_commit| by_commit.into_values().flatten())
+            {
+                if pulls.iter().all(|seen| seen.number != pull.id) {
+                    pulls.push(pull.into_pull_request(&home));
+                }
+            }
+            Ok(pulls)
         })
     }
 
@@ -1331,6 +1546,10 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         number: u64,
     ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
         Box::pin(self.readiness(token, full_name, number))
+    }
+
+    fn can_comment_on_line_ranges(&self) -> bool {
+        true
     }
 
     fn can_list_runs(&self) -> bool {
@@ -1472,6 +1691,112 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         })
     }
 
+    fn can_list_artifacts(&self) -> bool {
+        true
+    }
+
+    /// A build's published artifacts: a file container (`PublishBuildArtifacts`)
+    /// downloads from the API, a pipeline artifact (`PublishPipelineArtifact`)
+    /// from Azure Artifacts' storage; each says where in `downloadUrl`.
+    /// Azure keeps them as long as the build, so none has expired.
+    fn ci_artifacts<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<CiArtifact>>> {
+        Box::pin(async move {
+            let list: List<BuildArtifact> = self
+                .get(
+                    token,
+                    format!("{}/artifacts?{VERSION}", self.build_url(full_name, run)?),
+                )
+                .await?;
+            let mut artifacts: Vec<CiArtifact> =
+                list.value
+                    .into_iter()
+                    .map(|artifact| {
+                        let resource = artifact.resource.unwrap_or_default();
+                        CiArtifact {
+                            id: artifact
+                                .id
+                                .map_or_else(|| artifact.name.clone(), |id| id.to_string()),
+                            file_name: format!(
+                                "{}.zip",
+                                crate::types::safe_file_name(&artifact.name, "artifact")
+                            ),
+                            size: resource.properties.get("artifactsize").and_then(
+                                |size| match size {
+                                    serde_json::Value::String(size) => size.parse().ok(),
+                                    size => size.as_u64(),
+                                },
+                            ),
+                            name: artifact.name,
+                            expired: false,
+                            expires_at: None,
+                            download_url: resource.download_url.filter(|url| !url.is_empty()),
+                        }
+                    })
+                    .collect();
+            artifacts.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(artifacts)
+        })
+    }
+
+    /// From the artifact's `downloadUrl`, with the token only where Azure
+    /// DevOps itself answers: the organization's host, or Azure
+    /// Artifacts' `*.artifacts.visualstudio.com` storage for Azure DevOps
+    /// Services; a server's own host.
+    fn download_ci_artifact<'a>(
+        &'a self,
+        token: &'a str,
+        _full_name: &'a str,
+        artifact: &'a CiArtifact,
+        dest: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = artifact.download_url.as_deref().ok_or_else(|| {
+                Error::Rejected(format!(
+                    "Azure DevOps gives no download link for {}.",
+                    artifact.name
+                ))
+            })?;
+            if !self.instance.serves_downloads(url) {
+                return Err(Error::Rejected(format!(
+                    "{} isn't on Azure DevOps, so Bonsai won't send your token there.",
+                    url_host(url).unwrap_or(url)
+                )));
+            }
+            let request = Request::get(url.to_owned())
+                .header("Accept", "application/zip, application/octet-stream")
+                .header("User-Agent", "Bonsai")
+                .header(
+                    "Authorization",
+                    format!("Basic {}", STANDARD.encode(format!(":{token}"))),
+                );
+            let response = self
+                .client
+                .download(request, dest)
+                .await
+                .map_err(|message| Error::Network {
+                    host: self.host(),
+                    message,
+                })?;
+            let html = response
+                .header("Content-Type")
+                .is_some_and(|kind| kind.trim_start().starts_with("text/html"));
+            if matches!(response.status, 203 | 302) || (html && response.is_success()) {
+                let _ = std::fs::remove_file(dest);
+                return Err(Error::Unauthorized(self.host()));
+            }
+            if response.is_success() {
+                Ok(())
+            } else {
+                Err(error(&response, &self.host()))
+            }
+        })
+    }
+
     fn cancel_ci_run<'a>(
         &'a self,
         token: &'a str,
@@ -1489,6 +1814,351 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .await?;
             Ok(())
         })
+    }
+
+    fn can_approve_deployments(&self) -> bool {
+        true
+    }
+
+    /// The run's approval checks still waiting, from its timeline's
+    /// `Checkpoint.Approval` records (whose ids are the approvals'), read
+    /// with their approvers and this account's permissions
+    /// (`GET _apis/pipelines/approvals`).
+    fn pending_approvals<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<PendingApproval>>> {
+        Box::pin(async move {
+            let timeline: Timeline = self
+                .get(
+                    token,
+                    format!("{}/timeline?{VERSION}", self.build_url(full_name, run)?),
+                )
+                .await?;
+            let waiting: Vec<(String, String)> = timeline
+                .records
+                .iter()
+                .filter(|r| {
+                    r.kind == "Checkpoint.Approval" && r.state.as_deref() != Some("completed")
+                })
+                .filter_map(|r| Some((r.id.clone()?, stage_of(&timeline.records, r))))
+                .collect();
+            if waiting.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids: Vec<&str> = waiting.iter().map(|(id, _)| id.as_str()).collect();
+            let approvals: List<Approval> = self
+                .get(
+                    token,
+                    format!(
+                        "{}/pipelines/approvals?approvalIds={}&$expand=steps,permissions&{VERSION}",
+                        self.project_api(full_name)?,
+                        ids.join(",")
+                    ),
+                )
+                .await?;
+            Ok(approvals
+                .value
+                .into_iter()
+                .filter(|a| a.status.as_deref().is_none_or(|s| s == "pending"))
+                // Only this run's: an approval that names another run is
+                // never offered here.
+                .filter(|a| a.run().is_none_or(|owner| owner == run))
+                // And only one the timeline listed.
+                .filter(|a| waiting.iter().any(|(id, _)| id.eq_ignore_ascii_case(&a.id)))
+                .map(|a| PendingApproval {
+                    environment: waiting
+                        .iter()
+                        .find(|(id, _)| id.eq_ignore_ascii_case(&a.id))
+                        .map_or_default(|(_, stage)| stage.clone()),
+                    can_approve: a
+                        .permissions
+                        .as_deref()
+                        .map(|p| p.split(',').any(|p| p.trim() == "update")),
+                    reviewers: a
+                        .steps
+                        .into_iter()
+                        .filter_map(|step| step.assigned_approver?.display_name)
+                        .collect(),
+                    id: a.id,
+                })
+                .collect())
+        })
+    }
+
+    /// `PATCH _apis/pipelines/approvals` with each approval's new status.
+    fn review_deployments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _run: u64,
+        approvals: &'a [PendingApproval],
+        approve: bool,
+        comment: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let status = if approve { "approved" } else { "rejected" };
+            let body: Vec<serde_json::Value> = approvals
+                .iter()
+                .map(|a| json!({ "approvalId": a.id, "status": status, "comment": comment.trim() }))
+                .collect();
+            let _: serde_json::Value = self
+                .send_json(
+                    Request::patch,
+                    token,
+                    format!(
+                        "{}/pipelines/approvals?{VERSION}",
+                        self.project_api(full_name)?
+                    ),
+                    &serde_json::Value::Array(body),
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn can_start_runs(&self) -> bool {
+        true
+    }
+
+    /// The repository's pipelines (build definitions) that can be queued.
+    fn workflows<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Workflow>>> {
+        Box::pin(self.pipelines(token, full_name))
+    }
+
+    fn start_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        workflow: &'a str,
+        branch: &'a str,
+        inputs: &'a RunInputs,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.queue_build(token, full_name, workflow, branch, inputs))
+    }
+
+    fn can_list_notifications(&self) -> bool {
+        true
+    }
+
+    fn notifications<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Notification>>> {
+        Box::pin(self.repository_inbox(token, full_name))
+    }
+
+    /// Needs the account's organization or collection to search in.
+    fn can_list_all_notifications(&self) -> bool {
+        self.instance.organization.is_some()
+    }
+
+    fn all_notifications<'a>(
+        &'a self,
+        token: &'a str,
+        _last_modified: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NotificationPoll>> {
+        Box::pin(self.whole_inbox(token))
+    }
+
+    fn keeps_read_state(&self) -> bool {
+        false
+    }
+
+    /// Azure DevOps keeps no read state: the app keeps it.
+    fn mark_notification_read<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Azure DevOps keeps no read state: the app keeps it.
+    fn mark_all_notifications_read<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Needs the account's organization or collection to search in.
+    fn can_list_involved(&self) -> bool {
+        self.instance.organization.is_some()
+    }
+
+    fn involved_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        involvement: Involvement,
+    ) -> BoxFuture<'a, Result<Vec<InvolvedPull>>> {
+        Box::pin(self.involved(token, involvement))
+    }
+
+    fn can_request_reviewers(&self) -> bool {
+        true
+    }
+
+    /// The members of the project's teams.
+    fn reviewer_candidates<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(self.reviewer_people(token, full_name))
+    }
+
+    fn request_reviewers<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewers: &'a [crate::Reviewer],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.add_reviewers(token, full_name, number, reviewers))
+    }
+
+    /// Every reviewer, people and groups, by their vote.
+    fn reviewer_states<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<crate::ReviewerStatus>>>> {
+        Box::pin(async move {
+            let pull = self.pull(token, full_name, number).await?;
+            Ok(Some(
+                pull.reviewers
+                    .into_iter()
+                    .filter_map(Reviewer::into_status)
+                    .collect(),
+            ))
+        })
+    }
+
+    fn can_remove_reviewers(&self) -> bool {
+        true
+    }
+
+    fn remove_reviewer<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a crate::Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.remove_pull_reviewer(token, full_name, number, reviewer))
+    }
+
+    fn can_set_draft(&self) -> bool {
+        true
+    }
+
+    fn set_draft<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            self.update_pull(token, full_name, number, &json!({ "isDraft": draft }))
+                .await?;
+            Ok(None)
+        })
+    }
+
+    /// Azure's auto-complete: it completes the pull request once every
+    /// required policy passes.
+    fn can_auto_merge(&self) -> bool {
+        true
+    }
+
+    fn set_auto_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        options: Option<&'a MergeOptions>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.set_auto_complete(token, full_name, number, options))
+    }
+
+    fn can_edit_comments(&self) -> bool {
+        true
+    }
+
+    fn edit_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match kind {
+                ItemKind::PullRequest => {
+                    self.edit_pull_comment(token, full_name, number, id, body)
+                        .await
+                }
+                ItemKind::Issue => {
+                    self.edit_work_item_comment(token, full_name, number, id, body)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn delete_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match kind {
+                ItemKind::PullRequest => {
+                    self.delete_pull_comment(token, full_name, number, id).await
+                }
+                ItemKind::Issue => {
+                    self.delete_work_item_comment(token, full_name, number, id)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn can_edit_line_comments(&self) -> bool {
+        true
+    }
+
+    fn edit_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.edit_pull_comment(token, full_name, number, id, body))
+    }
+
+    fn delete_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.delete_pull_comment(token, full_name, number, id))
     }
 
     fn add_comment<'a>(
@@ -1560,6 +2230,10 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             }
             if let Some(description) = &edit.body {
                 body.insert("description".into(), json!(description));
+            }
+            // Retargeting, where the organization has it turned on.
+            if let Some(base) = &edit.base {
+                body.insert("targetRefName".into(), json!(format!("refs/heads/{base}")));
             }
             if body.is_empty() {
                 return Ok(());
@@ -1657,6 +2331,9 @@ impl Repo {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdentityRef {
+    /// Only where the inbox needs it.
+    #[serde(default)]
+    id: String,
     display_name: Option<String>,
     unique_name: Option<String>,
     image_url: Option<String>,
@@ -1682,11 +2359,58 @@ impl IdentityRef {
 #[serde(rename_all = "camelCase")]
 struct Reviewer {
     #[serde(default)]
+    id: String,
+    #[serde(default)]
     vote: i32,
     display_name: Option<String>,
     unique_name: Option<String>,
+    image_url: Option<String>,
     #[serde(default)]
     has_declined: bool,
+    /// A group or team rather than a person.
+    #[serde(default)]
+    is_container: bool,
+}
+
+impl Reviewer {
+    /// Who it is, as Bonsai names reviewers: a person by unique name, a
+    /// group by its unique name and display name.
+    fn as_reviewer(&self) -> Option<crate::Reviewer> {
+        let key = self
+            .unique_name
+            .clone()
+            .or_else(|| self.display_name.clone())
+            .filter(|k| !k.is_empty())?;
+        Some(if self.is_container {
+            crate::Reviewer::Team {
+                name: self.display_name.clone().unwrap_or_else(|| key.clone()),
+                slug: key,
+            }
+        } else {
+            crate::Reviewer::Person(key)
+        })
+    }
+
+    fn into_status(self) -> Option<crate::ReviewerStatus> {
+        let reviewer = self.as_reviewer()?;
+        let state = match self.vote {
+            _ if self.has_declined => crate::ReviewState::Declined,
+            // Approved, or approved with suggestions.
+            v if v >= 5 => crate::ReviewState::Approved,
+            // Rejected, or waiting for the author.
+            v if v < 0 => crate::ReviewState::ChangesRequested,
+            _ => crate::ReviewState::Requested,
+        };
+        Some(crate::ReviewerStatus {
+            display_name: self
+                .display_name
+                .filter(|n| !n.is_empty() && !reviewer.is_team()),
+            avatar_url: self.image_url,
+            reviewer,
+            state,
+            review_id: None,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -1698,6 +2422,14 @@ struct CommitId {
 #[derive(Deserialize)]
 struct Tag {
     name: String,
+}
+
+/// What a pull request query found: for each query, the pull requests by
+/// commit.
+#[derive(Deserialize)]
+struct PullQuery {
+    #[serde(default)]
+    results: Vec<BTreeMap<String, Vec<Pull>>>,
 }
 
 #[derive(Deserialize)]
@@ -1725,6 +2457,23 @@ struct Pull {
     closed_date: Option<String>,
     merge_status: Option<String>,
     merge_failure_message: Option<String>,
+    completion_options: Option<serde_json::Value>,
+    repository: Option<PullRepository>,
+    /// The fork a pull request's source branch is in, when it isn't this
+    /// repository's.
+    fork_source: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct PullProject {
+    name: String,
+}
+
+/// The repository a pull request is in, as a project-wide list names it.
+#[derive(Deserialize)]
+struct PullRepository {
+    name: String,
+    project: PullProject,
 }
 
 impl Pull {
@@ -1757,9 +2506,9 @@ impl Pull {
                 .collect(),
             reviewers: self
                 .reviewers
-                .into_iter()
+                .iter()
                 .filter(|r| r.vote == 0 && !r.has_declined)
-                .filter_map(|r| r.unique_name.or(r.display_name))
+                .filter_map(Reviewer::as_reviewer)
                 .collect(),
             assignees: Vec::new(),
             milestone: None,
@@ -1783,6 +2532,7 @@ struct Position {
 struct ThreadContext {
     file_path: Option<String>,
     left_file_start: Option<Position>,
+    left_file_end: Option<Position>,
     right_file_start: Option<Position>,
     right_file_end: Option<Position>,
 }
@@ -1827,6 +2577,8 @@ struct Thread {
     id: u64,
     #[serde(default)]
     comments: Vec<ThreadComment>,
+    /// Such as `CodeReviewThreadType` (`VoteUpdate` for a vote).
+    properties: Option<serde_json::Value>,
     status: Option<String>,
     #[serde(rename = "threadContext")]
     context: Option<ThreadContext>,
@@ -1854,11 +2606,17 @@ impl Thread {
         let start = context.and_then(|c| c.right_file_start).map(|p| p.line);
         let end = context.and_then(|c| c.right_file_end).map(|p| p.line);
         let line = end.or(start);
-        let old_line = context
-            .and_then(|c| c.left_file_start)
-            .map(|p| p.line)
-            .filter(|_| line.is_none());
         let start_line = start.filter(|s| Some(*s) != line);
+        let (old_start, old_end) = if line.is_none() {
+            (
+                context.and_then(|c| c.left_file_start).map(|p| p.line),
+                context.and_then(|c| c.left_file_end).map(|p| p.line),
+            )
+        } else {
+            (None, None)
+        };
+        let old_line = old_end.or(old_start);
+        let old_start_line = old_start.filter(|s| Some(*s) != old_line);
         let resolved = matches!(
             self.status.as_deref(),
             Some("fixed" | "wontFix" | "closed" | "byDesign")
@@ -1872,6 +2630,7 @@ impl Thread {
                 line,
                 old_line,
                 start_line,
+                old_start_line,
                 comment: comment.into_comment(self.id),
                 thread: thread.clone(),
                 resolved,
@@ -1974,6 +2733,7 @@ struct Build {
     status: String,
     result: Option<String>,
     queue_time: Option<String>,
+    finish_time: Option<String>,
     source_branch: Option<String>,
     source_version: Option<String>,
     definition: Option<Definition>,
@@ -2009,6 +2769,7 @@ impl Build {
 
     fn into_run(self, home: &str) -> CiRun {
         CiRun {
+            awaiting_approval: false,
             id: self.id,
             name: self.name(),
             url: self.web_url(home),
@@ -2027,6 +2788,30 @@ impl Build {
             actor: self.requested_for.and_then(|p| p.display_name),
         }
     }
+}
+
+/// A build's artifact (`_apis/build/builds/{id}/artifacts`).
+#[derive(Deserialize)]
+struct BuildArtifact {
+    id: Option<u64>,
+    #[serde(default)]
+    name: String,
+    resource: Option<ArtifactResource>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactResource {
+    download_url: Option<String>,
+    /// Such as `artifactsize`, in bytes as a string.
+    #[serde(default)]
+    properties: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// The host of an address, for saying where it points.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty())
 }
 
 #[derive(Deserialize)]
@@ -2065,6 +2850,10 @@ struct LogRef {
 
 #[derive(Deserialize)]
 struct TimelineRecord {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(rename = "parentId", default)]
+    parent_id: Option<String>,
     #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
@@ -2081,9 +2870,104 @@ struct Timeline {
     records: Vec<TimelineRecord>,
 }
 
+/// The name of the stage a timeline record is in, through its parents;
+/// empty when it isn't in one.
+fn stage_of(records: &[TimelineRecord], record: &TimelineRecord) -> String {
+    let mut parent = record.parent_id.as_deref();
+    // A timeline is shallow; the bound only guards against a cycle.
+    for _ in 0..8 {
+        let Some(found) =
+            parent.and_then(|id| records.iter().find(|r| r.id.as_deref() == Some(id)))
+        else {
+            break;
+        };
+        if found.kind == "Stage" {
+            return found.name.clone();
+        }
+        parent = found.parent_id.as_deref();
+    }
+    String::new()
+}
+
+/// An approval check (`_apis/pipelines/approvals`).
+#[derive(Deserialize)]
+struct Approval {
+    id: String,
+    status: Option<String>,
+    /// This account's permissions on it, such as `view, update`.
+    permissions: Option<String>,
+    #[serde(default)]
+    steps: Vec<ApprovalStep>,
+    /// The pipeline it is for, whose `owner` is the run, where Azure
+    /// says.
+    #[serde(default)]
+    pipeline: Option<serde_json::Value>,
+}
+
+impl Approval {
+    /// The id of the run it holds up, where Azure says.
+    fn run(&self) -> Option<u64> {
+        self.pipeline.as_ref()?.pointer("/owner/id")?.as_u64()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalStep {
+    assigned_approver: Option<Approver>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Approver {
+    display_name: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_token_goes_only_to_azure_devops_hosts() {
+        let cloud = Instance::parse("dev.azure.com/fabrikam").unwrap();
+        for url in [
+            "https://dev.azure.com/fabrikam/_apis/x",
+            "https://DEV.azure.com:443/x",
+            "https://fabrikam.visualstudio.com/x",
+            "https://artprodcus3.artifacts.visualstudio.com/x?format=zip",
+        ] {
+            assert!(cloud.serves_downloads(url), "{url}");
+        }
+        for url in [
+            "http://dev.azure.com/x",
+            "https://evilvisualstudio.com/x",
+            "https://visualstudio.com.evil.example/x",
+            "https://dev.azure.com.evil.example/x",
+            "https://dev.azure.com@evil.example/x",
+            "https://evil.example\\.visualstudio.com/x",
+            "https://evil.example\\@dev.azure.com/x",
+            "https://evil.example\t.visualstudio.com/x",
+            "https://evil.example%2f.visualstudio.com/x",
+            "https://a.visualstudio.com:8443/x",
+            "https://[::1].visualstudio.com/x",
+            "//dev.azure.com/x",
+            "",
+        ] {
+            assert!(!cloud.serves_downloads(url), "{url}");
+        }
+        let server = Instance::parse("https://tfs.example.com/tfs/DefaultCollection").unwrap();
+        assert!(server.serves_downloads("https://tfs.example.com/tfs/x"));
+        assert!(server.serves_downloads("https://tfs.example.com:443/tfs/x"));
+        for url in [
+            "https://dev.azure.com/x",
+            "https://tfs.example.com:8443/x",
+            "https://tfs.example.com.evil.example/x",
+            "https://evil.example\\tfs.example.com/x",
+            "http://tfs.example.com/x",
+        ] {
+            assert!(!server.serves_downloads(url), "{url}");
+        }
+    }
 
     #[test]
     fn reads_the_organization() {
@@ -2289,5 +3173,20 @@ mod tests {
             "https://dev.azure.com/fabrikam/Fiber%20Cloud/_git/app"
         );
         assert!(parts("fabrikam/app").is_err());
+    }
+
+    #[test]
+    fn completion_options_keep_delete_branch_unless_chosen() {
+        let current = || Some(serde_json::json!({ "deleteSourceBranch": true }));
+        let mut options = MergeOptions::new(crate::MergeMethod::Merge);
+        let kept = collaboration::completion_options(current(), &options, true);
+        assert_eq!(kept["deleteSourceBranch"], true);
+        options.delete_branch = Some(false);
+        let unticked = collaboration::completion_options(current(), &options, false);
+        assert_eq!(unticked["deleteSourceBranch"], false);
+        // Never a fork's branch.
+        options.delete_branch = Some(true);
+        let fork = collaboration::completion_options(None, &options, true);
+        assert_eq!(fork["deleteSourceBranch"], false);
     }
 }

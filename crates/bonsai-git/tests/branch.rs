@@ -226,10 +226,12 @@ fn finds_merged_branches_and_ones_whose_upstream_is_gone() {
             StaleBranch {
                 name: "done".into(),
                 reason: StaleReason::Merged,
+                into: Some("main".into()),
             },
             StaleBranch {
                 name: "gone".into(),
                 reason: StaleReason::UpstreamGone,
+                into: None,
             },
         ]
     );
@@ -279,5 +281,233 @@ fn branch_descriptions_show_in_the_snapshot() {
     assert_eq!(
         repository.snapshot().unwrap().descriptions,
         std::collections::BTreeMap::new()
+    );
+}
+
+#[test]
+fn creates_branches_with_no_history() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    commit(root, "b.txt", "2\n", "second");
+    std::fs::write(root.join("loose.txt"), "untracked\n").unwrap();
+
+    // Empty: no files, no commits; untracked files stay.
+    repository.create_orphan_branch("pages", false).unwrap();
+    assert_eq!(head(&repository), "pages");
+    assert!(repository.head_is_unborn().unwrap());
+    assert!(!root.join("a.txt").exists());
+    assert!(root.join("loose.txt").exists());
+    assert_eq!(run(root, &["ls-files"]), "");
+    commit(root, "index.html", "hi\n", "pages");
+    assert_eq!(run(root, &["rev-list", "--count", "HEAD"]).trim(), "1");
+
+    // Empty refuses changes it would lose.
+    run(root, &["switch", "-q", "main"]);
+    std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+    assert!(repository.create_orphan_branch("other", false).is_err());
+    assert_eq!(head(&repository), "main");
+
+    // Files only: HEAD's files staged, the changes left as they are.
+    repository.create_orphan_branch("fresh", true).unwrap();
+    assert_eq!(head(&repository), "fresh");
+    assert!(repository.head_is_unborn().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "changed\n"
+    );
+    run(root, &["add", "a.txt"]);
+    run(root, &["commit", "-qm", "fresh start"]);
+    assert_eq!(run(root, &["rev-list", "--count", "HEAD"]).trim(), "1");
+    assert_eq!(run(root, &["ls-files"]), "a.txt\nb.txt\n");
+
+    // A name that's taken is refused.
+    assert!(repository.create_orphan_branch("main", true).is_err());
+
+    // Not while a bisect (or merge, rebase…) is in progress.
+    run(root, &["commit", "-qm", "again", "--allow-empty"]);
+    run(root, &["bisect", "start"]);
+    assert!(repository.create_orphan_branch("during", true).is_err());
+    run(root, &["bisect", "reset"]);
+}
+
+#[test]
+fn fast_forwards_a_branch_without_switching() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["branch", "--track", "old", "main"]);
+    commit(root, "a.txt", "2\n", "second");
+    commit(root, "a.txt", "3\n", "third");
+    let rev = |spec: &str| run(root, &["rev-parse", spec]).trim().to_owned();
+
+    repository.fast_forward_branch("old").unwrap();
+    assert_eq!(rev("old"), rev("main"));
+    assert_eq!(head(&repository), "main");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "3\n");
+    let log = run(root, &["reflog", "-1", "--format=%gs", "refs/heads/old"]);
+    assert_eq!(log.trim(), "bonsai: fast-forward to main");
+    let error = repository
+        .fast_forward_branch("old")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already up to date"), "{error}");
+
+    // Diverged: refused, and left alone.
+    let tree = rev("old^{tree}");
+    let own = run(root, &["commit-tree", &tree, "-p", "old", "-m", "own work"]);
+    run(root, &["update-ref", "refs/heads/old", own.trim()]);
+    commit(root, "a.txt", "4\n", "fourth");
+    let error = repository
+        .fast_forward_branch("old")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("can't just move forward"), "{error}");
+    assert_eq!(rev("old"), own.trim());
+
+    let error = repository
+        .fast_forward_branch("main")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("doesn't track"), "{error}");
+}
+
+#[test]
+fn leaves_a_branch_in_use_elsewhere_alone() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["branch", "--track", "old", "main"]);
+    run(root, &["branch", "--track", "rebasing", "main"]);
+    commit(root, "a.txt", "2\n", "second");
+    let rev = |spec: &str| run(root, &["rev-parse", spec]).trim().to_owned();
+
+    // Checked out in a linked worktree.
+    let elsewhere = dir.path().join("..").join(format!(
+        "{}-old",
+        dir.path().file_name().unwrap().to_string_lossy()
+    ));
+    run(
+        root,
+        &["worktree", "add", "-q", elsewhere.to_str().unwrap(), "old"],
+    );
+    let error = repository
+        .fast_forward_branch("old")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("checked out in"), "{error}");
+    run(
+        root,
+        &["worktree", "remove", "--force", elsewhere.to_str().unwrap()],
+    );
+
+    // Mid-rebase in this worktree, which Git shows as detached.
+    let before = rev("rebasing");
+    run(root, &["switch", "-q", "rebasing"]);
+    commit(root, "b.txt", "mine\n", "mine");
+    let mine = rev("rebasing");
+    run(
+        root,
+        &[
+            "-c",
+            "sequence.editor=perl -pi -e s/^pick/edit/",
+            "rebase",
+            "-q",
+            "-i",
+            "main",
+        ],
+    );
+    let error = repository
+        .fast_forward_branch("rebasing")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("being rebased"), "{error}");
+    assert_eq!(rev("refs/heads/rebasing"), mine);
+    assert_ne!(mine, before);
+    run(root, &["rebase", "--abort"]);
+}
+
+#[test]
+fn finds_branches_whose_changes_were_squash_merged() {
+    use bonsai_git::{StaleBranch, StaleReason};
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-q", "-c", "squashed"]);
+    commit(root, "b.txt", "b\n", "first");
+    commit(root, "b.txt", "b\nmore\n", "second");
+    run(root, &["switch", "-q", "-c", "unmerged", "main"]);
+    commit(root, "c.txt", "c\n", "not landed");
+    run(root, &["switch", "-q", "-c", "reverted", "main"]);
+    commit(root, "e.txt", "e\n", "landed then reverted");
+    run(root, &["switch", "-q", "main"]);
+    run(root, &["merge", "-q", "--squash", "squashed"]);
+    run(root, &["commit", "-q", "-m", "Squash of squashed"]);
+    run(root, &["merge", "-q", "--squash", "reverted"]);
+    run(root, &["commit", "-q", "-m", "Squash of reverted"]);
+    run(root, &["revert", "--no-edit", "HEAD"]);
+    // main changes the squashed lines again, so only the patch matches.
+    commit(root, "b.txt", "b\nmore\nlater\n", "later");
+    run(root, &["switch", "-q", "-c", "rebased", "main"]);
+    commit(root, "a.txt", "1\n2\n", "a two");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "d.txt", "d\n", "unrelated");
+    // Like a rebase merge on the remote: the same change, another commit.
+    run(root, &["cherry-pick", "rebased"]);
+    commit(root, "a.txt", "0\n1\n2\n", "edit the top of a");
+
+    assert_eq!(
+        repository.stale_branches("main").unwrap(),
+        [
+            StaleBranch {
+                name: "rebased".into(),
+                reason: StaleReason::ChangesInBase,
+                into: Some("main".into()),
+            },
+            StaleBranch {
+                name: "squashed".into(),
+                reason: StaleReason::PatchInBase,
+                into: Some("main".into()),
+            },
+        ]
+    );
+}
+
+#[test]
+fn finds_work_that_landed_only_on_the_upstream() {
+    use bonsai_git::{StaleBranch, StaleReason};
+    let (dir, repository) = repo();
+    let root = dir.path();
+    let remote = tempfile::tempdir().unwrap();
+    run(remote.path(), &["init", "-q", "--bare"]);
+    run(
+        root,
+        &["remote", "add", "origin", &remote.path().to_string_lossy()],
+    );
+    run(root, &["push", "-q", "-u", "origin", "main"]);
+    run(root, &["switch", "-q", "-c", "topic"]);
+    commit(root, "t.txt", "t\n", "topic");
+    run(root, &["switch", "-q", "-c", "landed", "main"]);
+    commit(root, "l.txt", "l\n", "landed");
+    // The pull requests merge on the remote; local main stays behind.
+    run(root, &["switch", "-q", "--detach", "main"]);
+    run(root, &["merge", "-q", "--squash", "topic"]);
+    run(root, &["commit", "-q", "-m", "Squash of topic"]);
+    run(root, &["merge", "-q", "--no-edit", "landed"]);
+    run(root, &["push", "-q", "origin", "HEAD:main"]);
+    run(root, &["switch", "-q", "main"]);
+    run(root, &["fetch", "-q", "origin"]);
+
+    let stale = repository.stale_branches("main").unwrap();
+    assert_eq!(
+        stale,
+        [
+            StaleBranch {
+                name: "landed".into(),
+                reason: StaleReason::Merged,
+                into: Some("origin/main".into()),
+            },
+            StaleBranch {
+                name: "topic".into(),
+                reason: StaleReason::ChangesInBase,
+                into: Some("origin/main".into()),
+            },
+        ]
     );
 }

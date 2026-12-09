@@ -6,7 +6,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use bonsai_git::{Blame, BlameCommit, BlameMoves, LineRange, Oid};
+use bonsai_git::{Blame, BlameCommit, BlameMoves, LineFate, LineRange, Oid};
 use bonsai_providers::WebRepository;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -18,9 +18,10 @@ use gpui_kit::{
 use crate::{
     activity_panel::ago,
     avatar::avatar,
-    repository::RepositoryModel,
+    repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
+        switch::Switch,
         theme::{ThemeMode, UiTheme},
         toggle_group::{ToggleGroup, ToggleGroupItem},
         tooltip::text_tooltip,
@@ -41,6 +42,8 @@ struct Links {
     /// The file the lines were moved or copied from, when Blame follows
     /// moved lines and they came from another file.
     moved_from: Option<String>,
+    /// The pointer is over this commit's lines, so rarer actions show.
+    hovered: bool,
 }
 
 pub enum BlameEvent {
@@ -80,6 +83,27 @@ pub struct BlameView {
     copied: Option<usize>,
     /// How far to look for where moved or copied lines came from.
     moves: BlameMoves,
+    /// Passes over commits that only changed a line's spacing (`-w`).
+    ignore_whitespace: bool,
+    /// Reloads when the commits blame skips change.
+    _skips: gpui_kit::Subscription,
+    /// The line under the pointer, for its own actions.
+    hovered_line: Option<usize>,
+    /// What became of a line of this older version, once asked.
+    fate: Option<(usize, FateState)>,
+    /// The current commit the line was followed to, so a new one clears
+    /// the answer.
+    fate_head: Option<Oid>,
+    /// Following the line; replaced, and so dropped, by the next ask.
+    fate_task: Option<gpui_kit::Task<()>>,
+}
+
+/// Where following a line forward has got to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FateState {
+    Looking,
+    Found(LineFate),
+    Failed(SharedString),
 }
 
 impl EventEmitter<BlameEvent> for BlameView {}
@@ -105,6 +129,29 @@ impl BlameView {
             web: None,
             copied: None,
             moves: crate::settings::get(cx).blame_moves,
+            ignore_whitespace: crate::settings::get(cx).blame_ignore_whitespace,
+            hovered_line: None,
+            fate: None,
+            fate_head: None,
+            fate_task: None,
+            _skips: cx.subscribe(model, |this, model, event, cx| {
+                // An answer about the old current commit no longer holds.
+                if matches!(event, RepositoryEvent::SnapshotChanged)
+                    && this.fate.is_some()
+                    && head_oid(&model, cx) != this.fate_head
+                {
+                    this.fate = None;
+                    this.fate_task = None;
+                    cx.notify();
+                }
+                if let RepositoryEvent::OperationFinished {
+                    name, error: None, ..
+                } = event
+                    && name.ends_with(SKIP_IN_BLAME)
+                {
+                    this.load(cx);
+                }
+            }),
         };
         view.load(cx);
         view
@@ -116,11 +163,20 @@ impl BlameView {
         let generation = self.generation;
         self.status = BlameStatus::Loading;
         self.hovered = None;
+        self.hovered_line = None;
+        self.fate = None;
+        self.fate_task = None;
         let repository = self.model.read(cx).repository().clone();
         let (path, rev, moves) = (self.path.clone(), self.rev.clone(), self.moves);
+        let ignore_whitespace = self.ignore_whitespace;
         let task = cx.background_spawn(async move {
             repository
-                .blame_following(&path, rev.as_ref().map(Oid::as_str), moves)
+                .blame_with(
+                    &path,
+                    rev.as_ref().map(Oid::as_str),
+                    moves,
+                    ignore_whitespace,
+                )
                 .map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
@@ -202,6 +258,138 @@ impl BlameView {
         self.load(cx);
     }
 
+    /// Follows line `index` of this older version forward to the current
+    /// commit, to find the commit that removed or rewrote it.
+    pub fn find_removal(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(rev) = self.rev.clone() else {
+            return;
+        };
+        let Ok(line) = u32::try_from(index + 1) else {
+            return;
+        };
+        self.fate = Some((index, FateState::Looking));
+        self.fate_head = head_oid(&self.model, cx);
+        let generation = self.generation;
+        let repository = self.model.read(cx).repository().clone();
+        let path = self.path.clone();
+        let ignore_whitespace = self.ignore_whitespace;
+        let task = cx.background_spawn(async move {
+            repository
+                .line_fate_with(&path, rev.as_str(), line, ignore_whitespace)
+                .map_err(|e| e.to_string())
+        });
+        self.fate_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation
+                    || this.fate.as_ref().is_none_or(|(at, _)| *at != index)
+                {
+                    return;
+                }
+                let state = match result {
+                    Ok(fate) => FateState::Found(fate),
+                    Err(error) => FateState::Failed(error.into()),
+                };
+                this.fate = Some((index, state));
+                cx.notify();
+            });
+        }));
+
+        cx.notify();
+    }
+
+    /// The end of row `index`: the button that finds when the line was
+    /// removed, on an older version, or what it found.
+    fn render_fate(&self, index: usize, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        self.rev.as_ref()?;
+        let c = UiTheme::read(cx).colors;
+        let found = self
+            .fate
+            .as_ref()
+            .filter(|(at, _)| *at == index)
+            .map(|(_, state)| state.clone());
+        let chip = || {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .ml(px(12.))
+                .mr(px(6.))
+                .max_w(px(360.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .h(px(16.))
+                .rounded(px(4.))
+                .text_xs()
+        };
+        Some(match found {
+            Some(FateState::Looking) => chip()
+                .text_color(c.muted_foreground)
+                .child("Following the line…")
+                .into_any_element(),
+            Some(FateState::Failed(error)) => chip()
+                .id(("blame.fate.failed", index))
+                .text_color(c.destructive)
+                .child(error.clone())
+                .tooltip(move |_, cx| text_tooltip(error.clone(), cx))
+                .into_any_element(),
+            Some(FateState::Found(LineFate::StillThere { line, path })) => {
+                let text = if path == self.path {
+                    format!("Still in the current commit, at line {line}")
+                } else {
+                    format!(
+                        "Still in the current commit, at line {line} of {}",
+                        path.display()
+                    )
+                };
+                chip()
+                    .bg(c.muted)
+                    .text_color(c.muted_foreground)
+                    .child(text)
+                    .into_any_element()
+            }
+            Some(FateState::Found(LineFate::RemovedIn { commit, summary, .. })) => {
+                let tip = format!("{summary}\nClick to show the commit in History");
+                let oid = commit.clone();
+                chip()
+                    .id(("blame.fate.removed", index))
+                    .cursor_pointer()
+                    .bg(c.primary.opacity(0.12))
+                    .text_color(c.primary)
+                    .hover(|style| style.bg(c.primary.opacity(0.2)))
+                    .child(lucide(LucideIcon::GitCommitHorizontal).size(px(12.)).text_color(c.primary))
+                    .child(format!("Changed or removed in {}: {summary}", commit.short()))
+                    .tooltip(move |_, cx| text_tooltip(tip.clone().into(), cx))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(BlameEvent::ShowCommit(oid.clone()));
+                    }))
+                    .into_any_element()
+            }
+            None if self.hovered_line == Some(index) => chip()
+                .id(("blame.fate.find", index))
+                .cursor_pointer()
+                .text_color(c.muted_foreground)
+                .hover(|style| style.bg(c.muted))
+                .child(
+                    lucide(LucideIcon::ArrowRightFromLine)
+                        .size(px(12.))
+                        .text_color(c.muted_foreground),
+                )
+                .child("Where did this line go?")
+                .tooltip(|_, cx| {
+                    text_tooltip(
+                        "Follow this line forward to the current commit, to find the commit that changed or removed it".into(),
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.find_removal(index, cx)))
+                .into_any_element(),
+            None => return None,
+        })
+    }
+
     /// Returns to the blame before the last step back.
     pub fn back(&mut self, cx: &mut Context<Self>) {
         let Some((path, rev)) = self.trail.pop() else {
@@ -226,6 +414,24 @@ impl BlameView {
     #[must_use]
     pub fn moves(&self) -> BlameMoves {
         self.moves
+    }
+
+    /// Passes over commits that only changed spacing, or stops passing
+    /// over them, remembering it for the next blame, and blames again.
+    pub fn set_ignore_whitespace(&mut self, ignore: bool, cx: &mut Context<Self>) {
+        if self.ignore_whitespace == ignore {
+            return;
+        }
+        self.ignore_whitespace = ignore;
+        let _ = crate::settings::update(cx, |settings| {
+            settings.blame_ignore_whitespace = ignore;
+        });
+        self.load(cx);
+    }
+
+    #[must_use]
+    pub fn ignores_whitespace(&self) -> bool {
+        self.ignore_whitespace
     }
 
     /// Names the header button that closes Blame, "Show Diff" by default.
@@ -277,11 +483,15 @@ impl BlameView {
             names.dedup();
             names.len()
         };
+        // Wraps in a narrow pane, so its controls stay in view.
         div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(8.))
-            .h(px(40.))
+            .gap_x(px(8.))
+            .gap_y(px(6.))
+            .min_h(px(40.))
+            .py(px(6.))
             .px(px(12.))
             .border_b_1()
             .border_color(c.border)
@@ -293,6 +503,8 @@ impl BlameView {
             )
             .child(
                 div()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .child(format!("Blame · {name}")),
@@ -340,55 +552,116 @@ impl BlameView {
                     )
                 },
             )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("blame.moves.label")
-                    .text_xs()
-                    .text_color(c.muted_foreground)
-                    .child("Moved lines")
-                    .tooltip(|_, cx| {
-                        text_tooltip(
-                            "When code was moved or copied, credit the commit that first wrote it rather than the one that moved it. Across Files also looks in the other files each commit changed, which takes longer.".into(),
-                            cx,
-                        )
-                    }),
-            )
-            .child(
-                ToggleGroup::new("blame.moves")
-                    .aria_label("Moved lines")
-                    .segmented(true)
-                    .value([self.moves.key()])
-                    .item(ToggleGroupItem::new("blame.moves.off", "off").child("Off"))
-                    .item(ToggleGroupItem::new("blame.moves.file", "file").child("In File"))
-                    .item(
-                        ToggleGroupItem::new("blame.moves.files", "files").child("Across Files"),
-                    )
-                    .on_change({
-                        let view = cx.entity().downgrade();
-                        move |values, _, cx| {
-                            if let Some(value) = values.first() {
-                                let moves = BlameMoves::from_key(value);
-                                let _ = view.update(cx, |view, cx| view.set_moves(moves, cx));
-                            }
-                        }
-                    }),
-            )
-            .when(!self.trail.is_empty(), |this| {
+            .when(self.rev.is_some() && self.status == BlameStatus::Ready, |this| {
                 this.child(
-                    Button::new("blame.back")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Sm)
-                        .label("Back")
-                        .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
+                    div()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child("· Point at a line to see where it went"),
                 )
             })
+            // One group, pushed right, that wraps as a whole with each label
+            // beside its control.
             .child(
-                Button::new("blame.close")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Sm)
-                    .label(self.close_label)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BlameEvent::Close))),
+                div()
+                    .ml_auto()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_x(px(8.))
+                    .gap_y(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("blame.whitespace")
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .cursor_pointer()
+                                    .tooltip(|_, cx| {
+                                        text_tooltip(
+                                            "Credit the commit that wrote each line, not one that only changed its indentation or spacing. Where did this line go? follows the same rule.".into(),
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_ignore_whitespace(!this.ignore_whitespace, cx);
+                                    }))
+                                    .child("Ignore whitespace"),
+                            )
+                            .child(
+                                Switch::new("blame.ignore-whitespace")
+                                    .checked(self.ignore_whitespace)
+                                    .aria_label("Ignore whitespace")
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.set_ignore_whitespace(*checked, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("blame.moves.label")
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child("Moved lines")
+                                    .tooltip(|_, cx| {
+                                        text_tooltip(
+                                            "When code was moved or copied, credit the commit that first wrote it rather than the one that moved it. Across Files also looks in the other files each commit changed, which takes longer.".into(),
+                                            cx,
+                                        )
+                                    }),
+                            )
+                            .child(
+                                ToggleGroup::new("blame.moves")
+                                    .aria_label("Moved lines")
+                                    .segmented(true)
+                                    .value([self.moves.key()])
+                                    .item(ToggleGroupItem::new("blame.moves.off", "off").child("Off"))
+                                    .item(
+                                        ToggleGroupItem::new("blame.moves.file", "file")
+                                            .child("In File"),
+                                    )
+                                    .item(
+                                        ToggleGroupItem::new("blame.moves.files", "files")
+                                            .child("Across Files"),
+                                    )
+                                    .on_change({
+                                        let view = cx.entity().downgrade();
+                                        move |values, _, cx| {
+                                            if let Some(value) = values.first() {
+                                                let moves = BlameMoves::from_key(value);
+                                                let _ = view
+                                                    .update(cx, |view, cx| view.set_moves(moves, cx));
+                                            }
+                                        }
+                                    }),
+                            ),
+                    )
+                    .when(!self.trail.is_empty(), |this| {
+                        this.child(
+                            Button::new("blame.back")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Back")
+                                .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("blame.close")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .label(self.close_label)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BlameEvent::Close))),
+                    ),
             )
     }
 
@@ -436,6 +709,11 @@ impl BlameView {
                     .items_center()
                     .when(hovered, |this| this.bg(c.muted.opacity(0.6)))
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if *over {
+                            this.hovered_line = Some(index);
+                        } else if this.hovered_line == Some(index) {
+                            this.hovered_line = None;
+                        }
                         let next = over.then_some(commit_index);
                         if *over || this.hovered == Some(commit_index) {
                             if this.hovered != next {
@@ -471,6 +749,7 @@ impl BlameView {
                                             && !commit.path.as_os_str().is_empty()
                                             && commit.path != self.path)
                                             .then(|| commit.path.to_string_lossy().into_owned()),
+                                        hovered,
                                     },
                                     dark,
                                     &theme,
@@ -501,6 +780,7 @@ impl BlameView {
                             .font_family(theme.fonts.mono.clone())
                             .child(line.text.replace('\t', "    ")),
                     )
+                    .children(self.render_fate(index, cx))
                     .into_any_element()
             })
             .collect()
@@ -684,8 +964,76 @@ impl BlameView {
                         ),
                 )
             })
+            // Git can only look past a commit that changed lines an
+            // earlier one wrote, and editing a tracked file is rare: show
+            // it on hover.
+            .when(links.hovered && commit.previous.is_some() && !commit.boundary, |this| {
+                this.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "blame.skip.{}.{line}",
+                        commit.oid.as_str()
+                    )))
+                    .flex_none()
+                    .p(px(2.))
+                    .rounded(px(4.))
+                    .hover(|style| style.bg(c.muted))
+                    .tooltip(|_, cx| {
+                        text_tooltip(
+                            "Skip in Blame: look past this commit, as for reformatting. Adds it to .git-blame-ignore-revs, which GitHub and GitLab read too.".into(),
+                            cx,
+                        )
+                    })
+                    .on_click({
+                        let oid = commit.oid.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            skip_in_blame(&this.model, oid.clone(), cx);
+                        })
+                    })
+                    .child(
+                        lucide(LucideIcon::EyeOff)
+                            .size(px(12.))
+                            .text_color(c.muted_foreground),
+                    ),
+                )
+            })
             .into_any_element()
     }
+}
+
+/// How the operation that adds a commit to the ones blame skips ends its
+/// name, so Blame can reload after it, its Undo and its Redo.
+const SKIP_IN_BLAME: &str = " in Blame";
+
+/// Adds `oid` to the commits blame looks past, with Undo restoring the
+/// file as it was.
+pub(crate) fn skip_in_blame(model: &Entity<RepositoryModel>, oid: Oid, cx: &mut gpui_kit::App) {
+    model.update(cx, |model, cx| {
+        let backup = model
+            .repository()
+            .ignore_revs_path()
+            .map_or_default(|path| vec![path]);
+        let hints = UndoHints {
+            backup,
+            reset: None,
+            irreversible: false,
+        };
+        model.run_with(
+            format!("Skip {}{SKIP_IN_BLAME}", oid.short()),
+            hints,
+            move |repository| {
+                if repository.skip_in_blame(oid.as_str())? {
+                    Ok(())
+                } else {
+                    Err(bonsai_git::Error::Refused(
+                        "Blame already skips this commit.".into(),
+                    ))
+                }
+            },
+            cx,
+        );
+    });
 }
 
 /// "1 line", "2 lines".
@@ -902,5 +1250,13 @@ mod view_tests {
                 "remembered for the next blame"
             );
         });
+    }
+}
+
+/// The current commit, as the repository's latest snapshot has it.
+fn head_oid(model: &Entity<RepositoryModel>, cx: &gpui_kit::App) -> Option<Oid> {
+    match &model.read(cx).snapshot()?.head {
+        bonsai_git::Head::Branch { oid, .. } => oid.clone(),
+        bonsai_git::Head::Detached { oid } => Some(oid.clone()),
     }
 }

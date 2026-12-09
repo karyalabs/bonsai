@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use bonsai_git::{BisectGoal, BisectVerdict, Git, Repository};
+use bonsai_git::{BisectGoal, BisectScope, BisectVerdict, Git, Repository};
 
 fn git() -> Git {
     Git::locate(None).expect("git is installed")
@@ -189,4 +189,133 @@ fn marks_a_bisect_started_elsewhere_with_its_own_terms() {
     assert_eq!(state.good.len(), 1);
     assert_eq!(state.candidates, 15);
     assert!(!state.needs_more_marks());
+}
+
+#[test]
+fn bisects_along_first_parents_and_only_commits_touching_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    run(root, &["config", "user.name", "Ada Lovelace"]);
+    run(root, &["config", "user.email", "ada@example.com"]);
+    run(root, &["config", "commit.gpgsign", "false"]);
+    let commit = |file: &str, text: &str, message: &str| {
+        std::fs::write(root.join(file), text).unwrap();
+        run(root, &["add", file]);
+        run(root, &["commit", "-qm", message]);
+        run(root, &["rev-parse", "HEAD"])
+    };
+    let base = commit("value.txt", "fine\n", "base");
+    commit("notes.txt", "1\n", "notes 1");
+    // A side branch of three commits, merged back: the merge is what a
+    // first-parent bisect can blame.
+    run(root, &["switch", "-qc", "side"]);
+    commit("value.txt", "fine still\n", "side 1");
+    commit("value.txt", "broken\n", "side 2");
+    commit("notes.txt", "side\n", "side 3");
+    run(root, &["switch", "-q", "main"]);
+    run(
+        root,
+        &["merge", "-q", "--no-ff", "-m", "Merge side", "side"],
+    );
+    let merge = run(root, &["rev-parse", "HEAD"]);
+    commit("notes.txt", "2\n", "notes 2");
+
+    let scope = BisectScope {
+        first_parent: true,
+        paths: Vec::new(),
+    };
+    repository
+        .bisect_mark_commit_in("main", BisectVerdict::Bad, BisectGoal::Bug, &scope)
+        .unwrap();
+    let mut state = repository
+        .bisect_mark_commit_in(&base, BisectVerdict::Good, BisectGoal::Bug, &scope)
+        .unwrap();
+    assert!(state.scope.first_parent);
+    // notes 1, the merge and notes 2: the side commits aren't candidates.
+    assert_eq!(state.candidates, 3);
+    while state.found.is_none() {
+        let broken = std::fs::read_to_string(root.join("value.txt"))
+            .unwrap()
+            .starts_with("broken");
+        state = repository
+            .bisect_mark(if broken {
+                BisectVerdict::Bad
+            } else {
+                BisectVerdict::Good
+            })
+            .unwrap();
+    }
+    assert_eq!(state.found.unwrap().oid.as_str(), merge);
+    repository.bisect_reset().unwrap();
+
+    let scope = BisectScope {
+        first_parent: false,
+        paths: vec!["value.txt".into()],
+    };
+    repository
+        .bisect_mark_commit_in("main", BisectVerdict::Bad, BisectGoal::Bug, &scope)
+        .unwrap();
+    let state = repository
+        .bisect_mark_commit_in(&base, BisectVerdict::Good, BisectGoal::Bug, &scope)
+        .unwrap();
+    assert_eq!(state.scope.paths, [std::path::PathBuf::from("value.txt")]);
+    // Only side 1 and side 2 touch value.txt.
+    assert_eq!(state.candidates, 2);
+    repository.bisect_reset().unwrap();
+}
+
+#[test]
+fn a_path_bisect_follows_the_file_back_through_renames() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    run(root, &["config", "user.name", "Ada Lovelace"]);
+    run(root, &["config", "user.email", "ada@example.com"]);
+    run(root, &["config", "commit.gpgsign", "false"]);
+    let write = |file: &str, text: &str, message: &str| {
+        std::fs::write(root.join(file), text).unwrap();
+        run(root, &["add", "-A"]);
+        run(root, &["commit", "-qm", message]);
+        run(root, &["rev-parse", "HEAD"])
+    };
+    let body = |n: u32| format!("{}value {n}\n", "a line long enough to track\n".repeat(8));
+    let base = write("old.txt", &body(1), "base");
+    let broke = write("old.txt", &body(2).replace("value 2", "broken"), "break it");
+    run(root, &["mv", "old.txt", "new.txt"]);
+    run(root, &["commit", "-qm", "rename"]);
+    write(
+        "new.txt",
+        &body(3).replace("value 3", "broken still"),
+        "later",
+    );
+
+    let scope = BisectScope {
+        first_parent: false,
+        paths: vec!["new.txt".into()],
+    };
+    repository
+        .bisect_mark_commit_in("main", BisectVerdict::Bad, BisectGoal::Bug, &scope)
+        .unwrap();
+    let mut state = repository
+        .bisect_mark_commit_in(&base, BisectVerdict::Good, BisectGoal::Bug, &scope)
+        .unwrap();
+    assert_eq!(
+        state.scope.paths,
+        [std::path::PathBuf::from("new.txt"), "old.txt".into()]
+    );
+    while state.found.is_none() {
+        let broken = ["new.txt", "old.txt"]
+            .iter()
+            .any(|f| std::fs::read_to_string(root.join(f)).is_ok_and(|t| t.contains("broken")));
+        state = repository
+            .bisect_mark(if broken {
+                BisectVerdict::Bad
+            } else {
+                BisectVerdict::Good
+            })
+            .unwrap();
+    }
+    assert_eq!(state.found.unwrap().oid.as_str(), broke);
+    repository.bisect_reset().unwrap();
 }

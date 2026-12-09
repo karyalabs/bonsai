@@ -14,7 +14,7 @@ use crate::{
     repository::RepositoryModel,
     settings_sheet::SettingsSheet,
     ui::{
-        button::{Button, ButtonVariant},
+        button::{Button, ButtonSize, ButtonVariant},
         dialog::{dialog_footer, dialog_title},
         input::{Input, InputState},
         switch::Switch,
@@ -46,8 +46,15 @@ pub struct RepoSettingsSheet {
     signing: SigningChoice,
     prune: Option<bool>,
     rerere: Option<bool>,
+    /// How many conflict resolutions Git remembers here.
+    remembered: usize,
+    /// Forget All was pressed once and waits for a second press.
+    confirm_forget: bool,
     update_refs: Option<bool>,
     fsmonitor: Option<bool>,
+    /// Whether conflicts show the original lines; `None` leaves it to
+    /// the global config.
+    show_base: Option<bool>,
     /// The installed Git LFS version, if any.
     lfs_version: Option<String>,
     /// Patterns stored with Git LFS.
@@ -81,6 +88,7 @@ struct Loaded {
     lfs_patterns: Vec<String>,
     sparse: SparseCheckout,
     sparse_choices: Vec<String>,
+    remembered: usize,
 }
 
 impl Loaded {
@@ -98,6 +106,7 @@ impl Loaded {
             lfs_patterns: repository.lfs_tracked().unwrap_or_default(),
             sparse,
             sparse_choices,
+            remembered: repository.remembered_resolution_count().unwrap_or(0),
         }
     }
 }
@@ -127,8 +136,11 @@ impl RepoSettingsSheet {
             signing: SigningChoice::Inherit,
             prune: None,
             rerere: None,
+            remembered: 0,
+            confirm_forget: false,
             update_refs: None,
             fsmonitor: None,
+            show_base: None,
             lfs_version: None,
             lfs_patterns: Vec::new(),
             sparse: SparseCheckout::default(),
@@ -142,6 +154,7 @@ impl RepoSettingsSheet {
 
     /// Shows what was read from the repository.
     fn fill(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        self.remembered = loaded.remembered;
         let (settings, error) = match loaded.settings {
             Ok(settings) => (settings, None),
             Err(error) => (RepoSettings::default(), Some(error.into())),
@@ -186,6 +199,7 @@ impl RepoSettingsSheet {
         self.rerere = settings.rerere.local.as_deref().map(is_true);
         self.update_refs = settings.update_refs.local.as_deref().map(is_true);
         self.fsmonitor = settings.fsmonitor.local.as_deref().map(is_true);
+        self.show_base = settings.shows_base();
         self.settings = settings;
         self.error = error;
         self.lfs_version = loaded.lfs_version;
@@ -396,6 +410,26 @@ impl RepoSettingsSheet {
         cx.notify();
     }
 
+    /// Forgets every conflict resolution Git remembers here.
+    /// The first press asks again; the second forgets.
+    pub fn forget_remembered(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_forget {
+            self.confirm_forget = true;
+            cx.notify();
+            return;
+        }
+        self.confirm_forget = false;
+        self.remembered = 0;
+        self.model.update(cx, |model, cx| {
+            model.run_read_only(
+                "Forget remembered conflict resolutions",
+                bonsai_git::Repository::forget_all_resolutions,
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
     pub fn set_rerere(&mut self, rerere: Option<bool>, cx: &mut Context<Self>) {
         self.rerere = rerere;
         cx.notify();
@@ -403,6 +437,11 @@ impl RepoSettingsSheet {
 
     pub fn set_update_refs(&mut self, update_refs: Option<bool>, cx: &mut Context<Self>) {
         self.update_refs = update_refs;
+        cx.notify();
+    }
+
+    pub fn set_show_base(&mut self, show_base: Option<bool>, cx: &mut Context<Self>) {
+        self.show_base = show_base;
         cx.notify();
     }
 
@@ -445,6 +484,7 @@ impl RepoSettingsSheet {
             rerere: self.rerere,
             update_refs: self.update_refs,
             fsmonitor: self.fsmonitor,
+            show_base: self.show_base,
         }
     }
 
@@ -754,6 +794,22 @@ impl Render for RepoSettingsSheet {
             }
             _ => "Each conflict is resolved by hand, even one you've resolved before.",
         };
+        let show_base = choice(
+            "repo-settings.show-base",
+            "Show the original in conflicts",
+            self.show_base,
+            &[(None, "Global"), (Some(true), "On"), (Some(false), "Off")],
+            RepoSettingsSheet::set_show_base,
+            cx,
+        );
+        let show_base_caption = if self
+            .show_base
+            .unwrap_or_else(|| self.settings.effectively_shows_base())
+        {
+            "Conflicts also show the lines as they were before either side changed them, so you can see what each side did."
+        } else {
+            "Conflicts show only the two sides' lines."
+        };
         let update_refs = choice(
             "repo-settings.update-refs",
             "Move stacked branches",
@@ -931,12 +987,57 @@ impl Render for RepoSettingsSheet {
                 LucideIcon::GitMerge,
                 vec![
                     SettingsSheet::row(
+                        "Show the original in conflicts",
+                        show_base_caption,
+                        None,
+                        show_base,
+                        &theme,
+                    ),
+                    SettingsSheet::row(
                         "Remember conflict resolutions",
                         rerere_caption,
                         None,
                         rerere,
                         &theme,
                     ),
+                ]
+                .into_iter()
+                .chain((self.remembered > 0).then(|| {
+                    SettingsSheet::row(
+                        "Remembered resolutions",
+                        format!(
+                            "Git remembers how {} resolved, and resolves {} the same way if {} back. Forget {} resolved wrongly; this can't be undone.",
+                            if self.remembered == 1 {
+                                "1 conflict was".to_owned()
+                            } else {
+                                format!("{} conflicts were", self.remembered)
+                            },
+                            if self.remembered == 1 { "it" } else { "them" },
+                            if self.remembered == 1 { "it comes" } else { "they come" },
+                            if self.remembered == 1 {
+                                "it if it was"
+                            } else {
+                                "them all if one was"
+                            },
+                        ),
+                        None,
+                        Button::new("repo-settings.forget-resolutions")
+                            .variant(if self.confirm_forget {
+                                ButtonVariant::Destructive
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .size(ButtonSize::Sm)
+                            .label(if self.confirm_forget {
+                                format!("Forget {}?", self.remembered)
+                            } else {
+                                "Forget All".to_owned()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.forget_remembered(cx))),
+                        &theme,
+                    )
+                }))
+                .chain([
                     SettingsSheet::row(
                         "Move stacked branches",
                         update_refs_caption,
@@ -944,7 +1045,8 @@ impl Render for RepoSettingsSheet {
                         update_refs,
                         &theme,
                     ),
-                ],
+                ])
+                .collect(),
                 &theme,
             ))
             .child(SettingsSheet::section(
@@ -1093,6 +1195,7 @@ mod tests {
             sheet.set_rerere(Some(true), cx);
             sheet.set_update_refs(Some(true), cx);
             sheet.set_fsmonitor(Some(true), cx);
+            sheet.set_show_base(Some(true), cx);
             sheet.set_hook("pre-commit".into(), false, cx);
             sheet.save(cx);
         });
@@ -1106,6 +1209,7 @@ mod tests {
         assert_eq!(settings.rerere.local.as_deref(), Some("true"));
         assert_eq!(settings.update_refs.local.as_deref(), Some("true"));
         assert_eq!(settings.fsmonitor.local.as_deref(), Some("true"));
+        assert_eq!(settings.shows_base(), Some(true));
         assert!(!settings.hooks[0].enabled);
     }
 

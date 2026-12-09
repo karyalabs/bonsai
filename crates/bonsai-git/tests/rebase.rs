@@ -461,3 +461,235 @@ fn reads_dates_and_the_current_identity() {
         "Ada Lovelace <ada@example.com>"
     );
 }
+
+#[test]
+fn removes_lines_from_an_earlier_commit_leaving_the_files_alone() {
+    let f = Fixture::new();
+    let lines = |changed: &[usize]| -> String {
+        (1..=12)
+            .map(|n| {
+                if changed.contains(&n) {
+                    format!("L{n}\n")
+                } else {
+                    format!("l{n}\n")
+                }
+            })
+            .collect()
+    };
+    f.run(&["reset", "-q", "--hard", "HEAD~4"]);
+    std::fs::write(f.root.join("long.txt"), lines(&[])).unwrap();
+    f.run(&["add", "."]);
+    f.run(&["commit", "-q", "--amend", "--no-edit"]);
+    let one = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(f.root.join("long.txt"), lines(&[2, 11])).unwrap();
+    std::fs::write(f.root.join("base.txt"), "base, changed in two").unwrap();
+    std::fs::write(f.root.join("two.txt"), "two").unwrap();
+    f.run(&["add", "."]);
+    f.run(&["commit", "-qm", "two"]);
+    let two = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    f.commit("three", "three.txt");
+    std::fs::write(f.root.join("three.txt"), "three, not committed").unwrap();
+    // Only the base.txt change and line 2 come out.
+    let whole = f.run(&["diff", &one, &two, "--", "base.txt"]);
+    let long = f.run(&["diff", &one, &two, "--", "long.txt"]);
+    let second = long.find("\n@@ -8").expect("two hunks") + 1;
+    let patch = format!("{whole}{}", &long[..second]);
+
+    let result = f.repository.remove_from_commit(&two, &patch).unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(f.subjects(), ["base", "one", "two", "three"]);
+    assert_eq!(f.run(&["show", "HEAD~1:base.txt"]), "base");
+    assert_eq!(f.run(&["show", "HEAD~1:long.txt"]), lines(&[11]));
+    assert_eq!(f.run(&["show", "HEAD~1:two.txt"]), "two");
+    // The files aren't touched: the lines wait there, staged.
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("base.txt")).unwrap(),
+        "base, changed in two"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("long.txt")).unwrap(),
+        lines(&[2, 11])
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("three.txt")).unwrap(),
+        "three, not committed"
+    );
+    assert_eq!(
+        f.run(&["diff", "--cached", "--name-only"]),
+        "base.txt\nlong.txt\n"
+    );
+    assert!(
+        f.run(&["reflog", "-1", "--format=%gs"])
+            .starts_with("amend earlier commit"),
+        "undoes like an amend"
+    );
+    assert_eq!(
+        f.run(&["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn refuses_to_remove_from_the_first_commit_or_lines_it_lacks() {
+    let f = Fixture::new();
+    let base = f
+        .run(&["rev-list", "--max-parents=0", "HEAD"])
+        .trim()
+        .to_owned();
+    let patch = f.run(&["show", "--format=", &base]);
+    assert!(f.repository.remove_from_commit(&base, &patch).is_err());
+    let two = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    let other = f.run(&["show", "--format=", "HEAD"]);
+    assert!(f.repository.remove_from_commit(&two, &other).is_err());
+    assert_eq!(
+        f.subjects(),
+        ["base", "one", "two", "three", "four", "five"]
+    );
+}
+
+#[test]
+fn puts_removed_lines_back_beside_uncommitted_edits_to_the_same_lines() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("five.txt"), "a\n}\nend\n").unwrap();
+    f.run(&["commit", "-qam", "shape five"]);
+    std::fs::write(f.root.join("five.txt"), "a\n}\nend\nadded\n").unwrap();
+    f.run(&["commit", "-qam", "add a line"]);
+    let added = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    // An uncommitted line right next to the one coming out.
+    std::fs::write(f.root.join("five.txt"), "a\n}\ndebug\nend\nadded\n").unwrap();
+    let patch = f.run(&["show", "--format=", &added]);
+
+    let result = f.repository.remove_from_commit(&added, &patch).unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(f.run(&["show", "HEAD:five.txt"]), "a\n}\nend\n");
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("five.txt")).unwrap(),
+        "a\n}\ndebug\nend\nadded\n"
+    );
+}
+
+#[test]
+fn removing_everything_drops_the_commit_and_leaves_its_file_untracked() {
+    let f = Fixture::new();
+    let five = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    let patch = f.run(&["show", "--format=", &five]);
+
+    let result = f.repository.remove_from_commit(&five, &patch).unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(f.subjects(), ["base", "one", "two", "three", "four"]);
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("five.txt")).unwrap(),
+        "five"
+    );
+    assert_eq!(f.run(&["status", "--short"]), "A  five.txt\n");
+}
+
+#[test]
+fn refuses_lines_later_commits_build_on_and_changes_nothing() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("five.txt"), "a\nb\n").unwrap();
+    f.run(&["commit", "-qam", "b"]);
+    let b = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(f.root.join("five.txt"), "a\nB\n").unwrap();
+    f.run(&["commit", "-qam", "B"]);
+    let head = f.run(&["rev-parse", "HEAD"]);
+    let patch = f.run(&["show", "--format=", &b]);
+
+    let error = f.repository.remove_from_commit(&b, &patch).unwrap_err();
+
+    assert!(error.to_string().contains("build on"), "{error}");
+    assert_eq!(f.run(&["rev-parse", "HEAD"]), head);
+    assert_eq!(f.run(&["status", "--short"]), "");
+}
+
+#[test]
+fn keeps_a_rename_when_removing_lines_of_the_renamed_file() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("five.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+    f.run(&["commit", "-qam", "longer"]);
+    f.run(&["mv", "five.txt", "renamed.txt"]);
+    std::fs::write(
+        f.root.join("renamed.txt"),
+        "1\n2\n3\n4\n5\n6\n7\n8\nextra\n",
+    )
+    .unwrap();
+    f.run(&["add", "."]);
+    f.run(&["commit", "-qm", "rename"]);
+    let rename = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    let patch = f.run(&["show", "-M", "--format=", &rename]);
+    assert!(patch.contains("rename from"), "{patch}");
+
+    f.repository.remove_from_commit(&rename, &patch).unwrap();
+
+    assert_eq!(
+        f.run(&["show", "-M", "--name-status", "--format=", "HEAD"])
+            .split_whitespace()
+            .next(),
+        Some("R100")
+    );
+}
+
+#[test]
+fn removing_lines_runs_no_hooks_and_leaves_no_worktree_behind() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new();
+    let hook = f.root.join(".git/hooks/post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\ntouch \"$0.ran\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let four = f.run(&["rev-parse", "HEAD~1"]).trim().to_owned();
+    let patch = f.run(&["show", "--format=", &four]);
+
+    f.repository.remove_from_commit(&four, &patch).unwrap();
+
+    assert_eq!(f.subjects(), ["base", "one", "two", "three", "five"]);
+    assert!(!f.root.join(".git/hooks/post-checkout.ran").exists());
+    assert_eq!(
+        f.run(&["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn rearranges_the_rest_of_a_paused_rebase() {
+    let f = Fixture::new();
+    let two = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    assert!(f.repository.rebase_plan().is_err(), "nothing paused");
+    f.repository.split_commit(&two).unwrap();
+
+    let plan = f.repository.rebase_plan().unwrap();
+    let subjects: Vec<&str> = plan
+        .steps
+        .iter()
+        .map(bonsai_git::RebaseStep::summary)
+        .collect();
+    assert_eq!(subjects, ["three", "four", "five"]);
+    let mut steps = plan.steps.clone();
+    steps.swap(0, 2); // five, four, three
+    steps[1].action = RebaseAction::Drop;
+    f.repository.set_rebase_plan(&plan, &steps).unwrap();
+    // A plan read before the change is stale now.
+    let stale = plan.clone();
+    let mut fold = f.repository.rebase_plan().unwrap().steps;
+    fold[2].action = RebaseAction::Fixup;
+    f.repository
+        .set_rebase_plan(&f.repository.rebase_plan().unwrap(), &fold)
+        .unwrap();
+    assert!(f.repository.set_rebase_plan(&stale, &steps).is_err());
+
+    f.run(&["add", "two.txt"]);
+    f.run(&["commit", "-qm", "two"]);
+    f.repository
+        .resolve_operation(OperationAction::Continue)
+        .unwrap();
+    assert_eq!(f.repository.in_progress(), None);
+    assert_eq!(f.subjects(), ["base", "one", "two", "five"]);
+    assert_eq!(f.run(&["show", "HEAD:three.txt"]), "three");
+    assert_eq!(f.run(&["ls-files", "four.txt"]), "");
+}

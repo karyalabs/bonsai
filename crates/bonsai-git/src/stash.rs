@@ -13,6 +13,15 @@ pub struct StashOptions {
     /// Leave the staged changes in place as well as in the stash, so what
     /// is about to be committed can be built and tested on its own.
     pub keep_staged: bool,
+    /// Stash only the staged changes, leaving everything else as it is
+    /// (Git 2.35 or later). The other options don't apply then, and it
+    /// can't be limited to some paths.
+    pub only_staged: bool,
+}
+
+impl StashOptions {
+    /// The oldest Git that stashes only staged changes.
+    pub const ONLY_STAGED_SINCE: crate::GitVersion = crate::GitVersion::new(2, 35, 0);
 }
 
 /// The files a stash holds.
@@ -78,6 +87,146 @@ impl Repository {
         }
     }
 
+    /// Stashes some lines of the unstaged changes as a stash of their own,
+    /// and takes them out of the work tree. `stage` is the lines as a patch
+    /// onto the index (as staging them would apply it), `discard` the same
+    /// lines as discarding them from the work tree would reverse-apply it.
+    /// The stash is built on the last commit when the lines apply there,
+    /// so applying it later brings back just these lines; otherwise on the
+    /// staged version, as `git stash` would.
+    ///
+    /// # Errors
+    /// When there is no commit yet, the lines don't apply, or Git fails.
+    /// Nothing changes then.
+    pub fn stash_lines(&self, message: &str, stage: &str, discard: &str) -> Result<()> {
+        let git = self.git();
+        let run = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .run(&git.command(args).cwd(self.root()))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        if stage
+            .lines()
+            .chain(discard.lines())
+            .any(|line| line.starts_with("new file mode") || line.starts_with("deleted file mode"))
+        {
+            return Err(Error::Refused(
+                "Lines of a new or deleted file can't be stashed on their own. Stash the whole file instead.".to_owned(),
+            ));
+        }
+        let head = run(&["rev-parse", "--verify", "-q", "HEAD"])
+            .map_err(|_| Error::Refused("Make a first commit before stashing lines.".to_owned()))?;
+        let work_tree = self.work_tree()?.to_path_buf();
+        // Check the lines can come out of the file before storing anything.
+        let take_out = |check: bool| {
+            let mut args = vec!["apply", "--reverse", "--whitespace=nowarn", "--recount"];
+            if check {
+                args.push("--check");
+            }
+            args.push("-");
+            git.run(
+                &git.command(args)
+                    .cwd(&work_tree)
+                    .stdin(discard.as_bytes().to_vec()),
+            )
+        };
+        take_out(true).map_err(|_| {
+            Error::Refused(
+                "Those lines don't match the file any more. Refresh and try again.".to_owned(),
+            )
+        })?;
+        let branch = run(&["symbolic-ref", "-q", "--short", "HEAD"])
+            .unwrap_or_else(|_| "(no branch)".to_owned());
+        let subject = run(&["log", "-1", "--format=%h %s", "HEAD"])?;
+        let index = self
+            .git_dir()
+            .join(format!("bonsai-stash-lines-{}.index", std::process::id()));
+        // The tree with the lines added onto `base`; None when they don't
+        // apply there.
+        let with_lines = |base: &str| -> Result<Option<String>> {
+            let scratch = |command: crate::GitCommand| {
+                git.run(
+                    &command
+                        .cwd(self.root())
+                        .env("GIT_INDEX_FILE", index.as_os_str()),
+                )
+            };
+            scratch(git.command(["read-tree", base]))?;
+            match scratch(
+                git.command(["apply", "--cached", "--whitespace=nowarn", "--recount", "-"])
+                    .stdin(stage.as_bytes().to_vec()),
+            ) {
+                Ok(_) => Ok(Some(
+                    scratch(git.command(["write-tree"]))?
+                        .stdout_lossy()
+                        .trim()
+                        .to_owned(),
+                )),
+                Err(Error::Failed { .. }) => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let head_tree = run(&["rev-parse", "HEAD^{tree}"])?;
+        let built = (|| -> Result<(String, String, String)> {
+            if let Some(tree) = with_lines(&head_tree)? {
+                return Ok((head.clone(), head_tree.clone(), tree));
+            }
+            // The lines only fit the staged version: base the stash on a
+            // commit of it, so applying the stash brings back just them.
+            let staged = run(&["write-tree"])?;
+            let Some(tree) = with_lines(&staged)? else {
+                return Err(Error::Refused(
+                    "Those lines don't match the file any more. Refresh and try again.".to_owned(),
+                ));
+            };
+            let base = run(&[
+                "commit-tree",
+                &staged,
+                "-p",
+                &head,
+                "-m",
+                &format!("staged on {branch}: {subject}"),
+            ])?;
+            Ok((base, staged, tree))
+        })();
+        let _ = std::fs::remove_file(&index);
+        let (base, index_tree, lines_tree) = built?;
+        let index_commit = run(&[
+            "commit-tree",
+            &index_tree,
+            "-p",
+            &base,
+            "-m",
+            &format!("index on {branch}: {subject}"),
+        ])?;
+        let title = if message.trim().is_empty() {
+            format!("WIP on {branch}: {subject}")
+        } else {
+            format!("On {branch}: {}", message.trim())
+        };
+        let stash = run(&[
+            "commit-tree",
+            &lines_tree,
+            "-p",
+            &base,
+            "-p",
+            &index_commit,
+            "-m",
+            &title,
+        ])?;
+        run(&["stash", "store", "-m", &title, &stash])?;
+        if let Err(error) = take_out(false) {
+            // Keep the work tree and the stash list as they were.
+            if run(&["rev-parse", "stash@{0}"]).is_ok_and(|top| top == stash) {
+                let _ = run(&["stash", "drop", "-q", "stash@{0}"]);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Stashes uncommitted changes with a message (Git writes one when it
     /// is empty), including untracked files when asked.
     pub fn stash_save(&self, message: &str, include_untracked: bool) -> Result<()> {
@@ -96,7 +245,7 @@ impl Repository {
             message,
             StashOptions {
                 include_untracked,
-                keep_staged: false,
+                ..StashOptions::default()
             },
             paths,
         )
@@ -110,11 +259,26 @@ impl Repository {
         paths: &[PathBuf],
     ) -> Result<()> {
         let mut args = vec!["stash", "push"];
-        if options.include_untracked {
-            args.push("--include-untracked");
-        }
-        if options.keep_staged {
-            args.push("--keep-index");
+        if options.only_staged {
+            if self.git().version() < StashOptions::ONLY_STAGED_SINCE {
+                return Err(crate::Error::Refused(format!(
+                    "Stashing only staged changes needs Git {} or later.",
+                    StashOptions::ONLY_STAGED_SINCE
+                )));
+            }
+            if !paths.is_empty() {
+                return Err(crate::Error::Refused(
+                    "Stashing only staged changes can't be limited to some files.".to_owned(),
+                ));
+            }
+            args.push("--staged");
+        } else {
+            if options.include_untracked {
+                args.push("--include-untracked");
+            }
+            if options.keep_staged {
+                args.push("--keep-index");
+            }
         }
         if !message.trim().is_empty() {
             args.extend(["-m", message.trim()]);
@@ -124,20 +288,119 @@ impl Repository {
             args.push("--".into());
             args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
         }
-        self.git().run(&self.git().command(args).cwd(self.root()))?;
-        Ok(())
+        let top = || {
+            self.git()
+                .run(
+                    &self
+                        .git()
+                        .command(["rev-parse", "-q", "--verify", "refs/stash"])
+                        .cwd(self.root()),
+                )
+                .ok()
+                .map(|output| output.stdout_lossy().trim().to_owned())
+        };
+        let before = options.only_staged.then(top).flatten();
+        // Git's messages in English, to recognise them.
+        let command = self
+            .git()
+            .command(args)
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "C")
+            .cwd(self.root());
+        match self.git().run(&command) {
+            Ok(_) => Ok(()),
+            Err(crate::Error::Failed { record }) if options.only_staged => {
+                // Git saves the stash before taking the staged changes out
+                // of the files, and keeps it when that fails: drop it, so
+                // nothing was stashed.
+                if top() != before {
+                    let _ = self
+                        .git()
+                        .run(&self.git().command(["stash", "drop", "-q"]).cwd(self.root()));
+                }
+                Err(crate::Error::Refused(
+                    if record.stdout.contains("No staged changes")
+                        || record.stderr.contains("No staged changes")
+                    {
+                        "Nothing is staged, so there's nothing to stash.".to_owned()
+                    } else {
+                        "Some files have unstaged changes next to their staged ones, so the staged changes can't be set aside on their own. Nothing was stashed."
+                            .to_owned()
+                    },
+                ))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Applies a stash to the work tree; `pop` also drops it when it applied
     /// cleanly. Conflicts leave markers in the files and keep the stash.
     pub fn stash_apply(&self, index: usize, oid: &Oid, pop: bool) -> Result<Integration> {
+        self.stash_apply_with(index, oid, pop, false)
+    }
+
+    /// Like [`Self::stash_apply`], and when `keep_staged`, stages again
+    /// what was staged when the stash was made (`--index`). When the staged
+    /// part no longer applies, nothing changes and this says to apply
+    /// without it.
+    pub fn stash_apply_with(
+        &self,
+        index: usize,
+        oid: &Oid,
+        pop: bool,
+        keep_staged: bool,
+    ) -> Result<Integration> {
         let name = self.stash_ref(index, oid)?;
-        let verb = if pop { "pop" } else { "apply" };
-        match self
-            .git()
-            .run(&self.git().command(["stash", verb, &name]).cwd(self.root()))
+        let git = self.git();
+        let unmerged = git.run(
+            &git.command(["diff", "--name-only", "--diff-filter=U", "-z"])
+                .cwd(self.root()),
+        )?;
+        if !unmerged.stdout.is_empty() {
+            return Err(Error::Refused(
+                "Some files still have conflicts. Resolve them, or abort what caused them, before applying a stash.".into(),
+            ));
+        }
+        if keep_staged
+            && !git
+                .run_unchecked(
+                    &git.command(["diff", "--cached", "--quiet"])
+                        .cwd(self.root()),
+                )?
+                .status
+                .success()
         {
+            // Git resets the index to restage the stash's part, and a
+            // failure after that would leave what's staged now unstaged.
+            return Err(Error::Refused(
+                "Something is staged already. Commit it or unstage it first, or use Apply, which leaves the staging alone.".into(),
+            ));
+        }
+        let verb = if pop { "pop" } else { "apply" };
+        let mut args = vec!["stash", verb];
+        if keep_staged {
+            args.push("--index");
+        }
+        args.push(&name);
+        // Git's messages in English, to recognise them.
+        let command = git
+            .command(args)
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "C")
+            .cwd(self.root());
+        match git.run(&command) {
             Ok(_) => Ok(Integration::Completed),
+            Err(Error::Failed { record })
+                if keep_staged
+                    && record
+                        .stderr
+                        .to_ascii_lowercase()
+                        .contains("conflicts in index") =>
+            {
+                Err(Error::Refused(
+                    "The staged part of this stash no longer applies, so nothing changed. Use Apply instead.".into(),
+                ))
+            }
             Err(error @ Error::Failed { .. }) => {
                 let conflicts = self.git().run(
                     &self

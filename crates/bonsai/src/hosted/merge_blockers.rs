@@ -13,7 +13,7 @@ use gpui_kit::{
     Styled as _, div, prelude::FluentBuilder as _, px,
 };
 
-use super::{Availability, Checks, HostedView, Item, RERUN_SETTLE};
+use super::{Availability, Checks, HostedView, Item, checks::RERUN_SETTLE};
 use crate::{
     remote_browser::repository_key,
     ui::{
@@ -56,6 +56,7 @@ impl HostedView {
         }
         self.readiness.insert(number, Readiness::Loading);
         self.fetch_readiness(number, cx);
+        self.load_branch_setting(number, cx);
     }
 
     /// Asks again, keeping what was said until the answer comes.
@@ -247,12 +248,16 @@ impl HostedView {
                 return;
             }
         };
+        let expected_head = self
+            .selected()
+            .and_then(|item| item.pull.as_ref())
+            .and_then(|pull| pull.head_sha.clone());
         self.merging = Some(number);
         self.action_error = None;
         cx.notify();
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider
-                .enqueue_pull_request(&api, &target.full_name, number)
+                .enqueue_pull_request(&api, &target.full_name, number, expected_head.as_deref())
                 .await;
             if result.is_ok() {
                 cx.background_executor().timer(RERUN_SETTLE).await;
@@ -261,7 +266,12 @@ impl HostedView {
                 this.merging = None;
                 match result {
                     Ok(()) => this.fetch_readiness(number, cx),
-                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                    Err(error) => {
+                        if matches!(error, bonsai_providers::Error::HeadMoved) {
+                            this.refresh_pull(number, cx);
+                        }
+                        this.action_error = Some((number, error.to_string().into()));
+                    }
                 }
                 cx.notify();
             });

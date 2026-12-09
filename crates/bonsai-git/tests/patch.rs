@@ -824,3 +824,20 @@ fn applies_all_or_nothing() {
     assert_eq!(run(other.path(), &["rev-parse", "HEAD"]), head);
     assert_eq!(applied.in_progress(), None);
 }
+
+#[test]
+fn stages_some_lines_of_a_new_file() {
+    let (dir, repository) = repo("base\n");
+    let root = dir.path();
+    std::fs::write(root.join("new.txt"), "one\ntwo\nthree\n").unwrap();
+    let diff = patch(&repository, DiffTarget::Untracked("new.txt".into()));
+    let partial = partial_patch(&diff, "new.txt", new(2), new(2), ApplyMode::Stage)
+        .expect("a line is selected");
+    repository.apply_patch(&partial, ApplyMode::Stage).unwrap();
+    assert_eq!(run(root, &["show", ":new.txt"]), "two\n");
+    // The rest stays in the file, unstaged.
+    assert_eq!(
+        std::fs::read_to_string(root.join("new.txt")).unwrap(),
+        "one\ntwo\nthree\n"
+    );
+}

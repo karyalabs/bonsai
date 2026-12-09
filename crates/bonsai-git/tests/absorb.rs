@@ -205,3 +205,18 @@ fn leaves_a_staged_submodule_alone_whatever_diff_submodule_says() {
     assert_eq!(f.run(&["show", "HEAD:a.txt"]), "a1\nA2 fixed\na3\na4\n");
     assert_eq!(f.run(&["diff", "--cached", "--name-only"]), "sub\n");
 }
+
+#[test]
+fn absorbs_by_the_stored_lines_when_a_text_converter_shows_others() {
+    let f = Fixture::new();
+    // A converter that adds a line on top would shift every line number.
+    f.write(".gitattributes", "*.txt diff=numbered\n");
+    f.commit("attributes");
+    f.run(&["config", "diff.numbered.textconv", "sed 1i\\\\header"]);
+    f.write("a.txt", "a1\nA2 fixed\na3\na4\n");
+    f.run(&["add", "a.txt"]);
+    let (_, result) = f.repository.absorb(true).unwrap();
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(f.run(&["show", "HEAD~2:a.txt"]), "a1\nA2 fixed\na3\na4\n");
+    assert_eq!(f.run(&["show", "HEAD:a.txt"]), "a1\nA2 fixed\na3\na4\n");
+}

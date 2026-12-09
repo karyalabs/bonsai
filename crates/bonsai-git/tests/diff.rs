@@ -230,3 +230,279 @@ fn lines_up_with_the_chosen_algorithm_and_still_stages() {
     assert_eq!(run(&root, &["diff", "--name-only"]), "");
     assert_eq!(run(&root, &["diff", "--cached", "--name-only"]), "frob.c\n");
 }
+
+fn three_methods(changed: &str) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::from("struct Counter;\n\nimpl Counter {\n");
+    for name in ["first", "second", "third"] {
+        let _ = writeln!(text, "    fn {name}(&self) -> u32 {{");
+        for i in 0..8 {
+            let _ = writeln!(text, "        let v{i} = {i};");
+        }
+        let value = if name == "second" { changed } else { "1" };
+        let _ = write!(text, "        {value}\n    }}\n\n");
+    }
+    text.push_str("}\n");
+    text
+}
+
+fn whole_functions(repository: &Repository) -> String {
+    let options = DiffOptions {
+        function_context: true,
+        ..DiffOptions::default()
+    };
+    match repository
+        .diff(&DiffTarget::Unstaged(Vec::new()), options)
+        .unwrap()
+    {
+        DiffOutput::Patch(patch) => patch,
+        DiffOutput::TooLarge { bytes } => panic!("unexpectedly large: {bytes}"),
+    }
+}
+
+#[test]
+fn shows_the_whole_function_around_a_change() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(root.join("count.rs"), three_methods("1")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "count"]);
+    std::fs::write(root.join("count.rs"), three_methods("2")).unwrap();
+
+    let short = patch(&repository, &DiffTarget::Unstaged(Vec::new()));
+    assert!(!short.contains(" fn second(&self)"), "{short}");
+
+    // Indented methods only start a function with Rust's own pattern,
+    // which Bonsai brings along; git alone would show the whole file.
+    let whole = whole_functions(&repository);
+    assert!(whole.contains(" fn second(&self)"), "{whole}");
+    assert!(whole.contains("-        1\n+        2"), "{whole}");
+    // Only that method's body, not its neighbours'.
+    assert_eq!(whole.matches("let v0 = 0;").count(), 1, "{whole}");
+}
+
+#[test]
+fn whole_functions_keep_the_users_own_attributes() {
+    let (_dir, root, repository) = fixture();
+    // The person says their .txt files are Rust; Bonsai's list comes
+    // first, so theirs wins.
+    let attributes = root.join("..").join("attributes");
+    std::fs::write(&attributes, "*.txt diff=rust\n").unwrap();
+    run(
+        &root,
+        &[
+            "config",
+            "core.attributesFile",
+            attributes.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(root.join("count.txt"), three_methods("1")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "count"]);
+    std::fs::write(root.join("count.txt"), three_methods("2")).unwrap();
+
+    let whole = whole_functions(&repository);
+    assert!(whole.contains(" fn second(&self)"), "{whole}");
+    assert_eq!(whole.matches("let v0 = 0;").count(), 1, "{whole}");
+}
+
+#[test]
+fn whole_functions_too_large_to_show_fall_back_to_a_few_lines() {
+    let (_dir, root, repository) = fixture();
+    // No function starts anywhere, so the whole file would show.
+    let lines = |changed: &str| {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        for i in 0..2000 {
+            let _ = writeln!(text, "    line {i}");
+        }
+        text.push_str(changed);
+        text
+    };
+    std::fs::write(root.join("big.json"), lines("    end\n")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "big"]);
+    std::fs::write(root.join("big.json"), lines("    END\n")).unwrap();
+    let options = DiffOptions {
+        function_context: true,
+        max_bytes: Some(4096),
+        ..DiffOptions::default()
+    };
+    let DiffOutput::Patch(patch) = repository
+        .diff(&DiffTarget::Unstaged(Vec::new()), options)
+        .unwrap()
+    else {
+        panic!("expected the short patch");
+    };
+    assert!(patch.contains("+    END"), "{patch}");
+    assert!(!patch.contains("line 10\n"), "{patch}");
+}
+
+#[test]
+fn shows_how_a_merge_settled_its_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
+    std::fs::write(root.join("g.txt"), "x\n").unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "base"]);
+    run(&root, &["switch", "-qc", "topic"]);
+    std::fs::write(root.join("f.txt"), "a\nT\nc\n").unwrap();
+    run(&root, &["commit", "-qam", "topic"]);
+    run(&root, &["switch", "-q", "main"]);
+    std::fs::write(root.join("f.txt"), "a\nM\nc\n").unwrap();
+    std::fs::write(root.join("g.txt"), "y\n").unwrap();
+    run(&root, &["commit", "-qam", "main"]);
+    git()
+        .run_unchecked(
+            &git()
+                .command([
+                    "-c",
+                    "user.name=B",
+                    "-c",
+                    "user.email=b@e",
+                    "merge",
+                    "-q",
+                    "topic",
+                ])
+                .cwd(&root),
+        )
+        .unwrap();
+    std::fs::write(root.join("f.txt"), "a\nM+T\nc\n").unwrap();
+    run(&root, &["commit", "-qam", "merged"]);
+    let merge = Oid::new(run(&root, &["rev-parse", "HEAD"]).trim());
+
+    let first_parent = patch(&repository, &DiffTarget::Commit(merge.clone()));
+    assert!(first_parent.contains("+M+T"), "{first_parent}");
+    assert!(!first_parent.contains("<<<<<<<"), "{first_parent}");
+
+    if git().version() < bonsai_git::REMERGE_DIFF_SINCE {
+        return;
+    }
+    let options = DiffOptions {
+        remerge: true,
+        ..DiffOptions::default()
+    };
+    let DiffOutput::Patch(resolved) = repository
+        .diff(&DiffTarget::Commit(merge), options.clone())
+        .unwrap()
+    else {
+        panic!("too large");
+    };
+    assert!(resolved.contains("-<<<<<<< "), "{resolved}");
+    assert!(resolved.contains("+M+T"), "{resolved}");
+    assert!(!resolved.contains("remerge CONFLICT"), "{resolved}");
+    // g.txt merged cleanly, so it isn't in the resolution.
+    assert!(!resolved.contains("g.txt"), "{resolved}");
+
+    // A commit that isn't a merge shows its own changes, as ever.
+    let parent = Oid::new(run(&root, &["rev-parse", "HEAD^1"]).trim());
+    let DiffOutput::Patch(plain) = repository
+        .diff(&DiffTarget::Commit(parent), options)
+        .unwrap()
+    else {
+        panic!("too large");
+    };
+    assert!(plain.contains("+M"), "{plain}");
+}
+
+#[test]
+fn hides_blank_line_changes_and_lines_matching_a_pattern() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(root.join("keep.txt"), "one\n\ntwo\nthree\n").unwrap();
+    let hidden = |options: DiffOptions| match repository
+        .diff(&DiffTarget::Unstaged(Vec::new()), options)
+        .unwrap()
+    {
+        DiffOutput::Patch(patch) => patch,
+        DiffOutput::TooLarge { .. } => unreachable!(),
+    };
+    let blank = DiffOptions {
+        ignore_blank_lines: true,
+        ..DiffOptions::default()
+    };
+    assert!(blank.hides_changes());
+    assert_eq!(hidden(blank), "");
+
+    std::fs::write(root.join("keep.txt"), "one\ntwo\nthree\n").unwrap();
+    // Git leaves out a change only when every line of it matches, so the
+    // other change sits far enough away to be its own.
+    let lines = (1..=20)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(root.join("long.txt"), format!("version = 1\n{lines}")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "long"]);
+    std::fs::write(root.join("long.txt"), format!("version = 2\n{lines}four\n")).unwrap();
+    let patch = hidden(DiffOptions {
+        ignore_matching: Some("^version = [0-9]+$".into()),
+        ..DiffOptions::default()
+    });
+    assert!(!patch.contains("version"), "{patch}");
+    assert!(patch.contains("+four"), "{patch}");
+}
+
+#[test]
+fn leaves_out_new_files_whose_every_change_is_hidden() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(root.join("blank.txt"), "\n\n").unwrap();
+    run(&root, &["add", "-N", "blank.txt"]);
+    let output = repository
+        .diff(
+            &DiffTarget::Unstaged(Vec::new()),
+            DiffOptions {
+                ignore_blank_lines: true,
+                ..DiffOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(output, DiffOutput::Patch(String::new()));
+
+    assert!(repository.check_ignore_pattern("^version").is_ok());
+    let error = repository.check_ignore_pattern("foo(").unwrap_err();
+    assert!(
+        error.to_string().starts_with("Git can't read this pattern"),
+        "{error}"
+    );
+}
+
+#[test]
+fn names_files_shown_through_a_text_converter_and_can_show_them_raw() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.bin diff=hexy\n").unwrap();
+    std::fs::write(root.join("f.bin"), b"A\0\x01one\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "plain\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "Add"]);
+    std::fs::write(root.join("f.bin"), b"A\0\x01two\n").unwrap();
+    let paths = [PathBuf::from("f.bin"), PathBuf::from("notes.txt")];
+
+    // An attribute alone converts nothing.
+    assert_eq!(repository.text_converters(&paths).unwrap(), []);
+    run(root, &["config", "diff.hexy.textconv", "od -c"]);
+    assert_eq!(
+        repository.text_converters(&paths).unwrap(),
+        [(PathBuf::from("f.bin"), "hexy".to_owned())]
+    );
+
+    let target = DiffTarget::Unstaged(vec![PathBuf::from("f.bin")]);
+    assert!(patch(&repository, &target).contains("t   w   o"));
+    let raw = match repository
+        .diff(
+            &target,
+            DiffOptions {
+                no_textconv: true,
+                ..DiffOptions::default()
+            },
+        )
+        .unwrap()
+    {
+        DiffOutput::Patch(patch) => patch,
+        DiffOutput::TooLarge { .. } => unreachable!(),
+    };
+    assert!(raw.contains("GIT binary patch"), "{raw}");
+}

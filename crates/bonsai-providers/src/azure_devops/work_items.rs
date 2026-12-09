@@ -16,7 +16,7 @@ use crate::{
 /// The most work items a list reads ids of; the list pages through them.
 const MOST: u32 = 200;
 /// Get Comments is a preview API; 7.1-preview.4 is its newest version.
-const COMMENTS_VERSION: &str = "api-version=7.1-preview.4";
+pub(super) const COMMENTS_VERSION: &str = "api-version=7.1-preview.4";
 /// Add Comment's documented version.
 const ADD_COMMENT_VERSION: &str = "api-version=7.0-preview.3";
 /// The states of the processes Azure DevOps ships that end a work item,
@@ -73,6 +73,19 @@ impl<C: HttpClient> AzureDevOps<C> {
             .transpose()
             .map_err(|_| Error::Rejected("That page link is not from Azure DevOps.".to_owned()))?
             .unwrap_or(0);
+        // Work items have no milestone here, so nothing matches one.
+        let searched = match &query.search {
+            Some(search) => match crate::search::wiql_conditions(search) {
+                Some(conditions) => conditions,
+                None => {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next: None,
+                    });
+                }
+            },
+            None => String::new(),
+        };
         let states = States::of(&self.work_item_types(token, full_name).await?);
         let done = states
             .done
@@ -80,11 +93,12 @@ impl<C: HttpClient> AzureDevOps<C> {
             .map(|s| quote(s))
             .collect::<Vec<_>>()
             .join(", ");
-        let filter = match query.state {
+        let mut filter = match query.state {
             StateFilter::Open => format!(" AND [System.State] NOT IN ({done})"),
             StateFilter::Closed => format!(" AND [System.State] IN ({done})"),
             StateFilter::All => String::new(),
         };
+        filter.push_str(&searched);
         // Leaves out the types boards hide, such as test cases and code
         // review requests.
         let hidden = " AND [System.WorkItemType] NOT IN GROUP 'Microsoft.HiddenCategory'";
@@ -229,7 +243,7 @@ impl<C: HttpClient> AzureDevOps<C> {
         body: &str,
     ) -> Result<Comment> {
         // Comments are HTML: the text as written, line by line.
-        let html = escape_html(body).replace('\n', "<br>");
+        let html = comment_html(body);
         let comment: WorkItemComment = self
             .send_json(
                 Request::post,
@@ -550,11 +564,76 @@ struct CommentList {
     comments: Vec<WorkItemComment>,
 }
 
-fn escape_html(text: &str) -> String {
+pub(super) fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+/// A comment written in Markdown as the HTML a work item takes: the text as
+/// written, line by line, with Markdown images (such as an attached
+/// screenshot) shown and links to web pages made links.
+pub(super) fn comment_html(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(start) = rest.find('[') {
+        let image = start > 0 && rest.as_bytes()[start - 1] == b'!';
+        let Some((label, url, end)) = markdown_link(&rest[start..]) else {
+            out.push_str(&escape_html(&rest[..=start]));
+            rest = &rest[start + 1..];
+            continue;
+        };
+        let before = if image {
+            &rest[..start - 1]
+        } else {
+            &rest[..start]
+        };
+        out.push_str(&escape_html(before));
+        let (label, url) = (escape_html(&label), escape_html(url));
+        if image {
+            let _ = write!(out, "<img src=\"{url}\" alt=\"{label}\">");
+        } else {
+            let _ = write!(out, "<a href=\"{url}\">{label}</a>");
+        }
+        rest = &rest[start + end..];
+    }
+    out.push_str(&escape_html(rest));
+    out.replace('\n', "<br>")
+}
+
+/// `[label](url)` at the start of `text`, for a web URL: the label without
+/// its escapes, the URL, and the length of the whole.
+fn markdown_link(text: &str) -> Option<(String, &str, usize)> {
+    let close = text.find("](")?;
+    let raw = &text[1..close];
+    // A label holds no line break, and no `[` but an escaped one.
+    if raw.contains('\n') || raw.replace("\\[", "").contains('[') {
+        return None;
+    }
+    let after = &text[close + 2..];
+    let (url, len) = if let Some(inner) = after.strip_prefix('<') {
+        let end = inner.find('>')?;
+        inner[end + 1..].starts_with(')').then_some(())?;
+        (&inner[..end], close + 2 + end + 3)
+    } else {
+        let end = after.find(')')?;
+        (&after[..end], close + 2 + end + 1)
+    };
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    if !web || url.contains('\n') {
+        return None;
+    }
+    let mut label = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            label.extend(chars.next());
+        } else {
+            label.push(c);
+        }
+    }
+    Some((label, url, len))
 }
 
 /// The text of a work item's HTML: paragraphs and line breaks kept, list
@@ -600,6 +679,13 @@ fn html_text(html: &str) -> String {
         }
         match (name.as_str(), closing) {
             ("br", _) => out.push('\n'),
+            ("img", false) => {
+                let raw = &rest[start + 1..start + end];
+                if let Some(src) = attribute(raw, "src") {
+                    let alt = attribute(raw, "alt").unwrap_or_default();
+                    let _ = write!(out, "![{alt}]({src})");
+                }
+            }
             ("li", false) => {
                 if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
@@ -651,6 +737,33 @@ fn html_text(html: &str) -> String {
         text.push_str(line);
     }
     text
+}
+
+/// An attribute's value in a tag's text, such as `src` in
+/// `img src="a.png" alt="A"`, decoded.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(name) {
+        let at = from + at;
+        from = at + name.len();
+        let boundary = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let after = lower[from..].trim_start();
+        if !boundary || !after.starts_with('=') {
+            continue;
+        }
+        let value = tag[tag.len() - after.len() + 1..].trim_start();
+        let (quote, value) = match value.chars().next()? {
+            q @ ('"' | '\'') => (Some(q), &value[1..]),
+            _ => (None, value),
+        };
+        let end = match quote {
+            Some(q) => value.find(q)?,
+            None => value.find(char::is_whitespace).unwrap_or(value.len()),
+        };
+        return Some(decode_entities(&value[..end]));
+    }
+    None
 }
 
 fn decode_entities(text: &str) -> String {
@@ -718,5 +831,25 @@ mod tests {
         );
         assert_eq!(html_text("a &unknown; b & c"), "a &unknown; b & c");
         assert_eq!(quote("it's"), "'it''s'");
+        assert_eq!(
+            html_text(
+                "<p>See <img src=\"https://dev.azure.com/a/_apis/wit/attachments/1?fileName=x.png\" alt=\"x.png\"></p>"
+            ),
+            "See ![x.png](https://dev.azure.com/a/_apis/wit/attachments/1?fileName=x.png)"
+        );
+    }
+
+    #[test]
+    fn writes_attached_images_and_links_as_html() {
+        assert_eq!(
+            comment_html(
+                "Broken <here>:\n![shot.png](https://dev.azure.com/a/_apis/wit/attachments/1?fileName=shot.png&x=1)\nand [log.txt](https://h/l) or [not a link] [x](relative)"
+            ),
+            "Broken &lt;here&gt;:<br><img src=\"https://dev.azure.com/a/_apis/wit/attachments/1?fileName=shot.png&amp;x=1\" alt=\"shot.png\"><br>and <a href=\"https://h/l\">log.txt</a> or [not a link] [x](relative)"
+        );
+        assert_eq!(
+            comment_html("a [b\\]c](https://h/x)"),
+            "a <a href=\"https://h/x\">b]c</a>"
+        );
     }
 }

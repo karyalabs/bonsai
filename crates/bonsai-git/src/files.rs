@@ -13,6 +13,51 @@ pub struct GrepHit {
     pub text: String,
 }
 
+/// What to search the files' contents for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GrepQuery {
+    pub text: String,
+    /// `text` is a regular expression rather than plain text: Perl's
+    /// syntax where Git has it, else POSIX extended with `\d`, `\w`, `\s`
+    /// and their capitals read as Perl reads them.
+    pub regex: bool,
+    /// Only matches that are whole words: not next to an ASCII letter,
+    /// digit or underscore.
+    pub whole_word: bool,
+}
+
+impl GrepQuery {
+    /// Plain text, matched anywhere.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether case is ignored: when the query has no capital letters. In
+    /// a regular expression, an escape such as `\W` or `\S` doesn't count.
+    #[must_use]
+    pub fn ignores_case(&self) -> bool {
+        let mut escaped = false;
+        for c in self.text.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if self.regex && c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c.is_uppercase() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// What a search of the files' contents found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GrepResults {
@@ -59,6 +104,22 @@ fn parse_grep(output: &[u8], rev: Option<&str>, limit: usize) -> GrepResults {
 }
 
 impl Repository {
+    /// A file's text as `revision` has it, or `None` when that revision
+    /// doesn't have it (or isn't there, such as a branch never fetched). A
+    /// revision that starts with `-` is read as a revision, never an option.
+    ///
+    /// # Errors
+    /// When Git can't be run.
+    pub fn file_at(&self, revision: &str, path: &str) -> Result<Option<String>> {
+        let git = self.git();
+        let spec = format!("{revision}:{path}");
+        let output = git.run_unchecked(
+            &git.command(["cat-file", "blob", "--end-of-options", spec.as_str()])
+                .cwd(self.root()),
+        )?;
+        Ok(output.status.success().then(|| output.stdout_lossy()))
+    }
+
     /// Every path in the index, sorted as Git sorts them. Paths deleted in
     /// the work tree but not yet staged are still listed.
     ///
@@ -93,14 +154,56 @@ impl Repository {
     /// # Errors
     /// When Git can't search, such as for an unknown revision.
     pub fn grep(&self, query: &str, rev: Option<&str>, limit: usize) -> Result<GrepResults> {
-        if query.is_empty() {
+        self.grep_for(&GrepQuery::text(query), rev, limit)
+    }
+
+    /// Lines of tracked files that match `query`, as [`Self::grep`] finds
+    /// them, as plain text or a regular expression, and optionally only as
+    /// whole words.
+    ///
+    /// # Errors
+    /// When Git can't search, such as for an unknown revision or a pattern
+    /// that isn't a valid regular expression.
+    pub fn grep_for(
+        &self,
+        query: &GrepQuery,
+        rev: Option<&str>,
+        limit: usize,
+    ) -> Result<GrepResults> {
+        let perl = query.regex && self.git().supports_perl_regex(self.root());
+        self.grep_with(query, perl, rev, limit)
+    }
+
+    /// [`Self::grep_for`], with Perl regular expressions or POSIX ones.
+    #[doc(hidden)]
+    pub fn grep_with(
+        &self,
+        query: &GrepQuery,
+        perl: bool,
+        rev: Option<&str>,
+        limit: usize,
+    ) -> Result<GrepResults> {
+        if query.text.is_empty() {
             return Ok(GrepResults::default());
         }
-        let mut args = vec!["grep", "-n", "-z", "-I", "--full-name", "--fixed-strings"];
-        if !query.chars().any(char::is_uppercase) {
+        let pattern = if query.regex && !perl {
+            posix_pattern(&query.text)
+        } else {
+            query.text.clone()
+        };
+        let mut args = vec!["grep", "-n", "-z", "-I", "--full-name"];
+        args.push(match (query.regex, perl) {
+            (false, _) => "--fixed-strings",
+            (true, true) => "--perl-regexp",
+            (true, false) => "--extended-regexp",
+        });
+        if query.whole_word {
+            args.push("--word-regexp");
+        }
+        if query.ignores_case() {
             args.push("--ignore-case");
         }
-        args.extend(["-e", query]);
+        args.extend(["-e", pattern.as_str()]);
         if let Some(rev) = rev {
             args.push(rev);
         }
@@ -112,17 +215,127 @@ impl Repository {
         match output.status.code() {
             Some(0) => Ok(parse_grep(&output.stdout, rev, limit)),
             Some(1) => Ok(GrepResults::default()),
-            _ => Err(Error::Refused(format!(
-                "Git couldn't search: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))),
+            _ => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let first = stderr.lines().next().unwrap_or_default();
+                let first = first.trim().trim_start_matches("fatal: ");
+                // Such as "-e option, '(': Unmatched ( or \(".
+                let invalid = [
+                    format!("-e option, '{pattern}': "),
+                    format!("command line, '{pattern}': "),
+                ]
+                .into_iter()
+                .find_map(|prefix| first.strip_prefix(&prefix).map(str::to_owned));
+                Err(Error::Refused(match invalid {
+                    Some(reason) if query.regex => {
+                        format!("This isn't a valid regular expression: {reason}")
+                    }
+                    _ => format!("Git couldn't search: {first}"),
+                }))
+            }
         }
     }
+}
+
+/// `pattern` with Perl's `\d`, `\w`, `\s` and their capitals spelled as
+/// POSIX classes, which every Git's extended regular expressions read
+/// (macOS's don't know the Perl escapes).
+fn posix_pattern(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    // Inside `[...]`, and whether its first character is still to come
+    // (where `]` and `^` are literal or negate).
+    let mut class = false;
+    let mut class_start = false;
+    while let Some(c) = chars.next() {
+        let starting = std::mem::take(&mut class_start);
+        match c {
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    out.push(c);
+                    break;
+                };
+                let (outside, inside) = match next {
+                    'd' => ("[[:digit:]]", Some("[:digit:]")),
+                    'D' => ("[^[:digit:]]", None),
+                    'w' => ("[[:alnum:]_]", Some("[:alnum:]_")),
+                    'W' => ("[^[:alnum:]_]", None),
+                    's' => ("[[:space:]]", Some("[:space:]")),
+                    'S' => ("[^[:space:]]", None),
+                    _ => {
+                        out.push(c);
+                        out.push(next);
+                        continue;
+                    }
+                };
+                match (class, inside) {
+                    (false, _) => out.push_str(outside),
+                    (true, Some(inside)) => out.push_str(inside),
+                    (true, None) => {
+                        out.push(c);
+                        out.push(next);
+                    }
+                }
+            }
+            '[' if !class => {
+                class = true;
+                class_start = true;
+                out.push(c);
+                if chars.peek() == Some(&'^') {
+                    out.push('^');
+                    chars.next();
+                }
+            }
+            '[' if chars.peek() == Some(&':') => {
+                // A `[:name:]` inside a class, copied whole.
+                out.push(c);
+                for inner in chars.by_ref() {
+                    out.push(inner);
+                    if inner == ']' {
+                        break;
+                    }
+                }
+            }
+            ']' if class && !starting => {
+                class = false;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spells_perl_classes_the_posix_way() {
+        assert_eq!(posix_pattern(r"todo\W"), "todo[^[:alnum:]_]");
+        assert_eq!(
+            posix_pattern(r"\d+\s\w"),
+            "[[:digit:]]+[[:space:]][[:alnum:]_]"
+        );
+        assert_eq!(posix_pattern(r"[\d.]"), "[[:digit:].]");
+        assert_eq!(posix_pattern(r"[]\d]"), "[][:digit:]]");
+        assert_eq!(posix_pattern(r"[[:alpha:]\s]x"), "[[:alpha:][:space:]]x");
+        assert_eq!(posix_pattern(r"\.\(\\d"), r"\.\(\\d");
+        assert_eq!(posix_pattern(r"end\"), r"end\");
+    }
+
+    #[test]
+    fn ignores_case_only_without_capitals() {
+        let regex = |text: &str| GrepQuery {
+            text: text.into(),
+            regex: true,
+            whole_word: false,
+        };
+        assert!(regex(r"todo\W\S").ignores_case());
+        assert!(!regex(r"\\Foo").ignores_case());
+        assert!(!regex("[A-Z]").ignores_case());
+        assert!(!GrepQuery::text(r"\W").ignores_case(), "plain text");
+    }
 
     #[test]
     fn reads_grep_output_with_and_without_a_revision() {

@@ -1,7 +1,9 @@
 //! The open pull request for the current branch, and how its checks are
 //! going, for the title bar. Read from the hosted remote's account when the
 //! branch changes, after a push, pull or fetch, and at most once a minute
-//! otherwise.
+//! otherwise; every minute while the branch's head was pushed from Bonsai
+//! in the last six hours and its CI hasn't finished, to say when it does
+//! (see [`crate::ci_notify`]).
 
 use std::{
     collections::HashMap,
@@ -9,10 +11,11 @@ use std::{
 };
 
 use bonsai_git::Head;
-use bonsai_providers::{CheckState, ItemQuery, ItemState, PullRequest, StateFilter};
+use bonsai_providers::{CheckState, CiRun, ItemQuery, ItemState, PullRequest, StateFilter};
 use gpui_kit::{Context, Entity, Subscription, Task};
 
 use crate::{
+    ci_notify::{self, CiTarget, CiWatch, Reading, Wants},
     hosted::{HostedEnv, checks_summary, read_session},
     repository::{RepositoryEvent, RepositoryModel},
 };
@@ -49,6 +52,10 @@ pub struct BranchPull {
     found: Option<BranchPullRequest>,
     read_at: Option<Instant>,
     task: Option<Task<()>>,
+    /// The CI seen on heads pushed from here, for notifications.
+    ci: CiWatch,
+    /// Reads again in a minute while a pushed head is watched.
+    watch_task: Option<Task<()>>,
     _events: Subscription,
 }
 
@@ -89,6 +96,8 @@ impl BranchPull {
             found: None,
             read_at: None,
             task: None,
+            ci: CiWatch::default(),
+            watch_task: None,
             _events: events,
         }
     }
@@ -140,13 +149,49 @@ impl BranchPull {
             return;
         };
         self.read_at = Some(Instant::now());
+        let root = self.model.read(cx).repository().root().to_path_buf();
+        let push = ci_notify::latest_push(&root, &branch);
+        let settings = crate::settings::get(cx);
+        let wants = Wants {
+            failed: settings.notify_ci_failed,
+            passed: settings.notify_ci_passed,
+        };
+        let push = push.filter(|_| wants.failed || wants.passed);
+        // Every minute only until the pushed head's CI finishes.
+        let watching = push.as_ref().is_some_and(|p| !self.ci.finished(&p.sha));
+        self.watch_task = watching.then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(STALE + Duration::from_secs(1))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.watch_task = None;
+                    // Forced: a read still unanswered after a minute
+                    // would otherwise end the watch.
+                    this.refresh(true, cx);
+                });
+            })
+        });
         self.task = Some(cx.spawn(async move |this, cx| {
             let query = ItemQuery {
                 state: StateFilter::Open,
                 cursor: None,
+                search: None,
             };
+            // How the pushed head's CI is going, from its runs.
+            let mut ci: Option<(Reading, Option<CiRun>)> = None;
+            if let Some(push) = &push
+                && provider.can_list_runs()
+                && let Ok(runs) = provider.ci_runs(&api, &full_name, Some(&branch)).await
+            {
+                ci = ci_notify::runs_state(&runs, &push.sha, push.wall)
+                    .map(|(reading, run)| (reading, Some(run.clone())));
+            }
             let Ok(page) = provider.pull_requests(&api, &full_name, &query).await else {
-                let _ = this.update(cx, |this, _| this.task = None);
+                let _ = this.update(cx, |this, cx| {
+                    this.task = None;
+                    this.tell_ci(push.as_ref(), ci, &full_name, wants, cx);
+                });
                 return;
             };
             let badges: HashMap<String, PullBadge> = page
@@ -175,6 +220,22 @@ impl BranchPull {
                             .map(|checks| checks_summary(&checks)),
                         None => None,
                     };
+                    // A host whose runs can't be listed says through the
+                    // pull request's checks.
+                    if let (Some(push), Some((state, _))) = (&push, &checks)
+                        && ci.is_none()
+                        && !provider.can_list_runs()
+                        && pull.head_sha.as_deref() == Some(push.sha.as_str())
+                    {
+                        ci = Some((
+                            Reading {
+                                sha: push.sha.clone(),
+                                state: *state,
+                                started_after_push: false,
+                            },
+                            None,
+                        ));
+                    }
                     Some(BranchPullRequest {
                         number: pull.number,
                         title: pull.title.clone(),
@@ -186,6 +247,7 @@ impl BranchPull {
             };
             let _ = this.update(cx, |this, cx| {
                 this.task = None;
+                this.tell_ci(push.as_ref(), ci, &full_name, wants, cx);
                 this.badges = badges;
                 cx.notify();
                 if this.branch.as_deref() == Some(branch.as_str()) {
@@ -194,6 +256,37 @@ impl BranchPull {
                 }
             });
         }));
+    }
+}
+
+impl BranchPull {
+    /// Shows a system notification when `ci`, the pushed head's CI as
+    /// just read, finished since it was last read.
+    fn tell_ci(
+        &mut self,
+        push: Option<&ci_notify::Push>,
+        ci: Option<(Reading, Option<CiRun>)>,
+        full_name: &str,
+        wants: Wants,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(push), Some((reading, run))) = (push, ci) else {
+            return;
+        };
+        let Some(outcome) = self.ci.observe(push, &reading, wants) else {
+            return;
+        };
+        let target = CiTarget {
+            root: push.root.clone(),
+            run: run.as_ref().map(|run| run.id),
+        };
+        cx.show_system_notification(ci_notify::system_notification(
+            outcome,
+            full_name,
+            &push.branch,
+            &target,
+            run.as_ref(),
+        ));
     }
 }
 

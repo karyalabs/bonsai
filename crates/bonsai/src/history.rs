@@ -18,7 +18,7 @@ use bonsai_providers::CheckState;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, ElementId, Entity, EventEmitter, IntoElement,
-    ParentElement as _, Render, SharedString, Styled, Subscription, Task, Window, div,
+    ParentElement as _, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -26,6 +26,7 @@ use crate::{
     activity_panel::ago,
     avatar::avatar,
     blame_view::short_ago,
+    commit_pulls::CommitPulls,
     hosted::{HostedEnv, check_icon, read_session},
     refs::{Checkout, RefDialog, RefsPanel},
     repository::{RepositoryEvent, RepositoryModel},
@@ -64,15 +65,17 @@ pub enum HistoryEvent {
     EditCommits(EditCommits),
     /// Show this commit's files in Files.
     BrowseFiles(Oid),
-    /// Mark this commit good or bad in a bisect, starting one for the goal
-    /// if needed.
-    Bisect(Oid, BisectVerdict, BisectGoal),
+    /// Marks a commit, starting a bisect over `BisectScope`'s commits when
+    /// none is running.
+    Bisect(Oid, BisectVerdict, BisectGoal, bonsai_git::BisectScope),
     /// Open Compare with the newer commit (second) against the older.
     Compare(Oid, Oid),
     /// Show Changes: a split commit's changes wait there.
     ShowChanges,
     /// Show this diff in Changes, with this title.
     ShowDiff(bonsai_git::DiffTarget, SharedString),
+    /// Show this pull request, which holds a commit, in Pull Requests.
+    ShowPullRequest(u64),
 }
 
 /// An interactive rebase to plan: the commits after `base` (`None`: every
@@ -84,6 +87,8 @@ pub struct EditCommits {
     /// Opens with the command to run after each commit in focus, to test
     /// them.
     pub test: bool,
+    /// Edits the steps a paused rebase has still to apply instead.
+    pub paused: bool,
 }
 
 /// Which commits History shows.
@@ -163,7 +168,8 @@ pub struct Search {
 /// rest of the text, `changed:` those whose changed lines match the rest
 /// as a regular expression, and `lines:path:10-20` (or `lines:path:10-20@revision`)
 /// follows those lines. Otherwise these narrow the search and combine:
-/// `author:`, `path:`, `since:` (or `after:`) and `until:` (or `before:`),
+/// `author:`, `committer:`, `path:`, `since:` (or `after:`) and `until:`
+/// (or `before:`),
 /// taking a word or a "quoted phrase", and dates such as `2w` or
 /// `2026-01-31`. A hexadecimal word of 7 or more characters jumps to that
 /// commit, and any other words search commit messages.
@@ -191,12 +197,12 @@ pub fn parse_search(text: &str) -> Search {
         return search;
     }
     let mut words = Vec::new();
-    let mut tokens = search_tokens(text).into_iter();
+    let mut tokens = search_tokens(text).into_iter().peekable();
     while let Some(token) = tokens.next() {
         let Some((key, value)) = token.split_once(':').filter(|(key, _)| {
             matches!(
                 *key,
-                "author" | "path" | "since" | "after" | "until" | "before"
+                "author" | "committer" | "path" | "since" | "after" | "until" | "before"
             )
         }) else {
             words.push(token);
@@ -213,9 +219,26 @@ pub fn parse_search(text: &str) -> Search {
         }
         match key {
             "author" => search.filter.author = Some(value),
+            "committer" => search.filter.committer = Some(value),
             "path" => search.filter.path = Some(PathBuf::from(value)),
-            "since" | "after" => search.filter.since = Some(git_date(&value)),
-            _ => search.filter.until = Some(git_date(&value)),
+            "since" | "after" | "until" | "before" => {
+                // `since:2 weeks` reads the unit after the number.
+                let value = match tokens.peek() {
+                    Some(unit)
+                        if value.chars().all(|c| c.is_ascii_digit()) && is_date_unit(unit) =>
+                    {
+                        let unit = tokens.next().unwrap_or_default();
+                        format!("{value} {unit} ago")
+                    }
+                    _ => git_date(&value),
+                };
+                if matches!(key, "since" | "after") {
+                    search.filter.since = Some(value);
+                } else {
+                    search.filter.until = Some(value);
+                }
+            }
+            _ => {}
         }
     }
     if !words.is_empty() {
@@ -226,10 +249,12 @@ pub fn parse_search(text: &str) -> Search {
 
 /// The filters the search field understands, with what each narrows to,
 /// as the search filters popover lists them.
-pub const SEARCH_FILTERS: [(&str, &str); 5] = [
+pub const SEARCH_FILTERS: [(&str, &str); 7] = [
     ("author:", "Who wrote it"),
+    ("committer:", "Who committed it"),
     ("path:", "A file or folder it touched"),
     ("since:", "Newer than, such as 2 weeks"),
+    ("until:", "Older than, such as 3 months"),
     ("code:", "Text it added or removed"),
     ("changed:", "Lines matching a pattern"),
 ];
@@ -297,7 +322,7 @@ fn is_bare_filter(word: &str) -> bool {
     word.strip_suffix(':').is_some_and(|key| {
         matches!(
             key,
-            "author" | "path" | "since" | "after" | "until" | "before"
+            "author" | "committer" | "path" | "since" | "after" | "until" | "before"
         )
     })
 }
@@ -338,6 +363,13 @@ fn search_tokens(text: &str) -> Vec<String> {
 
 /// `3d`, `2w`, `6m` or `1y` as Git reads it (`3 days ago`); anything else
 /// as written, for Git to read.
+/// Whether `word` is a unit of time Git reads in dates, such as `weeks`.
+fn is_date_unit(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    let word = word.strip_suffix('s').unwrap_or(&word);
+    matches!(word, "minute" | "hour" | "day" | "week" | "month" | "year")
+}
+
 fn git_date(text: &str) -> String {
     let unit = match text.chars().last() {
         Some('h') => "hours",
@@ -626,6 +658,14 @@ type RefsAction = Box<dyn Fn(&mut RefsPanel, &mut Context<RefsPanel>)>;
 /// History and the diff pane watch for to reload.
 pub(crate) const FETCH_FULL_HISTORY: &str = "Fetch full history";
 
+/// How [`HistoryView::fetch_more_history`]'s operation names start.
+pub(crate) const FETCH_MORE_HISTORY: &str = "Fetch more history";
+
+/// Whether operation `name` brought in older history, so views reload.
+pub(crate) fn fetched_history(name: &str) -> bool {
+    name == FETCH_FULL_HISTORY || name.starts_with(FETCH_MORE_HISTORY)
+}
+
 /// Where paging through the history stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Paging {
@@ -637,6 +677,7 @@ enum Paging {
     End,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct HistoryView {
     model: Entity<RepositoryModel>,
     refs: Entity<RefsPanel>,
@@ -674,6 +715,10 @@ pub struct HistoryView {
     scope: HistoryScope,
     /// Follow only each merge's first parent.
     first_parent: bool,
+    /// Leave out merge commits.
+    no_merges: bool,
+    /// Only commits a branch or tag points at.
+    decorated_only: bool,
     scope_menu: Entity<MenuState>,
     tasks: Vec<Task<()>>,
     subscriptions: Vec<Subscription>,
@@ -686,19 +731,22 @@ pub struct HistoryView {
     /// The unpushed commits, for the loaded page count and refs they were
     /// worked out for.
     unpushed: Option<(usize, String, Rc<HashSet<Oid>>)>,
+    /// The pull requests that hold each commit, for the menu.
+    commit_pulls: Option<Entity<CommitPulls>>,
 }
 
 /// How long CI marks stand before they are read again.
 const CI_STALE: Duration = Duration::from_secs(60);
 
 /// One state for several CI runs on a commit: a failure wins, then a run
-/// still going, then a pass.
+/// still going, then a pass, then one waiting to be run by hand.
 #[must_use]
 pub fn combine_checks(a: CheckState, b: CheckState) -> CheckState {
     let rank = |state| match state {
-        CheckState::Failure => 3,
-        CheckState::Pending => 2,
-        CheckState::Success => 1,
+        CheckState::Failure => 4,
+        CheckState::Pending => 3,
+        CheckState::Success => 2,
+        CheckState::Manual => 1,
         CheckState::Skipped => 0,
     };
     if rank(b) > rank(a) { b } else { a }
@@ -808,6 +856,7 @@ fn squash_request(commits: &[&CommitInfo]) -> Option<EditCommits> {
             .map(|c| (c.oid.clone(), RebaseAction::Squash))
             .collect(),
         test: false,
+        paused: false,
     })
 }
 
@@ -828,10 +877,14 @@ impl HistoryView {
                 }
                 match event {
                     RepositoryEvent::SnapshotChanged => this.refresh_if_refs_moved(cx),
-                    // Unshallowing adds commits without moving a ref.
+                    // Older commits arrive without moving a branch tip, so
+                    // read them in; it's a fetch too, so CI may have news.
                     RepositoryEvent::OperationFinished {
                         name, error: None, ..
-                    } if name.as_ref() == FETCH_FULL_HISTORY => this.reload(cx),
+                    } if fetched_history(name) => {
+                        this.reload(cx);
+                        this.read_ci(true, cx);
+                    }
                     RepositoryEvent::OperationFinished {
                         name, error: None, ..
                     } if ["Push", "Fetch", "Pull", "Publish", "Force push"]
@@ -867,6 +920,8 @@ impl HistoryView {
             menu,
             scope: HistoryScope::All,
             first_parent: false,
+            no_merges: false,
+            decorated_only: false,
             scope_menu,
             tasks: Vec::new(),
             subscriptions,
@@ -875,6 +930,7 @@ impl HistoryView {
             ci_read_at: None,
             ci_task: None,
             unpushed: None,
+            commit_pulls: None,
         }
     }
 
@@ -883,6 +939,14 @@ impl HistoryView {
         self.hosted = Some(env);
         self.ci_read_at = None;
         self.read_ci(true, cx);
+    }
+
+    /// Offers the pull requests that hold the selected commit in its menu,
+    /// as they are found.
+    pub fn set_commit_pulls(&mut self, pulls: Entity<CommitPulls>, cx: &mut Context<Self>) {
+        self.subscriptions
+            .push(cx.observe(&pulls, |this, _, cx| this.rebuild_menu(cx)));
+        self.commit_pulls = Some(pulls);
     }
 
     /// How CI went on `oid`, when it ran among the repository's latest runs.
@@ -966,6 +1030,18 @@ impl HistoryView {
         });
     }
 
+    /// Fetches `commits` more of the history a shallow clone left out;
+    /// History reloads once they arrive.
+    pub fn fetch_more_history(&mut self, commits: u32, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("{FETCH_MORE_HISTORY} ({commits} commits)"),
+                move |repository, _, _| repository.fetch_more_history(commits),
+                cx,
+            );
+        });
+    }
+
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
         self.paging == Paging::End
@@ -1028,6 +1104,8 @@ impl HistoryView {
         let repository = self.model.read(cx).repository().clone();
         let mut filter = self.search.filter.clone();
         filter.first_parent = self.first_parent;
+        filter.no_merges = self.no_merges;
+        filter.decorated_only = self.decorated_only;
         let scope = self.scope.log_scope(snapshot);
         // A new read for the first page; otherwise the next page of the
         // current one.
@@ -1087,10 +1165,21 @@ impl HistoryView {
                 id: c.oid.clone(),
                 // A merged branch's commits aren't listed, so its line
                 // would never end.
-                parents: if self.first_parent {
-                    c.parents.iter().take(1).cloned().collect()
+                // Git doesn't rewrite parents past the merges it leaves
+                // out, so lines through them would never end: no lines.
+                parents: if self.no_merges {
+                    Vec::new()
+                } else if self.first_parent {
+                    c.graph_parents
+                        .as_ref()
+                        .unwrap_or(&c.parents)
+                        .iter()
+                        .take(1)
+                        .cloned()
+                        .collect()
                 } else {
-                    c.parents.clone()
+                    // An outline draws each to the nearest listed ancestor.
+                    c.graph_parents.clone().unwrap_or_else(|| c.parents.clone())
                 },
             })
             .collect();
@@ -1185,10 +1274,15 @@ impl HistoryView {
         self.started = true;
         self.search_field_text = Some(String::new());
         // A commit outside the chosen branch would never page in.
-        let had_filter =
-            !self.search.filter.is_empty() || self.scope != HistoryScope::All || self.first_parent;
+        let had_filter = !self.search.filter.is_empty()
+            || self.scope != HistoryScope::All
+            || self.first_parent
+            || self.no_merges
+            || self.decorated_only;
         self.scope = HistoryScope::All;
         self.first_parent = false;
+        self.no_merges = false;
+        self.decorated_only = false;
         self.search = Search {
             filter: LogFilter::default(),
             hash: Some(oid.as_str().to_owned()),
@@ -1219,6 +1313,32 @@ impl HistoryView {
             return;
         }
         self.first_parent = on;
+        self.started = true;
+        self.paging = Paging::More;
+        self.rebuild_scope_menu(cx);
+        self.load(0, PAGE, cx);
+        cx.notify();
+    }
+
+    /// Leaves out merge commits, or shows them again.
+    pub fn set_no_merges(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on == self.no_merges {
+            return;
+        }
+        self.no_merges = on;
+        self.started = true;
+        self.paging = Paging::More;
+        self.rebuild_scope_menu(cx);
+        self.load(0, PAGE, cx);
+        cx.notify();
+    }
+
+    /// Shows only the commits a branch or tag points at, or everything.
+    pub fn set_decorated_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on == self.decorated_only {
+            return;
+        }
+        self.decorated_only = on;
         self.started = true;
         self.paging = Paging::More;
         self.rebuild_scope_menu(cx);
@@ -1319,6 +1439,35 @@ impl HistoryView {
                         let _ =
                             this.update(cx, |view, cx| view.set_first_parent(!first_parent, cx));
                     }
+                }),
+        );
+        let no_merges = self.no_merges;
+        items.push(
+            MenuItem::new("history.no-merges", "Hide Merges")
+                .icon(LucideIcon::GitMerge)
+                .checked(no_merges)
+                .on_click({
+                    let this = this.clone();
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |view, cx| view.set_no_merges(!no_merges, cx));
+                    }
+                }),
+        );
+        let decorated_only = self.decorated_only;
+        let follows_path = self.search.filter.path.is_some() || self.search.filter.lines.is_some();
+        items.push(
+            MenuItem::new("history.decorated-only", "Only Branch Tips and Tags")
+                .description(if follows_path {
+                    "Not while following a file or folder"
+                } else {
+                    "Skip the commits in between"
+                })
+                .disabled(follows_path && !decorated_only)
+                .icon(LucideIcon::Tags)
+                .checked(decorated_only)
+                .on_click(move |_, _, cx| {
+                    let _ =
+                        this.update(cx, |view, cx| view.set_decorated_only(!decorated_only, cx));
                 }),
         );
         self.scope_menu
@@ -1568,6 +1717,118 @@ impl HistoryView {
         });
     }
 
+    /// Copies `oids` (newest first) onto `branch` without switching to it.
+    fn pick_onto(&mut self, oids: Vec<Oid>, branch: String, cx: &mut Context<Self>) {
+        let what = match oids.as_slice() {
+            [oid] => short(oid),
+            _ => format!("{} commits", oids.len()),
+        };
+        let name = format!("Cherry-pick {what} onto {branch}");
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    let hashes: Vec<&str> = oids.iter().rev().map(Oid::as_str).collect();
+                    match repository.pick_onto(&branch, &hashes)? {
+                        bonsai_git::PickedOnto::Done { copied: 0, .. } => {
+                            Err(bonsai_git::Error::Refused(format!(
+                                "{branch} already has these changes, so nothing was copied."
+                            )))
+                        }
+                        bonsai_git::PickedOnto::Done { .. } => Ok(()),
+                        bonsai_git::PickedOnto::Conflicts {
+                            position,
+                            summary,
+                            files,
+                            ..
+                        } => {
+                            let which = if hashes.len() == 1 {
+                                format!("“{summary}”")
+                            } else {
+                                format!("Commit {position} of {}, “{summary}”,", hashes.len())
+                            };
+                            Err(bonsai_git::Error::Refused(format!(
+                                "{which} conflicts with {branch} in {}. {branch} didn't change: switch to it and cherry-pick there to resolve the conflicts.",
+                                crate::refs::file_list(&files)
+                            )))
+                        }
+                    }
+                },
+                cx,
+            );
+        });
+    }
+
+    /// The "Onto Another Branch" submenu: the local branches other than
+    /// the current one, to copy `oids` onto without switching.
+    fn pick_onto_menu(&self, oids: &[Oid], current: &str, cx: &Context<Self>) -> MenuItem {
+        const SHOWN: usize = 25;
+        let this = cx.entity().downgrade();
+        let mut branches: Vec<String> = self.model.read(cx).snapshot().map_or_default(|s| {
+            s.branches
+                .iter()
+                .filter(|b| b.name != current)
+                .map(|b| b.name.clone())
+                .collect()
+        });
+        // Main lines first, then release branches, then the rest by name.
+        let rank = |name: &str| match name {
+            "main" | "master" | "develop" | "trunk" => 0,
+            _ if name.starts_with("release") || name.starts_with("hotfix") => 1,
+            _ => 2,
+        };
+        branches.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+        let hidden = branches.len().saturating_sub(SHOWN);
+        let old_git =
+            self.model.read(cx).repository().git().version() < bonsai_git::PICK_ONTO_SINCE;
+        let merge = oids.iter().any(|oid| self.is_merge(oid));
+        let root = oids.iter().any(|oid| {
+            self.commit(oid.as_str())
+                .is_some_and(|c| c.parents.is_empty())
+        });
+        let mut items: Vec<MenuItem> = branches
+            .into_iter()
+            .take(SHOWN)
+            .enumerate()
+            .map(|(index, branch)| {
+                let this = this.clone();
+                let oids = oids.to_vec();
+                MenuItem::new(("history.cherry-pick.onto-branch", index), branch.clone())
+                    .icon(LucideIcon::GitBranch)
+                    .on_click(move |_, _, cx| {
+                        let (oids, branch) = (oids.clone(), branch.clone());
+                        let _ = this.update(cx, |view, cx| view.pick_onto(oids, branch, cx));
+                    })
+            })
+            .collect();
+        let empty = items.is_empty();
+        if hidden > 0 {
+            items.push(MenuItem::label(
+                "history.cherry-pick.hidden",
+                format!("{hidden} more: cherry-pick from those branches"),
+            ));
+        }
+        let item = MenuItem::submenu(
+            "history.cherry-pick.other",
+            "Onto Another Branch".to_owned(),
+            items,
+        );
+        if old_git {
+            item.disabled(true).description("Needs Git 2.40 or later")
+        } else if merge {
+            item.disabled(true)
+                .description("Switch to the branch to cherry-pick a merge")
+        } else if root {
+            item.disabled(true)
+                .description("The first commit has nothing to copy it from")
+        } else if empty {
+            item.disabled(true)
+                .description("There's no other local branch")
+        } else {
+            item.description("Without switching to it or touching your files")
+        }
+    }
+
     /// The Cherry-pick submenu, for `oids`: onto the current branch as
     /// they are, noting the original in the message, or applying the
     /// changes without committing. `onto` is the first row's hint, for a
@@ -1621,6 +1882,8 @@ impl HistoryView {
                     },
                 )
                 .description("Stages them in Changes, to edit before you commit"),
+                MenuItem::separator(),
+                self.pick_onto_menu(oids, current, cx),
             ],
         )
         .icon(LucideIcon::Cherry)
@@ -1925,6 +2188,66 @@ impl HistoryView {
             .is_some_and(|head| on_linear_line(&self.commits, &head.oid, oid))
     }
 
+    /// What a new bisect looks at: what History shows, the branch's own
+    /// line in First Parent Only, and only the filtered path's commits.
+    #[must_use]
+    pub fn bisect_scope(&self) -> bonsai_git::BisectScope {
+        bonsai_git::BisectScope {
+            first_parent: self.first_parent,
+            paths: self.search.filter.path.iter().cloned().collect(),
+        }
+    }
+
+    /// Push Up to Here, for an unpushed commit before the tip of the
+    /// current branch, when its upstream has nothing the branch lacks.
+    /// Like Sign Commits from Here, only on the branch's own line: a merge
+    /// after the commit hides it.
+    fn push_up_to_item(&mut self, commit: &CommitInfo, cx: &mut Context<Self>) -> Option<MenuItem> {
+        let snapshot = self.model.read(cx).snapshot()?;
+        let head = snapshot.branches.iter().find(|b| b.is_head)?.clone();
+        let tracking = head
+            .upstream
+            .clone()
+            .filter(|t| !t.gone && t.behind == 0 && t.ahead > 1)?;
+        if commit.oid == head.oid
+            || !self.unpushed_commits(cx).contains(&commit.oid)
+            || !self.on_own_line(&commit.oid, cx)
+        {
+            return None;
+        }
+        let later = commits_from(&self.commits, &head.oid, &commit.oid)?.checked_sub(1)?;
+        let sent = usize::try_from(tracking.ahead).ok()?.checked_sub(later)?;
+        let this = cx.entity().downgrade();
+        let oid = commit.oid.clone();
+        Some(
+            MenuItem::new("history.push-up-to", "Push Up to Here")
+                .icon(LucideIcon::ArrowUpToLine)
+                .description(format!(
+                    "Sends {} to {}; {} stay{} local",
+                    commit_count(sent),
+                    tracking.name,
+                    commit_count(later),
+                    if later == 1 { "s" } else { "" }
+                ))
+                .on_click(with_this(&this, move |view, cx| {
+                    view.push_up_to(head.name.clone(), oid.clone(), sent, cx);
+                })),
+        )
+    }
+
+    /// Pushes `branch`'s commits up to `oid` to its upstream.
+    pub fn push_up_to(&mut self, branch: String, oid: Oid, count: usize, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("Push {} of {branch}", commit_count(count)),
+                move |repository, progress, cancel| {
+                    repository.push_up_to(&branch, oid.as_str(), Some(progress), Some(cancel))
+                },
+                cx,
+            );
+        });
+    }
+
     /// Signs `oid` and the commits after it on the current branch.
     pub fn sign_from(&mut self, oid: Oid, cx: &mut Context<Self>) {
         let name = match self.line_from(&oid, cx) {
@@ -2031,6 +2354,7 @@ impl HistoryView {
             base: base.clone(),
             preset: vec![(commit.oid.clone(), action)],
             test: false,
+            paused: false,
         };
         // Squashing into the parent edits from the grandparent, if the
         // parent is loaded and isn't a merge.
@@ -2047,6 +2371,7 @@ impl HistoryView {
                     base: base.clone(),
                     preset: Vec::new(),
                     test: false,
+                    paused: false,
                 })),
             MenuItem::new("history.reword", "Reword…")
                 .icon(LucideIcon::PencilLine)
@@ -2087,6 +2412,7 @@ impl HistoryView {
                         base: grandparent,
                         preset: vec![(commit.oid.clone(), RebaseAction::Squash)],
                         test: false,
+                        paused: false,
                     })),
             );
         }
@@ -2115,6 +2441,7 @@ impl HistoryView {
                     base: base.clone(),
                     preset: Vec::new(),
                     test: true,
+                    paused: false,
                 })),
             MenuItem::separator(),
             MenuItem::new("history.drop", "Drop…")
@@ -2207,6 +2534,15 @@ impl HistoryView {
                 ],
             )
             .icon(LucideIcon::FileDown),
+            MenuItem::new("history.skip-blame", "Skip in Blame")
+                .icon(LucideIcon::EyeOff)
+                .description("Look past it in blame, as for reformatting")
+                .on_click(with_this(&this, {
+                    let oid = oid.clone();
+                    move |view, cx| {
+                        crate::blame_view::skip_in_blame(&view.model, oid.clone(), cx);
+                    }
+                })),
             MenuItem::separator(),
             MenuItem::new("history.checkout", "Check Out (Detached)")
                 .icon(LucideIcon::GitCommitHorizontal)
@@ -2241,23 +2577,82 @@ impl HistoryView {
                     })
                 })),
         ];
+        // Tags that point elsewhere, to move here: newest names first.
+        let mut tags: Vec<String> = self.model.read(cx).snapshot().map_or_default(|s| {
+            s.tags
+                .iter()
+                .filter(|tag| tag.target != oid)
+                .map(|tag| tag.name.clone())
+                .collect()
+        });
+        if !tags.is_empty() {
+            const SHOWN: usize = 25;
+            tags.reverse();
+            let hidden = tags.len().saturating_sub(SHOWN);
+            let mut moves: Vec<MenuItem> = tags
+                .into_iter()
+                .take(SHOWN)
+                .enumerate()
+                .map(|(index, tag)| {
+                    MenuItem::new(("history.move-tag.tag", index), tag.clone())
+                        .icon(LucideIcon::Tag)
+                        .on_click(refs_do({
+                            let hash = hash.clone();
+                            Box::new(move |refs, cx| refs.move_tag(tag.clone(), hash.clone(), cx))
+                        }))
+                })
+                .collect();
+            if hidden > 0 {
+                moves.push(
+                    MenuItem::new("history.move-tag.more", format!("and {hidden} more"))
+                        .disabled(true),
+                );
+            }
+            items.push(
+                MenuItem::submenu("history.move-tag", "Move Tag Here", moves)
+                    .description("Keeps its message; the tag date becomes now")
+                    .icon(LucideIcon::Tags),
+            );
+        }
+        if let Some(item) = self.push_up_to_item(&commit, cx) {
+            // After Browse, Compare, Copy, Export and their separator.
+            items.insert(5, item);
+        }
+        items.extend(self.pull_items(&commit, &this, cx));
         items.extend(crate::custom_commands::submenu(
             crate::custom_commands::CommandTarget::Commit,
             &crate::custom_commands::CommandSubject::Commit(oid.as_str().to_owned()),
             &self.model.downgrade(),
             cx,
         ));
+        let scope = self.bisect_scope();
+        let bisecting = self
+            .model
+            .read(cx)
+            .snapshot()
+            .is_some_and(|s| s.operation == Some(bonsai_git::InProgress::Bisect));
+        let scope_note = scope.describe().filter(|_| !bisecting);
         let bisect =
             |id: &'static str, label: &'static str, verdict: BisectVerdict, goal: BisectGoal| {
                 let this = this.clone();
                 let oid = oid.clone();
+                let scope = scope.clone();
                 MenuItem::new(id, label).on_click(move |_, _, cx| {
                     let _ = this.update(cx, |_, cx| {
-                        cx.emit(HistoryEvent::Bisect(oid.clone(), verdict, goal));
+                        cx.emit(HistoryEvent::Bisect(
+                            oid.clone(),
+                            verdict,
+                            goal,
+                            scope.clone(),
+                        ));
                     });
                 })
             };
-        items.push(
+        let scoped = |item: MenuItem| match &scope_note {
+            Some(note) => item.description(note.clone()),
+            None => item,
+        };
+        items.push(scoped(
             MenuItem::submenu(
                 "history.bisect",
                 "Find a Bad Commit",
@@ -2277,8 +2672,8 @@ impl HistoryView {
                 ],
             )
             .icon(LucideIcon::Crosshair),
-        );
-        items.push(
+        ));
+        items.push(scoped(
             MenuItem::submenu(
                 "history.bisect-fix",
                 "Find the Fix",
@@ -2298,7 +2693,7 @@ impl HistoryView {
                 ],
             )
             .icon(LucideIcon::Wrench),
-        );
+        ));
         if let Some(current) = self.current_branch(cx) {
             let merge = commit.parents.len() > 1;
             let reset = |id: &'static str, label: &'static str, mode: ResetMode| {
@@ -2375,6 +2770,91 @@ impl HistoryView {
             );
         }
         self.menu.update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// For a repository with a hosted remote: the pull requests that hold
+    /// `commit`, as far as they're found, and Open Pull Request from Here.
+    fn pull_items(
+        &self,
+        commit: &CommitInfo,
+        this: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> Vec<MenuItem> {
+        if !crate::hosted::has_hosted_remote(self.model.read(cx).snapshot()) {
+            return Vec::new();
+        }
+        let sha = commit.oid.as_str().to_owned();
+        let pulls = self.commit_pulls.as_ref().map_or_else(Vec::new, |pulls| {
+            pulls.update(cx, |pulls, cx| pulls.request(&sha, cx));
+            pulls.read(cx).pulls(&sha).to_vec()
+        });
+        let show = |id: SharedString, label: String, number: u64| {
+            let this = this.clone();
+            MenuItem::new(id, label).on_click(move |_, _, cx| {
+                let _ = this.update(cx, |_, cx| cx.emit(HistoryEvent::ShowPullRequest(number)));
+            })
+        };
+        let mut items = vec![MenuItem::separator()];
+        match pulls.as_slice() {
+            [] => {}
+            [pull] => items.push(
+                show(
+                    "history.pull".into(),
+                    format!("Show Pull Request #{}", pull.number),
+                    pull.number,
+                )
+                .icon(crate::hosted::pull_state_icon(pull.state))
+                .description(pull.title.clone()),
+            ),
+            several => items.push(
+                MenuItem::submenu(
+                    "history.pulls",
+                    "Show Pull Request",
+                    several
+                        .iter()
+                        .map(|pull| {
+                            show(
+                                format!("history.pull.{}", pull.number).into(),
+                                format!("#{} {}", pull.number, pull.title),
+                                pull.number,
+                            )
+                            .icon(crate::hosted::pull_state_icon(pull.state))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .icon(LucideIcon::GitPullRequest),
+            ),
+        }
+        // Without an account the branch would be made and then neither
+        // pushed nor offered as a pull request.
+        let connected = self.hosted.as_ref().is_some_and(|env| {
+            crate::hosted::has_hosted_account(self.model.read(cx).snapshot(), env)
+        });
+        if !connected {
+            if items.len() == 1 {
+                items.clear();
+            }
+            return items;
+        }
+        let refs = self.refs.downgrade();
+        let start = sha.clone();
+        let summary = commit.summary.clone();
+        items.push(
+            MenuItem::new("history.pull-from-here", "Open Pull Request from Here…")
+                .icon(LucideIcon::GitPullRequestCreate)
+                .on_click(move |_, _, cx| {
+                    let _ = refs.update(cx, |refs, cx| {
+                        refs.show(
+                            RefDialog::PullFromHere {
+                                start: start.clone(),
+                                summary: summary.clone(),
+                            },
+                            cx,
+                        );
+                    });
+                }),
+        );
+        items
     }
 
     fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -2490,6 +2970,7 @@ impl HistoryView {
                                 CheckState::Failure => c.destructive,
                                 CheckState::Pending => c.warning,
                                 CheckState::Skipped => c.muted_foreground,
+                                CheckState::Manual => c.info,
                             };
                             this.child(lucide(check_icon(state)).size(px(13.)).text_color(color))
                         }),
@@ -2543,7 +3024,13 @@ impl HistoryView {
     /// The loaded commits a push would send, worked out again only when
     /// more commits load or the refs move.
     fn unpushed_commits(&mut self, cx: &App) -> Rc<HashSet<Oid>> {
-        let key = self.refs_key.clone().unwrap_or_default();
+        // The newest loaded commit too: a rewrite can land the new refs
+        // before the new commits, with the same count.
+        let key = format!(
+            "{}\u{1f}{}",
+            self.refs_key.as_deref().unwrap_or_default(),
+            self.commits.first().map_or("", |c| c.oid.as_str())
+        );
         let len = self.commits.len();
         if let Some((l, k, set)) = &self.unpushed
             && *l == len
@@ -2580,7 +3067,7 @@ impl Render for HistoryView {
         let len = commits.len();
         let empty = if self.paging == Paging::Loading {
             "Reading the history…"
-        } else if self.search.filter.is_empty() {
+        } else if self.search.filter.is_empty() && !self.no_merges && !self.decorated_only {
             "No commits yet."
         } else {
             "No commits match."
@@ -2643,7 +3130,16 @@ impl Render for HistoryView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .max_w(px(if self.first_parent { 240. } else { 180. }))
+                                    .max_w(px(
+                                        if self.first_parent
+                                            || self.no_merges
+                                            || self.decorated_only
+                                        {
+                                            260.
+                                        } else {
+                                            180.
+                                        },
+                                    ))
                                     .child(
                                         gpui_icons::lucide(if self.scope == HistoryScope::All {
                                             LucideIcon::GitFork
@@ -2654,10 +3150,18 @@ impl Render for HistoryView {
                                         .flex_none()
                                         .text_color(c.foreground),
                                     )
-                                    .child(div().min_w_0().truncate().child(if self.first_parent {
-                                        format!("{}, first parent", self.scope.label())
-                                    } else {
-                                        self.scope.label()
+                                    .child(div().min_w_0().truncate().child({
+                                        let mut label = self.scope.label();
+                                        if self.first_parent {
+                                            label.push_str(", first parent");
+                                        }
+                                        if self.no_merges {
+                                            label.push_str(", no merges");
+                                        }
+                                        if self.decorated_only {
+                                            label.push_str(", tips and tags");
+                                        }
+                                        label
                                     }))
                                     .child(
                                         gpui_icons::lucide(LucideIcon::ChevronDown)
@@ -2717,11 +3221,27 @@ impl Render for HistoryView {
                         .border_color(c.border)
                         .text_xs()
                         .text_color(c.muted_foreground)
-                        .child("This clone has only recent history.")
+                        .child("This clone has only recent history. Fetch older commits:")
+                        .child(
+                            Button::new("history.deepen.100")
+                                .variant(ButtonVariant::Ghost)
+                                .label("100")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.fetch_more_history(100, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("history.deepen.1000")
+                                .variant(ButtonVariant::Ghost)
+                                .label("1,000")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.fetch_more_history(1000, cx);
+                                })),
+                        )
                         .child(
                             Button::new("history.unshallow")
                                 .variant(ButtonVariant::Ghost)
-                                .label("Fetch Full History")
+                                .label("All")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.fetch_full_history(cx);
                                 })),
@@ -2841,17 +3361,20 @@ mod tests {
 
     #[test]
     fn a_failed_run_outweighs_the_others_on_a_commit() {
-        use CheckState::{Failure, Pending, Skipped, Success};
+        use CheckState::{Failure, Manual, Pending, Skipped, Success};
         assert_eq!(combine_checks(Success, Failure), Failure);
         assert_eq!(combine_checks(Failure, Pending), Failure);
         assert_eq!(combine_checks(Success, Pending), Pending);
         assert_eq!(combine_checks(Skipped, Success), Success);
+        assert_eq!(combine_checks(Manual, Success), Success);
+        assert_eq!(combine_checks(Skipped, Manual), Manual);
     }
 
     fn commit(oid: &str, parents: &[&str]) -> CommitInfo {
         CommitInfo {
             oid: Oid::new(oid),
             parents: parents.iter().map(|p| Oid::new(*p)).collect(),
+            graph_parents: None,
             author_name: "Ada Lovelace".into(),
             author_email: "ada@example.com".into(),
             author_time: 0,
@@ -3136,6 +3659,21 @@ mod tests {
         assert_eq!(
             parse_search("author: Grace").filter.author.as_deref(),
             Some("Grace")
+        );
+        assert_eq!(
+            parse_search("until:3 months crash").filter,
+            LogFilter {
+                until: Some("3 months ago".into()),
+                message: Some("crash".into()),
+                ..LogFilter::default()
+            }
+        );
+        assert_eq!(
+            parse_search("committer:lin until:2026-01-31")
+                .filter
+                .committer
+                .as_deref(),
+            Some("lin")
         );
         assert_eq!(
             parse_search("path:src/ui").filter.path,
@@ -3517,7 +4055,7 @@ mod tests {
             let git = Git::locate(None).unwrap();
             let source = dir.path().join("source");
             Repository::init(&git, &source, Some("main")).unwrap();
-            for n in 1..=3 {
+            for n in 1..=4 {
                 run(
                     &source,
                     &[
@@ -3554,11 +4092,18 @@ mod tests {
                 assert_eq!(view.commits().len(), 1);
             });
 
+            history.update(cx, |view, cx| view.fetch_more_history(1, cx));
+            cx.run_until_parked();
+            history.read_with(cx, |view, _| {
+                assert!(view.is_shallow());
+                assert_eq!(view.commits().len(), 2);
+            });
+
             history.update(cx, HistoryView::fetch_full_history);
             cx.run_until_parked();
             history.read_with(cx, |view, _| {
                 assert!(!view.is_shallow());
-                assert_eq!(view.commits().len(), 3);
+                assert_eq!(view.commits().len(), 4);
             });
         }
     }

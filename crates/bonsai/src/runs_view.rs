@@ -1,34 +1,50 @@
 //! The CI Runs view: the repository's latest GitHub Actions workflow runs,
 //! GitLab pipelines, Bitbucket Pipelines or Gitea and Forgejo Actions runs,
 //! with each run's jobs, buttons to run one again or stop it, and a Run menu
-//! that starts a workflow or pipeline on the current branch. A run's
+//! that starts a workflow or pipeline on the current branch, asking first
+//! for the inputs its file declares (read at that branch) and, on GitLab,
+//! for pipeline variables (see [`crate::run_inputs_sheet`]). A GitLab job
+//! waiting to be run by hand has a Run button. A run waiting on a
+//! deployment approval says for which environments, and Approve and
+//! Reject send the decision with a comment (GitHub, GitLab and Azure
+//! DevOps). A run's
 //! artifacts can be downloaded, and a failed GitHub job's annotations open
-//! their file at the line. Read again every 20 seconds while a run is going.
+//! their file at the line. A job's whole log opens below the run (see
+//! [`crate::log_viewer`]). Read again every 20 seconds while a run is going.
 
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
-use bonsai_git::Head;
+use bonsai_git::{Head, Repository};
 use bonsai_providers::{
-    AnnotationLevel, Check, CheckState, CiAnnotation, CiArtifact, CiRun, ProviderKind, Workflow,
+    AnnotationLevel, BITBUCKET_CUSTOM, Check, CheckState, CiAnnotation, CiArtifact, CiRun,
+    PendingApproval, ProviderKind, RunInputs, Workflow,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Task, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     activity_panel::ago,
     hosted::{HostedEnv, check_color, check_icon, parse_time, read_session},
+    job_log::JobLog,
+    log_viewer::LogViewer,
     releases_view::file_size,
     repository::RepositoryModel,
+    run_inputs_sheet::{RunInputsEvent, RunInputsSheet, RunRequest},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
+        dialog::{DialogHandle, dialog, dialog_popup},
+        input::{Input, InputState},
         menu::{Menu, MenuItem, MenuState},
+        resizable::{PaneLimits, Resizable},
         switch::Switch,
         theme::UiTheme,
     },
@@ -44,6 +60,15 @@ enum Status {
     /// Why runs can't be shown here, and what to do about it.
     Unavailable(SharedString),
     Failed(SharedString),
+}
+
+/// Whether jobs waiting to be run by hand can be started, and the one
+/// being started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Play {
+    Unsupported,
+    Idle,
+    Starting(String),
 }
 
 /// What the CI Runs view asks the workspace to do.
@@ -76,6 +101,8 @@ pub struct RunsView {
     /// read.
     log: Option<(u64, String, Option<LogResult>)>,
     log_task: Option<Task<()>>,
+    /// The run's height above an open log.
+    log_split: f32,
     /// The workflows that can be started by hand, once read, and the menu
     /// that lists them.
     workflows: Option<Vec<Workflow>>,
@@ -83,6 +110,14 @@ pub struct RunsView {
     workflows_task: Option<Task<()>>,
     /// Reads the runs a moment after one is started, so it shows.
     started_task: Option<Task<()>>,
+    /// Reads a workflow's file for its inputs before it starts.
+    prepare_task: Option<Task<()>>,
+    /// The form asking for a workflow's inputs, while it's open.
+    inputs_sheet: Option<(Entity<RunInputsSheet>, Subscription)>,
+    inputs_handle: DialogHandle,
+    /// Whether jobs waiting to be run by hand can be started from here,
+    /// and the one being started.
+    play: Play,
     /// The selected run's artifacts, by its id.
     artifacts: Option<(u64, Result<Vec<CiArtifact>, SharedString>)>,
     artifacts_task: Option<Task<()>>,
@@ -93,113 +128,21 @@ pub struct RunsView {
     /// The artifact being downloaded, by id.
     downloading: Option<String>,
     download_task: Option<Task<()>>,
+    /// The deployments the selected run waits on someone to approve, by
+    /// its id.
+    approvals: Option<(u64, Result<Vec<PendingApproval>, SharedString>)>,
+    approvals_task: Option<Task<()>>,
+    /// The comment sent with an approval or rejection; made on the first
+    /// render, which has a window.
+    approval_comment: Option<Entity<InputState>>,
+    /// An approval (`true`) or rejection being sent.
+    reviewing: Option<bool>,
 }
 
 impl EventEmitter<RunsEvent> for RunsView {}
 
 /// A job log once read, or why it couldn't be.
-type LogResult = Result<JobLog, SharedString>;
-
-/// How many of a log's last lines are shown.
-const LOG_TAIL: usize = 300;
-
-/// The end of a CI job's log, cleaned up to read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JobLog {
-    pub lines: Vec<LogLine>,
-    /// How many lines the whole log has.
-    pub total: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogLine {
-    pub text: String,
-    /// Reads as an error, so it stands out.
-    pub error: bool,
-}
-
-/// Cleans a CI log for reading: drops colour codes, GitHub's timestamps and
-/// group markers (`##[group]`, or `::group::` from Gitea and Forgejo
-/// runners) and GitLab's section markers, marks error lines, and keeps the
-/// last [`LOG_TAIL`] lines.
-#[must_use]
-pub fn job_log(text: &str) -> JobLog {
-    let mut lines = Vec::new();
-    for raw in text.lines() {
-        // A carriage return redraws the line: only the last part shows.
-        let shown = raw.rsplit('\r').next().unwrap_or(raw);
-        let mut line = strip_ansi(shown);
-        if let Some(rest) = timestamped(&line).map(str::to_owned) {
-            line = rest;
-        }
-        if line.starts_with("##[endgroup]")
-            || line.starts_with("::endgroup::")
-            || (line.is_empty() && raw.contains("section_"))
-        {
-            continue;
-        }
-        let (line, marked) = if let Some(rest) = line
-            .strip_prefix("##[group]")
-            .or_else(|| line.strip_prefix("::group::"))
-        {
-            (format!("▸ {rest}"), false)
-        } else if let Some(rest) = line
-            .strip_prefix("##[error]")
-            .or_else(|| line.strip_prefix("::error::"))
-        {
-            (rest.to_owned(), true)
-        } else if let Some(rest) = line.strip_prefix("##[warning]") {
-            (rest.to_owned(), false)
-        } else {
-            (line, false)
-        };
-        let lower = line.trim_start().to_ascii_lowercase();
-        let error = marked
-            || lower.starts_with("error")
-            || lower.starts_with("fatal:")
-            || lower.contains("panicked at")
-            || line.contains("FAILED");
-        lines.push(LogLine { text: line, error });
-    }
-    let total = lines.len();
-    let lines = lines.split_off(total.saturating_sub(LOG_TAIL));
-    JobLog { lines, total }
-}
-
-/// `line` without terminal escape sequences, such as colours.
-fn strip_ansi(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        if chars.peek() == Some(&'[') {
-            chars.next();
-            // Parameters, then one final letter.
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The rest of a line GitHub starts with a timestamp, such as
-/// `2026-12-01T09:00:01.1234567Z `.
-fn timestamped(line: &str) -> Option<&str> {
-    let (stamp, rest) = line.split_once(' ')?;
-    let bytes = stamp.as_bytes();
-    (bytes.len() >= 20
-        && bytes[4] == b'-'
-        && bytes[10] == b'T'
-        && stamp.ends_with('Z')
-        && bytes[..4].iter().all(u8::is_ascii_digit))
-    .then_some(rest)
-}
+type LogResult = Result<Entity<LogViewer>, SharedString>;
 
 impl RunsView {
     #[must_use]
@@ -222,16 +165,25 @@ impl RunsView {
             poll: None,
             log: None,
             log_task: None,
+            log_split: 440.,
             workflows: None,
             workflows_menu: None,
             workflows_task: None,
             started_task: None,
+            prepare_task: None,
+            inputs_sheet: None,
+            inputs_handle: DialogHandle::new(false),
+            play: Play::Unsupported,
             artifacts: None,
             artifacts_task: None,
             annotations: None,
             annotations_task: None,
             downloading: None,
             download_task: None,
+            approvals: None,
+            approvals_task: None,
+            approval_comment: None,
+            reviewing: None,
         }
     }
 
@@ -285,6 +237,27 @@ impl RunsView {
         }
     }
 
+    /// The deployments the selected run waits on someone to approve, once
+    /// read.
+    #[must_use]
+    pub fn pending_approvals(&self) -> &[PendingApproval] {
+        match &self.approvals {
+            Some((id, Ok(approvals))) if Some(*id) == self.selected => approvals,
+            _ => &[],
+        }
+    }
+
+    /// Whether an approval (`Some(true)`) or rejection is being sent.
+    #[must_use]
+    pub fn reviewing(&self) -> Option<bool> {
+        self.reviewing
+    }
+
+    #[must_use]
+    pub fn approval_comment(&self) -> Option<&Entity<InputState>> {
+        self.approval_comment.as_ref()
+    }
+
     #[must_use]
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_ref().map(|(_, text)| text.as_ref())
@@ -328,6 +301,11 @@ impl RunsView {
             return;
         };
         self.kind = Some(provider.kind());
+        if !provider.can_play_jobs() {
+            self.play = Play::Unsupported;
+        } else if self.play == Play::Unsupported {
+            self.play = Play::Idle;
+        }
         if !provider.can_list_runs() {
             self.status = Status::Unavailable(
                 format!(
@@ -375,48 +353,73 @@ impl RunsView {
     }
 
     /// Reads which workflows can be started by hand. A workflow whose file
-    /// is in the work tree is offered only when it allows that.
+    /// is in the work tree is offered only when it allows that. On
+    /// Bitbucket, each custom pipeline in the branch's
+    /// `bitbucket-pipelines.yml` is offered too.
     fn load_workflows(&mut self, cx: &mut Context<Self>) {
         let Some((full_name, api, provider)) =
             read_session(self.model.read(cx).snapshot(), &self.env)
         else {
             return;
         };
-        let root = self
-            .model
-            .read(cx)
-            .repository()
-            .work_dir()
-            .map(std::path::Path::to_path_buf);
+        let repository = self.model.read(cx).repository().clone();
+        let branch = self.branch(cx);
+        let kind = provider.kind();
         // GitHub, Gitea and Forgejo list every workflow, not only those
         // that can be started by hand.
-        let check_files = matches!(provider.kind(), ProviderKind::GitHub | ProviderKind::Gitea);
+        let check_files = matches!(kind, ProviderKind::GitHub | ProviderKind::Gitea);
         self.workflows_task = Some(cx.spawn(async move |this, cx| {
-            let result = provider.workflows(&api, &full_name).await;
+            let listed = provider
+                .workflows(&api, &full_name)
+                .await
+                .unwrap_or_default();
+            let workflows = cx
+                .background_spawn(async move {
+                    let mut workflows: Vec<Workflow> = listed
+                        .into_iter()
+                        .filter(|w| {
+                            !check_files
+                                || workflow_file(&repository, branch.as_deref(), &w.path)
+                                    .is_none_or(|text| text.contains("workflow_dispatch"))
+                        })
+                        .collect();
+                    if kind == ProviderKind::Bitbucket {
+                        let path = "bitbucket-pipelines.yml";
+                        let text = workflow_file(&repository, branch.as_deref(), path);
+                        workflows.extend(
+                            bonsai_providers::bitbucket_custom_pipelines(
+                                text.as_deref().unwrap_or_default(),
+                            )
+                            .into_iter()
+                            .map(|name| Workflow {
+                                id: format!("{BITBUCKET_CUSTOM}{name}"),
+                                name,
+                                path: path.to_owned(),
+                            }),
+                        );
+                    }
+                    workflows
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.workflows_task = None;
-                let workflows: Vec<Workflow> = result
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|w| {
-                        !check_files
-                            || root.as_ref().is_none_or(|root| {
-                                std::fs::read_to_string(root.join(&w.path))
-                                    .map_or(true, |text| text.contains("workflow_dispatch"))
-                            })
-                    })
-                    .collect();
                 let weak = cx.entity().downgrade();
                 let items: Vec<MenuItem> =
                     std::iter::once(MenuItem::label("runs.start.heading", "Run on This Branch"))
                         .chain(workflows.iter().enumerate().map(|(index, workflow)| {
                             let weak = weak.clone();
-                            let id = workflow.id.clone();
-                            let name = workflow.name.clone();
+                            let workflow = workflow.clone();
+                            let description = if workflow.id.starts_with(BITBUCKET_CUSTOM) {
+                                format!("Custom pipeline in {}", workflow.path)
+                            } else {
+                                workflow.path.clone()
+                            };
                             MenuItem::new(("runs.start", index), workflow.name.clone())
-                                .description(workflow.path.clone())
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |this, cx| this.start(&id, &name, cx));
+                                .description(description)
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.start(&workflow, window, cx);
+                                    });
                                 })
                         }))
                         .collect();
@@ -429,8 +432,109 @@ impl RunsView {
         }));
     }
 
-    /// Starts a workflow on the current branch.
-    pub fn start(&mut self, workflow: &str, name: &str, cx: &mut Context<Self>) {
+    /// Starts a workflow on the current branch: first asks for the inputs
+    /// its file declares at that branch, or for variables on hosts that
+    /// take them, and starts it at once when there's nothing to ask.
+    pub fn start(&mut self, workflow: &Workflow, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(branch) = self.branch(cx) else {
+            self.notice = Some((false, "Check out a branch to run CI on it.".into()));
+            cx.notify();
+            return;
+        };
+        let Some((_, _, provider)) = read_session(self.model.read(cx).snapshot(), &self.env) else {
+            return;
+        };
+        let kind = provider.kind();
+        let variables = provider.can_set_run_variables();
+        let repository = self.model.read(cx).repository().clone();
+        let workflow = workflow.clone();
+        self.prepare_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let (path, id, on) = (workflow.path.clone(), workflow.id.clone(), branch.clone());
+            let inputs = cx
+                .background_spawn(async move {
+                    workflow_file(&repository, Some(&on), &path).map_or_else(Vec::new, |text| {
+                        bonsai_providers::workflow_inputs(kind, &id, &text)
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.prepare_task = None;
+                if inputs.is_empty() && !variables {
+                    this.start_with(&workflow.id, &workflow.name, RunInputs::default(), cx);
+                } else {
+                    this.ask_inputs(
+                        RunRequest {
+                            workflow: workflow.id,
+                            name: workflow.name,
+                            branch,
+                            inputs,
+                            variables,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            });
+        }));
+    }
+
+    /// Opens the form for a workflow's inputs; Run starts it with them.
+    fn ask_inputs(&mut self, request: RunRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let (workflow, name) = (request.workflow.clone(), request.name.clone());
+        let sheet = cx.new(|cx| RunInputsSheet::new(request, window, cx));
+        let events = cx.subscribe_in(
+            &sheet,
+            window,
+            move |this, _, event: &RunInputsEvent, window, cx| {
+                if let RunInputsEvent::Start(inputs) = event {
+                    this.start_with(&workflow, &name, inputs.clone(), cx);
+                }
+                this.close_inputs(window, cx);
+            },
+        );
+        self.inputs_sheet = Some((sheet, events));
+        self.inputs_handle.open(window, cx);
+        cx.notify();
+    }
+
+    fn close_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inputs_handle.close(window, cx);
+        self.inputs_sheet = None;
+        cx.notify();
+    }
+
+    /// The open form for a workflow's inputs.
+    #[must_use]
+    pub fn inputs_sheet(&self) -> Option<&Entity<RunInputsSheet>> {
+        self.inputs_sheet.as_ref().map(|(sheet, _)| sheet)
+    }
+
+    fn render_inputs(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("runs.inputs.popup", "Run Workflow", cx)
+            .max_w(px(520.))
+            .when_some(self.inputs_sheet().cloned(), gpui_kit::ParentElement::child);
+        let this = cx.entity().downgrade();
+        dialog("runs.inputs", &self.inputs_handle, popup, window, cx).on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.inputs_sheet = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Starts a workflow on the current branch with `inputs`.
+    pub fn start_with(
+        &mut self,
+        workflow: &str,
+        name: &str,
+        inputs: RunInputs,
+        cx: &mut Context<Self>,
+    ) {
         let Some(branch) = self.branch(cx) else {
             self.notice = Some((false, "Check out a branch to run CI on it.".into()));
             cx.notify();
@@ -448,7 +552,7 @@ impl RunsView {
         cx.notify();
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let result = provider
-                .start_run(&api, &full_name, &workflow, &branch)
+                .start_run(&api, &full_name, &workflow, &branch, &inputs)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.acting = false;
@@ -507,6 +611,8 @@ impl RunsView {
         }
         self.selected = Some(id);
         self.notice = None;
+        // A comment written for another run's deployment isn't this one's.
+        self.approval_comment = None;
         self.load_jobs(cx);
         cx.notify();
     }
@@ -518,6 +624,7 @@ impl RunsView {
         };
         self.load_artifacts(id, cx);
         self.load_annotations(id, cx);
+        self.load_approvals(id, cx);
         let Some((full_name, api, provider)) =
             read_session(self.model.read(cx).snapshot(), &self.env)
         else {
@@ -541,6 +648,74 @@ impl RunsView {
                 cx.notify();
             });
         }));
+    }
+
+    /// Reads which deployments a run that hasn't finished waits on someone
+    /// to approve, where the host has approvals.
+    fn load_approvals(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some((full_name, api, provider)) =
+            read_session(self.model.read(cx).snapshot(), &self.env)
+        else {
+            return;
+        };
+        let waiting = self.selected().is_some_and(|run| {
+            run.awaiting_approval || matches!(run.state, CheckState::Pending | CheckState::Manual)
+        });
+        if !provider.can_approve_deployments() || !waiting {
+            self.approvals = None;
+            self.approvals_task = None;
+            return;
+        }
+        self.approvals_task = Some(cx.spawn(async move |this, cx| {
+            let result = provider.pending_approvals(&api, &full_name, id).await;
+            let _ = this.update(cx, |this, cx| {
+                this.approvals_task = None;
+                if this.selected == Some(id) {
+                    this.approvals = Some((id, result.map_err(|e| e.to_string().into())));
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Approves or rejects every deployment the selected run waits on that
+    /// this account may decide, with `comment`.
+    pub fn review_deployments(&mut self, approve: bool, comment: String, cx: &mut Context<Self>) {
+        let approvals: Vec<PendingApproval> = self
+            .pending_approvals()
+            .iter()
+            .filter(|a| a.can_approve != Some(false))
+            .cloned()
+            .collect();
+        // One decision at a time: a second click while one is being sent
+        // mustn't send it again.
+        if approvals.is_empty() || self.acting || self.reviewing.is_some() {
+            return;
+        }
+        // What is being read was read before this decision.
+        self.approvals_task = None;
+        let gitlab = self.kind == Some(ProviderKind::GitLab);
+        let done = match (approve, gitlab) {
+            // GitLab leaves a manual deploy job waiting for its Run.
+            (true, true) => "Approved. A deploy job that waits to be run by hand still needs Run.",
+            (true, false) => "Approved. The deployment starts in a moment.",
+            (false, _) => "Rejected. The run won't deploy there.",
+        };
+        self.act(
+            move |provider, api, full_name, id| {
+                Box::pin(async move {
+                    provider
+                        .review_deployments(api, full_name, id, &approvals, approve, &comment)
+                        .await
+                })
+            },
+            done,
+            cx,
+        );
+        // Only when it was sent: without an account nothing is.
+        if self.acting {
+            self.reviewing = Some(approve);
+        }
     }
 
     /// Reads a run's artifacts, unless they're read and the run is done.
@@ -721,12 +896,14 @@ impl RunsView {
         else {
             return;
         };
+        let file_name = self.log_file_name(&job);
         self.log = Some((run, job.clone(), None));
         self.log_task = Some(cx.spawn(async move |this, cx| {
             let result = provider.ci_job_log(&api, &full_name, run, &job).await;
+            // Read once, off the main thread: a log can be tens of MB.
             let log = cx
                 .background_executor()
-                .spawn(async move { result.map(|text| job_log(&text)) })
+                .spawn(async move { result.map(|text| Arc::new(JobLog::parse(&text))) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.log_task = None;
@@ -734,7 +911,10 @@ impl RunsView {
                     && *r == run
                     && *j == job
                 {
-                    *slot = Some(log.map_err(|e| e.to_string().into()));
+                    *slot = Some(match log {
+                        Ok(log) => Ok(cx.new(|cx| LogViewer::new(log, file_name, cx))),
+                        Err(error) => Err(error.to_string().into()),
+                    });
                 }
                 cx.notify();
             });
@@ -742,12 +922,55 @@ impl RunsView {
         cx.notify();
     }
 
-    /// The open log's job id and its lines, once read.
+    /// The name Save Log… offers for a job's log: the run's and the job's
+    /// names, made safe for a file name.
+    fn log_file_name(&self, job: &str) -> String {
+        let job_name = self
+            .jobs()
+            .and_then(|jobs| jobs.iter().find(|j| j.job.as_deref() == Some(job)))
+            .map_or_else(|| job.to_owned(), |j| j.name.clone());
+        let run = self.selected().map_or_default(|run| run.name.clone());
+        let name = if run.is_empty() {
+            job_name
+        } else {
+            format!("{run} - {job_name}")
+        };
+        let safe: String = name
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+                c if c.is_control() => '-',
+                c => c,
+            })
+            .collect();
+        // No leading dot, which would hide the file (a workflow with no
+        // name is called by its path, `.github/workflows/…`), and short
+        // enough for a file name.
+        let mut safe = safe.trim().trim_start_matches('.').trim_start();
+        let mut end = safe.len().min(200);
+        while !safe.is_char_boundary(end) {
+            end -= 1;
+        }
+        safe = safe[..end].trim_end();
+        format!("{}.log", if safe.is_empty() { "job" } else { safe })
+    }
+
+    /// The open log's job id and its viewer, once read.
     #[must_use]
-    pub fn open_log(&self) -> Option<(&str, Option<&JobLog>)> {
+    pub fn open_log(&self) -> Option<(&str, Option<&Entity<LogViewer>>)> {
         let (run, job, log) = self.log.as_ref()?;
         (Some(*run) == self.selected)
             .then(|| (job.as_str(), log.as_ref().and_then(|log| log.as_ref().ok())))
+    }
+
+    /// Opens Find in the open log, for ⌘F.
+    pub fn find_in_log(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((_, Some(viewer))) = self.open_log() else {
+            return false;
+        };
+        let viewer = viewer.clone();
+        viewer.update(cx, |viewer, cx| viewer.open_find(window, cx));
+        true
     }
 
     /// Runs the selected run again: only its failed jobs, or all of them.
@@ -759,6 +982,27 @@ impl RunsView {
             "Started again. It shows here once the host queues it.",
             cx,
         );
+    }
+
+    /// Starts a job of the selected run that waits to be run by hand.
+    pub fn play(&mut self, job: String, cx: &mut Context<Self>) {
+        self.play = Play::Starting(job.clone());
+        self.act(
+            move |provider, api, full_name, _| {
+                Box::pin(async move { provider.play_ci_job(api, full_name, &job).await })
+            },
+            "Started. The job shows as running in a moment.",
+            cx,
+        );
+    }
+
+    /// The job being started by hand, by id.
+    #[must_use]
+    pub fn playing(&self) -> Option<&str> {
+        match &self.play {
+            Play::Starting(job) => Some(job),
+            _ => None,
+        }
     }
 
     /// Stops the selected run.
@@ -799,12 +1043,30 @@ impl RunsView {
             let _ = this.update(cx, |this, cx| {
                 this.acting = false;
                 this.action_task = None;
+                if matches!(this.play, Play::Starting(_)) {
+                    this.play = Play::Idle;
+                }
+                let reviewed = this.reviewing.take().is_some();
                 match result {
                     Ok(()) => {
+                        if reviewed {
+                            // Decided: nothing read before it is shown
+                            // again, and its comment isn't sent twice.
+                            this.approvals = None;
+                            this.approvals_task = None;
+                            this.approval_comment = None;
+                        }
                         this.notice = Some((true, done.into()));
                         this.load(cx);
                     }
-                    Err(error) => this.notice = Some((false, error.to_string().into())),
+                    Err(error) => {
+                        this.notice = Some((false, error.to_string().into()));
+                        // Some of them may have been decided, or someone
+                        // else decided meanwhile: read what still waits.
+                        if reviewed && this.selected == Some(id) {
+                            this.load_approvals(id, cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -853,7 +1115,13 @@ impl RunsView {
                     cx,
                 );
             };
-            let color = check_color(run.state, cx);
+            let approvals = this.pending_approvals().to_vec();
+            let waiting = run.awaiting_approval || !approvals.is_empty();
+            let color = if waiting {
+                c.info.into()
+            } else {
+                check_color(run.state, cx)
+            };
             let gitlab = this.kind == Some(ProviderKind::GitLab);
             // Bitbucket starts a whole new pipeline on the same commit.
             let bitbucket = this.kind == Some(ProviderKind::Bitbucket);
@@ -972,6 +1240,33 @@ impl RunsView {
                                     .text_color(c.muted_foreground)
                                     .child(state_label(job.state)),
                             )
+                            .when_some(
+                                job.job.clone().filter(|_| {
+                                    this.play != Play::Unsupported
+                                        && job.state == CheckState::Manual
+                                }),
+                                |row, id| {
+                                    let entity = entity.clone();
+                                    let starting = this.playing() == Some(id.as_str());
+                                    row.child(
+                                        Button::new(("runs.job.play", index))
+                                            .variant(ButtonVariant::Outline)
+                                            .size(ButtonSize::Sm)
+                                            .child(
+                                                lucide(LucideIcon::Play)
+                                                    .size(px(12.))
+                                                    .text_color(c.foreground),
+                                            )
+                                            .label(if starting { "Starting…" } else { "Run" })
+                                            .disabled(this.acting)
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let id = id.clone();
+                                                entity.update(cx, |this, cx| this.play(id, cx));
+                                            }),
+                                    )
+                                },
+                            )
                             .when_some(job_url, |this, url| {
                                 this.child(
                                     div()
@@ -1039,9 +1334,6 @@ impl RunsView {
                         if !notes.is_empty() {
                             list = list.child(render_annotations(&entity, index, &notes, &theme));
                         }
-                        if is_open && let Some((_, log)) = &open {
-                            list = list.child(render_log(log.as_ref(), &theme));
-                        }
                     }
                     list.into_any_element()
                 }
@@ -1070,67 +1362,104 @@ impl RunsView {
                     &theme,
                 )
             });
-            div()
-                .id("runs.detail")
-                .size_full()
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(16.))
-                        .p(px(20.))
-                        .max_w(px(760.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(
-                                    lucide(check_icon(run.state))
-                                        .size(px(20.))
-                                        .text_color(color),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_lg()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child(run.title.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(meta("Status", state_label(run.state).to_owned()))
-                                .child(meta(
-                                    if gitlab { "Pipeline" } else { "Workflow" },
-                                    run.name.clone(),
-                                ))
-                                .child(meta("Branch", run.branch.clone()))
-                                .child(meta("Commit", short))
-                                .child(meta("Trigger", trigger(&run.event)))
-                                .when_some(run.actor.clone(), |this, actor| {
-                                    this.child(meta("Started by", actor))
+            // The open log, below the run: its list scrolls on its own, so
+            // it isn't inside the page's scrolling.
+            let log_panel =
+                this.log
+                    .as_ref()
+                    .filter(|(r, ..)| *r == run.id)
+                    .map(|(_, job, log)| {
+                        let name = this
+                            .jobs()
+                            .and_then(|jobs| jobs.iter().find(|j| j.job.as_ref() == Some(job)))
+                            .map_or_else(|| job.clone(), |j| j.name.clone());
+                        render_log(&entity, job.clone(), name, log.as_ref(), &theme)
+                    });
+            let page = div().id("runs.detail").w_full().overflow_y_scroll().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .p(px(20.))
+                    .max_w(px(760.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                lucide(if waiting {
+                                    LucideIcon::ShieldAlert
+                                } else {
+                                    check_icon(run.state)
                                 })
-                                .child(meta("Started", when(&run.created_at))),
+                                .size(px(20.))
+                                .text_color(color),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_lg()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(run.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(meta("Status", run_label(&run, &approvals)))
+                            .child(meta(
+                                if gitlab { "Pipeline" } else { "Workflow" },
+                                run.name.clone(),
+                            ))
+                            .child(meta("Branch", run.branch.clone()))
+                            .child(meta("Commit", short))
+                            .child(meta("Trigger", trigger(&run.event)))
+                            .when_some(run.actor.clone(), |this, actor| {
+                                this.child(meta("Started by", actor))
+                            })
+                            .child(meta("Started", when(&run.created_at))),
+                    )
+                    .when(!approvals.is_empty(), |page| {
+                        page.child(render_approvals(
+                            &entity,
+                            &approvals,
+                            this.approval_comment.as_ref(),
+                            this.reviewing,
+                            this.acting,
+                            &theme,
+                        ))
+                    })
+                    .child(actions)
+                    .when_some(this.notice.clone(), |this, (ok, text)| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(if ok {
+                                    c.muted_foreground
+                                } else {
+                                    c.destructive
+                                })
+                                .child(text),
                         )
-                        .child(actions)
-                        .when_some(this.notice.clone(), |this, (ok, text)| {
-                            this.child(
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
                                 div()
                                     .text_sm()
-                                    .text_color(if ok {
-                                        c.muted_foreground
-                                    } else {
-                                        c.destructive
-                                    })
-                                    .child(text),
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Jobs"),
                             )
-                        })
-                        .child(
+                            .child(jobs),
+                    )
+                    .when_some(artifacts, |this, artifacts| {
+                        this.child(
                             div()
                                 .flex()
                                 .flex_col()
@@ -1139,94 +1468,253 @@ impl RunsView {
                                     div()
                                         .text_sm()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child("Jobs"),
+                                        .child("Artifacts"),
                                 )
-                                .child(jobs),
+                                .child(artifacts),
                         )
-                        .when_some(artifacts, |this, artifacts| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child("Artifacts"),
-                                    )
-                                    .child(artifacts),
-                            )
-                        }),
-                )
-                .into_any_element()
+                    }),
+            );
+            match log_panel {
+                Some(panel) => {
+                    Resizable::new("runs.log-split", "Resize run and log", px(this.log_split))
+                        .vertical()
+                        .first(page.size_full())
+                        .second(panel)
+                        .first_limits(PaneLimits::new(px(120.), px(2000.)))
+                        .second_limits(PaneLimits::new(px(200.), px(4000.)))
+                        .on_resize(cx.listener(|this, height: &gpui_kit::Pixels, _, cx| {
+                            this.log_split = f32::from(*height);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
+                None => page.h_full().into_any_element(),
+            }
         })
     }
 }
 
-/// An open job log: its last lines in a monospaced block, errors in red.
-fn render_log(log: Option<&Result<JobLog, SharedString>>, theme: &UiTheme) -> gpui_kit::Div {
+/// The deployments a run waits on someone to approve, who may, and Approve
+/// and Reject with a comment for an account that may decide.
+fn render_approvals(
+    entity: &Entity<RunsView>,
+    approvals: &[PendingApproval],
+    comment: Option<&Entity<InputState>>,
+    reviewing: Option<bool>,
+    acting: bool,
+    theme: &UiTheme,
+) -> AnyElement {
     let c = &theme.colors;
-    let block = div()
-        .mx(px(8.))
-        .mb(px(6.))
-        .p(px(10.))
-        .rounded(px(6.))
+    let mut environments: Vec<&str> = approvals
+        .iter()
+        .map(|a| a.environment.as_str())
+        .filter(|e| !e.is_empty())
+        .collect();
+    environments.dedup();
+    let title = if environments.is_empty() {
+        "Waiting for approval".to_owned()
+    } else {
+        format!("Waiting for approval: {}", environments.join(", "))
+    };
+    let mut reviewers: Vec<&str> = approvals
+        .iter()
+        .flat_map(|a| a.reviewers.iter().map(String::as_str))
+        .collect();
+    reviewers.sort_unstable();
+    reviewers.dedup();
+    let can_decide = approvals.iter().any(|a| a.can_approve != Some(false));
+    let unknown = approvals.iter().all(|a| a.can_approve.is_none());
+    // Approve and Reject decide only those this account may: say which,
+    // when that isn't all of them.
+    let mut mine: Vec<&str> = approvals
+        .iter()
+        .filter(|a| a.can_approve != Some(false))
+        .map(|a| a.environment.as_str())
+        .filter(|e| !e.is_empty())
+        .collect();
+    mine.dedup();
+    let partly = can_decide && approvals.iter().any(|a| a.can_approve == Some(false));
+    let note: Option<SharedString> = if !can_decide {
+        Some("You aren't one of the reviewers for this deployment.".into())
+    } else if partly && !mine.is_empty() {
+        Some(format!("You decide only: {}.", mine.join(", ")).into())
+    } else if unknown {
+        Some("The host checks whether you may approve when you decide.".into())
+    } else {
+        None
+    };
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .p(px(12.))
+        .rounded(px(8.))
         .border_1()
-        .border_color(c.border)
-        .bg(c.muted.opacity(0.5))
-        .text_xs();
-    match log {
-        None => block
-            .text_color(c.muted_foreground)
-            .child("Reading the log…"),
-        Some(Err(error)) => block.text_color(c.destructive).child(error.clone()),
-        Some(Ok(log)) if log.lines.is_empty() => block
-            .text_color(c.muted_foreground)
-            .child("The log is empty."),
-        Some(Ok(log)) => block
-            .flex()
-            .flex_col()
-            .when(log.total > log.lines.len(), |this| {
-                this.child(
+        .border_color(c.info.opacity(0.4))
+        .bg(c.info.opacity(0.08))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    lucide(LucideIcon::ShieldAlert)
+                        .size(px(15.))
+                        .text_color(c.info),
+                )
+                .child(
                     div()
-                        .pb(px(6.))
-                        .text_color(c.muted_foreground)
-                        .child(format!(
-                            "The last {} of {} lines. Open in Browser for the rest.",
-                            log.lines.len(),
-                            log.total
-                        )),
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(title),
+                ),
+        )
+        .when(!reviewers.is_empty(), |block| {
+            block.child(
+                div()
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .child(format!("Reviewers: {}", reviewers.join(", "))),
+            )
+        })
+        .when_some(note, |block, note| {
+            block.child(div().text_xs().text_color(c.muted_foreground).child(note))
+        });
+    if can_decide {
+        let busy = acting || reviewing.is_some();
+        let comment = comment.cloned();
+        let read = comment.clone();
+        let approve = entity.clone();
+        let reject = entity.clone();
+        let reject_comment = read.clone();
+        block = block
+            .when_some(comment, |block, comment| {
+                block.child(
+                    Input::new(&comment).aria_label("Comment for the deployment's reviewers"),
                 )
             })
             .child(
-                // Long lines scroll sideways rather than wrap, as in a
-                // terminal.
                 div()
-                    .id("runs.log.lines")
-                    .overflow_x_scroll()
-                    .font_family(theme.fonts.mono.clone())
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .children(log.lines.iter().map(|line| {
-                                div()
-                                    .whitespace_nowrap()
-                                    .when(line.error, |this| this.text_color(c.destructive))
-                                    .child(if line.text.is_empty() {
-                                        " ".to_owned()
-                                    } else {
-                                        line.text.clone()
-                                    })
-                            })),
+                        Button::new("runs.approve")
+                            .size(ButtonSize::Sm)
+                            .child(
+                                lucide(LucideIcon::Check)
+                                    .size(px(14.))
+                                    .text_color(c.primary_foreground),
+                            )
+                            .label(if reviewing == Some(true) {
+                                "Approving…"
+                            } else {
+                                "Approve and Deploy"
+                            })
+                            .disabled(busy)
+                            .on_click(move |_, _, cx| {
+                                let text = read
+                                    .as_ref()
+                                    .map_or_default(|c| c.read(cx).value().to_string());
+                                approve.update(cx, |this, cx| {
+                                    this.review_deployments(true, text, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("runs.reject")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label(if reviewing == Some(false) {
+                                "Rejecting…"
+                            } else {
+                                "Reject"
+                            })
+                            .disabled(busy)
+                            .on_click(move |_, _, cx| {
+                                let text = reject_comment
+                                    .as_ref()
+                                    .map_or_default(|c| c.read(cx).value().to_string());
+                                reject.update(cx, |this, cx| {
+                                    this.review_deployments(false, text, cx);
+                                });
+                            }),
                     ),
-            ),
+            );
     }
+    block.into_any_element()
+}
+
+/// The open job's log: its name and a close button over the log, or a
+/// note while it's read or if it can't be.
+fn render_log(
+    entity: &Entity<RunsView>,
+    job: String,
+    name: String,
+    log: Option<&LogResult>,
+    theme: &UiTheme,
+) -> gpui_kit::Div {
+    let c = &theme.colors;
+    let entity = entity.clone();
+    let header = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(6.))
+        .border_b_1()
+        .border_color(c.border)
+        .child(
+            lucide(LucideIcon::ScrollText)
+                .size(px(14.))
+                .text_color(c.muted_foreground),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(format!("{name} log")),
+        )
+        .child(
+            Button::new("runs.log.close")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::IconSm)
+                .aria_label("Close Log")
+                .child(lucide(LucideIcon::X).size(px(14.)).text_color(c.foreground))
+                .on_click(move |_, _, cx| {
+                    let job = job.clone();
+                    entity.update(cx, |this, cx| this.toggle_log(job, cx));
+                }),
+        );
+    let body = match log {
+        None => div()
+            .p(px(12.))
+            .text_xs()
+            .text_color(c.muted_foreground)
+            .child("Reading the log…")
+            .into_any_element(),
+        Some(Err(error)) => div()
+            .p(px(12.))
+            .text_xs()
+            .text_color(c.destructive)
+            .child(error.clone())
+            .into_any_element(),
+        Some(Ok(viewer)) => viewer.clone().into_any_element(),
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .border_t_1()
+        .border_color(c.border)
+        .child(header)
+        .child(div().flex_1().min_h_0().child(body))
 }
 
 /// `~/Downloads`, where the save panel starts.
-fn downloads_dir() -> PathBuf {
+pub(crate) fn downloads_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
     let downloads = home.join("Downloads");
     if downloads.is_dir() { downloads } else { home }
@@ -1423,8 +1911,43 @@ fn trigger(event: &str) -> String {
     }
 }
 
+/// A workflow file as `branch` has it, else as the work tree has it.
+fn workflow_file(repository: &Repository, branch: Option<&str>, path: &str) -> Option<String> {
+    branch
+        // The branch by its full name, so a tag of the same name isn't read.
+        .and_then(|branch| {
+            repository
+                .file_at(&format!("refs/heads/{branch}"), path)
+                .ok()
+                .flatten()
+        })
+        .or_else(|| {
+            repository
+                .work_dir()
+                .and_then(|root| std::fs::read_to_string(root.join(path)).ok())
+        })
+}
+
 fn when(text: &str) -> String {
     parse_time(text).map_or_else(|| text.get(..10).unwrap_or(text).to_owned(), ago)
+}
+
+/// A run's status in words: for one waiting on an approval, which
+/// environments it waits for, once they're read.
+fn run_label(run: &CiRun, approvals: &[PendingApproval]) -> String {
+    let mut environments: Vec<&str> = approvals
+        .iter()
+        .map(|a| a.environment.as_str())
+        .filter(|e| !e.is_empty())
+        .collect();
+    environments.dedup();
+    if !approvals.is_empty() && !environments.is_empty() {
+        format!("Waiting for approval: {}", environments.join(", "))
+    } else if !approvals.is_empty() || run.awaiting_approval {
+        "Waiting for approval".to_owned()
+    } else {
+        state_label(run.state).to_owned()
+    }
 }
 
 fn state_label(state: CheckState) -> &'static str {
@@ -1433,17 +1956,22 @@ fn state_label(state: CheckState) -> &'static str {
         CheckState::Success => "Passed",
         CheckState::Failure => "Failed",
         CheckState::Skipped => "Cancelled or skipped",
+        CheckState::Manual => "Waiting to be run by hand",
     }
 }
 
 impl Render for RunsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.approval_comment.is_none() {
+            self.approval_comment =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder("Comment (optional)")));
+        }
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let going = self
             .runs
             .iter()
-            .filter(|run| run.state == CheckState::Pending)
+            .filter(|run| run.state == CheckState::Pending && !run.awaiting_approval)
             .count();
         let body = match &self.status {
             Status::Loading if self.runs.is_empty() => Self::placeholder(
@@ -1482,13 +2010,22 @@ impl Render for RunsView {
                 for run in &self.runs {
                     let id = run.id;
                     let is_selected = self.selected == Some(id);
-                    let color = check_color(run.state, cx);
+                    let waiting = run.awaiting_approval
+                        || (is_selected && !self.pending_approvals().is_empty());
+                    let color = if waiting {
+                        c.info.into()
+                    } else {
+                        check_color(run.state, cx)
+                    };
                     let mut details = vec![run.name.clone()];
                     if !run.branch.is_empty() {
                         details.push(run.branch.clone());
                     }
                     if !run.event.is_empty() {
                         details.push(trigger(&run.event).to_lowercase());
+                    }
+                    if waiting {
+                        details.insert(0, "Waiting for approval".to_owned());
                     }
                     list = list.child(
                         div()
@@ -1515,9 +2052,13 @@ impl Render for RunsView {
                                     .justify_center()
                                     .bg(color.opacity(0.14))
                                     .child(
-                                        lucide(check_icon(run.state))
-                                            .size(px(14.))
-                                            .text_color(color),
+                                        lucide(if waiting {
+                                            LucideIcon::ShieldAlert
+                                        } else {
+                                            check_icon(run.state)
+                                        })
+                                        .size(px(14.))
+                                        .text_color(color),
                                     ),
                             )
                             .child(
@@ -1650,12 +2191,52 @@ impl Render for RunsView {
             .flex_col()
             .child(toolbar)
             .child(div().flex_1().min_h_0().child(body))
+            .child(self.render_inputs(window, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_TAIL, job_log, trigger};
+    use bonsai_providers::{CheckState, CiRun, PendingApproval};
+
+    use super::{run_label, trigger};
+
+    #[test]
+    fn says_which_environments_a_run_waits_for() {
+        let mut run = CiRun {
+            id: 1,
+            name: "Deploy".into(),
+            title: "Ship".into(),
+            branch: "main".into(),
+            sha: "abc".into(),
+            event: "push".into(),
+            state: CheckState::Pending,
+            created_at: String::new(),
+            url: String::new(),
+            actor: None,
+            awaiting_approval: false,
+        };
+        assert_eq!(run_label(&run, &[]), "In progress");
+        run.awaiting_approval = true;
+        assert_eq!(run_label(&run, &[]), "Waiting for approval");
+        let approval = |environment: &str| PendingApproval {
+            id: "1".into(),
+            environment: environment.into(),
+            can_approve: Some(true),
+            reviewers: Vec::new(),
+        };
+        assert_eq!(
+            run_label(&run, &[approval("production"), approval("staging")]),
+            "Waiting for approval: production, staging"
+        );
+        // GitLab's manual jobs wait too, once a deployment is found.
+        run.awaiting_approval = false;
+        run.state = CheckState::Manual;
+        assert_eq!(
+            run_label(&run, &[approval("production")]),
+            "Waiting for approval: production"
+        );
+    }
 
     #[test]
     fn names_what_started_a_run() {
@@ -1665,60 +2246,5 @@ mod tests {
         assert_eq!(trigger("workflow_dispatch"), "Run by hand");
         assert_eq!(trigger("merge_group"), "Merge group");
         assert_eq!(trigger(""), "");
-    }
-
-    #[test]
-    fn cleans_gitlab_sections_and_keeps_the_tail() {
-        let text = "\u{1b}[0Ksection_start:1700000000:step_script\r\u{1b}[0K\u{1b}[36;1m$ cargo test\u{1b}[0;m\n\
-                    thread 'main' panicked at src/lib.rs:4:5\n\
-                    \u{1b}[0Ksection_end:1700000001:step_script\r\u{1b}[0K\n\
-                    fatal: not a git repository\n";
-        let log = job_log(text);
-        let lines: Vec<(&str, bool)> = log
-            .lines
-            .iter()
-            .map(|line| (line.text.as_str(), line.error))
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                ("$ cargo test", false),
-                ("thread 'main' panicked at src/lib.rs:4:5", true),
-                ("fatal: not a git repository", true),
-            ]
-        );
-
-        let many = (0..LOG_TAIL + 5).fold(String::new(), |mut text, n| {
-            text.push_str("line ");
-            text.push_str(&n.to_string());
-            text.push('\n');
-            text
-        });
-        let log = job_log(&many);
-        assert_eq!(log.total, LOG_TAIL + 5);
-        assert_eq!(log.lines.len(), LOG_TAIL);
-        assert_eq!(log.lines[0].text, "line 5");
-    }
-
-    #[test]
-    fn cleans_gitea_and_forgejo_runner_groups() {
-        let text = "2026-12-08T21:58:01.1234567Z ::group::Run pytest -q\n\
-                    2026-12-08T21:58:02.1234567Z 1 failed, 14 passed in 0.42s\n\
-                    2026-12-08T21:58:03.1234567Z ::endgroup::\n\
-                    2026-12-08T21:58:04.1234567Z ::error::Process completed with exit code 1.\n";
-        let log = job_log(text);
-        let lines: Vec<(&str, bool)> = log
-            .lines
-            .iter()
-            .map(|line| (line.text.as_str(), line.error))
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                ("▸ Run pytest -q", false),
-                ("1 failed, 14 passed in 0.42s", false),
-                ("Process completed with exit code 1.", true),
-            ]
-        );
     }
 }

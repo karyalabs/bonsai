@@ -112,6 +112,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::Crosshair,
             ),
             tool(
+                "repository.check",
+                "Check for Damage",
+                "Find missing or corrupt objects, as after a disk error or an interrupted copy.",
+                LucideIcon::ShieldCheck,
+            ),
+            tool(
                 "repository.save-bundle",
                 "Save as Bundle",
                 "Back up every local branch and tag in one file, or move the repository without a server.",
@@ -218,6 +224,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 "Add Submodule",
                 "Nest another repository inside this one.",
                 LucideIcon::FolderTree,
+            ),
+            tool(
+                "repository.subtrees",
+                "Subtrees",
+                "Keep another repository's files in a folder, with its history, and pull or push its changes.",
+                LucideIcon::FolderGit2,
             ),
             tool(
                 "repository.settings",

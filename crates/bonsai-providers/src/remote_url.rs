@@ -62,7 +62,11 @@ fn azure_repository(host: &str, path: &str) -> Option<(String, String)> {
         ("dev.azure.com", [org, "_git", repo]) => (*org, *repo, *repo),
         (host, rest) => {
             let org = host.strip_suffix(".visualstudio.com")?;
-            let rest = rest.strip_prefix(&["DefaultCollection"]).unwrap_or(rest);
+            // Azure DevOps doesn't mind the case of its URLs.
+            let rest = match rest {
+                [first, rest @ ..] if first.eq_ignore_ascii_case("DefaultCollection") => rest,
+                rest => rest,
+            };
             match rest {
                 [project, "_git", repo] => (org, *project, *repo),
                 ["_git", repo] => (org, *repo, *repo),
@@ -130,6 +134,7 @@ mod tests {
             "git@ssh.dev.azure.com:v3/fabrikam/Fiber%20Cloud/app",
             "https://fabrikam.visualstudio.com/Fiber%20Cloud/_git/app",
             "https://fabrikam.visualstudio.com/DefaultCollection/Fiber%20Cloud/_git/app",
+            "https://fabrikam.visualstudio.com/defaultcollection/Fiber%20Cloud/_git/app",
             "fabrikam@vs-ssh.visualstudio.com:v3/fabrikam/Fiber%20Cloud/app",
         ] {
             expect(url, "dev.azure.com", "fabrikam/Fiber Cloud/app");

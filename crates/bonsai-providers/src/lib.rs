@@ -4,18 +4,25 @@
 
 mod azure_devops;
 mod bitbucket;
+mod conditional;
 mod gitea;
 mod github;
 mod gitlab;
 mod http;
+mod mini_yaml;
 mod oauth;
+mod pull_inbox;
 mod readiness;
 mod remote_url;
+mod run_inputs;
+mod search;
+mod token;
 mod types;
 mod web_links;
 
 pub use azure_devops::AzureDevOps;
 pub use bitbucket::{Bitbucket, BitbucketCredential};
+pub use conditional::ConditionalClient;
 pub use gitea::Gitea;
 pub use github::{DeviceCode, DevicePoll, GitHub};
 pub use gitlab::GitLab;
@@ -26,6 +33,12 @@ pub use http::{
 pub use oauth::{Pkce, Tokens};
 pub use readiness::{Bypass, ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
 pub use remote_url::hosted_repository;
+pub use run_inputs::{
+    BITBUCKET_CUSTOM, InputKind, InputValue, RunInputs, WorkflowInput, bitbucket_custom_pipelines,
+    workflow_inputs,
+};
+pub use search::ItemSearch;
+pub use token::{Expiry, Shortfall, TokenInfo, TokenKind};
 /// Azure DevOps helpers for the app: its host, an account's organization
 /// or a server's collection, where it lives,
 /// and a repository's web page.
@@ -33,13 +46,15 @@ pub mod azure {
     pub use crate::azure_devops::{HOST, Instance, collection, organization, web_home};
 }
 pub use types::{
-    Account, AnnotationLevel, AssetUpload, Capabilities, ChangedFile, Check, CheckState,
+    Account, AnnotationLevel, AssetUpload, AttachTo, Capabilities, ChangedFile, Check, CheckState,
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
     FileViews, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
-    Label, LastReview, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest,
-    NewRelease, NewRepository, Notification, NotificationSubject, Page, Person, Provider,
-    ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, RepositoryScope, Result, StateFilter, TimelineEvent,
-    Verdict, Workflow, commit_title, count_lines, draft_title, reaction_emoji,
+    Label, LastReview, LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue,
+    NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject,
+    Page, PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS,
+    RangeStart, Reaction, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
+    RepositoryScope, Result, ReviewState, Reviewer, ReviewerStatus, StateFilter, TimelineEvent,
+    Verdict, Workflow, attachment_markdown, commit_title, count_lines, draft_title, is_image_name,
+    path_on_host, reaction_emoji, url_on_host,
 };
 pub use web_links::WebRepository;

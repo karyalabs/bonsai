@@ -4,14 +4,16 @@
 use std::sync::Arc;
 
 use bonsai_keychain::Secret;
-use bonsai_providers::{HttpClient, Issue, NewIssue};
+use bonsai_providers::{AttachTo, HttpClient, Issue, ItemKind, NewIssue};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, Styled, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, EventEmitter, ExternalPaths, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     accounts::{Accounts, account_provider},
+    attach::{self, AttachSession, Finished},
     hosted::Target,
     templates::{self, Template},
     ui::{
@@ -48,6 +50,8 @@ pub struct NewIssueSheet {
     template_menu: Entity<MenuState>,
     phase: Phase,
     error: Option<SharedString>,
+    /// Files being attached to the description.
+    uploading: usize,
     tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -90,6 +94,7 @@ impl NewIssueSheet {
             template_menu: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(300.))),
             phase: Phase::Form,
             error: None,
+            uploading: 0,
             tasks: Vec::new(),
             _subscriptions: subscriptions,
         }
@@ -162,7 +167,80 @@ impl NewIssueSheet {
 
     #[must_use]
     pub fn can_submit(&self, cx: &gpui_kit::App) -> bool {
-        self.phase == Phase::Form && !self.title.read(cx).value().trim().is_empty()
+        self.phase == Phase::Form
+            && self.uploading == 0
+            && !self.title.read(cx).value().trim().is_empty()
+    }
+
+    /// Whether files can be attached to the description: on hosts that
+    /// take them before the issue exists.
+    #[must_use]
+    pub fn can_attach(&self) -> bool {
+        account_provider(&self.target.connected.account, self.client.clone())
+            .can_upload_attachments(AttachTo::New(ItemKind::Issue))
+    }
+
+    /// The files being attached.
+    #[must_use]
+    pub fn uploading(&self) -> usize {
+        self.uploading
+    }
+
+    #[must_use]
+    pub fn description(&self) -> &Entity<TextareaState> {
+        &self.body
+    }
+
+    /// Asks for files to attach to the description.
+    pub fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = attach::pick(cx, window, Self::attach_files);
+        self.tasks.push(task);
+    }
+
+    /// Uploads files for the description, each at the caret.
+    pub fn attach_files(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_attach() {
+            attach::discard(&paths);
+            return;
+        }
+        let Some(token) = self.token.clone() else {
+            attach::discard(&paths);
+            self.error = Some("This account has no token. Sign in again in Accounts.".into());
+            cx.notify();
+            return;
+        };
+        let connected = &self.target.connected;
+        let session = AttachSession {
+            provider: account_provider(&connected.account, self.client.clone()),
+            api: connected.api_token(&token),
+            full_name: self.target.full_name.clone(),
+            to: AttachTo::New(ItemKind::Issue),
+        };
+        let body = self.body.clone();
+        let (tasks, error) = attach::upload(&body, session, paths, window, cx, Self::attached);
+        self.uploading += tasks.len();
+        self.tasks.extend(tasks);
+        self.error = error.map(Into::into);
+        cx.notify();
+    }
+
+    fn attached(&mut self, finished: Finished, window: &mut Window, cx: &mut Context<Self>) {
+        self.uploading = self.uploading.saturating_sub(1);
+        let with = match &finished.result {
+            Ok(markdown) => markdown.as_str(),
+            Err(error) => {
+                self.error = Some(error.clone().into());
+                ""
+            }
+        };
+        let body = self.body.clone();
+        attach::finish_in(&body, &finished.placeholder, with, window, cx);
+        cx.notify();
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
@@ -239,6 +317,8 @@ impl Render for NewIssueSheet {
                 .into_any_element();
         }
         let creating = self.phase == Phase::Creating;
+        let can_attach = self.can_attach();
+        let view = cx.entity();
         div()
             .flex()
             .flex_col()
@@ -256,7 +336,38 @@ impl Render for NewIssueSheet {
                     &theme,
                 )))
             })
-            .child(Textarea::new(&self.body).aria_label("Description"))
+            .child({
+                let description = div().id("new-issue.body").child(
+                    Textarea::new(&self.body).aria_label("Description").when(
+                        can_attach,
+                        |textarea| {
+                            let view = view.clone();
+                            textarea.on_paste(move |item, window, cx| {
+                                let Some(paths) = attach::pasted_files(item) else {
+                                    return false;
+                                };
+                                view.update(cx, |this, cx| this.attach_files(paths, window, cx));
+                                true
+                            })
+                        },
+                    ),
+                );
+                if can_attach {
+                    description.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.attach_files(paths.paths().to_vec(), window, cx);
+                    }))
+                } else {
+                    description
+                }
+            })
+            .when(can_attach, |this| {
+                this.child(div().flex().child(attach::button(
+                    "new-issue.attach",
+                    self.uploading,
+                    cx.listener(|this, _, window, cx| this.pick_files(window, cx)),
+                    cx,
+                )))
+            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
             })

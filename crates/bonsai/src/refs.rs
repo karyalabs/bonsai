@@ -43,6 +43,12 @@ pub enum RefDialog {
     CreateBranch {
         start: Option<String>,
     },
+    /// A new branch at commit `start`, named from its `summary`, then New
+    /// Pull Request for it.
+    PullFromHere {
+        start: String,
+        summary: String,
+    },
     RenameBranch {
         name: String,
     },
@@ -81,6 +87,11 @@ pub enum RefDialog {
         branch: String,
     },
     DeleteRemoteTag {
+        remote: String,
+        name: String,
+    },
+    /// Pushes a tag over the remote's tag of that name, as after moving it.
+    ReplaceRemoteTag {
         remote: String,
         name: String,
     },
@@ -131,6 +142,18 @@ pub enum RefDialog {
     Integrate {
         revision: String,
     },
+    /// Add a subtree, or pull or push one.
+    Subtrees,
+    /// Who made an annotated tag, its message, and whether its signature
+    /// holds up.
+    CheckTag {
+        name: String,
+    },
+    /// Merge several branches into the current one in one merge commit.
+    MergeSeveral {
+        /// The branches to choose from, local ones first.
+        candidates: Vec<String>,
+    },
 }
 
 /// How a dropped branch comes into the current one.
@@ -180,6 +203,28 @@ impl Render for DraggedBranch {
     }
 }
 
+/// A branch name made from a title, such as `fix-the-sync-bar` for "Fix
+/// the sync bar": its first six words in lowercase, joined by hyphens,
+/// within `max` characters.
+#[must_use]
+pub fn branch_name_from_title(title: &str, max: usize) -> String {
+    let mut name = String::new();
+    for word in title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(6)
+    {
+        if !name.is_empty() && name.len() + 1 + word.len() > max {
+            break;
+        }
+        if !name.is_empty() {
+            name.push('-');
+        }
+        name.push_str(&word.to_ascii_lowercase());
+    }
+    name
+}
+
 /// What the panel asks its owner to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefsEvent {
@@ -195,6 +240,9 @@ pub enum RefsEvent {
     CreateRelease(String),
     /// Show this pull request in Pull Requests.
     ShowPullRequest(u64),
+    /// Push this new branch and open New Pull Request for it, titled
+    /// `title`.
+    CreatePullRequest { branch: String, title: String },
 }
 
 /// Something to switch to.
@@ -238,9 +286,409 @@ struct Inputs {
     message: Entity<TextareaState>,
     stash_message: Entity<InputState>,
     folder: Entity<InputState>,
+    /// Subtrees: the other repository, its branch and the folder here.
+    subtree_repository: Entity<InputState>,
+    subtree_branch: Entity<InputState>,
+    subtree_folder: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
+/// Check Tag's findings: the signature's verdict, who signed and who
+/// tagged, when, and the message.
+fn render_tag_check(check: &bonsai_git::TagCheck, theme: &UiTheme) -> gpui_kit::Div {
+    use bonsai_git::SignatureStatus as S;
+    let c = &theme.colors;
+    let (label, color, icon) = match check.signature.status {
+        S::Unsigned => ("Not signed", c.muted_foreground, LucideIcon::Shield),
+        S::Good => ("Verified", c.success, LucideIcon::ShieldCheck),
+        S::GoodUntrusted => (
+            "Untrusted key",
+            c.warning,
+            LucideIcon::ShieldExclamationPoint,
+        ),
+        S::Bad => ("Bad signature", c.destructive, LucideIcon::ShieldX),
+        S::Unknown => ("Can't check", c.muted_foreground, LucideIcon::Shield),
+    };
+    let when = check
+        .date
+        .and_then(|time| u64::try_from(time).ok())
+        .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
+        .map(crate::activity_panel::ago);
+    let row = |key: &'static str, value: String| {
+        div()
+            .flex()
+            .gap(px(8.))
+            .text_sm()
+            .child(
+                div()
+                    .w(px(72.))
+                    .flex_none()
+                    .text_color(c.muted_foreground)
+                    .child(key),
+            )
+            .child(div().min_w_0().child(value))
+    };
+    let raw =
+        matches!(check.signature.status, S::Bad | S::Unknown) && !check.signature.output.is_empty();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_sm()
+                .text_color(color)
+                .child(lucide(icon).size(px(16.)).text_color(color))
+                .child(label),
+        )
+        .children(check.notes.iter().map(|note| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .text_sm()
+                .text_color(c.warning)
+                .child(
+                    lucide(LucideIcon::TriangleExclamationPoint)
+                        .size(px(14.))
+                        .text_color(c.warning),
+                )
+                .child(div().min_w_0().child(note.clone()))
+        }))
+        .when_some(check.signature.signer.clone(), |this, signer| {
+            this.child(row("Key of", signer))
+        })
+        .when_some(check.tagger.clone(), |this, tagger| {
+            this.child(row(
+                "Tagged by",
+                match &when {
+                    Some(when) => format!("{tagger}, {when}"),
+                    None => tagger,
+                },
+            ))
+        })
+        .when(!check.message.is_empty(), |this| {
+            this.child(
+                div()
+                    .id("refs.check-tag.message")
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c.border)
+                    .p(px(8.))
+                    .text_sm()
+                    .whitespace_normal()
+                    .child(check.message.clone()),
+            )
+        })
+        .when(raw, |this| {
+            this.child(
+                div()
+                    .id("refs.check-tag.output")
+                    .max_h(px(96.))
+                    .overflow_y_scroll()
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .font_family(theme.fonts.mono.clone())
+                    .whitespace_normal()
+                    .child(check.signature.output.clone()),
+            )
+        })
+}
+
+/// What New Branch starts with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewHistory {
+    /// The start's commits, as usual.
+    Continue,
+    /// Nothing: no commits and no files.
+    Empty,
+    /// The start's files, staged, but none of its commits.
+    KeepFiles,
+}
+
+/// What the Subtrees dialog does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubtreeChoice {
+    action: bonsai_git::SubtreeAction,
+    /// Fold the other repository's history into one commit.
+    squash: bool,
+}
+
+impl Default for SubtreeChoice {
+    fn default() -> Self {
+        Self {
+            action: bonsai_git::SubtreeAction::Add,
+            squash: true,
+        }
+    }
+}
+
+/// The Integrate dialog's chosen merge options in a few words, for the
+/// folded Options line; empty when none is set.
+fn merge_options_summary(options: bonsai_git::MergeOptions, merging: bool) -> String {
+    let mut parts = Vec::new();
+    match options.prefer {
+        Some(bonsai_git::Side::Ours) => parts.push("keep mine"),
+        Some(bonsai_git::Side::Theirs) => parts.push("take theirs"),
+        None => {}
+    }
+    if options.ignore_space {
+        parts.push("ignore whitespace");
+    }
+    if options.no_commit && merging {
+        parts.push("stop before committing");
+    }
+    let mut summary = parts.join(", ");
+    if let Some(first) = summary.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    summary
+}
+
+/// A merge to try again: the revisions and how to merge them.
+type RefusedMerge = (Vec<String>, MergeMode, bonsai_git::MergeOptions);
+
+/// A merge preview being worked out, or worked out, for one revision.
+struct MergePreviewState {
+    revision: String,
+    generation: u64,
+    /// Whether the work tree had changes when asked, so a clean merge of
+    /// the commits might still be refused.
+    dirty: bool,
+    result: Option<Result<bonsai_git::MergePreview, String>>,
+    /// Rebasing onto it instead, commit by commit, once worked out.
+    rebase: Option<Result<bonsai_git::RebasePreview, String>>,
+    /// Stops the commit-by-commit check once no one is waiting for it.
+    cancel: bonsai_git::CancelToken,
+    /// Whether Rebase from the menu keeps the branch's merges, which the
+    /// commit-by-commit check can't replay.
+    keeps_merges: bool,
+}
+
+impl Drop for MergePreviewState {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// What merging a revision into the current branch would meet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MergeOutlook {
+    Checking,
+    /// No conflicts between the commits; `dirty` when the work tree has
+    /// changes that could still get in the way.
+    Clean {
+        dirty: bool,
+    },
+    Conflicts(Vec<String>),
+    /// Everything in it is already in the current branch.
+    AlreadyMerged,
+    /// The current branch only needs to move forward to it.
+    FastForward,
+}
+
+impl MergeOutlook {
+    fn from_preview(preview: &bonsai_git::MergePreview, dirty: bool) -> Self {
+        if preview.ahead == 0 {
+            Self::AlreadyMerged
+        } else if !preview.conflicts.is_empty() {
+            Self::Conflicts(preview.conflicts.clone())
+        } else if preview.behind == 0 {
+            Self::FastForward
+        } else {
+            Self::Clean { dirty }
+        }
+    }
+
+    /// The short badge beside Merge or Squash Merge, and whether it warns.
+    fn badge(&self, squash: bool) -> (String, bool) {
+        match self {
+            Self::Checking => ("Checking…".to_owned(), false),
+            Self::Clean { .. } => ("No conflicts".to_owned(), false),
+            Self::FastForward if squash => ("No conflicts".to_owned(), false),
+            Self::FastForward => ("Fast-forward".to_owned(), false),
+            Self::AlreadyMerged if squash => ("Nothing to merge".to_owned(), false),
+            Self::AlreadyMerged => ("Already merged".to_owned(), false),
+            Self::Conflicts(files) if files.len() == 1 => ("1 conflict".to_owned(), true),
+            Self::Conflicts(files) => (format!("{} conflicts", files.len()), true),
+        }
+    }
+
+    /// The badge beside Rebase: only a warning, since a rebase replays
+    /// commits one at a time and can stop where a merge wouldn't.
+    fn rebase_badge(&self) -> Option<(String, bool)> {
+        matches!(self, Self::Conflicts(_)).then(|| ("May conflict".to_owned(), true))
+    }
+
+    /// The Integrate dialog's line, and whether it warns.
+    fn note(&self, mode: IntegrateMode) -> Option<(String, bool)> {
+        let rebase = mode == IntegrateMode::Rebase;
+        Some(match self {
+            Self::Conflicts(files) if rebase => (
+                format!("May stop for conflicts in {}", file_list(files)),
+                true,
+            ),
+            Self::Conflicts(files) => (format!("Conflicts in {}", file_list(files)), true),
+            _ if rebase => return None,
+            Self::Checking => ("Checking for conflicts…".to_owned(), false),
+            Self::Clean { dirty: false } => ("Merges without conflicts".to_owned(), false),
+            Self::Clean { dirty: true } => (
+                "No conflicts between the commits, though your uncommitted changes could get in the way"
+                    .to_owned(),
+                false,
+            ),
+            Self::FastForward if mode == IntegrateMode::SquashMerge => {
+                ("Merges without conflicts".to_owned(), false)
+            }
+            Self::FastForward => ("Fast-forwards: no merge commit needed".to_owned(), false),
+            Self::AlreadyMerged => ("Already merged: there's nothing new to bring in".to_owned(), false),
+        })
+    }
+}
+
+/// A menu item's trailing badge, read from the panel as the menu draws,
+/// so it fills in when the preview lands without rebuilding the menu.
+fn outlook_badge(
+    item: MenuItem,
+    panel: WeakEntity<RefsPanel>,
+    revision: String,
+    badge: fn(&MergeOutlook) -> Option<(String, bool)>,
+) -> MenuItem {
+    item.trailing(move |_, cx| {
+        let shown = panel
+            .upgrade()
+            .and_then(|panel| panel.read(cx).merge_outlook(&revision))
+            .and_then(|outlook| badge(&outlook));
+        let c = UiTheme::read(cx).colors;
+        match shown {
+            Some((text, warns)) => div()
+                .text_xs()
+                .text_color(if warns { c.warning } else { c.muted_foreground })
+                .child(text)
+                .into_any_element(),
+            None => div().into_any_element(),
+        }
+    })
+}
+
+/// Rebase's badge: where replaying the branch's commits would first stop,
+/// or, when Git can't replay them one by one, whether merging would
+/// conflict.
+fn rebase_badge(item: MenuItem, panel: WeakEntity<RefsPanel>, revision: String) -> MenuItem {
+    item.trailing(move |_, cx| {
+        let shown = panel.upgrade().and_then(|panel| {
+            let panel = panel.read(cx);
+            let keeps_merges = panel
+                .merge_preview
+                .as_ref()
+                .is_some_and(|p| p.revision == revision && p.keeps_merges);
+            let outlook = if keeps_merges {
+                None
+            } else {
+                panel.rebase_outlook(&revision)
+            };
+            match outlook {
+                Some(RebaseOutlook::Checking) => Some(("Checking…".to_owned(), false)),
+                Some(RebaseOutlook::Ready(preview)) => match &preview.stop {
+                    Some(stop) => Some((
+                        format!("Stops at {} of {}", stop.position, preview.commits),
+                        true,
+                    )),
+                    None if preview.up_to_date() => Some(("Up to date".to_owned(), false)),
+                    None if preview.fast_forwards() => Some(("Fast-forward".to_owned(), false)),
+                    None if preview.commits == 0 => Some(("Nothing to replay".to_owned(), false)),
+                    None if preview.complete => Some(("No conflicts".to_owned(), false)),
+                    None => panel
+                        .merge_outlook(&revision)
+                        .and_then(|outlook| outlook.rebase_badge()),
+                },
+                None => panel
+                    .merge_outlook(&revision)
+                    .and_then(|outlook| outlook.rebase_badge()),
+            }
+        });
+        let c = UiTheme::read(cx).colors;
+        match shown {
+            Some((text, warns)) => div()
+                .text_xs()
+                .text_color(if warns { c.warning } else { c.muted_foreground })
+                .child(text)
+                .into_any_element(),
+            None => div().into_any_element(),
+        }
+    })
+}
+
+/// What replaying the current branch onto a revision would meet.
+enum RebaseOutlook<'a> {
+    Checking,
+    Ready(&'a bonsai_git::RebasePreview),
+}
+
+/// The Integrate dialog's line for a rebase, and whether it warns.
+fn rebase_note(preview: &bonsai_git::RebasePreview) -> Option<(String, bool)> {
+    let commits = |n: usize| {
+        if n == 1 {
+            "1 commit".to_owned()
+        } else {
+            format!("{n} commits")
+        }
+    };
+    Some(match &preview.stop {
+        Some(stop) => (
+            format!(
+                "Stops at commit {} of {}, “{}”, for conflicts in {}",
+                stop.position,
+                preview.commits,
+                stop.summary,
+                file_list(&stop.files)
+            ),
+            true,
+        ),
+        None if preview.up_to_date() => ("Up to date: nothing to rebase".to_owned(), false),
+        None if preview.fast_forwards() => (
+            "Fast-forward: the branch has no commits of its own".to_owned(),
+            false,
+        ),
+        None if preview.commits == 0 => (
+            "Nothing to replay: the target already has the branch's changes".to_owned(),
+            false,
+        ),
+        None if preview.complete => (
+            format!("Replays {} without conflicts", commits(preview.commits)),
+            false,
+        ),
+        None => return None,
+    })
+}
+
+/// Up to two file names, then how many more; folders only where two
+/// files share a name.
+pub(crate) fn file_list(files: &[String]) -> String {
+    let base = |path: &String| {
+        Path::new(path)
+            .file_name()
+            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned())
+    };
+    let shared = files
+        .iter()
+        .any(|a| files.iter().filter(|b| base(a) == base(b)).count() > 1);
+    let name = |path: &String| if shared { path.clone() } else { base(path) };
+    match files {
+        [] => String::new(),
+        [one] => name(one),
+        [one, two] => format!("{} and {}", name(one), name(two)),
+        [one, two, rest @ ..] => {
+            format!("{}, {} and {} more", name(one), name(two), rest.len())
+        }
+    }
+}
+
+#[allow(clippy::struct_excessive_bools)]
 pub struct RefsPanel {
     model: Entity<RepositoryModel>,
     menu: Entity<MenuState>,
@@ -253,10 +701,35 @@ pub struct RefsPanel {
     follow_up: Arc<Mutex<Option<RefDialog>>>,
     /// A worktree to open once the operation creating it succeeds.
     open_after: Arc<Mutex<Option<PathBuf>>>,
+    /// The operation creating a branch for a pull request, by name, then
+    /// the branch and the pull request's title.
+    pull_after: Option<(SharedString, String, String)>,
     inputs: Option<Inputs>,
     checkout_new: bool,
+    /// What a new branch starts with.
+    new_history: NewHistory,
     /// How the Integrate dialog brings a dropped branch in.
     integrate_mode: IntegrateMode,
+    /// What merging a revision into the current branch would meet, for
+    /// the menu and the Integrate dialog.
+    merge_preview: Option<MergePreviewState>,
+    /// Counts merge previews asked for, so a late answer can't land in a
+    /// newer one.
+    merge_preview_generation: u64,
+    /// What Subtrees does, and how.
+    subtree: SubtreeChoice,
+    /// The subtrees here, once read.
+    subtrees: Option<Result<Vec<bonsai_git::Subtree>, String>>,
+    /// Check Tag's findings, once read.
+    tag_check: Option<Result<bonsai_git::TagCheck, String>>,
+    /// Where the remote's tag points, for an open Replace on Remote.
+    remote_tag: Option<Result<bonsai_git::RemoteTag, String>>,
+    /// The branches ticked in Merge Branches, in the order ticked.
+    merge_chosen: Vec<String>,
+    /// A merge Git refused because the histories share no commit, for
+    /// Merge Anyway. Set by the merge itself, so it is only ever the one
+    /// whose refusal the notice shows.
+    unrelated: Arc<Mutex<Option<RefusedMerge>>>,
     /// For a rebase in the Integrate dialog: the branch's merges, for the
     /// revision they were counted against, and whether to keep them.
     branch_merges: Option<(String, bonsai_git::BranchMerges)>,
@@ -266,6 +739,12 @@ pub struct RefsPanel {
     /// was closed and opened again can't replace the fresh one.
     tag_sync_load: u64,
     keep_merges: bool,
+    /// How the Integrate dialog's merge settles clashing lines, and
+    /// whether it commits. Reset each time a dialog opens: taking one
+    /// side's lines is a choice for one merge, not a preference.
+    merge_options: bonsai_git::MergeOptions,
+    /// Whether the Integrate dialog shows its merge options.
+    merge_options_open: bool,
     /// The revision merges are being counted against, so a second count
     /// doesn't start or overwrite the user's choice.
     counting_merges: Option<String>,
@@ -374,7 +853,16 @@ impl RefsPanel {
             if let RepositoryEvent::SnapshotChanged = event {
                 this.update_lookups(cx);
             }
-            if let RepositoryEvent::OperationFinished { error, .. } = event {
+            if let RepositoryEvent::OperationFinished { name, error, .. } = event {
+                if this
+                    .pull_after
+                    .as_ref()
+                    .is_some_and(|(operation, ..)| operation == name)
+                    && let Some((_, branch, title)) = this.pull_after.take()
+                    && error.is_none()
+                {
+                    cx.emit(RefsEvent::CreatePullRequest { branch, title });
+                }
                 let next = this.follow_up.lock().ok().and_then(|mut slot| slot.take());
                 if let Some(next) = next {
                     this.show(next, cx);
@@ -398,17 +886,29 @@ impl RefsPanel {
             open_requested: false,
             follow_up: Arc::new(Mutex::new(None)),
             open_after: Arc::new(Mutex::new(None)),
+            pull_after: None,
             inputs: None,
             checkout_new: true,
+            new_history: NewHistory::Continue,
             integrate_mode: IntegrateMode::Merge,
+            merge_preview: None,
+            merge_preview_generation: 0,
+            merge_chosen: Vec::new(),
+            subtree: SubtreeChoice::default(),
+            subtrees: None,
+            tag_check: None,
+            remote_tag: None,
+            unrelated: Arc::default(),
             branch_merges: None,
             tag_sync: None,
             tag_sync_load: 0,
             keep_merges: false,
+            merge_options: bonsai_git::MergeOptions::default(),
+            merge_options_open: false,
             counting_merges: None,
             stash_options: bonsai_git::StashOptions {
                 include_untracked: true,
-                keep_staged: false,
+                ..bonsai_git::StashOptions::default()
             },
             stash_paths: Vec::new(),
             collapsed_remotes: BTreeSet::new(),
@@ -442,14 +942,181 @@ impl RefsPanel {
     /// Opens a dialog on the next render.
     pub fn show(&mut self, dialog: RefDialog, cx: &mut Context<Self>) {
         self.stash_paths.clear();
+        // A way to stash once, not a preference.
+        self.stash_options.only_staged = false;
+        self.merge_options = bonsai_git::MergeOptions::default();
+        self.merge_options_open = false;
         self.dialog = Some(dialog);
         self.open_requested = true;
+        self.new_history = NewHistory::Continue;
         // The branch may have moved since they were last counted.
         self.branch_merges = None;
         self.counting_merges = None;
         self.load_branch_merges(cx);
         self.load_tag_sync(cx);
+        self.load_subtrees(cx);
+        self.load_tag_check(cx);
+        self.load_remote_tag(cx);
         cx.notify();
+    }
+
+    /// Asks the remote where its tag points for an open Replace on
+    /// Remote, so the push only replaces what the dialog showed.
+    fn load_remote_tag(&mut self, cx: &mut Context<Self>) {
+        let Some(RefDialog::ReplaceRemoteTag { remote, name }) = self.dialog.clone() else {
+            return;
+        };
+        self.remote_tag = None;
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn({
+                    let (remote, name) = (remote.clone(), name.clone());
+                    async move {
+                        repository
+                            .remote_tag(&remote, &name)
+                            .map_err(|error| error.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(&this.dialog, Some(RefDialog::ReplaceRemoteTag { remote: r, name: n }) if *r == remote && *n == name)
+                {
+                    this.remote_tag = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the tag and checks its signature for an open Check Tag.
+    fn load_tag_check(&mut self, cx: &mut Context<Self>) {
+        let Some(RefDialog::CheckTag { name }) = self.dialog.clone() else {
+            return;
+        };
+        self.tag_check = None;
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn({
+                    let name = name.clone();
+                    async move {
+                        repository
+                            .check_tag(&name)
+                            .map_err(|error| error.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // Only for the tag still open: another may have been since.
+                if matches!(&this.dialog, Some(RefDialog::CheckTag { name: open }) if *open == name)
+                {
+                    this.tag_check = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the subtrees for an open Subtrees dialog.
+    fn load_subtrees(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.dialog, Some(RefDialog::Subtrees)) {
+            return;
+        }
+        self.subtrees = None;
+        self.subtree.action = bonsai_git::SubtreeAction::Add;
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move {
+                    if repository.has_subtree() {
+                        repository.subtrees().map_err(|error| error.to_string())
+                    } else {
+                        Err("This Git has no git subtree. Install Git from git-scm.com or Homebrew, which include it.".to_owned())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.subtrees = Some(found);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fills Subtrees in from a subtree found here, to pull or push it.
+    pub fn pick_subtree(
+        &mut self,
+        subtree: &bonsai_git::Subtree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.subtree.action == bonsai_git::SubtreeAction::Add {
+            self.subtree.action = bonsai_git::SubtreeAction::Pull;
+        }
+        if let Some(inputs) = &self.inputs {
+            for (input, value) in [
+                (&inputs.subtree_folder, Some(subtree.prefix.clone())),
+                (&inputs.subtree_repository, subtree.repository.clone()),
+                (&inputs.subtree_branch, subtree.branch.clone()),
+            ] {
+                input.update(cx, |input, cx| {
+                    input.set_value(value.unwrap_or_default(), window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_subtree_action(
+        &mut self,
+        action: bonsai_git::SubtreeAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.subtree.action = action;
+        cx.notify();
+    }
+
+    /// The repository, branch and folder Subtrees would use: the folder
+    /// named after the repository when Add leaves it empty.
+    fn subtree_fields(&self, cx: &gpui_kit::App) -> (String, String, String) {
+        let Some(inputs) = &self.inputs else {
+            return Default::default();
+        };
+        let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let repository = read(&inputs.subtree_repository);
+        let mut folder = read(&inputs.subtree_folder).trim_matches('/').to_owned();
+        if folder.is_empty() && self.subtree.action == bonsai_git::SubtreeAction::Add {
+            folder = bonsai_git::subtree_folder_for(&repository);
+        }
+        (repository, read(&inputs.subtree_branch), folder)
+    }
+
+    /// Why Subtrees can't run yet, if it can't; empty when a field is
+    /// just not filled in yet.
+    fn subtree_problem(&self, cx: &gpui_kit::App) -> Option<String> {
+        if let Some(Err(error)) = &self.subtrees {
+            return Some(error.clone());
+        }
+        let (repository, branch, folder) = self.subtree_fields(cx);
+        if repository.is_empty() || branch.is_empty() {
+            return Some(String::new());
+        }
+        if let Some(problem) = bonsai_git::subtree_prefix_problem(&folder) {
+            return Some(problem.to_owned());
+        }
+        let root = self.model.read(cx).repository().root().join(&folder);
+        match self.subtree.action {
+            bonsai_git::SubtreeAction::Add if root.exists() => {
+                Some(format!("{folder} already exists. Choose a new folder."))
+            }
+            bonsai_git::SubtreeAction::Pull | bonsai_git::SubtreeAction::Push if !root.is_dir() => {
+                Some(format!("There is no folder {folder}."))
+            }
+            _ => None,
+        }
     }
 
     /// Asks the remote of an open Sync Tags dialog which tags differ.
@@ -543,8 +1210,18 @@ impl RefsPanel {
     pub fn drop_branch(&mut self, dragged: &str, target: &str, cx: &mut Context<Self>) {
         if let Some(revision) = self.integrate_target(dragged, target, cx) {
             self.integrate_mode = IntegrateMode::Merge;
+            self.load_merge_preview(revision.clone(), revision.clone(), cx);
             self.show(RefDialog::Integrate { revision }, cx);
         }
+    }
+
+    /// Opens the Integrate dialog for merging `revision`, its options
+    /// unfolded.
+    pub fn merge_with_options(&mut self, revision: String, cx: &mut Context<Self>) {
+        self.integrate_mode = IntegrateMode::Merge;
+        self.load_merge_preview(revision.clone(), revision.clone(), cx);
+        self.show(RefDialog::Integrate { revision }, cx);
+        self.merge_options_open = true;
     }
 
     /// The branch a drop of `dragged` onto `target` brings into the current
@@ -565,6 +1242,17 @@ impl RefsPanel {
         self.integrate_mode = mode;
         self.load_branch_merges(cx);
         cx.notify();
+    }
+
+    /// Whether Stash Changes offers stashing only the staged changes:
+    /// for every file, with something staged, and a new enough Git.
+    fn only_staged_offered(&self, cx: &gpui_kit::App) -> bool {
+        let model = self.model.read(cx);
+        self.stash_paths.is_empty()
+            && model.repository().git().version() >= bonsai_git::StashOptions::ONLY_STAGED_SINCE
+            && model
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.changes.iter().any(bonsai_git::Change::is_staged))
     }
 
     /// Asks for a message, then stashes only `paths`.
@@ -872,6 +1560,18 @@ impl RefsPanel {
     /// Applies a stash; `pop` drops it too when it applied without
     /// conflicts. Conflicts show up in Changes, and the stash stays.
     pub fn apply_stash(&mut self, stash: &Stash, pop: bool, cx: &mut Context<Self>) {
+        self.apply_stash_with(stash, pop, false, cx);
+    }
+
+    /// [`Self::apply_stash`], staging again what was staged when the stash
+    /// was made when `keep_staged`.
+    pub fn apply_stash_with(
+        &mut self,
+        stash: &Stash,
+        pop: bool,
+        keep_staged: bool,
+        cx: &mut Context<Self>,
+    ) {
         let (index, oid) = (stash.index, stash.oid.clone());
         let name = format!(
             "{} stash {}",
@@ -880,10 +1580,14 @@ impl RefsPanel {
         );
         self.run(
             name,
-            move |repository| match repository.stash_apply(index, &oid, pop)? {
+            move |repository| match repository.stash_apply_with(index, &oid, pop, keep_staged)? {
                 Integration::Completed => Ok(()),
                 Integration::Conflicts if pop => Err(bonsai_git::Error::Refused(
                     "The stash conflicts with your changes. Resolve the conflicts in Changes; the stash was kept."
+                        .to_owned(),
+                )),
+                Integration::Conflicts if keep_staged => Err(bonsai_git::Error::Refused(
+                    "The stash conflicts with your changes, so what was staged wasn't staged again. Resolve the conflicts in Changes."
                         .to_owned(),
                 )),
                 Integration::Conflicts => Err(bonsai_git::Error::Refused(
@@ -891,6 +1595,16 @@ impl RefsPanel {
                         .to_owned(),
                 )),
             },
+            cx,
+        );
+    }
+
+    /// Moves tag `name` to `target` here; Undo moves it back.
+    pub fn move_tag(&mut self, name: String, target: String, cx: &mut Context<Self>) {
+        let short: String = target.chars().take(7).collect();
+        self.run(
+            format!("Move tag {name} to {short}"),
+            move |repository| repository.move_tag(&name, &target),
             cx,
         );
     }
@@ -909,6 +1623,7 @@ impl RefsPanel {
             MenuItem::new(id, label).icon(icon)
         };
         let (apply, pop, view) = (stash.clone(), stash.clone(), stash.clone());
+        let staged = stash.clone();
         vec![
             item("refs.stash.apply", "Apply", LucideIcon::ArchiveArrowUp).on_click(with(
                 &this,
@@ -922,6 +1637,15 @@ impl RefsPanel {
                     view.apply_stash(&pop, true, cx);
                 },
             )),
+            item(
+                "refs.stash.apply-staged",
+                "Apply, Keeping What Was Staged",
+                LucideIcon::ListChecks,
+            )
+            .description("Stages again what was staged when you stashed")
+            .on_click(with(&this, move |view, _, cx| {
+                view.apply_stash_with(&staged, false, true, cx);
+            })),
             item("refs.stash.view", "View Changes", LucideIcon::FileDiff)
                 .on_click(with(&this, move |panel, _, cx| panel.view_stash(&view, cx))),
             item(
@@ -965,24 +1689,134 @@ impl RefsPanel {
         }
     }
 
-    pub fn merge(&mut self, revision: String, cx: &mut Context<Self>) {
-        let name = format!("Merge {revision}");
+    /// Moves `branch` forward to its upstream without switching to it.
+    pub fn fast_forward(&mut self, branch: String, cx: &mut Context<Self>) {
         self.run(
-            name,
-            move |repository| repository.merge(&revision, MergeMode::Default).map(|_| ()),
+            format!("Fast-forward {branch}"),
+            move |repository| repository.fast_forward_branch(&branch),
             cx,
         );
+    }
+
+    pub fn merge(&mut self, revision: String, cx: &mut Context<Self>) {
+        self.merge_revisions(vec![revision], MergeMode::Default, false, cx);
+    }
+
+    /// Merges `revision` as the Integrate dialog's options say.
+    fn merge_as_chosen(&mut self, revision: String, mode: MergeMode, cx: &mut Context<Self>) {
+        let mut options = self.merge_options;
+        options.no_commit &= mode == MergeMode::Default;
+        self.merge_revisions_with(vec![revision], mode, false, options, cx);
     }
 
     /// Stages everything `revision` would merge in as one change, ready to
     /// commit, without recording a merge.
     pub fn squash_merge(&mut self, revision: String, cx: &mut Context<Self>) {
-        let name = format!("Squash merge {revision}");
+        self.merge_revisions(vec![revision], MergeMode::Squash, false, cx);
+    }
+
+    /// Merges `revisions` into the current branch, in one merge commit
+    /// when there are several; `unrelated` joins unrelated histories.
+    fn merge_revisions(
+        &mut self,
+        revisions: Vec<String>,
+        mode: MergeMode,
+        unrelated: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let options = bonsai_git::MergeOptions::default();
+        self.merge_revisions_with(revisions, mode, unrelated, options, cx);
+    }
+
+    /// [`Self::merge_revisions`] with `options` on clashing lines and
+    /// committing.
+    fn merge_revisions_with(
+        &mut self,
+        revisions: Vec<String>,
+        mode: MergeMode,
+        unrelated: bool,
+        options: bonsai_git::MergeOptions,
+        cx: &mut Context<Self>,
+    ) {
+        let name = match (mode, revisions.as_slice()) {
+            (MergeMode::Squash, [one]) => format!("Squash merge {one}"),
+            (_, [one]) => format!("Merge {one}"),
+            (_, many) => format!("Merge {}", list_names(many)),
+        };
+        if let Ok(mut slot) = self.unrelated.lock() {
+            *slot = None;
+        }
+        let refused = self.unrelated.clone();
         self.run(
             name,
-            move |repository| repository.merge(&revision, MergeMode::Squash).map(|_| ()),
+            move |repository| {
+                let names: Vec<&str> = revisions.iter().map(String::as_str).collect();
+                let result = repository
+                    .merge_with(&names, mode, unrelated, options)
+                    .map(|_| ());
+                if let Err(bonsai_git::Error::Refused(message)) = &result
+                    && message == bonsai_git::UNRELATED_HISTORIES
+                    && let Ok(mut slot) = refused.lock()
+                {
+                    *slot = Some((revisions, mode, options));
+                }
+                result
+            },
             cx,
         );
+    }
+
+    /// Whether the last merge can be tried again joining unrelated
+    /// histories.
+    #[must_use]
+    pub fn can_merge_anyway(&self) -> bool {
+        self.unrelated.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    /// Tries the last merge again, joining histories that share no commit.
+    pub fn merge_anyway(&mut self, cx: &mut Context<Self>) {
+        let retry = self.unrelated.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((revisions, mode, options)) = retry {
+            self.merge_revisions_with(revisions, mode, true, options, cx);
+        }
+    }
+
+    /// Opens Merge Branches with `revision` ticked: the other branches to
+    /// merge into the current one alongside it.
+    pub fn merge_several(&mut self, revision: Option<String>, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot(cx) else {
+            return;
+        };
+        let current = self.current_branch(cx);
+        let mut candidates: Vec<String> = snapshot
+            .branches
+            .iter()
+            .map(|branch| branch.name.clone())
+            .filter(|name| Some(name) != current.as_ref())
+            .chain(
+                snapshot
+                    .remote_branches
+                    .iter()
+                    .filter(|branch| branch.name != "HEAD")
+                    .map(|branch| format!("{}/{}", branch.remote, branch.name)),
+            )
+            .collect();
+        if let Some(revision) = &revision
+            && !candidates.contains(revision)
+        {
+            candidates.insert(0, revision.clone());
+        }
+        self.merge_chosen = revision.into_iter().collect();
+        self.show(RefDialog::MergeSeveral { candidates }, cx);
+    }
+
+    /// Ticks or unticks `name` in Merge Branches.
+    pub fn choose_for_merge(&mut self, name: &str, chosen: bool, cx: &mut Context<Self>) {
+        self.merge_chosen.retain(|other| other != name);
+        if chosen {
+            self.merge_chosen.push(name.to_owned());
+        }
+        cx.notify();
     }
 
     /// Rebases onto `onto`, keeping merges as `keep_merges` says, or as
@@ -1032,7 +1866,13 @@ impl RefsPanel {
     }
 
     /// Merge, rebase and reset items for a revision other than HEAD.
-    fn integrate_items(&self, revision: &str, cx: &Context<Self>) -> Vec<MenuItem> {
+    /// `local_branch` when `revision` names a local branch, from its menu.
+    fn integrate_items(
+        &self,
+        revision: &str,
+        local_branch: bool,
+        cx: &Context<Self>,
+    ) -> Vec<MenuItem> {
         let Some(current) = self.current_branch(cx) else {
             return Vec::new();
         };
@@ -1060,7 +1900,7 @@ impl RefsPanel {
                 },
             )),
         ];
-        vec![
+        let mut items = vec![
             MenuItem::separator(),
             MenuItem::new("refs.compare", format!("Compare with {current}"))
                 .icon(LucideIcon::GitCompareArrows)
@@ -1077,30 +1917,115 @@ impl RefsPanel {
                         });
                     }
                 }),
-            MenuItem::new("refs.merge", format!("Merge {rev} into {current}"))
-                .icon(LucideIcon::GitMerge)
-                .on_click(with(&this, {
-                    let rev = rev.clone();
-                    move |view, _, cx| view.merge(rev.clone(), cx)
-                })),
-            MenuItem::new(
-                "refs.squash-merge",
-                format!("Squash Merge {rev} into {current}"),
+            outlook_badge(
+                MenuItem::new("refs.merge", format!("Merge {rev} into {current}"))
+                    .icon(LucideIcon::GitMerge),
+                this.clone(),
+                rev.clone(),
+                |outlook| Some(outlook.badge(false)),
             )
-            .icon(LucideIcon::Combine)
+            .on_click(with(&this, {
+                let rev = rev.clone();
+                move |view, _, cx| view.merge(rev.clone(), cx)
+            })),
+            outlook_badge(
+                MenuItem::new(
+                    "refs.squash-merge",
+                    format!("Squash Merge {rev} into {current}"),
+                )
+                .icon(LucideIcon::Combine),
+                this.clone(),
+                rev.clone(),
+                |outlook| Some(outlook.badge(true)),
+            )
             .on_click(with(&this, {
                 let rev = rev.clone();
                 move |view, _, cx| view.squash_merge(rev.clone(), cx)
             })),
-            MenuItem::new("refs.rebase", format!("Rebase {current} onto {rev}"))
-                .icon(LucideIcon::GitPullRequestArrow)
+            MenuItem::new("refs.merge-options", "Merge with Options…")
+                .icon(LucideIcon::SlidersHorizontal)
+                .description("Take one side's lines, ignore spacing, or review first")
                 .on_click(with(&this, {
                     let rev = rev.clone();
-                    move |view, _, cx| view.rebase(rev.clone(), None, cx)
+                    move |view, _, cx| view.merge_with_options(rev.clone(), cx)
                 })),
+            MenuItem::new(
+                "refs.merge-several",
+                format!("Merge with Other Branches into {current}…"),
+            )
+            .icon(LucideIcon::GitMerge)
+            .description("One merge commit for several branches")
+            .on_click(with(&this, {
+                let rev = rev.clone();
+                move |view, _, cx| view.merge_several(Some(rev.clone()), cx)
+            })),
+            rebase_badge(
+                MenuItem::new("refs.rebase", format!("Rebase {current} onto {rev}"))
+                    .icon(LucideIcon::GitPullRequestArrow),
+                this.clone(),
+                rev.clone(),
+            )
+            .on_click(with(&this, {
+                let rev = rev.clone();
+                move |view, _, cx| view.rebase(rev.clone(), None, cx)
+            })),
+        ];
+        // The other way round, for a local branch: no checkout needed.
+        if local_branch && self.lookups.local_branches.contains(&rev) {
+            let old_git =
+                self.model.read(cx).repository().git().version() < bonsai_git::PICK_ONTO_SINCE;
+            items.push(
+                MenuItem::new(
+                    "refs.rebase-elsewhere",
+                    format!("Rebase {rev} onto {current}"),
+                )
+                .icon(LucideIcon::GitBranch)
+                .description(if old_git {
+                    "Needs Git 2.40 or later"
+                } else {
+                    "Without switching to it; stops before any conflict"
+                })
+                .disabled(old_git)
+                .on_click(with(&this, {
+                    let (rev, current) = (rev.clone(), current.clone());
+                    move |view, _, cx| view.rebase_elsewhere(rev.clone(), current.clone(), cx)
+                })),
+            );
+        }
+        items.push(
             MenuItem::submenu("refs.reset", format!("Reset {current} to {rev}"), reset)
                 .icon(LucideIcon::RotateCcw),
-        ]
+        );
+        items
+    }
+
+    /// Rebases `branch`, which isn't checked out, onto `onto` without
+    /// switching to it. A conflict leaves it as it was, and says where.
+    fn rebase_elsewhere(&mut self, branch: String, onto: String, cx: &mut Context<Self>) {
+        let name = format!("Rebase {branch} onto {onto}");
+        self.run(
+            name,
+            // The branch, not a tag of the same name.
+            move |repository| match repository
+                .rebase_elsewhere(&branch, &format!("refs/heads/{onto}"))?
+            {
+                bonsai_git::RebasedElsewhere::UpToDate => Err(bonsai_git::Error::Refused(format!(
+                    "{branch} already sits on {onto}, so there's nothing to rebase."
+                ))),
+                bonsai_git::RebasedElsewhere::Done { .. } => Ok(()),
+                bonsai_git::RebasedElsewhere::Conflicts {
+                    position,
+                    total,
+                    summary,
+                    files,
+                    ..
+                } => Err(bonsai_git::Error::Refused(format!(
+                    "Commit {position} of {total}, “{summary}”, would conflict in {} once replayed onto {onto}. {branch} didn't change: switch to it and rebase there to resolve the conflicts.",
+                    file_list(&files)
+                ))),
+            },
+            cx,
+        );
     }
 
     fn run(
@@ -1111,6 +2036,17 @@ impl RefsPanel {
     ) {
         self.model
             .update(cx, |model, cx| model.run(name, operation, cx));
+    }
+
+    /// Whether a branch called `name` exists here or on a remote: pushing
+    /// a new branch under a remote branch's name would add to that one.
+    fn branch_taken(&self, name: &str) -> bool {
+        self.lookups.local_branches.contains(name)
+            || self
+                .lookups
+                .remotes
+                .iter()
+                .any(|remote| remote.branches.iter().any(|(branch, _)| branch == name))
     }
 
     fn name_value(&self, cx: &gpui_kit::App) -> String {
@@ -1139,6 +2075,10 @@ impl RefsPanel {
                 | RefDialog::CreateTag { .. }
                 | RefDialog::StashBranch { .. },
             ) => is_valid_ref_name(&self.name_value(cx)),
+            Some(RefDialog::PullFromHere { .. }) => {
+                let name = self.name_value(cx);
+                is_valid_ref_name(&name) && !self.branch_taken(&name)
+            }
             Some(RefDialog::RenameBranch { name } | RefDialog::RenameRemote { name }) => {
                 let new = self.name_value(cx);
                 is_valid_ref_name(&new) && new != *name
@@ -1148,7 +2088,17 @@ impl RefsPanel {
                 !new.is_empty() && new != bonsai_git::stash_title(message)
             }
             Some(RefDialog::AddWorktree { .. }) => self.worktree_problem(cx).is_none(),
+            Some(RefDialog::MergeSeveral { .. }) => !self.merge_chosen.is_empty(),
+            Some(RefDialog::Subtrees) => {
+                matches!(self.subtrees, Some(Ok(_))) && self.subtree_problem(cx).is_none()
+            }
             Some(RefDialog::AddSubmodule) => self.submodule_problem(cx).is_none(),
+            Some(RefDialog::CheckTag { .. }) => {
+                matches!(&self.tag_check, Some(Ok(check)) if check.commit.is_some())
+            }
+            Some(RefDialog::ReplaceRemoteTag { .. }) => {
+                matches!(&self.remote_tag, Some(Ok(tag)) if tag.theirs.as_deref() != Some(tag.ours.as_str()))
+            }
             Some(RefDialog::SyncTags { remote }) => {
                 matches!(self.loaded_tag_sync(remote), Some(Ok(sync)) if !sync.only_here.is_empty() || !sync.only_there.is_empty())
             }
@@ -1326,10 +2276,32 @@ impl RefsPanel {
         match dialog {
             RefDialog::CreateBranch { start } => {
                 let checkout = self.checkout_new;
-                let label = format!("Create branch {value}");
+                let history = self.new_history;
+                let label = match history {
+                    NewHistory::Continue => format!("Create branch {value}"),
+                    NewHistory::Empty | NewHistory::KeepFiles => {
+                        format!("Create branch {value} with no history")
+                    }
+                };
                 self.run(
                     label,
-                    move |repository| repository.create_branch(&value, start.as_deref(), checkout),
+                    move |repository| match history {
+                        NewHistory::Continue => {
+                            repository.create_branch(&value, start.as_deref(), checkout)
+                        }
+                        NewHistory::Empty => repository.create_orphan_branch(&value, false),
+                        NewHistory::KeepFiles => repository.create_orphan_branch(&value, true),
+                    },
+                    cx,
+                );
+            }
+            RefDialog::PullFromHere { start, summary } => {
+                let label: SharedString = format!("Create branch {value}").into();
+                self.pull_after = Some((label.clone(), value.clone(), summary));
+                let branch = value;
+                self.run(
+                    label.to_string(),
+                    move |repository| repository.create_branch(&branch, Some(&start), false),
                     cx,
                 );
             }
@@ -1381,8 +2353,23 @@ impl RefsPanel {
                     .as_ref()
                     .map_or_default(|i| i.stash_message.read(cx).value().trim().to_owned());
                 let options = self.stash_options;
+                if options.only_staged && !self.only_staged_offered(cx) {
+                    // What's staged changed under the dialog; a full stash
+                    // would take far more than was asked.
+                    self.run(
+                        "Stash staged changes".to_owned(),
+                        |_| {
+                            Err(bonsai_git::Error::Refused(
+                                "Nothing is staged now, so nothing was stashed.".to_owned(),
+                            ))
+                        },
+                        cx,
+                    );
+                    return;
+                }
                 let paths = std::mem::take(&mut self.stash_paths);
                 let name = match paths.as_slice() {
+                    _ if options.only_staged => "Stash staged changes".to_owned(),
                     [] => "Stash changes".to_owned(),
                     [path] => format!("Stash {}", path.display()),
                     _ => format!("Stash {} files", paths.len()),
@@ -1415,9 +2402,53 @@ impl RefsPanel {
                 cx,
             ),
             RefDialog::ResetHard { target } => self.reset(target, ResetMode::Hard, cx),
+            RefDialog::CheckTag { .. } => {
+                if let Some(Ok(check)) = &self.tag_check
+                    && let Some(oid) = check.commit.clone()
+                {
+                    cx.emit(RefsEvent::ShowInHistory(oid));
+                }
+            }
+            RefDialog::Subtrees => {
+                let (repository, branch, folder) = self.subtree_fields(cx);
+                let (action, squash) = (self.subtree.action, self.subtree.squash);
+                let name = match action {
+                    bonsai_git::SubtreeAction::Add => format!("Add subtree {folder}"),
+                    bonsai_git::SubtreeAction::Pull => format!("Pull subtree {folder}"),
+                    bonsai_git::SubtreeAction::Push => format!("Push subtree {folder}"),
+                };
+                self.model.update(cx, |model, cx| {
+                    model.run_network(
+                        name,
+                        move |git, progress, cancel| {
+                            git.subtree(
+                                action,
+                                &folder,
+                                &repository,
+                                &branch,
+                                squash,
+                                Some(progress),
+                                Some(cancel),
+                            )
+                        },
+                        cx,
+                    );
+                });
+            }
+            RefDialog::MergeSeveral { candidates } => {
+                // In the list's order, so the merge commit's parents read
+                // as the sidebar does.
+                let chosen: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|name| self.merge_chosen.contains(name))
+                    .collect();
+                self.merge_revisions(chosen, MergeMode::Default, false, cx);
+            }
             RefDialog::Integrate { revision } => match self.integrate_mode {
-                IntegrateMode::Merge => self.merge(revision, cx),
-                IntegrateMode::SquashMerge => self.squash_merge(revision, cx),
+                IntegrateMode::Merge => self.merge_as_chosen(revision, MergeMode::Default, cx),
+                IntegrateMode::SquashMerge => {
+                    self.merge_as_chosen(revision, MergeMode::Squash, cx);
+                }
                 IntegrateMode::Rebase => {
                     let keep = self.keep_merges_for(&revision);
                     self.rebase(revision, keep, cx);
@@ -1517,6 +2548,20 @@ impl RefsPanel {
                     );
                 });
             }
+            RefDialog::ReplaceRemoteTag { remote, name } => {
+                let Some(Ok(seen)) = self.remote_tag.clone() else {
+                    return;
+                };
+                self.model.update(cx, |model, cx| {
+                    model.run_network(
+                        format!("Replace tag {name} on {remote}"),
+                        move |repository, _, _| {
+                            repository.replace_remote_tag(&remote, &name, seen.theirs.as_deref())
+                        },
+                        cx,
+                    );
+                });
+            }
         }
     }
 
@@ -1540,10 +2585,19 @@ impl RefsPanel {
             Some(RefDialog::AddWorktree {
                 branch: Some(branch),
             }) => (branch.clone(), String::new()),
+            Some(RefDialog::PullFromHere { summary, .. }) => {
+                (branch_name_from_title(summary, 50), String::new())
+            }
             _ => (String::new(), String::new()),
         };
-        let folder = inputs.folder.clone();
-        folder.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        for input in [
+            &inputs.folder,
+            &inputs.subtree_repository,
+            &inputs.subtree_branch,
+            &inputs.subtree_folder,
+        ] {
+            input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        }
         let edit_url = matches!(
             self.dialog,
             Some(RefDialog::EditRemoteUrl { .. } | RefDialog::AddSubmodule)
@@ -1624,22 +2678,39 @@ impl RefsPanel {
         let folder = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Folder (optional; defaults to the path below)")
         });
-        let subscriptions = [&name, &url, &stash_message, &folder]
-            .into_iter()
-            .map(|input| {
-                cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.confirm(window, cx),
-                    InputEvent::Change => cx.notify(),
-                    _ => {}
-                })
+        let subtree_repository = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Repository: a URL, or a remote such as origin")
+        });
+        let subtree_branch =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Branch, such as main"));
+        let subtree_folder = cx.new(|cx| InputState::new(window, cx).placeholder("Folder"));
+        let subscriptions = [
+            &name,
+            &url,
+            &stash_message,
+            &folder,
+            &subtree_repository,
+            &subtree_branch,
+            &subtree_folder,
+        ]
+        .into_iter()
+        .map(|input| {
+            cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.confirm(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
             })
-            .collect();
+        })
+        .collect();
         self.inputs = Some(Inputs {
             name,
             url,
             message,
             stash_message,
             folder,
+            subtree_repository,
+            subtree_branch,
+            subtree_folder,
             _subscriptions: subscriptions,
         });
     }
@@ -1748,6 +2819,35 @@ impl RefsPanel {
                     })),
             );
         }
+        // Behind its upstream with nothing of its own: catch it up where
+        // it is, without switching.
+        if let Some(upstream) = branch.upstream.as_ref().filter(|u| {
+            !branch.is_head && elsewhere.is_none() && !u.gone && u.ahead == 0 && u.behind > 0
+        }) {
+            let behind = upstream.behind;
+            items.push(
+                MenuItem::new(
+                    "refs.fast-forward",
+                    format!(
+                        "Fast-Forward to {}",
+                        upstream
+                            .name
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(&upstream.name)
+                    ),
+                )
+                .icon(LucideIcon::FastForward)
+                .description(if behind == 1 {
+                    "1 new commit, without switching".to_owned()
+                } else {
+                    format!("{behind} new commits, without switching")
+                })
+                .on_click(with(&this, {
+                    let name = name.clone();
+                    move |view, _, cx| view.fast_forward(name.clone(), cx)
+                })),
+            );
+        }
         if elsewhere.is_none() && !branch.is_head {
             items.push(
                 MenuItem::new("refs.new-worktree", "Check Out in New Worktree…")
@@ -1770,7 +2870,7 @@ impl RefsPanel {
                     },
                 )),
         );
-        let integrate = self.integrate_items(&name, cx);
+        let integrate = self.integrate_items(&name, true, cx);
         if !integrate.is_empty() {
             items.push(MenuItem::separator());
             items.extend(integrate);
@@ -1902,7 +3002,7 @@ impl RefsPanel {
         let this = cx.entity().downgrade();
         let full = format!("{remote}/{branch}");
         let target = self.remote_checkout(remote, branch);
-        let integrate = self.integrate_items(&full, cx);
+        let integrate = self.integrate_items(&full, false, cx);
         let oid = self.snapshot(cx).and_then(|s| {
             s.remote_branches
                 .iter()
@@ -2048,6 +3148,14 @@ impl RefsPanel {
             .into_iter()
             .collect();
         items.push(self.hide_item(format!("refs/tags/{name}"), snapshot));
+        if snapshot.tags.iter().any(|t| t.name == name && t.annotated) {
+            items.push(
+                MenuItem::new("refs.tag.check", "Check Tag…")
+                    .description("Who made it, its message, and its signature")
+                    .icon(LucideIcon::ShieldCheck)
+                    .on_click(show(&this, RefDialog::CheckTag { name: name.clone() })),
+            );
+        }
         items.extend([
             MenuItem::new("refs.tag.checkout", "Switch to Tag (Detached)")
                 .icon(LucideIcon::Check)
@@ -2085,6 +3193,23 @@ impl RefsPanel {
                         });
                     }
                 })),
+            );
+        }
+        for (i, remote) in snapshot.remotes.iter().enumerate() {
+            items.push(
+                MenuItem::new(
+                    SharedString::from(format!("refs.tag.replace.{i}")),
+                    format!("Replace on {}…", remote.name),
+                )
+                .description("After moving it: push over the tag there")
+                .icon(LucideIcon::CloudUpload)
+                .on_click(show(
+                    &this,
+                    RefDialog::ReplaceRemoteTag {
+                        remote: remote.name.clone(),
+                        name: name.clone(),
+                    },
+                )),
             );
         }
         for (i, remote) in snapshot.remotes.iter().enumerate() {
@@ -2140,7 +3265,7 @@ impl RefsPanel {
                 )),
             );
         }
-        items.extend(self.integrate_items(&name, cx));
+        items.extend(self.integrate_items(&name, false, cx));
         items.push(MenuItem::separator());
         items.push(copy_item(name));
         items
@@ -2160,6 +3285,207 @@ impl RefsPanel {
 
     fn set_menu(&self, items: Vec<MenuItem>, cx: &mut Context<Self>) {
         self.menu.update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Shows the menu `build` makes for `revision` (`spec` names it
+    /// unambiguously for Git), with what merging it into the current
+    /// branch would meet filling in beside Merge as it's worked out.
+    fn set_ref_menu(
+        &mut self,
+        revision: String,
+        spec: String,
+        build: impl FnOnce(&mut Self, &mut Context<Self>) -> Vec<MenuItem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_merge_preview(revision, spec, cx);
+        let items = build(self, cx);
+        self.set_menu(items, cx);
+    }
+
+    /// Works out, with `git merge-tree`, whether merging `spec` into the
+    /// current branch would conflict, kept under `revision`. Skipped
+    /// while another operation is under way, or on a detached HEAD.
+    fn load_merge_preview(&mut self, revision: String, spec: String, cx: &mut Context<Self>) {
+        self.merge_preview_generation += 1;
+        let generation = self.merge_preview_generation;
+        let Some(snapshot) = self.snapshot(cx) else {
+            return;
+        };
+        let Head::Branch {
+            name: current,
+            oid: Some(_),
+        } = &snapshot.head
+        else {
+            self.merge_preview = None;
+            return;
+        };
+        if snapshot.operation.is_some() || *current == revision {
+            self.merge_preview = None;
+            return;
+        }
+        let dirty = !snapshot.changes.is_empty();
+        let cancel = bonsai_git::CancelToken::new();
+        let rebase_cancel = cancel.clone();
+        let asked = revision.clone();
+        let rebase_asked = revision.clone();
+        self.merge_preview = Some(MergePreviewState {
+            revision,
+            generation,
+            dirty,
+            result: None,
+            rebase: None,
+            cancel,
+            keeps_merges: false,
+        });
+        let repository = self.model.read(cx).repository().clone();
+        let rebase_repository = repository.clone();
+        let rebase_spec = spec.clone();
+        let rebase_task = cx.background_spawn(async move {
+            // Rebase from the menu keeps the branch's merges when it has
+            // some worth keeping, which the preview can't replay: its
+            // badge then shows whether merging would conflict. Unsure
+            // counts as keeping them.
+            let keeps_merges = rebase_repository
+                .branch_merges(&rebase_spec)
+                .map_or(true, bonsai_git::BranchMerges::keep_by_default);
+            let preview = rebase_repository
+                .rebase_preview(&rebase_spec, Some(&rebase_cancel))
+                .map_err(|error| error.to_string());
+            (keeps_merges, preview)
+        });
+        cx.spawn(async move |this, cx| {
+            let (keeps_merges, result) = rebase_task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(preview) = this
+                    .merge_preview
+                    .as_mut()
+                    .filter(|p| p.generation == generation && p.revision == rebase_asked)
+                else {
+                    return;
+                };
+                preview.keeps_merges = keeps_merges;
+                preview.rebase = Some(result);
+                this.menu.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+        })
+        .detach();
+        let task = cx.background_spawn(async move {
+            repository
+                .merge_preview("HEAD", &spec)
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(preview) = this
+                    .merge_preview
+                    .as_mut()
+                    .filter(|p| p.generation == generation && p.revision == asked)
+                else {
+                    return;
+                };
+                preview.result = Some(result);
+                // The menu's badges read the result as they draw.
+                this.menu.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The Integrate dialog's line on what bringing the revision in would
+    /// meet, and whether it warns of conflicts.
+    fn integrate_note(&self, open: &RefDialog) -> Option<(String, bool)> {
+        let RefDialog::Integrate { revision } = open else {
+            return None;
+        };
+        let mode = self.integrate_mode;
+        // Keeping merges replays them too, which the preview leaves out.
+        if mode == IntegrateMode::Rebase
+            && self.keep_merges_for(revision) != Some(true)
+            && let Some(outlook) = self.rebase_outlook(revision)
+        {
+            let note = match outlook {
+                RebaseOutlook::Checking => {
+                    Some(("Checking each commit for conflicts…".to_owned(), false))
+                }
+                RebaseOutlook::Ready(preview) => rebase_note(preview),
+            };
+            if note.is_some() {
+                return note;
+            }
+        }
+        let outlook = self.merge_outlook(revision)?;
+        if mode != IntegrateMode::Rebase {
+            let options = self.merge_options;
+            match (&outlook, options.prefer) {
+                (MergeOutlook::Conflicts(files), Some(side)) => {
+                    // -X settles clashing edits, not a file deleted or
+                    // renamed on one side and changed on the other.
+                    let who = match side {
+                        bonsai_git::Side::Ours => "yours",
+                        bonsai_git::Side::Theirs => "theirs",
+                    };
+                    return Some((
+                        format!(
+                            "Conflicts in {}: clashing edits take {who}, though a deleted or renamed file can still stop the merge",
+                            file_list(files)
+                        ),
+                        true,
+                    ));
+                }
+                (MergeOutlook::FastForward, _)
+                    if options.no_commit && mode == IntegrateMode::Merge =>
+                {
+                    return Some((
+                        "Merges without conflicts, stopping before the merge commit".to_owned(),
+                        false,
+                    ));
+                }
+                (MergeOutlook::Conflicts(files), None) if options.ignore_space => {
+                    return Some((
+                        format!(
+                            "Conflicts in {}, unless they're only in spacing",
+                            file_list(files)
+                        ),
+                        true,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        outlook.note(mode)
+    }
+
+    /// What replaying the current branch onto `revision` commit by commit
+    /// would meet: `None` when it wasn't asked or Git can't tell, such as
+    /// before 2.40.
+    fn rebase_outlook(&self, revision: &str) -> Option<RebaseOutlook<'_>> {
+        let preview = self
+            .merge_preview
+            .as_ref()
+            .filter(|p| p.revision == revision)?;
+        match &preview.rebase {
+            None => Some(RebaseOutlook::Checking),
+            Some(Ok(found)) => Some(RebaseOutlook::Ready(found)),
+            Some(Err(_)) => None,
+        }
+    }
+
+    /// What the merge preview says about `revision`: `None` when it wasn't
+    /// asked, or Git can't tell (such as before 2.38, or for unrelated
+    /// histories).
+    fn merge_outlook(&self, revision: &str) -> Option<MergeOutlook> {
+        let preview = self
+            .merge_preview
+            .as_ref()
+            .filter(|p| p.revision == revision)?;
+        match &preview.result {
+            None => Some(MergeOutlook::Checking),
+            Some(Ok(found)) => Some(MergeOutlook::from_preview(found, preview.dirty)),
+            Some(Err(_)) => None,
+        }
     }
 
     /// For a rebase in the Integrate dialog onto a revision whose merges
@@ -2202,6 +3528,367 @@ impl RefsPanel {
         Some((hint, self.keep_merges))
     }
 
+    /// The Integrate dialog's options for a merge or squash merge: how to
+    /// settle lines both sides changed, whitespace, and stopping before
+    /// the commit. Folded away under one line until asked for.
+    fn render_merge_options(
+        &self,
+        open: &RefDialog,
+        current: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let RefDialog::Integrate { revision } = open else {
+            return None;
+        };
+        if self.integrate_mode == IntegrateMode::Rebase {
+            return None;
+        }
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let options = self.merge_options;
+        let merging = self.integrate_mode == IntegrateMode::Merge;
+        let summary = merge_options_summary(options, merging);
+        let toggle = div()
+            .id("refs.dialog.merge-options")
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_sm()
+            .text_color(c.muted_foreground)
+            .cursor_pointer()
+            .child(
+                lucide(if self.merge_options_open {
+                    LucideIcon::ChevronDown
+                } else {
+                    LucideIcon::ChevronRight
+                })
+                .size(px(14.))
+                .text_color(c.muted_foreground),
+            )
+            .child("Options")
+            .when(!self.merge_options_open && !summary.is_empty(), |this| {
+                this.child(div().text_color(c.foreground).child(format!("· {summary}")))
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.merge_options_open = !this.merge_options_open;
+                cx.notify();
+            }));
+        if !self.merge_options_open {
+            return Some(toggle.into_any_element());
+        }
+        let sides: [(Option<bonsai_git::Side>, &str); 3] = [
+            (None, "Stop to Resolve"),
+            (Some(bonsai_git::Side::Ours), "Keep Mine"),
+            (Some(bonsai_git::Side::Theirs), "Take Theirs"),
+        ];
+        let selected = sides
+            .iter()
+            .position(|(side, _)| *side == options.prefer)
+            .map(|i| SharedString::from(i.to_string()));
+        let mut group = ToggleGroup::new("refs.dialog.merge-prefer")
+            .aria_label("Lines both branches changed")
+            .segmented(true)
+            .value(selected);
+        for (i, (_, label)) in sides.iter().enumerate() {
+            group = group.item(
+                ToggleGroupItem::new(
+                    SharedString::from(format!("refs.dialog.merge-prefer.{i}")),
+                    i.to_string(),
+                )
+                .aria_label(*label)
+                .child(div().text_xs().child(*label)),
+            );
+        }
+        let view = cx.entity().downgrade();
+        let group = group.on_change(move |next, _, cx| {
+            if let Some((side, _)) = next
+                .first()
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| sides.get(i))
+            {
+                let side = *side;
+                let _ = view.update(cx, |view, cx| {
+                    view.merge_options.prefer = side;
+                    cx.notify();
+                });
+            }
+        });
+        let prefer_hint = match options.prefer {
+            None => {
+                "Where both branches changed the same lines, the merge stops so you can choose."
+                    .to_owned()
+            }
+            Some(bonsai_git::Side::Ours) => format!(
+                "Where both changed the same lines, {current}'s lines win. Everything else from {revision} still comes in."
+            ),
+            Some(bonsai_git::Side::Theirs) => format!(
+                "Where both changed the same lines, {revision}'s lines win. Everything else on {current} stays."
+            ),
+        };
+        let hint = |text: String| div().text_xs().text_color(c.muted_foreground).child(text);
+        let check = |id: &'static str,
+                     label: &'static str,
+                     checked: bool,
+                     set: fn(&mut bonsai_git::MergeOptions, bool),
+                     cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_sm()
+                .child(
+                    Checkbox::new(id)
+                        .checked(checked)
+                        .aria_label(label)
+                        .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                            set(&mut this.merge_options, *checked);
+                            cx.notify();
+                        })),
+                )
+                .child(label)
+        };
+        let panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .pl(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child("Lines both branches changed"),
+                    )
+                    .child(div().flex().child(group))
+                    .child(hint(prefer_hint)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(check(
+                        "refs.dialog.merge-ignore-space",
+                        "Ignore whitespace changes",
+                        options.ignore_space,
+                        |o, on| o.ignore_space = on,
+                        cx,
+                    ))
+                    .child(hint(
+                        format!("Lines that differ only in spaces or tabs count as unchanged, so reindenting doesn't conflict. {revision}'s spacing-only changes are left out."),
+                    )),
+            )
+            .when(merging, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(check(
+                            "refs.dialog.merge-no-commit",
+                            "Stop before committing",
+                            options.no_commit,
+                            |o, on| o.no_commit = on,
+                            cx,
+                        ))
+                        .child(hint(
+                            "The merge waits in Changes, staged, for you to look over and commit."
+                                .to_owned(),
+                        )),
+                )
+            });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(toggle)
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    /// New Branch's choice of history: the start's, or none.
+    fn render_new_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let key = match self.new_history {
+            NewHistory::Continue => "continue",
+            NewHistory::Empty => "empty",
+            NewHistory::KeepFiles => "files",
+        };
+        let view = cx.entity().downgrade();
+        ToggleGroup::new("refs.new_history")
+            .aria_label("History")
+            .segmented(true)
+            .value([key])
+            .item(
+                ToggleGroupItem::new("refs.new_history.continue", "continue").child("With History"),
+            )
+            .item(ToggleGroupItem::new("refs.new_history.empty", "empty").child("Empty"))
+            .item(ToggleGroupItem::new("refs.new_history.files", "files").child("Files Only"))
+            .on_change(move |values, _, cx| {
+                let history = match values.first().map(SharedString::as_ref) {
+                    Some("empty") => NewHistory::Empty,
+                    Some("files") => NewHistory::KeepFiles,
+                    _ => NewHistory::Continue,
+                };
+                let _ = view.update(cx, |view, cx| {
+                    view.new_history = history;
+                    cx.notify();
+                });
+            })
+    }
+
+    /// The Subtrees dialog's body: what to do, the subtrees here, and the
+    /// fields.
+    fn render_subtrees(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::Div {
+        use bonsai_git::SubtreeAction as A;
+        let c = &theme.colors;
+        let key = |action| match action {
+            A::Add => "add",
+            A::Pull => "pull",
+            A::Push => "push",
+        };
+        let view = cx.entity().downgrade();
+        let actions = ToggleGroup::new("refs.subtree.action")
+            .aria_label("What to do")
+            .segmented(true)
+            .value([key(self.subtree.action)])
+            .item(ToggleGroupItem::new("refs.subtree.add", "add").child("Add"))
+            .item(ToggleGroupItem::new("refs.subtree.pull", "pull").child("Pull"))
+            .item(ToggleGroupItem::new("refs.subtree.push", "push").child("Push"))
+            .on_change(move |values, _, cx| {
+                let action = match values.first().map(SharedString::as_ref) {
+                    Some("pull") => A::Pull,
+                    Some("push") => A::Push,
+                    _ => A::Add,
+                };
+                let _ = view.update(cx, |view, cx| view.set_subtree_action(action, cx));
+            });
+        let found: Vec<bonsai_git::Subtree> = match &self.subtrees {
+            Some(Ok(found)) => found.clone(),
+            _ => Vec::new(),
+        };
+        let rows = found.into_iter().enumerate().map(|(i, subtree)| {
+            let from = match (&subtree.repository, &subtree.branch) {
+                (Some(repository), Some(branch)) => format!("{repository} · {branch}"),
+                (Some(repository), None) => repository.clone(),
+                _ => "Added outside Bonsai: name its repository below".to_owned(),
+            };
+            div()
+                .id(SharedString::from(format!("refs.subtree.found.{i}")))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|style| style.bg(c.muted))
+                .child(
+                    lucide(LucideIcon::FolderGit2)
+                        .size(px(14.))
+                        .flex_none()
+                        .text_color(c.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .font_family(theme.fonts.mono.clone())
+                        .child(subtree.prefix.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(from),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_subtree(&subtree, window, cx);
+                }))
+        });
+        let inputs = self.inputs.as_ref().map(|i| {
+            (
+                i.subtree_repository.clone(),
+                i.subtree_branch.clone(),
+                i.subtree_folder.clone(),
+            )
+        });
+        let (repository, _, folder) = self.subtree_fields(cx);
+        let typed_folder = self
+            .inputs
+            .as_ref()
+            .is_some_and(|i| !i.subtree_folder.read(cx).value().trim().is_empty());
+        let hint = (self.subtree.action == A::Add && !typed_folder && !repository.is_empty())
+            .then(|| format!("Goes in {folder}"));
+        let problem = self.subtree_problem(cx).filter(|p| !p.is_empty());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().flex().child(actions))
+            .when(
+                matches!(&self.subtrees, Some(Ok(found)) if !found.is_empty()),
+                |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child("Subtrees here"),
+                            )
+                            .child(
+                                div()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(c.border)
+                                    .p(px(2.))
+                                    .children(rows),
+                            ),
+                    )
+                },
+            )
+            .when_some(inputs, |this, (repository, branch, folder)| {
+                this.child(Input::new(&repository).aria_label("Repository"))
+                    .child(Input::new(&branch).aria_label("Branch"))
+                    .child(Input::new(&folder).aria_label("Folder"))
+            })
+            .when_some(hint, |this, hint| {
+                this.child(div().text_xs().text_color(c.muted_foreground).child(hint))
+            })
+            .when(self.subtree.action != A::Push, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_sm()
+                        .child(
+                            Checkbox::new("refs.subtree.squash")
+                                .checked(self.subtree.squash)
+                                .aria_label("Squash its history into one commit")
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.subtree.squash = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                        .child("Squash its history into one commit"),
+                )
+            })
+            .when_some(problem, |this, problem| {
+                this.child(div().text_xs().text_color(c.destructive).child(problem))
+            })
+    }
+
     fn render_dialog(
         &mut self,
         window: &mut Window,
@@ -2223,12 +3910,30 @@ impl RefsPanel {
             Head::Detached { oid } => oid.short().to_owned(),
         });
         let (title, description, confirm, destructive) = match &open {
-            RefDialog::CreateBranch { start } => (
-                "New Branch".to_owned(),
-                format!("Starts at {}.", start.as_deref().unwrap_or(&current)),
-                "Create Branch",
-                false,
-            ),
+            RefDialog::CreateBranch { start } => {
+                let start = start.as_deref().unwrap_or(&current);
+                (
+                    "New Branch".to_owned(),
+                    match self.new_history {
+                        NewHistory::Continue => format!("Starts at {start}."),
+                        NewHistory::Empty => "Starts with no commits and no tracked files, for something like a docs or gh-pages branch. You switch to it, and untracked files stay; commit or stash changes first. The branch exists once you commit.".to_owned(),
+                        NewHistory::KeepFiles => format!("Starts with no commits, with {start}'s files staged for a first commit that has none of the history before it. You switch to it, and uncommitted changes stay as they are. The branch exists once you commit."),
+                    },
+                    "Create Branch",
+                    false,
+                )
+            }
+            RefDialog::PullFromHere { start, .. } => {
+                let short: String = start.chars().take(7).collect();
+                (
+                    "Open Pull Request from Here".to_owned(),
+                    format!(
+                        "A new branch starts at {short}. It's pushed, then New Pull Request opens for it. You stay on {current}."
+                    ),
+                    "Create and Push",
+                    false,
+                )
+            }
             RefDialog::StashBranch { message, .. } => (
                 "New Branch from Stash".to_owned(),
                 format!(
@@ -2315,6 +4020,25 @@ impl RefsPanel {
                 "Remove",
                 true,
             ),
+            RefDialog::ReplaceRemoteTag { remote, name } => (
+                format!("Replace tag {name} on {remote}?"),
+                match &self.remote_tag {
+                    None => format!("Asking {remote} where its {name} points…"),
+                    Some(Err(error)) => error.clone(),
+                    Some(Ok(tag)) if tag.theirs.as_deref() == Some(tag.ours.as_str()) => {
+                        format!("{remote}'s {name} already matches yours. Nothing to replace.")
+                    }
+                    Some(Ok(tag)) => match tag.theirs_commit.as_deref() {
+                        None => format!("{remote} has no {name} yet, so this simply pushes yours."),
+                        Some(commit) => format!(
+                            "{remote}'s {name} points to {}. It moves to where yours points, unless someone changes it there first. Anyone who already fetched it keeps the old one until they fetch tags with force.",
+                            &commit[..commit.len().min(7)]
+                        ),
+                    },
+                },
+                "Replace on Remote",
+                true,
+            ),
             RefDialog::DeleteRemoteTag { remote, name } => (
                 format!("Delete tag {name} on {remote}?"),
                 "This deletes the tag on the server for everyone. The local tag stays, so you can push it again.".to_owned(),
@@ -2346,6 +4070,8 @@ impl RefsPanel {
             RefDialog::StashChanges => (
                 "Stash Changes".to_owned(),
                 match self.stash_paths.as_slice() {
+                    _ if self.only_staged_offered(cx) && self.stash_options.only_staged => "Puts your staged changes aside; unstaged changes and untracked files stay. Apply the stash to bring the staged changes back."
+                        .to_owned(),
                     [] if self.stash_options.keep_staged => "Puts your uncommitted changes aside, then leaves the staged ones in place to try on their own. Apply the stash to bring the rest back."
                         .to_owned(),
                     [] => "Puts your uncommitted changes aside and cleans the working tree. Apply the stash to bring them back."
@@ -2411,6 +4137,51 @@ impl RefsPanel {
                 "Remove",
                 true,
             ),
+            RefDialog::CheckTag { name } => (
+                format!("Tag {name}"),
+                match &self.tag_check {
+                    None => "Checking the tag's signature…".to_owned(),
+                    Some(Err(error)) => error.clone(),
+                    Some(Ok(check)) => check.signature.explanation.clone(),
+                },
+                "Show in History",
+                false,
+            ),
+            RefDialog::Subtrees => match self.subtree.action {
+                bonsai_git::SubtreeAction::Add => (
+                    "Add Subtree".to_owned(),
+                    "Brings another repository's files into a folder here, with its history merged in, as one commit. Unlike a submodule, everyone who clones gets the files."
+                        .to_owned(),
+                    "Add Subtree",
+                    false,
+                ),
+                bonsai_git::SubtreeAction::Pull => (
+                    "Pull Subtree".to_owned(),
+                    "Merges what is new in the other repository's branch into the folder, as one commit."
+                        .to_owned(),
+                    "Pull",
+                    false,
+                ),
+                bonsai_git::SubtreeAction::Push => (
+                    "Push Subtree".to_owned(),
+                    "Sends the commits here that changed the folder to a branch of the other repository, as commits of their own. Pushing to a new branch keeps theirs untouched."
+                        .to_owned(),
+                    "Push",
+                    false,
+                ),
+            },
+            RefDialog::MergeSeveral { .. } => (
+                format!("Merge Branches into {current}"),
+                "Every branch you choose comes in through one merge commit, with each as a parent. If they conflict, nothing changes, and you can merge them one at a time instead."
+                    .to_owned(),
+                match self.merge_chosen.len() {
+                    0 | 1 => "Merge",
+                    2 => "Merge 2 Branches",
+                    3 => "Merge 3 Branches",
+                    _ => "Merge Branches",
+                },
+                false,
+            ),
             RefDialog::Integrate { revision } => match self.integrate_mode {
                 IntegrateMode::Merge => (
                     format!("Merge {revision} into {current}?"),
@@ -2446,6 +4217,7 @@ impl RefsPanel {
         let with_name = matches!(
             open,
             RefDialog::CreateBranch { .. }
+                | RefDialog::PullFromHere { .. }
                 | RefDialog::StashBranch { .. }
                 | RefDialog::RenameBranch { .. }
                 | RefDialog::CreateTag { .. }
@@ -2459,6 +4231,8 @@ impl RefsPanel {
         );
         let name_value = self.name_value(cx);
         let invalid = with_name && !name_value.is_empty() && !is_valid_ref_name(&name_value);
+        let taken =
+            matches!(open, RefDialog::PullFromHere { .. }) && self.branch_taken(&name_value);
         let can_confirm = self.can_confirm(cx);
         let inputs = self
             .inputs
@@ -2470,6 +4244,8 @@ impl RefsPanel {
             .map(|i| i.url.clone())
             .filter(|_| with_url);
         let stashing = matches!(open, RefDialog::StashChanges);
+        let offer_only_staged = stashing && self.only_staged_offered(cx);
+        let only_staged = offer_only_staged && self.stash_options.only_staged;
         let stash_input = self
             .inputs
             .as_ref()
@@ -2533,30 +4309,48 @@ impl RefsPanel {
                                     .child("Names can't contain spaces, `..`, or ~ ^ : ? * [ \\."),
                             )
                         })
+                        .when(taken, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.destructive)
+                                    .child("A branch with this name already exists."),
+                            )
+                        })
                         .when(matches!(open, RefDialog::CreateTag { .. }), |this| {
                             this.child(Textarea::new(&message).aria_label("Tag message"))
                         })
-                        .when(matches!(open, RefDialog::CreateBranch { .. }), |this| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .text_sm()
-                                    .child(
-                                        Checkbox::new("refs.dialog.checkout")
-                                            .checked(self.checkout_new)
-                                            .aria_label("Switch to the new branch")
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    this.checkout_new = *checked;
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                    .child("Switch to it"),
-                            )
-                        }),
+                        // Only from HEAD: a history-less branch takes HEAD's
+                        // files, so another start would be ignored.
+                        .when(
+                            matches!(open, RefDialog::CreateBranch { start: None }),
+                            |this| this.child(self.render_new_history(cx)),
+                        )
+                        .when(
+                            matches!(open, RefDialog::CreateBranch { .. })
+                                && self.new_history == NewHistory::Continue,
+                            |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .text_sm()
+                                        .child(
+                                            Checkbox::new("refs.dialog.checkout")
+                                                .checked(self.checkout_new)
+                                                .aria_label("Switch to the new branch")
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        this.checkout_new = *checked;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child("Switch to it"),
+                                )
+                            },
+                        ),
                 )
             })
             .when_some(
@@ -2584,7 +4378,11 @@ impl RefsPanel {
                                     .text_sm()
                                     .child(
                                         Checkbox::new("refs.dialog.untracked")
-                                            .checked(self.stash_options.include_untracked)
+                                            .checked(
+                                                self.stash_options.include_untracked
+                                                    && !only_staged,
+                                            )
+                                            .disabled(only_staged)
                                             .aria_label("Include untracked files")
                                             .on_change(cx.listener(
                                                 |this, checked: &bool, _, cx| {
@@ -2603,7 +4401,8 @@ impl RefsPanel {
                                     .text_sm()
                                     .child(
                                         Checkbox::new("refs.dialog.keep-staged")
-                                            .checked(self.stash_options.keep_staged)
+                                            .checked(self.stash_options.keep_staged && !only_staged)
+                                            .disabled(only_staged)
                                             .aria_label("Keep staged changes")
                                             .on_change(cx.listener(
                                                 |this, checked: &bool, _, cx| {
@@ -2620,6 +4419,35 @@ impl RefsPanel {
                                             .child("to try them on their own"),
                                     ),
                             )
+                            .when(offer_only_staged, |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .text_sm()
+                                        .child(
+                                            Checkbox::new("refs.dialog.only-staged")
+                                                .checked(only_staged)
+                                                .aria_label("Only staged changes")
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        this.stash_options.only_staged = *checked;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child("Only staged changes")
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(
+                                                    UiTheme::read(cx).colors.muted_foreground,
+                                                )
+                                                .child("leave the rest as it is"),
+                                        ),
+                                )
+                            })
                         }),
                 )
             })
@@ -2709,6 +4537,63 @@ impl RefsPanel {
                         .children(paths),
                 )
             })
+            .when(matches!(open, RefDialog::Subtrees), |this| {
+                this.child(self.render_subtrees(&theme, cx))
+            })
+            .when_some(
+                self.tag_check
+                    .as_ref()
+                    .and_then(|c| c.as_ref().ok())
+                    .filter(|_| matches!(open, RefDialog::CheckTag { .. })),
+                |this, check| this.child(render_tag_check(check, &theme)),
+            )
+            .when_some(
+                match &open {
+                    RefDialog::MergeSeveral { candidates } => Some(candidates.clone()),
+                    _ => None,
+                },
+                |this, candidates| {
+                    let rows = candidates.into_iter().enumerate().map(|(i, name)| {
+                        let checked = self.merge_chosen.contains(&name);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .text_sm()
+                            .child(
+                                Checkbox::new(SharedString::from(format!("refs.dialog.merge.{i}")))
+                                    .checked(checked)
+                                    .aria_label(name.clone())
+                                    .on_change(cx.listener({
+                                        let name = name.clone();
+                                        move |this, checked: &bool, _, cx| {
+                                            this.choose_for_merge(&name, *checked, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme.fonts.mono.clone())
+                                    .child(name),
+                            )
+                    });
+                    this.child(
+                        div()
+                            .id("refs.dialog.merge.list")
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(c.border)
+                            .py(px(4.))
+                            .children(rows),
+                    )
+                },
+            )
             .when(matches!(open, RefDialog::Integrate { .. }), |this| {
                 let selected = INTEGRATE_MODES
                     .iter()
@@ -2739,6 +4624,40 @@ impl RefsPanel {
                     }
                 })))
             })
+            .when_some(self.integrate_note(&open), |this, (note, conflicts)| {
+                this.child(
+                    div()
+                        .id("refs.dialog.merge-outlook")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_sm()
+                        .text_color(if conflicts {
+                            c.warning
+                        } else {
+                            c.muted_foreground
+                        })
+                        .child(
+                            lucide(if conflicts {
+                                LucideIcon::TriangleAlert
+                            } else {
+                                LucideIcon::GitMerge
+                            })
+                            .size(px(14.))
+                            .flex_none()
+                            .text_color(if conflicts {
+                                c.warning
+                            } else {
+                                c.muted_foreground
+                            }),
+                        )
+                        .child(div().flex_1().min_w_0().child(note)),
+                )
+            })
+            .when_some(
+                self.render_merge_options(&open, &current, cx),
+                gpui_kit::ParentElement::child,
+            )
             .when_some(
                 self.keep_merges_choice(&open, &current),
                 |this, (hint, kept)| {
@@ -2782,6 +4701,11 @@ impl RefsPanel {
                 )
                 .destructive(destructive)
                 .enabled(can_confirm)
+                .cancel_label(if matches!(open, RefDialog::CheckTag { .. }) {
+                    "Close"
+                } else {
+                    "Cancel"
+                })
                 .footer(cx),
             );
         let this = cx.entity().downgrade();
@@ -3387,12 +5311,21 @@ impl Render for RefsPanel {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _, _, cx| {
-                                let items = this.ref_menu(cx, |this, snapshot, cx| {
-                                    let branch =
-                                        snapshot.branches.iter().find(|b| b.name == menu_name)?;
-                                    Some(this.local_menu(branch, snapshot, cx))
-                                });
-                                this.set_menu(items, cx);
+                                let name = menu_name.clone();
+                                this.set_ref_menu(
+                                    menu_name.clone(),
+                                    format!("refs/heads/{menu_name}"),
+                                    move |this, cx| {
+                                        this.ref_menu(cx, |this, snapshot, cx| {
+                                            let branch = snapshot
+                                                .branches
+                                                .iter()
+                                                .find(|b| b.name == name)?;
+                                            Some(this.local_menu(branch, snapshot, cx))
+                                        })
+                                    },
+                                    cx,
+                                );
                             }),
                         ),
                 );
@@ -3504,8 +5437,13 @@ impl Render for RefsPanel {
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, _, _, cx| {
-                                    let items = this.remote_menu(&r, &b, cx);
-                                    this.set_menu(items, cx);
+                                    let (r, b) = (r.clone(), b.clone());
+                                    this.set_ref_menu(
+                                        format!("{r}/{b}"),
+                                        format!("refs/remotes/{r}/{b}"),
+                                        move |this, cx| this.remote_menu(&r, &b, cx),
+                                        cx,
+                                    );
                                 }),
                             ),
                     );
@@ -3541,10 +5479,17 @@ impl Render for RefsPanel {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _, _, cx| {
-                                let items = this.ref_menu(cx, |this, snapshot, cx| {
-                                    Some(this.tag_menu(&name, snapshot, cx))
-                                });
-                                this.set_menu(items, cx);
+                                let tag = name.clone();
+                                this.set_ref_menu(
+                                    name.clone(),
+                                    format!("refs/tags/{name}"),
+                                    move |this, cx| {
+                                        this.ref_menu(cx, |this, snapshot, cx| {
+                                            Some(this.tag_menu(&tag, snapshot, cx))
+                                        })
+                                    },
+                                    cx,
+                                );
                             }),
                         ),
                 );
@@ -3703,12 +5648,40 @@ fn tag_sync_description(
     }
 }
 
+/// `a`, `a and b`, or `a, b and c`.
+fn list_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bonsai_git::{Git, Remote, RemoteBranch, Repository};
     use gpui_kit::TestAppContext;
 
     use super::*;
+
+    #[test]
+    fn names_a_branch_after_a_commit_title() {
+        let name = |title| branch_name_from_title(title, 50);
+        assert_eq!(name("Fix the sync bar"), "fix-the-sync-bar");
+        assert_eq!(
+            name("feat(api): Add `push --force` (#12)"),
+            "feat-api-add-push-force-12"
+        );
+        assert_eq!(name("  ...  "), "");
+        assert_eq!(
+            name("Read every account's inbox in the background"),
+            "read-every-account-s-inbox-in"
+        );
+        assert_eq!(
+            branch_name_from_title("Internationalization everywhere", 25),
+            "internationalization"
+        );
+    }
 
     fn worktree(path: &Path, branch: Option<&str>) -> Worktree {
         Worktree {
@@ -4071,6 +6044,247 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn merges_taking_their_lines_when_chosen(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["switch", "-qc", "clash"]);
+        std::fs::write(root.join("a.txt"), "theirs\n").unwrap();
+        git(root, &["commit", "-qam", "clash"]);
+        git(root, &["switch", "-q", "main"]);
+        std::fs::write(root.join("a.txt"), "mine\n").unwrap();
+        git(root, &["commit", "-qam", "mine"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| panel.drop_branch("clash", "main", cx));
+        cx.run_until_parked();
+        panel.update(cx, |panel, _| {
+            panel.merge_options.prefer = Some(bonsai_git::Side::Theirs);
+            let open = panel.dialog().unwrap().clone();
+            assert_eq!(
+                panel.integrate_note(&open),
+                Some((
+                    "Conflicts in a.txt: clashing edits take theirs, though a deleted or renamed file can still stop the merge".to_owned(),
+                    true
+                ))
+            );
+            assert_eq!(
+                merge_options_summary(panel.merge_options, true),
+                "Take theirs"
+            );
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "theirs\n"
+        );
+        model.read_with(cx, |model, _| {
+            assert_eq!(model.snapshot().unwrap().changes.len(), 0);
+        });
+
+        // A choice for one merge: the next dialog starts afresh.
+        panel.update(cx, |panel, cx| panel.drop_branch("clash", "main", cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.merge_options, bonsai_git::MergeOptions::default());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn previews_whether_a_merge_would_conflict(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["switch", "-qc", "clash"]);
+        std::fs::write(root.join("a.txt"), "theirs\n").unwrap();
+        git(root, &["commit", "-qam", "clash"]);
+        git(root, &["switch", "-qc", "calm", "main"]);
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "calm"]);
+        git(root, &["switch", "-q", "main"]);
+        std::fs::write(root.join("a.txt"), "mine\n").unwrap();
+        git(root, &["commit", "-qam", "mine"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| panel.drop_branch("clash", "main", cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.merge_outlook("clash"), Some(MergeOutlook::Checking));
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let outlook = panel.merge_outlook("clash").unwrap();
+            assert_eq!(outlook, MergeOutlook::Conflicts(vec!["a.txt".into()]));
+            assert_eq!(outlook.badge(false), ("1 conflict".to_owned(), true));
+            let open = panel.dialog().unwrap().clone();
+            assert_eq!(
+                panel.integrate_note(&open),
+                Some(("Conflicts in a.txt".to_owned(), true))
+            );
+        });
+        panel.update(cx, |panel, cx| {
+            panel.set_integrate_mode(IntegrateMode::Rebase, cx);
+        });
+        panel.read_with(cx, |panel, _| {
+            let open = panel.dialog().unwrap().clone();
+            assert_eq!(
+                panel.integrate_note(&open),
+                Some((
+                    "Stops at commit 1 of 1, “mine”, for conflicts in a.txt".to_owned(),
+                    true
+                ))
+            );
+        });
+
+        // The menu shows the preview once it lands.
+        panel.update(cx, |panel, cx| {
+            panel.set_ref_menu(
+                "calm".into(),
+                "refs/heads/calm".into(),
+                |this, cx| this.integrate_items("calm", true, cx),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(
+                panel.merge_outlook("calm"),
+                Some(MergeOutlook::Clean { dirty: false })
+            );
+        });
+        // An ancestor is already merged.
+        panel.update(cx, |panel, cx| {
+            panel.load_merge_preview("base".into(), "main~1".into(), cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let outlook = panel.merge_outlook("base").unwrap();
+            assert_eq!(outlook, MergeOutlook::AlreadyMerged);
+            assert_eq!(outlook.badge(true).0, "Nothing to merge");
+        });
+        assert_eq!(
+            file_list(&["a/x.rs".into(), "y.rs".into(), "z.rs".into(), "w.rs".into()]),
+            "x.rs, y.rs and 2 more"
+        );
+        assert_eq!(
+            file_list(&["a/mod.rs".into(), "b/mod.rs".into()]),
+            "a/mod.rs and b/mod.rs"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn merges_several_branches_and_unrelated_histories(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        for name in ["docs", "tests", "ci"] {
+            git(root, &["switch", "-qc", name, "main"]);
+            std::fs::write(root.join(name), name).unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", name]);
+        }
+        git(root, &["switch", "-q", "--orphan", "imported"]);
+        std::fs::write(root.join("imported"), "imported").unwrap();
+        git(root, &["add", "imported"]);
+        git(root, &["commit", "-qm", "imported"]);
+        git(root, &["switch", "-q", "main"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| {
+            panel.merge_several(Some("tests".into()), cx);
+        });
+        panel.read_with(cx, |panel, cx| {
+            let Some(RefDialog::MergeSeveral { candidates }) = panel.dialog() else {
+                panic!("Merge Branches is open");
+            };
+            assert_eq!(candidates, &["ci", "docs", "imported", "tests"]);
+            assert_eq!(panel.merge_chosen, ["tests"]);
+            assert!(panel.can_confirm(cx));
+        });
+        panel.update(cx, |panel, cx| {
+            panel.choose_for_merge("tests", false, cx);
+        });
+        panel.read_with(cx, |panel, cx| assert!(!panel.can_confirm(cx)));
+        panel.update(cx, |panel, cx| {
+            panel.choose_for_merge("tests", true, cx);
+            panel.choose_for_merge("ci", true, cx);
+            panel.choose_for_merge("docs", true, cx);
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert!(
+            ["ci", "docs", "tests"]
+                .iter()
+                .all(|f| root.join(f).exists())
+        );
+        let parents = std::process::Command::new("git")
+            .args(["show", "-s", "--format=%P", "HEAD"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        // main had nothing of its own, so Git fast-forwards to the first
+        // and merges the other two.
+        assert_eq!(
+            String::from_utf8_lossy(&parents.stdout)
+                .split_whitespace()
+                .count(),
+            3
+        );
+
+        // An unrelated history is refused, then joined on Merge Anyway.
+        panel.update(cx, |panel, cx| panel.merge("imported".into(), cx));
+        cx.run_until_parked();
+        assert!(!root.join("imported").exists());
+        panel.read_with(cx, |panel, _| assert!(panel.can_merge_anyway()));
+        panel.update(cx, RefsPanel::merge_anyway);
+        cx.run_until_parked();
+        assert!(root.join("imported").exists());
+        panel.read_with(cx, |panel, _| assert!(!panel.can_merge_anyway()));
+    }
+
+    #[gpui_kit::test]
     fn describes_a_branch_and_edits_its_description(cx: &mut TestAppContext) {
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
@@ -4165,6 +6379,96 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn fast_forwards_another_branch_in_place(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["branch", "--track", "old", "main"]);
+        std::fs::write(root.join("a.txt"), "2").unwrap();
+        git(root, &["commit", "-qam", "second"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+        model.read_with(cx, |model, _| {
+            let snapshot = model.snapshot().unwrap();
+            let old = snapshot.branches.iter().find(|b| b.name == "old").unwrap();
+            assert_eq!(old.upstream.as_ref().unwrap().behind, 1);
+        });
+        panel.update(cx, |panel, cx| panel.fast_forward("old".into(), cx));
+        cx.run_until_parked();
+        model.read_with(cx, |model, _| {
+            let snapshot = model.snapshot().unwrap();
+            let old = snapshot.branches.iter().find(|b| b.name == "old").unwrap();
+            let main = snapshot.branches.iter().find(|b| b.name == "main").unwrap();
+            assert_eq!(old.oid, main.oid);
+            assert!(main.is_head);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stashes_only_staged_changes(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1").unwrap();
+        std::fs::write(root.join("b.txt"), "1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        std::fs::write(root.join("b.txt"), "2").unwrap();
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+        // Nothing staged: not offered.
+        panel.read_with(cx, |panel, cx| assert!(!panel.only_staged_offered(cx)));
+
+        std::fs::write(root.join("a.txt"), "2").unwrap();
+        git(root, &["add", "a.txt"]);
+        model.update(cx, RepositoryModel::refresh);
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| assert!(panel.only_staged_offered(cx)));
+        panel.update(cx, |panel, cx| {
+            panel.show(RefDialog::StashChanges, cx);
+            panel.stash_options.only_staged = true;
+        });
+        cx.run_until_parked();
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "2");
+        model.read_with(cx, |model, _| {
+            assert_eq!(model.snapshot().unwrap().stashes.len(), 1);
+        });
+        // The next stash starts over, and a stash of chosen files never
+        // offers it.
+        panel.update(cx, |panel, cx| {
+            panel.show_stash_files(vec!["b.txt".into()], cx);
+            assert!(!panel.stash_options.only_staged);
+            assert!(!panel.only_staged_offered(cx));
+        });
+    }
+
+    #[gpui_kit::test]
     fn stashes_save_view_pop_and_drop(cx: &mut TestAppContext) {
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
@@ -4232,7 +6536,7 @@ mod tests {
         let again = stashes(cx)[0].clone();
         panel.update(cx, |panel, cx| {
             let items = panel.stash_menu(&again, cx);
-            assert_eq!(items.len(), 7);
+            assert_eq!(items.len(), 8);
             panel.show(
                 RefDialog::DropStash {
                     index: again.index,
@@ -4426,6 +6730,179 @@ mod tests {
             "vendor-lib"
         );
         assert_eq!(submodule_folder("../shared/"), "shared");
+    }
+
+    #[gpui_kit::test]
+    fn checks_an_annotated_tag(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let g = Git::locate(None).unwrap();
+        let repository = Repository::init(&g, &root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada Lovelace"),
+            ("user.email", "ada@example.com"),
+            ("commit.gpgsign", "false"),
+            ("tag.gpgsign", "false"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&root, &["tag", "-a", "v1", "-m", "First release"]);
+        git(&root, &["tag", "light"]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| {
+            let snapshot = panel.snapshot(cx).unwrap().clone();
+            // Only annotated tags have something to check.
+            assert_eq!(
+                panel.tag_menu("v1", &snapshot, cx).len(),
+                panel.tag_menu("light", &snapshot, cx).len() + 1
+            );
+            panel.show(RefDialog::CheckTag { name: "v1".into() }, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            let check = panel.tag_check.clone().unwrap().unwrap();
+            assert_eq!(check.message, "First release");
+            assert_eq!(
+                check.signature.status,
+                bonsai_git::SignatureStatus::Unsigned
+            );
+            assert!(panel.can_confirm(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn creates_a_branch_with_no_history(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let g = Git::locate(None).unwrap();
+        let repository = Repository::init(&g, &root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada Lovelace"),
+            ("user.email", "ada@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "base"]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        for (name, history, files) in [
+            ("pages", NewHistory::Empty, ""),
+            ("fresh", NewHistory::KeepFiles, "a.txt\n"),
+        ] {
+            git(&root, &["switch", "-q", "main"]);
+            panel.update(cx, |panel, cx| {
+                panel.show(RefDialog::CreateBranch { start: None }, cx);
+                assert_eq!(panel.new_history, NewHistory::Continue);
+                panel.new_history = history;
+            });
+            cx.run_until_parked();
+            let input = panel.read_with(cx, |panel, _| panel.inputs.as_ref().unwrap().name.clone());
+            input.update_in(cx, |input, window, cx| input.set_value(name, window, cx));
+            panel.update_in(cx, RefsPanel::confirm);
+            cx.run_until_parked();
+            let out = |args: &[&str]| {
+                g.run_unchecked(&g.command(args.iter().copied()).cwd(&root))
+                    .unwrap()
+                    .stdout_lossy()
+            };
+            assert_eq!(out(&["branch", "--show-current"]).trim(), name);
+            assert_eq!(out(&["ls-files"]), files);
+            assert_eq!(out(&["rev-parse", "--verify", "-q", "HEAD"]), "");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn adds_and_pulls_a_subtree(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let g = Git::locate(None).unwrap();
+        let mut repositories = Vec::new();
+        for name in ["kit", "app"] {
+            let root = base.join(name);
+            std::fs::create_dir(&root).unwrap();
+            repositories.push(Repository::init(&g, &root, Some("main")).unwrap());
+            for (key, value) in [
+                ("user.name", "Ada Lovelace"),
+                ("user.email", "ada@example.com"),
+                ("commit.gpgsign", "false"),
+            ] {
+                git(&root, &["config", key, value]);
+            }
+            std::fs::write(root.join(format!("{name}.txt")), name).unwrap();
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-qm", "base"]);
+        }
+        let (app, kit) = (base.join("app"), base.join("kit"));
+        let repository = repositories.pop().unwrap();
+        if !repository.has_subtree() {
+            return;
+        }
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| panel.show(RefDialog::Subtrees, cx));
+        cx.run_until_parked();
+        let (repository, branch) = panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.subtrees, Some(Ok(Vec::new())));
+            assert!(!panel.can_confirm(cx));
+            let inputs = panel.inputs.as_ref().unwrap();
+            (
+                inputs.subtree_repository.clone(),
+                inputs.subtree_branch.clone(),
+            )
+        });
+        repository.update_in(cx, |input, window, cx| {
+            input.set_value(kit.to_string_lossy().into_owned(), window, cx);
+        });
+        branch.update_in(cx, |input, window, cx| input.set_value("main", window, cx));
+        panel.read_with(cx, |panel, cx| {
+            // The folder defaults to the repository's name.
+            assert_eq!(panel.subtree_fields(cx).2, "kit");
+            assert!(panel.can_confirm(cx));
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(app.join("kit/kit.txt")).unwrap(),
+            "kit"
+        );
+
+        // It's listed next time, and picking it sets up a pull.
+        std::fs::write(kit.join("kit.txt"), "kit 2").unwrap();
+        git(&kit, &["commit", "-qam", "Two"]);
+        panel.update(cx, |panel, cx| panel.show(RefDialog::Subtrees, cx));
+        cx.run_until_parked();
+        let found = panel.read_with(cx, |panel, _| match &panel.subtrees {
+            Some(Ok(found)) => found.clone(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(found.len(), 1);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.pick_subtree(&found[0], window, cx);
+        });
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.subtree.action, bonsai_git::SubtreeAction::Pull);
+            assert!(panel.can_confirm(cx));
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(app.join("kit/kit.txt")).unwrap(),
+            "kit 2"
+        );
     }
 
     #[gpui_kit::test]

@@ -802,6 +802,39 @@ impl Render for SettingsSheet {
                         &theme,
                     ))
                     .child(Self::section(
+                        "Notifications",
+                        LucideIcon::Bell,
+                        vec![
+                            Self::row(
+                                "When CI fails",
+                                "On a branch you pushed from Bonsai in the last six hours.",
+                                None,
+                                Switch::new("settings.notify-ci-failed")
+                                    .aria_label("Notify when CI fails")
+                                    .checked(current.notify_ci_failed)
+                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.save(cx, |s| s.notify_ci_failed = on);
+                                    })),
+                                &theme,
+                            ),
+                            Self::row(
+                                "When CI passes",
+                                "Clicking a notification opens the run in CI Runs.",
+                                None,
+                                Switch::new("settings.notify-ci-passed")
+                                    .aria_label("Notify when CI passes")
+                                    .checked(current.notify_ci_passed)
+                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.save(cx, |s| s.notify_ci_passed = on);
+                                    })),
+                                &theme,
+                            ),
+                        ],
+                        &theme,
+                    ))
+                    .child(Self::section(
                         "Tools",
                         LucideIcon::Wrench,
                         vec![

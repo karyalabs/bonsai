@@ -85,6 +85,7 @@ fn github_lists_pull_requests_and_issues() {
         &ItemQuery {
             state: StateFilter::Closed,
             cursor: None,
+            search: None,
         },
     ))
     .unwrap();
@@ -152,6 +153,7 @@ fn gitlab_reads_merge_requests_with_closed_and_merged_together() {
         &ItemQuery {
             state: StateFilter::Closed,
             cursor: None,
+            search: None,
         },
     ))
     .unwrap();
@@ -201,6 +203,7 @@ fn bitbucket_reads_pull_requests_and_has_no_issues() {
         &ItemQuery {
             state: StateFilter::Closed,
             cursor: None,
+            search: None,
         },
     ))
     .unwrap();
@@ -236,7 +239,7 @@ fn bitbucket_reads_pull_requests_and_has_no_issues() {
 
 #[test]
 fn conversations_merges_and_new_issues_on_each_provider() {
-    use bonsai_providers::{ItemKind, MergeMethod, NewIssue};
+    use bonsai_providers::{ItemKind, MergeMethod, MergeOptions, NewIssue};
     let issue = NewIssue {
         title: "Crash".into(),
         body: "Steps".into(),
@@ -270,7 +273,13 @@ fn conversations_merges_and_new_issues_on_each_provider() {
     let comments = block_on(github.comments("t", "ada/engine", ItemKind::PullRequest, 7)).unwrap();
     assert_eq!(comments.len(), 1, "bots are left out");
     assert_eq!(comments[0].author.username, "grace");
-    block_on(github.merge_pull_request("t", "ada/engine", 7, MergeMethod::Squash)).unwrap();
+    block_on(github.merge_pull_request(
+        "t",
+        "ada/engine",
+        7,
+        &MergeOptions::new(MergeMethod::Squash),
+    ))
+    .unwrap();
     let sent: serde_json::Value =
         serde_json::from_slice(&github_client.requests()[1].body).unwrap();
     assert_eq!(sent["merge_method"], "squash");
@@ -281,11 +290,11 @@ fn conversations_merges_and_new_issues_on_each_provider() {
     let gitlab_client = Recorded::new(vec![
         (
             Method::Get,
-            "https://gitlab.com/api/v4/projects/team%2Fengine/issues/3/notes?sort=asc&order_by=created_at&per_page=100",
+            "https://gitlab.com/api/v4/projects/team%2Fengine/issues/3/notes?sort=desc&order_by=created_at&per_page=100",
             json(
                 200,
-                r#"[{"body":"changed the description","system":true,"author":{"username":"ada"},"created_at":"2026-11-12T09:00:00Z"},
-                    {"body":"Can't reproduce","system":false,"author":{"username":"grace","name":"Grace Hopper"},"created_at":"2026-11-12T10:00:00Z"}]"#,
+                r#"[{"body":"Can't reproduce","system":false,"author":{"username":"grace","name":"Grace Hopper"},"created_at":"2026-11-12T10:00:00Z"},
+                    {"body":"changed the description","system":true,"author":{"username":"ada"},"created_at":"2026-11-12T09:00:00Z"}]"#,
             ),
         ),
         (
@@ -298,7 +307,13 @@ fn conversations_merges_and_new_issues_on_each_provider() {
     let notes = block_on(gitlab.comments("t", "team/engine", ItemKind::Issue, 3)).unwrap();
     assert_eq!(notes.len(), 1, "system notes are left out");
     assert_eq!(notes[0].author.name(), "Grace Hopper");
-    block_on(gitlab.merge_pull_request("t", "team/engine", 4, MergeMethod::Squash)).unwrap();
+    block_on(gitlab.merge_pull_request(
+        "t",
+        "team/engine",
+        4,
+        &MergeOptions::new(MergeMethod::Squash),
+    ))
+    .unwrap();
     let sent: serde_json::Value =
         serde_json::from_slice(&gitlab_client.requests()[1].body).unwrap();
     assert_eq!(sent["squash"], true);
@@ -321,8 +336,13 @@ fn conversations_merges_and_new_issues_on_each_provider() {
         ),
     ]);
     let bitbucket = Bitbucket::new(&bitbucket_client);
-    block_on(bitbucket.merge_pull_request("t", "analytical/engine", 12, MergeMethod::Rebase))
-        .unwrap();
+    block_on(bitbucket.merge_pull_request(
+        "t",
+        "analytical/engine",
+        12,
+        &MergeOptions::new(MergeMethod::Rebase),
+    ))
+    .unwrap();
     let sent: serde_json::Value =
         serde_json::from_slice(&bitbucket_client.requests()[0].body).unwrap();
     assert_eq!(sent["merge_strategy"], "fast_forward");
@@ -426,27 +446,46 @@ fn comments_closes_and_reopens_on_each_provider() {
 #[test]
 fn reads_ci_checks_on_each_provider() {
     use bonsai_providers::CheckState;
-    let github_client = Recorded::new(vec![(
-        Method::Get,
-        "https://api.github.com/repos/ada/engine/commits/abc123/check-runs?per_page=100",
-        json(
-            200,
-            r#"{"total_count":3,"check_runs":[
+    let github_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/commits/abc123/check-runs?per_page=100",
+            json(
+                200,
+                r#"{"total_count":3,"check_runs":[
               {"name":"core","status":"completed","conclusion":"success","html_url":"https://github.com/ada/engine/runs/1"},
               {"name":"macos","status":"in_progress","conclusion":null,"html_url":null},
               {"name":"lint","status":"completed","conclusion":"timed_out","html_url":null}]}"#,
+            ),
         ),
-    )]);
+        // Commit statuses are checks too; one a check run names already
+        // isn't listed twice.
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/commits/abc123/status?per_page=100",
+            json(
+                200,
+                r#"{"state":"failure","statuses":[
+              {"context":"ci/jenkins","state":"error","target_url":"https://ci.example.com/1","description":"Build errored"},
+              {"context":"core","state":"pending","target_url":""},
+              {"context":"deploy/preview","state":"pending","target_url":""}]}"#,
+            ),
+        ),
+    ]);
     let checks = block_on(GitHub::new(&github_client).checks("t", "ada/engine", "abc123")).unwrap();
-    let states: Vec<_> = checks.iter().map(|c| c.state).collect();
+    let states: Vec<_> = checks.iter().map(|c| (c.name.as_str(), c.state)).collect();
     assert_eq!(
         states,
         [
-            CheckState::Success,
-            CheckState::Pending,
-            CheckState::Failure
+            ("core", CheckState::Success),
+            ("macos", CheckState::Pending),
+            ("lint", CheckState::Failure),
+            ("ci/jenkins", CheckState::Failure),
+            ("deploy/preview", CheckState::Pending),
         ]
     );
+    assert_eq!(checks[3].url.as_deref(), Some("https://ci.example.com/1"));
+    assert_eq!(checks[4].url, None);
     assert_eq!(
         checks[0].url.as_deref(),
         Some("https://github.com/ada/engine/runs/1")
@@ -463,7 +502,8 @@ fn reads_ci_checks_on_each_provider() {
     let checks =
         block_on(GitLab::new(&gitlab_client).checks("t", "team/engine", "abc123")).unwrap();
     assert_eq!(checks[0].state, CheckState::Failure);
-    assert_eq!(checks[1].state, CheckState::Skipped);
+    // A manual job waits to be run by hand; it neither passed nor failed.
+    assert_eq!(checks[1].state, CheckState::Manual);
 
     let bitbucket_client = Recorded::new(vec![(
         Method::Get,
@@ -678,12 +718,14 @@ fn comments_on_lines_on_each_provider() {
         old_path: None,
         old_line: None,
         new_line: Some(12),
+        start: None,
     };
     let removed = LineTarget {
         path: "src/a.rs".into(),
         old_path: None,
         old_line: Some(4),
         new_line: None,
+        start: None,
     };
     let github_client = Recorded::new(vec![(
         Method::Post,
@@ -951,6 +993,7 @@ fn edits_titles_and_labels_on_each_provider() {
         title: Some("Add the sync bar to the toolbar".to_owned()),
         body: None,
         labels: Some(vec!["bug".to_owned(), "ui".to_owned()]),
+        base: None,
     };
     block_on(github.edit_item("t", "ada/engine", ItemKind::PullRequest, 7, &edit)).unwrap();
     let sent: serde_json::Value =
@@ -981,6 +1024,7 @@ fn edits_titles_and_labels_on_each_provider() {
         title: None,
         body: None,
         labels: Some(vec!["backend".to_owned(), "ui".to_owned()]),
+        base: None,
     };
     block_on(gitlab.edit_item("t", "team/engine", ItemKind::PullRequest, 4, &edit)).unwrap();
     let sent: serde_json::Value =
@@ -1009,6 +1053,7 @@ fn edits_titles_and_labels_on_each_provider() {
         title: Some("Crash on start".to_owned()),
         body: None,
         labels: None,
+        base: None,
     };
     block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::PullRequest, 2, &edit))
         .unwrap();
@@ -1019,6 +1064,7 @@ fn edits_titles_and_labels_on_each_provider() {
         title: None,
         body: None,
         labels: Some(vec!["bug".to_owned()]),
+        base: None,
     };
     let refused = block_on(bitbucket.edit_item(
         "t",
@@ -1112,7 +1158,7 @@ fn asks_for_reviewers_on_github_gitea_and_gitlab() {
             .collect::<Vec<_>>(),
         ["grace", "linus"]
     );
-    block_on(github.request_reviewers("t", "ada/engine", 7, &["grace".to_owned()])).unwrap();
+    block_on(github.request_reviewers("t", "ada/engine", 7, &["grace".into()])).unwrap();
     let requests = github_client.requests();
     assert_eq!(
         String::from_utf8_lossy(&requests[1].body),
@@ -1138,7 +1184,7 @@ fn asks_for_reviewers_on_github_gitea_and_gitlab() {
     let gitea = Gitea::new(&gitea_client, "codeberg.org");
     let people = block_on(gitea.reviewer_candidates("t", "ada/engine")).unwrap();
     assert_eq!(people[0].display_name.as_deref(), Some("Grace Hopper"));
-    block_on(gitea.request_reviewers("t", "ada/engine", 7, &["grace".to_owned()])).unwrap();
+    block_on(gitea.request_reviewers("t", "ada/engine", 7, &["grace".into()])).unwrap();
     assert!(gitea_client.finished());
 
     let gitlab_client = Recorded::new(vec![
@@ -1165,7 +1211,7 @@ fn asks_for_reviewers_on_github_gitea_and_gitlab() {
         "t",
         "team/engine",
         7,
-        &["grace".to_owned()],
+        &["grace".into()],
     ))
     .unwrap();
     let requests = gitlab_client.requests();
@@ -1198,6 +1244,7 @@ fn assigns_pull_requests_and_issues() {
     let query = ItemQuery {
         state: StateFilter::Open,
         cursor: None,
+        search: None,
     };
     let page = block_on(github.issues("t", "ada/engine", &query)).unwrap();
     assert_eq!(page.items[0].assignees, ["linus"]);
@@ -1467,11 +1514,11 @@ fn reacts_to_comments_on_gitlab() {
     let client = Recorded::new(vec![
         (
             Method::Get,
-            &format!("{notes}?sort=asc&order_by=created_at&per_page=100"),
+            &format!("{notes}?sort=desc&order_by=created_at&per_page=100"),
             json(
                 200,
-                r#"[{"id":301,"body":"Ship it","system":false,"author":{"username":"grace"},"created_at":"2026-12-01T09:00:00Z"},
-                    {"id":302,"body":"Wait","system":false,"author":{"username":"linus"},"created_at":"2026-12-01T09:30:00Z"}]"#,
+                r#"[{"id":302,"body":"Wait","system":false,"author":{"username":"linus"},"created_at":"2026-12-01T09:30:00Z"},
+                    {"id":301,"body":"Ship it","system":false,"author":{"username":"grace"},"created_at":"2026-12-01T09:00:00Z"}]"#,
             ),
         ),
         (
@@ -1706,6 +1753,7 @@ fn puts_items_in_milestones() {
     let query = ItemQuery {
         state: StateFilter::Open,
         cursor: None,
+        search: None,
     };
     let page = block_on(github.issues("t", "ada/engine", &query)).unwrap();
     let one = Milestone {

@@ -20,6 +20,7 @@ mod diff;
 mod dropped;
 mod error;
 mod external_tool;
+mod file_mode;
 mod files;
 mod flow;
 mod guard;
@@ -28,30 +29,38 @@ mod ignored;
 mod insights;
 mod integrate;
 mod lfs;
+mod line_endings;
 mod log;
 mod maintenance;
 mod merge_preview;
+mod moved;
 mod patch;
 mod path;
+mod pick_onto;
 mod purge;
 mod range_diff;
 mod reach;
 mod rebase;
+mod rebase_plan;
 mod redact;
 mod reflog;
 mod release;
 mod remote;
 mod repo_settings;
 mod repository;
+mod rerere;
 mod runner;
 mod scaffold;
+mod scratch_objects;
 mod skipped;
 mod snapshot;
 mod sparse;
 mod stash;
 mod submodules;
+mod subtree;
 mod suggestion;
 mod sync;
+mod tag_check;
 mod undo;
 mod version;
 mod worktree;
@@ -59,9 +68,9 @@ mod worktrees;
 
 pub use absorb::{AbsorbPlan, AbsorbTarget};
 pub use archive::{archive_format, archive_name};
-pub use bisect::{BisectCommit, BisectGoal, BisectState, BisectVerdict};
+pub use bisect::{BisectCommit, BisectGoal, BisectScope, BisectState, BisectVerdict};
 pub use blame::{
-    Blame, BlameCommit, BlameLine, BlameMoves, IGNORE_REVS_FILE, count_ignored_revs,
+    Blame, BlameCommit, BlameLine, BlameMoves, IGNORE_REVS_FILE, LineFate, count_ignored_revs,
     parse_porcelain,
 };
 pub use branch::{CheckoutBlocker, StaleBranch, StaleReason, is_valid_ref_name};
@@ -73,43 +82,51 @@ pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_confl
 pub use deleted::{DeletedFile, parse_deleted};
 pub use diff::{
     DiffAlgorithm, DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts,
-    Whitespace, parse_numstat,
+    REMERGE_DIFF_SINCE, Whitespace, parse_numstat,
 };
 pub use dropped::DroppedStash;
 pub use error::{Error, Result};
 pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
-pub use files::{GrepHit, GrepResults};
+pub use file_mode::file_is_executable;
+pub use files::{GrepHit, GrepQuery, GrepResults};
 pub use flow::{FlowBranch, FlowConfig, FlowKind};
 pub use guard::{CommitWarning, LARGE_FILE, added_lines};
 pub use identities::{FolderIdentity, folder_pattern};
-pub use ignored::{IgnoredEntry, parse_ignored};
+pub use ignored::{IgnoreSource, IgnoredEntry, parse_ignored};
 pub use insights::{
     CHURN_LIMIT, ChurnCommit, Insights, InsightsAuthor, InsightsCommit, civil_from_days,
     days_from_civil,
 };
 pub use integrate::{
-    BranchMerges, CherryPick, Integration, MergeMode, OperationAction, ResetMode, Side,
+    BranchMerges, CherryPick, Integration, MergeMode, MergeOptions, OCTOPUS_CONFLICT,
+    OperationAction, ResetMode, Side, UNRELATED_HISTORIES, UNRELATED_IN_SEVERAL,
 };
 pub use lfs::{
     LfsLock, LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_locks, parse_lfs_patch,
     parse_lfs_pointer,
 };
+pub use line_endings::{
+    LineEndings, convert_line_endings, line_ending_only_change, line_endings_of_file,
+};
 pub use log::{
     CommitDetails, CommitInfo, LineRange, LogFilter, LogReader, LogScope, SignatureStatus,
 };
-pub use maintenance::{StorageStats, parse_count_objects};
-pub use merge_preview::MergePreview;
+pub use maintenance::{ObjectCheck, StorageStats, parse_count_objects, parse_fsck};
+pub use merge_preview::{MergePreview, REBASE_PREVIEW_SINCE, RebasePreview, RebaseStop};
+pub use moved::{MovedLines, moved_lines};
 pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, partial_patch};
+pub use pick_onto::{PICK_ONTO_SINCE, PickedOnto, RebasedElsewhere};
 pub use purge::{
     AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, HistoryScan, Identity, PurgeBlocker,
     PurgeReport, PurgeScan, PurgeStep, PurgeTarget, RefChange, ScanFinding, ScanOptions,
     ScanReason, SplitReport, credentials_in, format_bytes, sensitive_name,
 };
 pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
-pub use reach::CommitReach;
+pub use reach::{CommitReach, MergedIn};
 pub use rebase::{
     RebaseAction, RebaseStep, autosquash, is_commit_date, rebase_todo, rebase_todo_running,
 };
+pub use rebase_plan::RebasePlan;
 pub use reflog::{LastPull, ReflogAction, ReflogEntry};
 pub use release::ReleaseDraft;
 pub use remote::RemoteFailure;
@@ -120,8 +137,8 @@ pub use runner::{
 };
 pub use scaffold::{IgnoreTemplate, License, NewRepository, is_empty_or_missing};
 pub use snapshot::{
-    Branch, Change, ChangeKind, ConflictKind, EntryStatus, Head, InProgress, Oid, Remote,
-    RemoteBranch, Snapshot, Stash, Summary, Tag, Tracking,
+    Branch, Change, ChangeKind, ConflictKind, EntryStatus, FileModes, Head, InProgress, Oid,
+    Remote, RemoteBranch, Snapshot, Stash, Summary, Tag, Tracking,
 };
 pub use sparse::{SparseCheckout, parse_sparse_list};
 pub use stash::{StashContents, StashOptions, stash_diff, stash_prefix, stash_title};
@@ -129,7 +146,14 @@ pub use submodules::{
     Submodule, SubmoduleCommit, SubmoduleMove, SubmoduleState, parse_submodule_patch,
     parse_submodule_status,
 };
-pub use sync::{Progress, PullMode, PushRequest, RewrittenBranch, SyncFailure, TagSync};
+pub use subtree::{
+    Subtree, SubtreeAction, parse_subtree_dirs, subtree_folder_for, subtree_prefix_problem,
+};
+pub use sync::{
+    Progress, PullMode, PushRequest, RemoteTag, RewrittenBranch, SUBMODULE_PUSH_REFUSED,
+    SyncFailure, TagSync,
+};
+pub use tag_check::{TagCheck, TagSignature};
 pub use undo::{FileBackup, HeadRef, RefState, Undo, UndoReset, UndoStep, plan_undo};
 pub use version::GitVersion;
 pub use worktree::IgnoreRule;

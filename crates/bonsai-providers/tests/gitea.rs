@@ -4,8 +4,8 @@ mod recorded;
 
 use bonsai_providers::{
     CheckState, Error, FileChange, Gitea, ItemEdit, ItemKind, ItemQuery, ItemState, LineTarget,
-    MergeMethod, Method, NewPullRequest, Provider, ProviderKind, RepositoryQuery, StateFilter,
-    Verdict,
+    MergeMethod, MergeOptions, Method, NewPullRequest, Provider, ProviderKind, RepositoryQuery,
+    StateFilter, Verdict,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json, with_header};
@@ -126,6 +126,7 @@ fn lists_pull_requests_and_issues() {
         &ItemQuery {
             state: StateFilter::All,
             cursor: None,
+            search: None,
         },
     ))
     .unwrap()
@@ -204,7 +205,13 @@ fn opens_merges_reviews_and_edits() {
     ))
     .unwrap();
     assert_eq!(created.state, ItemState::Draft);
-    block_on(gitea.merge_pull_request("t", "ada/engine", 5, MergeMethod::Squash)).unwrap();
+    block_on(gitea.merge_pull_request(
+        "t",
+        "ada/engine",
+        5,
+        &MergeOptions::new(MergeMethod::Squash),
+    ))
+    .unwrap();
     block_on(gitea.review("t", "ada/engine", 5, Verdict::Approve, "")).unwrap();
     block_on(gitea.set_open("t", "ada/engine", ItemKind::PullRequest, 5, false)).unwrap();
     block_on(gitea.edit_item(
@@ -216,6 +223,7 @@ fn opens_merges_reviews_and_edits() {
             title: Some("Sync tabs".into()),
             body: None,
             labels: Some(vec!["ui".into()]),
+            base: None,
         },
     ))
     .unwrap();
@@ -328,6 +336,7 @@ fn reads_checks_files_and_line_comments() {
             old_path: None,
             old_line: Some(1),
             new_line: Some(1),
+            start: None,
         },
         "Nice",
     ))

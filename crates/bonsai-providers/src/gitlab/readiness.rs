@@ -15,14 +15,15 @@ impl<C: HttpClient> GitLab<C> {
         number: u64,
     ) -> Result<Option<MergeReadiness>> {
         let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
-        let response = self.send(Request::get(url.clone()), Some(token)).await?;
-        let merge: MergeRequest = self.parse(&response.body)?;
         // Approvals and reviewers fill in who; a host that won't say
-        // still has the status.
-        let approvals = match self
-            .send(Request::get(format!("{url}/approvals")), Some(token))
-            .await
-        {
+        // still has the status. The approvals are asked with the merge
+        // request.
+        let (response, approvals) = futures::join!(
+            self.send(Request::get(url.clone()), Some(token)),
+            self.send(Request::get(format!("{url}/approvals")), Some(token)),
+        );
+        let merge: MergeRequest = self.parse(&response?.body)?;
+        let approvals = match approvals {
             Ok(response) => self.parse::<ApprovalState>(&response.body).ok(),
             Err(_) => None,
         };

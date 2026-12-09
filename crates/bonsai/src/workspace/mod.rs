@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 mod branch_picker;
 mod branch_versions;
+mod check;
 mod clean_up;
 mod clone;
 mod file_picker;
@@ -23,6 +24,7 @@ mod tools_hub;
 use bonsai_git::{DiffTarget, Git, Oid, Repository, Snapshot, Summary};
 pub use branch_picker::{BranchChoice, branch_items, parse_choice};
 pub use branch_versions::{BranchVersionsDialog, BranchVersionsEvent, tally};
+pub use check::{CheckDialog, CheckEvent, CheckStatus};
 pub use clean_up::{CleanUpDialog, CleanUpEvent};
 pub use clone::{CloneDialog, CloneEvent};
 pub use file_picker::file_items;
@@ -50,14 +52,16 @@ use crate::{
     branch_pull::BranchPull,
     changes::{ChangesEvent, ChangesView},
     commands,
+    commit_pulls::CommitPulls,
     compare_view::{CompareEvent, CompareView, SinceReview},
     conflict_view::ConflictView,
     create_pull_sheet::{CreatePullEvent, CreatePullSheet},
     diff_pane::{DiffPane, DiffPaneEvent},
     files::{FilesEvent, FilesView, Revision},
+    global_inbox_view::{GlobalInboxEvent, GlobalInboxView},
     history::{EditCommits, HistoryEvent, HistoryView},
     hosted::{HostedEnv, HostedEvent, HostedKind, HostedView},
-    inbox_view::{InboxEvent, InboxView},
+    inbox_view::{InboxEvent, InboxScope, InboxView},
     insights_view::{InsightsEvent, InsightsView},
     new_issue_sheet::{NewIssueEvent, NewIssueSheet},
     publish_sheet::{PublishEvent, PublishSheet},
@@ -114,6 +118,7 @@ pub enum Section {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SheetRequest {
     Accounts,
+    CleanUp,
     CreatePull,
     NewIssue,
 }
@@ -165,6 +170,8 @@ struct RepositoryTab {
     insights: Entity<InsightsView>,
     compare: Entity<CompareView>,
     conflict: Entity<ConflictView>,
+    /// The pull requests that hold commits, for History and its details.
+    commit_pulls: Entity<CommitPulls>,
     /// Built the first time their section opens.
     pulls: Option<(Entity<HostedView>, Subscription)>,
     issues: Option<(Entity<HostedView>, Subscription)>,
@@ -234,6 +241,8 @@ pub struct Workspace {
     branch_versions_handle: DialogHandle,
     branch_versions: Option<(Entity<BranchVersionsDialog>, Subscription)>,
     optimize_handle: DialogHandle,
+    check_handle: DialogHandle,
+    check: Option<(Entity<CheckDialog>, Subscription)>,
     optimize: Option<(Entity<OptimizeDialog>, Subscription)>,
     git_flow_handle: DialogHandle,
     git_flow: Option<(Entity<GitFlowDialog>, Subscription)>,
@@ -244,6 +253,9 @@ pub struct Workspace {
     publish: Option<(Entity<PublishSheet>, Subscription)>,
     create_pull_handle: DialogHandle,
     create_pull: Option<(Entity<CreatePullSheet>, Subscription)>,
+    /// The branch and title the next New Pull Request opens for, instead
+    /// of the current branch: one made from a commit in History.
+    create_pull_request_for: Option<(String, String)>,
     new_issue_handle: DialogHandle,
     new_issue: Option<(Entity<NewIssueSheet>, Subscription)>,
     /// The Welcome screen's remote repositories, built on first show and
@@ -267,6 +279,11 @@ pub struct Workspace {
     /// Accounts and HTTP for pull requests and issues; built when first
     /// needed unless a test set them.
     hosted_env: Option<HostedEnv>,
+    /// Every account's inbox: the Inbox's Everywhere list, and the card on
+    /// Welcome. Only when the app reads them (not in most tests).
+    everywhere: Option<(Entity<GlobalInboxView>, Subscription)>,
+    welcome_inbox: Option<(Entity<GlobalInboxView>, Subscription)>,
+    global_inbox_events: Vec<Subscription>,
     /// A sheet a view asked for, opened on the next render.
     sheet_request: Option<SheetRequest>,
     /// Shows the welcome screen in place of the active tab (New Tab).
@@ -295,6 +312,9 @@ pub struct Workspace {
     /// Saves the window's frame a moment after it stops moving.
     window_save: Option<Task<()>>,
     window_bounds: Option<Subscription>,
+    /// Reads the pull requests or issues shown again when the window comes
+    /// back to the front after a while.
+    _window_activation: Subscription,
 }
 
 impl Workspace {
@@ -354,6 +374,8 @@ impl Workspace {
             branch_versions_handle: DialogHandle::new(false),
             branch_versions: None,
             optimize_handle: DialogHandle::new(false),
+            check_handle: DialogHandle::new(false),
+            check: None,
             optimize: None,
             git_flow_handle: DialogHandle::new(false),
             git_flow: None,
@@ -364,6 +386,7 @@ impl Workspace {
             publish: None,
             create_pull_handle: DialogHandle::new(false),
             create_pull: None,
+            create_pull_request_for: None,
             new_issue_handle: DialogHandle::new(false),
             new_issue: None,
             remote_browser: None,
@@ -377,6 +400,9 @@ impl Workspace {
             release_handle: DialogHandle::new(false),
             release: None,
             hosted_env: None,
+            everywhere: None,
+            welcome_inbox: None,
+            global_inbox_events: Vec::new(),
             sheet_request: None,
             welcome: false,
             message: None,
@@ -404,7 +430,18 @@ impl Workspace {
             updater_events: Vec::new(),
             window_save: None,
             window_bounds: None,
+            _window_activation: cx.observe_window_activation(
+                window,
+                |this: &mut Self, window, cx| {
+                    if window.is_window_active()
+                        && let Some(view) = this.hosted_view()
+                    {
+                        view.update(cx, HostedView::window_activated);
+                    }
+                },
+            ),
         };
+        this.connect_global_inbox(window, cx);
         for path in &session.tabs {
             // A repository that moved or was deleted is dropped quietly.
             let _ = this.open_path(path, false, cx);
@@ -538,9 +575,15 @@ impl Workspace {
                 changes.set_hosted_env(hosted_env.clone(), cx);
                 changes
             });
+            let commit_pulls = cx.new(|cx| {
+                let mut pulls = CommitPulls::new(model.clone());
+                pulls.set_hosted_env(hosted_env.clone(), cx);
+                pulls
+            });
             let diff = cx.new(|cx| {
                 let mut diff = DiffPane::new(model.clone(), cx);
                 diff.set_hosted_env(hosted_env.clone());
+                diff.set_commit_pulls(commit_pulls.clone(), cx);
                 diff
             });
             let branch_pull = cx.new(|cx| {
@@ -550,8 +593,12 @@ impl Workspace {
             });
             cx.observe(&branch_pull, |_, _, cx| cx.notify()).detach();
             let inbox_env = self.hosted_env();
+            let everywhere = self.everywhere_view();
             let inbox = cx.new(|cx| {
                 let mut inbox = InboxView::new(model.clone(), cx);
+                if let Some(view) = everywhere {
+                    inbox.set_everywhere(view, cx);
+                }
                 inbox.set_hosted_env(inbox_env, cx);
                 inbox
             });
@@ -596,6 +643,18 @@ impl Workspace {
                         this.purge_requested = Some(path.clone());
                         cx.notify();
                     }
+                    ChangesEvent::EditRemainingSteps(model) => {
+                        this.rebase_request = Some((
+                            model.clone(),
+                            crate::history::EditCommits {
+                                base: None,
+                                preset: Vec::new(),
+                                test: false,
+                                paused: true,
+                            },
+                        ));
+                        cx.notify();
+                    }
                     ChangesEvent::Stash(paths) => {
                         let _ = stash_target.update(cx, |refs, cx| {
                             refs.show_stash_files(paths.clone(), cx);
@@ -607,6 +666,7 @@ impl Workspace {
             let history = cx.new(|cx| {
                 let mut history = HistoryView::new(model.clone(), refs.clone(), cx);
                 history.set_hosted_env(self.hosted_env(), cx);
+                history.set_commit_pulls(commit_pulls.clone(), cx);
                 history
             });
             let diff_target = diff.downgrade();
@@ -632,6 +692,10 @@ impl Workspace {
                             this.set_section(Section::Changes, cx);
                             return;
                         }
+                        HistoryEvent::ShowPullRequest(number) => {
+                            this.show_branch_pull(*number, cx);
+                            return;
+                        }
                         HistoryEvent::ShowDiff(target, title) => {
                             this.section = Section::Changes;
                             let _ = diff_target.update(cx, |diff, cx| {
@@ -640,10 +704,16 @@ impl Workspace {
                             cx.notify();
                             return;
                         }
-                        HistoryEvent::Bisect(oid, verdict, goal) => {
+                        HistoryEvent::Bisect(oid, verdict, goal, scope) => {
                             if let Some(tab) = this.tabs.iter().find(|t| t.model == history_model) {
                                 tab.bisect.update(cx, |bar, cx| {
-                                    bar.mark_commit(oid.clone(), *verdict, *goal, cx);
+                                    bar.mark_commit(
+                                        oid.clone(),
+                                        *verdict,
+                                        *goal,
+                                        scope.clone(),
+                                        cx,
+                                    );
                                 });
                             }
                             return;
@@ -693,6 +763,10 @@ impl Workspace {
                         RefsEvent::ShowPullRequest(number) => {
                             this.show_branch_pull(*number, cx);
                         }
+                        RefsEvent::CreatePullRequest { branch, title } => {
+                            this.create_pull_request_for = Some((branch.clone(), title.clone()));
+                            this.sheet_request = Some(SheetRequest::CreatePull);
+                        }
                     }
                     cx.notify();
                 });
@@ -711,6 +785,10 @@ impl Workspace {
                     DiffPaneEvent::SearchHistory(search) => {
                         let _ =
                             history_target.update(cx, |history, cx| history.search_for(search, cx));
+                    }
+                    DiffPaneEvent::ShowPullRequest(number) => {
+                        this.show_branch_pull(*number, cx);
+                        return;
                     }
                 }
                 this.set_section(Section::History, cx);
@@ -835,6 +913,7 @@ impl Workspace {
                 insights,
                 compare,
                 conflict,
+                commit_pulls,
                 pulls: None,
                 issues: None,
                 runs: None,
@@ -1216,7 +1295,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sheet = cx.new(|cx| RebaseSheet::new(model, request.base, request.preset, window, cx));
+        let sheet = cx.new(|cx| {
+            if request.paused {
+                RebaseSheet::paused(model, window, cx)
+            } else {
+                RebaseSheet::new(model, request.base, request.preset, window, cx)
+            }
+        });
         if request.test {
             sheet.update(cx, |sheet, _| sheet.focus_run());
         }
@@ -1321,12 +1406,16 @@ impl Workspace {
         });
         let Some(head) = head else { return };
         let bisecting = tab.bisect.read(cx).state().is_some();
+        // The good mark comes from History, so the bisect looks at what
+        // History shows.
+        let scope = tab.history.read(cx).bisect_scope();
         if !bisecting {
             tab.bisect.update(cx, |bar, cx| {
                 bar.mark_commit(
                     head,
                     bonsai_git::BisectVerdict::Bad,
                     bonsai_git::BisectGoal::Bug,
+                    scope,
                     cx,
                 );
             });
@@ -1378,6 +1467,13 @@ impl Workspace {
         };
         tab.refs
             .update(cx, |refs, cx| refs.show(RefDialog::SyncTags { remote }, cx));
+    }
+
+    fn on_subtrees(&mut self, _: &commands::Subtrees, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active).filter(|_| !self.welcome) {
+            tab.refs
+                .update(cx, |refs, cx| refs.show(RefDialog::Subtrees, cx));
+        }
     }
 
     fn on_add_submodule(
@@ -1552,6 +1648,66 @@ impl Workspace {
         self.optimize = Some((dialog, events));
         self.optimize_handle.open(window, cx);
         cx.notify();
+    }
+
+    /// Opens Check for Damage for the active repository, which starts
+    /// checking right away.
+    pub fn show_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| CheckDialog::new(model, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &CheckEvent, window, cx| match event {
+                CheckEvent::Done => {
+                    this.check_handle.close(window, cx);
+                    this.check = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.check = Some((dialog, events));
+        self.check_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn check_dialog(&self) -> Option<&Entity<CheckDialog>> {
+        self.check.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_check(
+        &mut self,
+        _: &commands::CheckRepository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_check(window, cx);
+    }
+
+    fn render_check(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.check.popup", "Check for Damage", cx)
+            .max_w(px(520.))
+            .when_some(
+                self.check.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog("workspace.check", &self.check_handle, popup, window, cx).on_cancel(
+            move |_, _, cx| {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.check = None;
+                    cx.notify();
+                });
+                true
+            },
+        )
     }
 
     /// Opens Git Flow for the active repository.
@@ -2594,6 +2750,165 @@ impl Workspace {
         self.remote_browser.as_ref().map(|(browser, _)| browser)
     }
 
+    /// Shows the app's inbox of every account, when there is one: in each
+    /// tab's Inbox (Everywhere) and on Welcome. Tells it when the window
+    /// comes to the front or leaves, and shows what a system notification
+    /// asks for.
+    pub fn connect_global_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inbox) = crate::global_inbox::get(cx) else {
+            return;
+        };
+        let view = |compact: bool, window: &mut Window, cx: &mut Context<Self>| {
+            let view = cx.new(|cx| {
+                let mut view = GlobalInboxView::new(inbox.clone(), cx);
+                view.set_compact(compact);
+                view
+            });
+            let events = cx.subscribe_in(&view, window, Self::on_global_inbox_event);
+            (view, events)
+        };
+        let everywhere = view(false, window, cx);
+        let welcome = view(true, window, cx);
+        for tab in &self.tabs {
+            let view = everywhere.0.clone();
+            tab.inbox
+                .update(cx, |inbox, cx| inbox.set_everywhere(view, cx));
+        }
+        self.everywhere = Some(everywhere);
+        self.welcome_inbox = Some(welcome);
+        let ci_opens = crate::ci_notify::opens(cx);
+        self.global_inbox_events = vec![
+            cx.observe_in(&inbox, window, |this, inbox, window, cx| {
+                if window.is_window_active()
+                    && let Some(item) = inbox.update(cx, |inbox, _| inbox.take_pending_open())
+                {
+                    this.show_everywhere(item, cx);
+                }
+                cx.notify();
+            }),
+            cx.observe_in(&ci_opens, window, |this, opens, window, cx| {
+                if window.is_window_active()
+                    && let Some(target) = opens.update(cx, |opens, _| opens.take_pending_open())
+                {
+                    this.show_ci_run(&target, cx);
+                }
+            }),
+            cx.observe_window_activation(window, move |this, window, cx| {
+                let active = window.is_window_active();
+                if let Some(inbox) = crate::global_inbox::get(cx) {
+                    inbox.update(cx, |inbox, cx| inbox.set_active(active, cx));
+                }
+                // A CI notification clicked while Bonsai was behind
+                // waits for the window it brings to the front.
+                if active {
+                    let opens = crate::ci_notify::opens(cx);
+                    if let Some(target) = opens.update(cx, |opens, _| opens.take_pending_open()) {
+                        this.show_ci_run(&target, cx);
+                    }
+                }
+            }),
+        ];
+    }
+
+    /// The Inbox's Everywhere list, if the app reads every account's inbox.
+    #[must_use]
+    pub fn everywhere_view(&self) -> Option<Entity<GlobalInboxView>> {
+        self.everywhere.as_ref().map(|(view, _)| view.clone())
+    }
+
+    /// The Welcome screen's inbox card.
+    #[must_use]
+    pub fn welcome_inbox(&self) -> Option<Entity<GlobalInboxView>> {
+        self.welcome_inbox.as_ref().map(|(view, _)| view.clone())
+    }
+
+    /// Opens the Inbox scoped Everywhere, at `item` (an account and a
+    /// notification id). With no repository open, the item opens directly.
+    pub fn show_everywhere(&mut self, item: crate::global_inbox::ItemId, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() || self.welcome {
+            if let Some(view) = self.welcome_inbox() {
+                view.update(cx, |view, cx| view.open(&item, cx));
+            }
+            return;
+        }
+        if let Some(view) = self.everywhere_view() {
+            view.update(cx, |view, cx| view.select(item, cx));
+        }
+        if let Some(inbox) = self.inbox_view() {
+            inbox.update(cx, |inbox, cx| inbox.set_scope(InboxScope::Everywhere, cx));
+        }
+        self.set_section(Section::Inbox, cx);
+    }
+
+    /// The repositories the inbox can find clones among: pinned, recent and
+    /// open ones.
+    fn known_repositories(&self, cx: &gpui_kit::App) -> Vec<PathBuf> {
+        self.session
+            .pinned
+            .iter()
+            .chain(&self.session.recents)
+            .cloned()
+            .chain(
+                self.tabs
+                    .iter()
+                    .map(|tab| tab.model.read(cx).repository().root().to_path_buf()),
+            )
+            .collect()
+    }
+
+    /// Keeps the inbox's list of local clones current.
+    fn scan_inbox_clones(&self, cx: &mut Context<Self>) {
+        let paths = self.known_repositories(cx);
+        for view in [self.everywhere_view(), self.welcome_inbox()]
+            .into_iter()
+            .flatten()
+        {
+            let paths = paths.clone();
+            view.update(cx, |view, cx| view.set_local_paths(paths, cx));
+        }
+    }
+
+    fn on_global_inbox_event(
+        &mut self,
+        _: &Entity<GlobalInboxView>,
+        event: &GlobalInboxEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            GlobalInboxEvent::Open {
+                path,
+                subject,
+                number,
+            } => {
+                self.welcome = false;
+                if !path.exists() {
+                    // Says it moved.
+                    self.open_recent(path, cx);
+                    return;
+                }
+                if let Err(error) = self.open_path(path, true, cx) {
+                    self.message = Some(error);
+                    cx.notify();
+                    return;
+                }
+                let section = match subject {
+                    bonsai_providers::NotificationSubject::PullRequest => Section::PullRequests,
+                    bonsai_providers::NotificationSubject::Issue => Section::Issues,
+                    _ => Section::Changes,
+                };
+                match number {
+                    Some(number) if section != Section::Changes => {
+                        self.show_hosted_item(section, *number, cx);
+                    }
+                    _ => self.set_section(Section::Changes, cx),
+                }
+            }
+            GlobalInboxEvent::Clone(url) => self.show_clone(Some(url), window, cx),
+        }
+        cx.notify();
+    }
+
     /// Opens Publish for the active repository.
     pub fn show_publish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let accounts = Accounts::load(
@@ -2658,6 +2973,9 @@ impl Workspace {
     /// Opens New Pull Request for the active repository's hosted remote,
     /// showing Pull Requests behind it.
     pub fn show_create_pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A branch just made from a commit in History is pushed as the
+        // sheet opens.
+        let start = self.create_pull_request_for.take();
         if self.welcome || self.tabs.is_empty() {
             return;
         }
@@ -2672,8 +2990,21 @@ impl Workspace {
         let env = self.hosted_env();
         let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
         let model = self.tabs[self.active].model.clone();
+        let push = start.is_some();
         let sheet = cx.new(|cx| {
-            CreatePullSheet::new(model, target, &accounts, env.client.clone(), window, cx)
+            let mut sheet = CreatePullSheet::new(
+                model,
+                target,
+                &accounts,
+                env.client.clone(),
+                start,
+                window,
+                cx,
+            );
+            if push {
+                sheet.push_now(cx);
+            }
+            sheet
         });
         let list = view.downgrade();
         let events = cx.subscribe_in(
@@ -3255,6 +3586,8 @@ impl Workspace {
                 .update(cx, |changes, cx| changes.set_hosted_env(env.clone(), cx));
             tab.history
                 .update(cx, |history, cx| history.set_hosted_env(env.clone(), cx));
+            tab.commit_pulls
+                .update(cx, |pulls, cx| pulls.set_hosted_env(env.clone(), cx));
         }
         self.hosted_env = Some(env);
     }
@@ -3301,6 +3634,10 @@ impl Workspace {
             }
             HostedEvent::CreatePullRequest => {
                 this.sheet_request = Some(SheetRequest::CreatePull);
+                cx.notify();
+            }
+            HostedEvent::CleanUpBranches => {
+                this.sheet_request = Some(SheetRequest::CleanUp);
                 cx.notify();
             }
             HostedEvent::OpenRepository(path) => {
@@ -3413,6 +3750,19 @@ impl Workspace {
     #[must_use]
     pub fn runs_view(&self) -> Option<Entity<RunsView>> {
         Some(self.tabs.get(self.active)?.runs.as_ref()?.0.clone())
+    }
+
+    /// Opens CI Runs in `target`'s repository, at its run, whose first
+    /// failed job's log opens with it.
+    pub fn show_ci_run(&mut self, target: &crate::ci_notify::CiTarget, cx: &mut Context<Self>) {
+        if self.open_path(&target.root, true, cx).is_err() {
+            return;
+        }
+        self.set_section(Section::Runs, cx);
+        if let (Some(run), Some(runs)) = (target.run, self.runs_view()) {
+            runs.update(cx, |runs, cx| runs.select(run, cx));
+        }
+        cx.notify();
     }
 
     /// Opens Pull Requests at the current branch's pull request.
@@ -3658,6 +4008,13 @@ impl Workspace {
         }
     }
 
+    fn active_refs(&self) -> Option<Entity<RefsPanel>> {
+        self.tabs
+            .get(self.active)
+            .filter(|_| !self.welcome)
+            .map(|tab| tab.refs.clone())
+    }
+
     fn active_sync(&self) -> Option<Entity<SyncBar>> {
         self.tabs
             .get(self.active)
@@ -3783,6 +4140,8 @@ impl Workspace {
                 F::Diverged,
                 F::NoUpstream,
                 F::Conflicts,
+                F::NoPushOptions,
+                F::SubmodulesNotPushed,
             ]
             .iter()
             .any(|failure| message.starts_with(failure.message()))
@@ -3813,6 +4172,38 @@ impl Workspace {
             let sync = sync.downgrade();
             notice = notice.action("Overwrite…", move |window, cx| {
                 let _ = sync.update(cx, |sync, cx| sync.confirm_overwrite(window, cx));
+            });
+        } else if message.starts_with(bonsai_git::SyncFailure::SubmodulesNotPushed.message())
+            && let Some(sync) = self.active_sync()
+            && sync.read(cx).can_push_current(cx)
+        {
+            let sync = sync.downgrade();
+            notice = notice.action("Push Submodules First", move |_, cx| {
+                let _ = sync.update(cx, SyncBar::push_submodules_first);
+            });
+        } else if message.starts_with(bonsai_git::SUBMODULE_PUSH_REFUSED)
+            && let Some(sync) = self.active_sync()
+            && sync.read(cx).can_push_current(cx)
+        {
+            let sync = sync.downgrade();
+            notice = notice.action("Push Without Them", move |_, cx| {
+                let _ = sync.update(cx, SyncBar::push_skipping_submodules);
+            });
+        } else if message.starts_with(bonsai_git::SyncFailure::NoPushOptions.message())
+            && let Some(sync) = self.active_sync()
+            && sync.read(cx).can_push_without_options()
+        {
+            let sync = sync.downgrade();
+            notice = notice.action("Push Without Options", move |_, cx| {
+                let _ = sync.update(cx, SyncBar::push_without_options);
+            });
+        } else if message.starts_with(bonsai_git::UNRELATED_HISTORIES)
+            && let Some(refs) = self.active_refs()
+            && refs.read(cx).can_merge_anyway()
+        {
+            let refs = refs.downgrade();
+            notice = notice.action("Merge Anyway", move |_, cx| {
+                let _ = refs.update(cx, RefsPanel::merge_anyway);
             });
         } else if self.message_details.as_ref() == Some(&message) {
             let this = this.clone();
@@ -3978,9 +4369,12 @@ impl Workspace {
                 None,
                 cx,
             ));
+        let hosted = host.is_some();
         if let Some(host) = host {
             {
-                let unread = self.inbox_view().map_or(0, |inbox| inbox.read(cx).unread());
+                let unread = self
+                    .inbox_view()
+                    .map_or(0, |inbox| inbox.read(cx).unread_in_scope(cx));
                 sidebar = sidebar
                     .child(
                         div()
@@ -4039,6 +4433,21 @@ impl Workspace {
                 None,
                 cx,
             ));
+        // Without a hosted remote, the Inbox lists every account's.
+        if !hosted
+            && let Some(view) = self.everywhere_view()
+            && view.read(cx).inbox().read(cx).has_accounts()
+        {
+            let unread = view.read(cx).inbox().read(cx).unread();
+            sidebar = sidebar.child(self.nav_item(
+                "workspace.section.inbox",
+                "Inbox",
+                LucideIcon::Inbox,
+                Section::Inbox,
+                (unread > 0).then(|| unread.to_string()),
+                cx,
+            ));
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             sidebar = sidebar.child(div().h(px(6.))).child(tab.refs.clone());
         }
@@ -4152,7 +4561,7 @@ impl Workspace {
                             .child(feature(LucideIcon::CircleDot, "Issues", "Browse, file and close issues next to the code."))
                             .child(feature(LucideIcon::Workflow, "CI runs", "See why a build failed, rerun or cancel it."))
                             .child(feature(LucideIcon::Package, "Releases", "Publish a release from a tag, with notes and files."))
-                            .child(feature(LucideIcon::Inbox, "Inbox", "Your notifications for this repository, marked read as you go.")),
+                            .child(feature(LucideIcon::Inbox, "Inbox", "Your notifications for this repository or from every account, marked read as you go.")),
                     )
                     .child(
                         div().flex().child(
@@ -4700,6 +5109,11 @@ impl Workspace {
                     })
                     .child(actions)
                     .when_some(
+                        self.welcome_inbox()
+                            .filter(|view| view.read(cx).inbox().read(cx).has_accounts()),
+                        gpui_kit::ParentElement::child,
+                    )
+                    .when_some(
                         self.remote_browser().cloned(),
                         gpui_kit::ParentElement::child,
                     )
@@ -5005,10 +5419,13 @@ pub fn past_tense(operation: &str) -> String {
         ("Stash", "Stashed"),
         ("Apply", "Applied"),
         ("Restore", "Restored"),
+        ("Remove", "Removed"),
+        ("Change", "Changed"),
         ("Test", "Tested"),
         ("Drop", "Dropped"),
         ("Move", "Moved"),
         ("Sign", "Signed"),
+        ("Skip", "Skipped"),
         ("Reset", "Reset"),
         ("Fetch all remotes", "Fetched all remotes"),
         ("Fetch", "Fetched"),
@@ -5099,6 +5516,7 @@ impl Render for Workspace {
         }
         match self.sheet_request.take() {
             Some(SheetRequest::Accounts) => self.show_accounts(window, cx),
+            Some(SheetRequest::CleanUp) => self.show_clean_up(window, cx),
             Some(SheetRequest::CreatePull) => self.show_create_pull(window, cx),
             Some(SheetRequest::NewIssue) => self.show_new_issue(window, cx),
             None => {}
@@ -5132,6 +5550,9 @@ impl Render for Workspace {
         if model.is_none() {
             self.load_recent_summaries(cx);
         }
+        if model.is_none() || self.section == Section::Inbox {
+            self.scan_inbox_clones(cx);
+        }
         let body = match model {
             None => self.render_welcome(cx).into_any_element(),
             Some(model) => {
@@ -5142,7 +5563,16 @@ impl Render for Workspace {
                 // state fills the window instead.
                 let clean = self.section == Section::Changes
                     && snapshot.is_some_and(|s| s.changes.is_empty() && s.operation.is_none());
-                let needed = self.account_needed(snapshot);
+                // Everywhere needs no account for this repository's host.
+                let everywhere = self.section == Section::Inbox
+                    && self
+                        .inbox_view()
+                        .is_some_and(|inbox| inbox.read(cx).scope() == InboxScope::Everywhere);
+                let needed = if everywhere {
+                    None
+                } else {
+                    self.account_needed(snapshot)
+                };
                 let signed_out = needed.is_some();
                 let loaded = snapshot.is_some();
                 let activity = (matches!(self.section, Section::Activity | Section::Tools)
@@ -5216,6 +5646,26 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    // ⌘F finds in an open CI job log, wherever the focus is,
+                    // before a list takes the letter to select by name.
+                    let keys = &event.keystroke;
+                    if this.section == Section::Runs
+                        && keys.key == "f"
+                        && keys.modifiers.secondary(cx)
+                        && !keys.modifiers.shift
+                        && !keys.modifiers.alt
+                        // Not from a dialog over the view, such as the
+                        // command palette.
+                        && !window.context_stack().iter().any(|c| c.contains("Dialog"))
+                        && let Some(runs) = this.runs_view()
+                        && runs.update(cx, |runs, cx| runs.find_in_log(window, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::on_open))
             .on_action(cx.listener(Self::on_new))
             .on_action(cx.listener(Self::on_clone))
@@ -5243,12 +5693,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_restore_deleted))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
+            .on_action(cx.listener(Self::on_check))
             .on_action(cx.listener(Self::on_git_flow))
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_save_bundle))
             .on_action(cx.listener(Self::on_split_folder))
             .on_action(cx.listener(Self::on_show_last_pull))
             .on_action(cx.listener(Self::on_sync_tags))
+            .on_action(cx.listener(Self::on_subtrees))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_commit_and_push))
@@ -5277,6 +5729,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_fork))
             .on_action(cx.listener(Self::on_switch_branch))
+            .on_action(cx.listener(Self::on_switch_to_previous_branch))
             .on_action(cx.listener(Self::on_go_to_file))
             .on_action(cx.listener(Self::on_new_branch))
             .on_action(cx.listener(Self::on_about))
@@ -5315,6 +5768,7 @@ impl Render for Workspace {
             .child(self.render_restore_deleted(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))
+            .child(self.render_check(window, cx))
             .child(self.render_git_flow(window, cx))
             .child(self.render_publish(window, cx))
             .child(self.render_create_pull(window, cx))

@@ -68,7 +68,13 @@ impl<C: HttpClient> GitHub<C> {
         self.parse(&response.body)
     }
 
-    pub(super) async fn enqueue(&self, token: &str, full_name: &str, number: u64) -> Result<()> {
+    pub(super) async fn enqueue(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+        expected_head: Option<&str>,
+    ) -> Result<()> {
         let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
         let found: serde_json::Value = self
             .graphql(
@@ -84,8 +90,8 @@ impl<C: HttpClient> GitHub<C> {
         let _: serde_json::Value = self
             .graphql(
                 token,
-                "mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { position } } }",
-                json!({ "id": id }),
+                "mutation($id: ID!, $head: GitObjectID) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { position } } }",
+                json!({ "id": id, "head": expected_head }),
             )
             .await?;
         Ok(())

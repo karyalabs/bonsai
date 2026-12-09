@@ -9,14 +9,23 @@ use crate::{
     Account, AnnotationLevel, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
     FileViews, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LastReview, LineComment, LineTarget, MergeMethod, Milestone,
-    NewIssue, NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page,
-    Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release,
-    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
-    Response, Result, StateFilter, TimelineEvent, Verdict, Workflow, form_encode, percent_encode,
+    ItemState, KeyUse, Label, LastReview, LineComment, LineTarget, MergeMethod, MergeOptions,
+    Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll,
+    NotificationSubject, Page, PendingApproval, Person, Provider, ProviderKind, PullCommit,
+    PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
+    RepositoryQuery, RepositoryScope, Request, Response, Result, ReviewState, Reviewer,
+    ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow, form_encode,
+    path_on_host, percent_encode,
+    token::{self, Expiry, TokenInfo, TokenKind},
+    types::{image_bytes, image_request},
+    url_on_host,
 };
 
+/// The most inputs a `workflow_dispatch` takes.
+const MAX_DISPATCH_INPUTS: usize = 25;
+
 mod readiness;
+mod search;
 
 const PER_PAGE: u32 = 50;
 /// The most failed jobs of one run whose annotations are read.
@@ -25,6 +34,8 @@ const MAX_ANNOTATED_JOBS: usize = 20;
 const STARRED_PAGES: u32 = 10;
 /// The most pages of one long list that are read, at 100 a page.
 const MAX_PAGES: usize = 10;
+/// Pages of 50 read of the whole inbox: the newest 200.
+const MAX_NOTIFICATION_PAGES: usize = 4;
 /// The scopes Bonsai asks for: private repositories and organization lists.
 pub const SCOPES: &str = "repo read:org";
 
@@ -126,6 +137,25 @@ impl<C: HttpClient> GitHub<C> {
         Ok(pages)
     }
 
+    /// An oldest-first list from `first`, read a page at a time: see
+    /// [`crate::http::newest_pages`].
+    async fn newest_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        first: String,
+    ) -> Result<Vec<T>> {
+        let prefix = format!("{}/", self.api);
+        let pages = crate::http::newest_pages(first, &prefix, MAX_PAGES, |url| {
+            self.send(Request::get(url), Some(token))
+        })
+        .await?;
+        let mut items = Vec::new();
+        for page in pages {
+            items.extend(self.parse::<Vec<T>>(&page.body)?);
+        }
+        Ok(items)
+    }
+
     fn error(&self, response: &Response) -> Error {
         let message = serde_json::from_slice::<ErrorBody>(&response.body).ok();
         let remaining = response.header("x-ratelimit-remaining");
@@ -137,6 +167,44 @@ impl<C: HttpClient> GitHub<C> {
                     .header("x-ratelimit-reset")
                     .and_then(|r| r.parse().ok()),
             ),
+            // A secondary rate limit is a 403 with requests still left: it
+            // says when to retry, or says so in words. Never a missing scope.
+            403 if response.header("retry-after").is_some()
+                || message.as_ref().is_some_and(|body| {
+                    let text = body.message.to_ascii_lowercase();
+                    text.contains("rate limit") || text.contains("abuse detection")
+                }) =>
+            {
+                Error::RateLimited(
+                    "GitHub".to_owned(),
+                    response
+                        .header("retry-after")
+                        .and_then(|after| after.trim().parse::<u64>().ok())
+                        .map(|after| token::now() + after),
+                )
+            }
+            403 if response.header("x-github-sso").is_some() => Error::SsoRequired {
+                host: self.host.clone(),
+                url: response.header("x-github-sso").and_then(sso_url),
+            },
+            403 if missing_scopes(response).is_some() => Error::MissingScope {
+                host: self.host.clone(),
+                scopes: missing_scopes(response).unwrap_or_default(),
+            },
+            403 if message
+                .as_ref()
+                .is_some_and(|body| body.message.starts_with("Resource not accessible"))
+                && response
+                    .header("x-accepted-github-permissions")
+                    .is_some_and(|p| !p.trim().is_empty()) =>
+            {
+                Error::MissingPermission {
+                    host: self.host.clone(),
+                    permissions: response
+                        .header("x-accepted-github-permissions")
+                        .map_or_default(permission_words),
+                }
+            }
             404 => Error::NotFound,
             403 | 422 => match message {
                 Some(body) => Error::Rejected(body.describe()),
@@ -162,6 +230,71 @@ impl<C: HttpClient> GitHub<C> {
 
     fn web(&self) -> String {
         format!("https://{}", self.host)
+    }
+
+    /// A notification thread, about `full_name` when it's known already.
+    fn thread_notification(&self, thread: ThreadBody, full_name: Option<&str>) -> Notification {
+        let last = thread
+            .subject
+            .url
+            .as_deref()
+            .and_then(|url| url.rsplit('/').next())
+            .map(str::to_owned);
+        let number = last.as_deref().and_then(|last| last.parse().ok());
+        let full_name = thread
+            .repository
+            .as_ref()
+            .map(|repository| repository.full_name.clone())
+            .or_else(|| full_name.map(str::to_owned));
+        let repo = thread
+            .repository
+            .as_ref()
+            .and_then(|repository| repository.html_url.clone())
+            .or_else(|| {
+                full_name
+                    .as_ref()
+                    .map(|name| format!("{}/{name}", self.web()))
+            });
+        let (subject, web_url) = match thread.subject.kind.as_str() {
+            "PullRequest" => (
+                NotificationSubject::PullRequest,
+                repo.as_ref()
+                    .zip(number)
+                    .map(|(repo, n)| format!("{repo}/pull/{n}")),
+            ),
+            "Issue" => (
+                NotificationSubject::Issue,
+                repo.as_ref()
+                    .zip(number)
+                    .map(|(repo, n)| format!("{repo}/issues/{n}")),
+            ),
+            "Release" => (
+                NotificationSubject::Release,
+                repo.as_ref().map(|repo| format!("{repo}/releases")),
+            ),
+            "Commit" => (
+                NotificationSubject::Commit,
+                repo.as_ref()
+                    .zip(last)
+                    .map(|(repo, sha)| format!("{repo}/commit/{sha}")),
+            ),
+            _ => (NotificationSubject::Other, repo.clone()),
+        };
+        let number = match subject {
+            NotificationSubject::PullRequest | NotificationSubject::Issue => number,
+            _ => None,
+        };
+        Notification {
+            id: thread.id,
+            title: thread.subject.title,
+            subject,
+            number,
+            reason: crate::types::reason_text(&thread.reason),
+            web_url,
+            updated_at: thread.updated_at,
+            repository: full_name,
+            repository_url: repo,
+        }
     }
 
     /// Starts the device flow: show [`DeviceCode::user_code`] and open
@@ -436,6 +569,9 @@ impl<C: HttpClient> GitHub<C> {
         full_name: &str,
         query: &ItemQuery,
     ) -> Result<Page<PullRequest>> {
+        if let Some(search) = &query.search {
+            return self.search_pulls(token, full_name, query, search).await;
+        }
         let first = format!(
             "{}/pulls?state={}&sort=updated&direction=desc&per_page={PER_PAGE}",
             self.repo_url(full_name)?,
@@ -459,6 +595,9 @@ impl<C: HttpClient> GitHub<C> {
         full_name: &str,
         query: &ItemQuery,
     ) -> Result<Page<Issue>> {
+        if let Some(search) = &query.search {
+            return self.search_issues(token, full_name, query, search).await;
+        }
         let first = format!(
             "{}/issues?state={}&sort=updated&direction=desc&per_page={PER_PAGE}",
             self.repo_url(full_name)?,
@@ -519,8 +658,7 @@ impl<C: HttpClient> GitHub<C> {
             "{}/issues/{number}/comments?per_page=100",
             self.repo_url(full_name)?
         );
-        let response = self.send(Request::get(url), Some(token)).await?;
-        let comments: Vec<CommentBody> = self.parse(&response.body)?;
+        let comments: Vec<CommentBody> = self.newest_pages(token, url).await?;
         Ok(comments
             .into_iter()
             .filter(|c| {
@@ -577,23 +715,114 @@ impl<C: HttpClient> GitHub<C> {
         token: &str,
         full_name: &str,
         number: u64,
-        method: MergeMethod,
-    ) -> Result<()> {
-        let method = match method {
+        options: &MergeOptions,
+    ) -> Result<Option<String>> {
+        let method = match options.method {
             MergeMethod::Merge => "merge",
             MergeMethod::Squash => "squash",
             MergeMethod::Rebase => "rebase",
         };
-        self.send(
-            Request::put(
-                format!("{}/pulls/{number}/merge", self.repo_url(full_name)?),
-                json!({ "merge_method": method }).to_string(),
+        let mut body = json!({ "merge_method": method });
+        if options.writes_commit() {
+            if let Some(title) = options.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                body["commit_title"] = json!(title.trim());
+            }
+            if let Some(message) = &options.message {
+                body["commit_message"] = json!(message.trim());
+            }
+        }
+        if let Some(sha) = &options.expected_head {
+            body["sha"] = json!(sha);
+        }
+        // The branch to delete, read first: once merged, it is still the
+        // pull request's head.
+        let head = if options.delete_branch == Some(true) {
+            Some(self.pull(token, full_name, number).await?)
+        } else {
+            None
+        };
+        let repo = self.repo_url(full_name)?;
+        let merged = self
+            .send(
+                Request::put(format!("{repo}/pulls/{number}/merge"), body.to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
             )
-            .header("Content-Type", "application/json"),
-            Some(token),
-        )
-        .await?;
-        Ok(())
+            .await;
+        match merged {
+            // Only a head that moved answers 409 when `sha` is sent.
+            Err(Error::Status { status: 409, .. }) if options.expected_head.is_some() => {
+                return Err(Error::HeadMoved);
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        // A fork's branch isn't this repository's to delete.
+        let Some(pull) = head.filter(|p| p.head_fork.is_none() && !p.head.is_empty()) else {
+            return Ok(None);
+        };
+        let kept = |why: &str| Some(format!("Merged, but {} wasn't deleted: {why}", pull.head));
+        let branch = pull
+            .head
+            .split('/')
+            .map(percent_encode)
+            .collect::<Vec<_>>()
+            .join("/");
+        // The branch here must still be the one that merged: not one that
+        // was pushed to since, nor this repository's branch of the same
+        // name when the pull request came from a fork that is gone.
+        let tip = match self
+            .send(
+                Request::get(format!("{repo}/git/ref/heads/{branch}")),
+                Some(token),
+            )
+            .await
+        {
+            Ok(response) => self
+                .parse::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|r| r.pointer("/object/sha")?.as_str().map(str::to_owned)),
+            // Already gone, as when the repository deletes merged
+            // branches itself.
+            Err(Error::NotFound) => return Ok(None),
+            Err(error) => return Ok(kept(&error.to_string())),
+        };
+        let merged_head = options.expected_head.as_ref().or(pull.head_sha.as_ref());
+        match (tip, merged_head) {
+            (Some(tip), Some(head)) if tip.eq_ignore_ascii_case(head) => {}
+            _ => return Ok(kept("it has commits that aren't in the merge.")),
+        }
+        // Deleting a branch through the API closes the open pull requests
+        // that merge into it or from it, so it stays while there are any.
+        let owner = full_name.split('/').next().unwrap_or_default();
+        for filter in [
+            format!("base={}", percent_encode(&pull.head)),
+            format!("head={}", percent_encode(&format!("{owner}:{}", pull.head))),
+        ] {
+            let others = self
+                .send(
+                    Request::get(format!("{repo}/pulls?state=open&{filter}&per_page=1")),
+                    Some(token),
+                )
+                .await
+                .and_then(|response| self.parse::<Vec<serde_json::Value>>(&response.body));
+            match others {
+                Ok(others) if others.is_empty() => {}
+                Ok(_) => return Ok(kept("other open pull requests use it.")),
+                Err(error) => return Ok(kept(&error.to_string())),
+            }
+        }
+        let deleted = self
+            .send(
+                Request::delete(format!("{repo}/git/refs/heads/{branch}")),
+                Some(token),
+            )
+            .await;
+        Ok(match deleted {
+            Ok(_) | Err(Error::NotFound) => None,
+            Err(Error::Rejected(why)) if why.contains("Reference does not exist") => None,
+            Err(error) => kept(&error.to_string()),
+        })
     }
 
     async fn open_issue(&self, token: &str, full_name: &str, new: &NewIssue) -> Result<Issue> {
@@ -749,6 +978,14 @@ fn state_param(state: StateFilter) -> &'static str {
     }
 }
 
+/// A read of notifications that wants the list itself: GitHub answers
+/// "not modified" for a list where one was only read on its website, so
+/// a client that asks conditionally by itself (`ConditionalClient`) must
+/// not for this one. It leaves a request with `Cache-Control` as it is.
+fn whole_list(request: Request) -> Request {
+    request.header("Cache-Control", "no-cache")
+}
+
 impl<C: HttpClient> Provider for GitHub<C> {
     fn kind(&self) -> ProviderKind {
         ProviderKind::GitHub
@@ -776,6 +1013,64 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 username: user.login,
                 display_name: user.name.filter(|n| !n.is_empty()),
                 avatar_url: user.avatar_url,
+            })
+        })
+    }
+
+    /// GitHub lists a classic or OAuth token's scopes in `X-OAuth-Scopes`
+    /// and its expiry in `GitHub-Authentication-Token-Expiration` on every
+    /// response. Fine-grained and GitHub App tokens have permissions
+    /// instead, which no response lists.
+    fn token_info<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<TokenInfo>> {
+        Box::pin(async move {
+            let response = self
+                .send(Request::get(format!("{}/user", self.api)), Some(token))
+                .await?;
+            let kind = token_kind(token);
+            // A fine-grained or GitHub App token has permissions, not
+            // scopes: an empty scopes header from one isn't "no scopes".
+            let scopes = response
+                .header("x-oauth-scopes")
+                .filter(|_| !matches!(kind, TokenKind::FineGrained | TokenKind::GitHubApp))
+                .map(token::scope_list);
+            let expiry = match response
+                .header("github-authentication-token-expiration")
+                .and_then(token::parse_timestamp)
+            {
+                Some(at) => Expiry::At(at),
+                // Only a classic token is known to have no expiry date
+                // when GitHub sends none.
+                None if kind == TokenKind::Classic => Expiry::Never,
+                None => Expiry::Unknown,
+            };
+            let note = match (&scopes, kind) {
+                (Some(_), _) => None,
+                (None, TokenKind::FineGrained) => Some(
+                    "GitHub doesn't report a fine-grained token's permissions, so Bonsai can't check them."
+                        .to_owned(),
+                ),
+                (None, TokenKind::GitHubApp) => Some(
+                    "GitHub doesn't report a GitHub App token's permissions, so Bonsai can't check them."
+                        .to_owned(),
+                ),
+                (None, _) => Some("GitHub didn't report this token's scopes.".to_owned()),
+            };
+            Ok(TokenInfo {
+                kind,
+                shortfalls: scopes.as_deref().map_or_default(|scopes| {
+                    let mut shortfalls = token::github_shortfalls(scopes);
+                    if kind == TokenKind::OAuth {
+                        // A sign-in's scopes can't be added to: only what
+                        // signing in with Bonsai again would grant counts.
+                        shortfalls.retain(|shortfall| {
+                            SCOPES.split(' ').any(|scope| scope == shortfall.scope)
+                        });
+                    }
+                    shortfalls
+                }),
+                scopes,
+                expiry,
+                note,
             })
         })
     }
@@ -884,6 +1179,19 @@ impl<C: HttpClient> Provider for GitHub<C> {
         Box::pin(self.list_issues(token, full_name, query))
     }
 
+    fn searches_items(&self, _: ItemKind) -> bool {
+        true
+    }
+
+    fn pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<PullRequest>> {
+        Box::pin(self.pull(token, full_name, number))
+    }
+
     fn create_pull_request<'a>(
         &'a self,
         token: &'a str,
@@ -908,9 +1216,9 @@ impl<C: HttpClient> Provider for GitHub<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.merge(token, full_name, number, method))
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(self.merge(token, full_name, number, options))
     }
 
     fn create_issue<'a>(
@@ -1045,6 +1353,28 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    // GitHub has no API to attach a file to a comment, so nothing uploads;
+    // images people attached on the web are shown. They're kept on
+    // `/user-attachments/` (older ones on `user-images.githubusercontent.com`)
+    // and read without the token: a private repository's need the
+    // browser's sign-in, and show as a link.
+    fn fetch_image<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let attachment = path_on_host(url, &self.host)
+                .is_some_and(|path| path.starts_with("/user-attachments/"));
+            if !attachment && !url_on_host(url, "user-images.githubusercontent.com") {
+                return Err(Error::NotFound);
+            }
+            let response = self.send(image_request(url), None).await?;
+            image_bytes(response.body)
+        })
+    }
+
     fn can_upload_release_assets(&self) -> bool {
         true
     }
@@ -1119,20 +1449,10 @@ impl<C: HttpClient> Provider for GitHub<C> {
             let comments = comments
                 .iter()
                 .map(|comment| {
-                    let target = &comment.target;
-                    let (line, side) = match (target.new_line, target.old_line) {
-                        (Some(line), _) => (line, "RIGHT"),
-                        (None, Some(line)) => (line, "LEFT"),
-                        (None, None) => {
-                            return Err(Error::Rejected("Pick a line to comment on.".into()));
-                        }
-                    };
-                    Ok(json!({
-                        "path": target.path,
-                        "line": line,
-                        "side": side,
-                        "body": comment.body,
-                    }))
+                    let mut fields = line_fields(&comment.target)?;
+                    fields["path"] = json!(comment.target.path);
+                    fields["body"] = json!(comment.body);
+                    Ok(fields)
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.send(
@@ -1165,8 +1485,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 "{}/pulls/{number}/comments?per_page=100",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let comments: Vec<ReviewComment> = self.parse(&response.body)?;
+            let comments: Vec<ReviewComment> = self.newest_pages(token, url).await?;
             // Only GraphQL says which threads are resolved; without it they
             // show as open.
             let resolved: std::collections::HashSet<u64> = if comments.is_empty() {
@@ -1183,24 +1502,8 @@ impl<C: HttpClient> Provider for GitHub<C> {
             Ok(comments
                 .into_iter()
                 .map(|c| {
-                    let left = c.side.as_deref() == Some("LEFT");
                     let thread = c.in_reply_to_id.unwrap_or(c.id);
-                    LineComment {
-                        path: c.path,
-                        line: if left { None } else { c.line },
-                        old_line: if left { c.line } else { None },
-                        start_line: if left { None } else { c.start_line },
-                        thread: thread.to_string(),
-                        resolved: resolved.contains(&thread),
-                        comment: CommentBody {
-                            id: c.id,
-                            user: c.user,
-                            body: c.body,
-                            created_at: c.created_at,
-                            reactions: None,
-                        }
-                        .into_comment(),
-                    }
+                    c.into_line_comment(resolved.contains(&thread))
                 })
                 .collect())
         })
@@ -1216,46 +1519,22 @@ impl<C: HttpClient> Provider for GitHub<C> {
         body: &'a str,
     ) -> BoxFuture<'a, Result<LineComment>> {
         Box::pin(async move {
-            let (line, side) = match (target.new_line, target.old_line) {
-                (Some(line), _) => (line, "RIGHT"),
-                (None, Some(line)) => (line, "LEFT"),
-                (None, None) => return Err(Error::Rejected("Pick a line to comment on.".into())),
-            };
+            let mut fields = line_fields(target)?;
+            fields["body"] = json!(body);
+            fields["commit_id"] = json!(head_sha);
+            fields["path"] = json!(target.path);
             let response = self
                 .send(
                     Request::post(
                         format!("{}/pulls/{number}/comments", self.repo_url(full_name)?),
-                        json!({
-                            "body": body,
-                            "commit_id": head_sha,
-                            "path": target.path,
-                            "line": line,
-                            "side": side,
-                        })
-                        .to_string(),
+                        fields.to_string(),
                     )
                     .header("Content-Type", "application/json"),
                     Some(token),
                 )
                 .await?;
             let c: ReviewComment = self.parse(&response.body)?;
-            let left = c.side.as_deref() == Some("LEFT");
-            Ok(LineComment {
-                path: c.path,
-                line: if left { None } else { c.line },
-                old_line: if left { c.line } else { None },
-                start_line: None,
-                thread: c.in_reply_to_id.unwrap_or(c.id).to_string(),
-                resolved: false,
-                comment: CommentBody {
-                    id: c.id,
-                    user: c.user,
-                    body: c.body,
-                    created_at: c.created_at,
-                    reactions: None,
-                }
-                .into_comment(),
-            })
+            Ok(c.into_line_comment(false))
         })
     }
 
@@ -1375,8 +1654,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 "{}/issues/{number}/events?per_page=100",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let events: Vec<IssueEvent> = self.parse(&response.body)?;
+            let events: Vec<IssueEvent> = self.newest_pages(token, url).await?;
             Ok(events
                 .into_iter()
                 .filter_map(IssueEvent::into_event)
@@ -1395,9 +1673,54 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 "{}/pulls/{number}/commits?per_page=100",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let commits: Vec<HostCommit> = self.parse(&response.body)?;
+            let commits: Vec<HostCommit> = self.newest_pages(token, url).await?;
             Ok(commits.into_iter().map(HostCommit::into_commit).collect())
+        })
+    }
+
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/commits/{}/pulls?per_page=100",
+                self.repo_url(full_name)?,
+                percent_encode(sha)
+            );
+            let response = self
+                .client
+                .send(Self::authorize(Request::get(url), Some(token)))
+                .await
+                .map_err(|message| Error::Network {
+                    host: self.host.clone(),
+                    message,
+                })?;
+            // 422: a commit GitHub hasn't seen, such as one not pushed yet.
+            if matches!(response.status, 404 | 422) {
+                return Ok(Vec::new());
+            }
+            if !response.is_success() {
+                return Err(self.error(&response));
+            }
+            let pulls: Vec<Pull> = self.parse(&response.body)?;
+            Ok(pulls
+                .into_iter()
+                // Pull requests in forks that hold the commit too.
+                .filter(|pull| {
+                    pull.base
+                        .repo
+                        .as_ref()
+                        .is_none_or(|repo| repo.full_name.eq_ignore_ascii_case(full_name))
+                })
+                .map(|pull| pull.into_pull_request(full_name))
+                .collect())
         })
     }
 
@@ -1408,14 +1731,25 @@ impl<C: HttpClient> Provider for GitHub<C> {
         sha: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Check>>> {
         Box::pin(async move {
-            let url = format!(
-                "{}/commits/{}/check-runs?per_page=100",
-                self.repo_url(full_name)?,
-                percent_encode(sha)
+            let repo = self.repo_url(full_name)?;
+            let sha = percent_encode(sha);
+            // Commit statuses, the older API that many CI services still
+            // use, are checks too: the combined status keeps each
+            // context's newest. One a check run already names isn't
+            // listed twice. They're extra, so a failure to read them
+            // leaves the check runs. Both are asked at once.
+            let (runs, statuses) = futures::join!(
+                self.send(
+                    Request::get(format!("{repo}/commits/{sha}/check-runs?per_page=100")),
+                    Some(token),
+                ),
+                self.send(
+                    Request::get(format!("{repo}/commits/{sha}/status?per_page=100")),
+                    Some(token),
+                ),
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let runs: CheckRuns = self.parse(&response.body)?;
-            Ok(runs
+            let runs: CheckRuns = self.parse(&runs?.body)?;
+            let mut checks: Vec<Check> = runs
                 .check_runs
                 .into_iter()
                 .map(|run| Check {
@@ -1424,8 +1758,28 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     name: run.name,
                     url: run.html_url,
                 })
-                .collect())
+                .collect();
+            if let Ok(response) = statuses
+                && let Ok(combined) = self.parse::<CombinedStatus>(&response.body)
+            {
+                for status in combined.statuses {
+                    if checks.iter().any(|c| c.name == status.context) {
+                        continue;
+                    }
+                    checks.push(Check {
+                        job: None,
+                        state: status_state(&status.state),
+                        name: status.context,
+                        url: status.target_url.filter(|u| !u.is_empty()),
+                    });
+                }
+            }
+            Ok(checks)
         })
+    }
+
+    fn can_comment_on_line_ranges(&self) -> bool {
+        true
     }
 
     fn can_rerun_checks(&self) -> bool {
@@ -1567,6 +1921,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 .workflow_runs
                 .into_iter()
                 .map(|run| CiRun {
+                    awaiting_approval: run.status == "waiting",
                     id: run.id,
                     state: run_state(&run.status, run.conclusion.as_deref()),
                     title: run
@@ -1680,16 +2035,26 @@ impl<C: HttpClient> Provider for GitHub<C> {
         full_name: &'a str,
         workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            // GitHub takes at most 25 inputs, each as a string.
+            if inputs.inputs.len() > MAX_DISPATCH_INPUTS {
+                return Err(Error::Rejected(format!(
+                    "GitHub starts a workflow with at most {MAX_DISPATCH_INPUTS} inputs."
+                )));
+            }
             let url = format!(
                 "{}/actions/workflows/{}/dispatches",
                 self.repo_url(full_name)?,
                 percent_encode(workflow)
             );
+            let mut body = json!({ "ref": branch });
+            if !inputs.inputs.is_empty() {
+                body["inputs"] = serde_json::Value::Object(inputs.inputs_as_strings());
+            }
             self.send(
-                Request::post(url, json!({ "ref": branch }).to_string())
-                    .header("Content-Type", "application/json"),
+                Request::post(url, body.to_string()).header("Content-Type", "application/json"),
                 Some(token),
             )
             .await?;
@@ -1706,6 +2071,83 @@ impl<C: HttpClient> Provider for GitHub<C> {
         Box::pin(async move {
             let url = format!("{}/actions/runs/{id}/cancel", self.repo_url(full_name)?);
             self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
+        })
+    }
+
+    fn can_approve_deployments(&self) -> bool {
+        true
+    }
+
+    /// The environments a run waits on (`GET .../pending_deployments`),
+    /// with whether this account is one of their required reviewers.
+    fn pending_approvals<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<PendingApproval>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/runs/{run}/pending_deployments",
+                self.repo_url(full_name)?
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let pending: Vec<PendingDeployment> = self.parse(&response.body)?;
+            Ok(pending
+                .into_iter()
+                .map(|deployment| PendingApproval {
+                    id: deployment.environment.id.to_string(),
+                    environment: deployment.environment.name,
+                    can_approve: Some(deployment.current_user_can_approve),
+                    reviewers: deployment
+                        .reviewers
+                        .into_iter()
+                        .filter_map(|r| {
+                            let who = r.reviewer?;
+                            who.login.or(who.slug).or(who.name)
+                        })
+                        .collect(),
+                })
+                .collect())
+        })
+    }
+
+    /// `POST .../pending_deployments` with the environments' ids, which
+    /// GitHub requires a comment for, if empty.
+    fn review_deployments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+        approvals: &'a [PendingApproval],
+        approve: bool,
+        comment: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Never a different set than the one shown: an id that isn't
+            // an environment's stops it.
+            let ids = approvals
+                .iter()
+                .map(|a| a.id.parse::<u64>().map_err(|_| Error::NotFound))
+                .collect::<Result<Vec<u64>>>()?;
+            if ids.is_empty() {
+                return Err(Error::NotFound);
+            }
+            let url = format!(
+                "{}/actions/runs/{run}/pending_deployments",
+                self.repo_url(full_name)?
+            );
+            let body = json!({
+                "environment_ids": ids,
+                "state": if approve { "approved" } else { "rejected" },
+                "comment": comment.trim(),
+            });
+            self.send(
+                Request::post(url, body.to_string()).header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
             Ok(())
         })
     }
@@ -1741,6 +2183,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     size: artifact.size_in_bytes,
                     expired: artifact.expired,
                     expires_at: artifact.expires_at,
+                    download_url: None,
                 })
                 .collect();
             // The ones that can still be downloaded first.
@@ -1858,7 +2301,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        usernames: &'a [String],
+        reviewers: &'a [Reviewer],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.send(
@@ -1867,7 +2310,194 @@ impl<C: HttpClient> Provider for GitHub<C> {
                         "{}/pulls/{number}/requested_reviewers",
                         self.repo_url(full_name)?
                     ),
-                    json!({ "reviewers": usernames }).to_string(),
+                    reviewers_body(reviewers).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_request_team_reviews(&self) -> bool {
+        true
+    }
+
+    /// The teams with access to the repository that the account can see.
+    /// A repository a user owns has none.
+    fn reviewer_teams<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Reviewer>>> {
+        Box::pin(async move {
+            let url = format!("{}/teams?per_page=100", self.repo_url(full_name)?);
+            let teams: Vec<TeamBody> = match self.send(Request::get(url), Some(token)).await {
+                Ok(response) => self.parse(&response.body)?,
+                Err(Error::NotFound) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+            Ok(teams.into_iter().map(TeamBody::into_reviewer).collect())
+        })
+    }
+
+    /// Who is asked now (users and teams), and each reviewer's latest
+    /// review, oldest reviewer first.
+    fn reviewer_states<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<ReviewerStatus>>>> {
+        Box::pin(async move {
+            let pull = format!("{}/pulls/{number}", self.repo_url(full_name)?);
+            // Who is asked and who reviewed, asked at once.
+            let (response, pages) = futures::join!(
+                self.send(
+                    Request::get(format!("{pull}/requested_reviewers")),
+                    Some(token),
+                ),
+                self.pages(token, format!("{pull}/reviews?per_page=100")),
+            );
+            let requested: RequestedReviewers = self.parse(&response?.body)?;
+            let mut reviews = Vec::new();
+            for page in pages? {
+                reviews.extend(self.parse::<Vec<ReviewBody>>(&page.body)?);
+            }
+            let mut standing =
+                crate::types::fold_reviews(reviews.into_iter().filter_map(|review| {
+                    let user = review.user?;
+                    let state = match review.state.as_str() {
+                        "APPROVED" => ReviewState::Approved,
+                        "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
+                        "COMMENTED" => ReviewState::Commented,
+                        "DISMISSED" => ReviewState::Dismissed,
+                        // A review still being written, the account's own.
+                        _ => return None,
+                    };
+                    Some(crate::types::ReviewEntry {
+                        reviewer: Reviewer::Person(user.login),
+                        display_name: None,
+                        avatar_url: user.avatar_url,
+                        state,
+                        id: Some(review.id.to_string()),
+                    })
+                }));
+            let asked = requested
+                .users
+                .into_iter()
+                .map(|user| (Reviewer::Person(user.login), user.avatar_url))
+                .chain(
+                    requested
+                        .teams
+                        .into_iter()
+                        .map(|team| (team.into_reviewer(), None)),
+                );
+            for (reviewer, avatar_url) in asked {
+                match standing.iter_mut().find(|s| s.reviewer.same_as(&reviewer)) {
+                    Some(found) => found.state = ReviewState::Requested,
+                    None => standing.push(ReviewerStatus {
+                        avatar_url,
+                        ..ReviewerStatus::requested(reviewer)
+                    }),
+                }
+            }
+            Ok(Some(standing))
+        })
+    }
+
+    fn can_remove_reviewers(&self) -> bool {
+        true
+    }
+
+    fn remove_reviewer<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // `reviewers` is required, even when only a team goes.
+            self.send(
+                Request::delete_with(
+                    format!(
+                        "{}/pulls/{number}/requested_reviewers",
+                        self.repo_url(full_name)?
+                    ),
+                    reviewers_body(std::slice::from_ref(reviewer)).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_rerequest_reviews(&self) -> bool {
+        true
+    }
+
+    /// Re-requests the review (`requested_reviewers/rerequest`); a server
+    /// without that endpoint takes the plain request, which asks again.
+    fn rerequest_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/pulls/{number}/requested_reviewers",
+                self.repo_url(full_name)?
+            );
+            let body = reviewers_body(std::slice::from_ref(reviewer)).to_string();
+            let again = self
+                .send(
+                    Request::post(format!("{url}/rerequest"), body.clone())
+                        .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await;
+            match again {
+                Ok(_) => Ok(()),
+                Err(Error::NotFound) => {
+                    self.send(
+                        Request::post(url, body).header("Content-Type", "application/json"),
+                        Some(token),
+                    )
+                    .await?;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn can_dismiss_reviews(&self) -> bool {
+        true
+    }
+
+    fn dismiss_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        review_id: &'a str,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::put(
+                    format!(
+                        "{}/pulls/{number}/reviews/{}/dismissals",
+                        self.repo_url(full_name)?,
+                        percent_encode(review_id)
+                    ),
+                    json!({ "message": message, "event": "DISMISS" }).to_string(),
                 )
                 .header("Content-Type", "application/json"),
                 Some(token),
@@ -1890,7 +2520,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: Option<MergeMethod>,
+        options: Option<&'a MergeOptions>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // Only GraphQL turns auto-merge on or off.
@@ -1906,16 +2536,29 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 .as_str()
                 .ok_or(Error::NotFound)?
                 .to_owned();
-            let (query, variables) = match method {
-                Some(method) => (
-                    "mutation($id: ID!, $method: PullRequestMergeMethod!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method}) { clientMutationId } }",
+            let (query, variables) = match options {
+                // Deleting the branch is the repository's own setting
+                // here: there is no per-pull-request one.
+                Some(options) => (
+                    "mutation($id: ID!, $method: PullRequestMergeMethod!, $headline: String, $body: String, $head: GitObjectID) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, commitHeadline: $headline, commitBody: $body, expectedHeadOid: $head}) { clientMutationId } }",
                     json!({
                         "id": id,
-                        "method": match method {
+                        "method": match options.method {
                             MergeMethod::Merge => "MERGE",
                             MergeMethod::Squash => "SQUASH",
                             MergeMethod::Rebase => "REBASE",
                         },
+                        "headline": options
+                            .title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| options.writes_commit() && !t.is_empty()),
+                        "body": options
+                            .message
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|_| options.writes_commit()),
+                        "head": options.expected_head,
                     }),
                 ),
                 None => (
@@ -1952,6 +2595,35 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    /// The repository's "Automatically delete head branches"
+    /// (`delete_branch_on_merge`), which GitHub shows only to accounts
+    /// that can push.
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async move {
+            let response = self
+                .send(Request::get(self.repo_url(full_name)?), Some(token))
+                .await?;
+            let repo: serde_json::Value = self.parse(&response.body)?;
+            Ok(repo
+                .get("delete_branch_on_merge")
+                .and_then(serde_json::Value::as_bool))
+        })
+    }
+
+    fn branch_setting_is_repository_wide(&self) -> bool {
+        true
+    }
+
+    /// The merge API can't override the repository's setting.
+    fn keeps_branch_when_asked(&self) -> bool {
+        false
+    }
+
     fn merge_readiness<'a>(
         &'a self,
         token: &'a str,
@@ -1966,8 +2638,9 @@ impl<C: HttpClient> Provider for GitHub<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
+        expected_head: Option<&'a str>,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.enqueue(token, full_name, number))
+        Box::pin(self.enqueue(token, full_name, number, expected_head))
     }
 
     fn can_set_draft(&self) -> bool {
@@ -2187,53 +2860,107 @@ impl<C: HttpClient> Provider for GitHub<C> {
     ) -> BoxFuture<'a, Result<Vec<Notification>>> {
         Box::pin(async move {
             let url = format!("{}/notifications?per_page=50", self.repo_url(full_name)?);
-            let response = self.send(Request::get(url), Some(token)).await?;
+            let response = self
+                .send(whole_list(Request::get(url)), Some(token))
+                .await?;
             let threads: Vec<ThreadBody> = self.parse(&response.body)?;
             Ok(threads
                 .into_iter()
-                .map(|thread| {
-                    let last = thread
-                        .subject
-                        .url
-                        .as_deref()
-                        .and_then(|url| url.rsplit('/').next())
-                        .map(str::to_owned);
-                    let number = last.as_deref().and_then(|last| last.parse().ok());
-                    let repo = format!("https://{}/{full_name}", self.host);
-                    let (subject, web_url) = match thread.subject.kind.as_str() {
-                        "PullRequest" => (
-                            NotificationSubject::PullRequest,
-                            number.map(|n| format!("{repo}/pull/{n}")),
-                        ),
-                        "Issue" => (
-                            NotificationSubject::Issue,
-                            number.map(|n| format!("{repo}/issues/{n}")),
-                        ),
-                        "Release" => (
-                            NotificationSubject::Release,
-                            Some(format!("{repo}/releases")),
-                        ),
-                        "Commit" => (
-                            NotificationSubject::Commit,
-                            last.map(|sha| format!("{repo}/commit/{sha}")),
-                        ),
-                        _ => (NotificationSubject::Other, Some(repo)),
-                    };
-                    let number = match subject {
-                        NotificationSubject::PullRequest | NotificationSubject::Issue => number,
-                        _ => None,
-                    };
-                    Notification {
-                        id: thread.id,
-                        title: thread.subject.title,
-                        subject,
-                        number,
-                        reason: crate::types::reason_text(&thread.reason),
-                        web_url,
-                        updated_at: thread.updated_at,
-                    }
-                })
+                .map(|thread| self.thread_notification(thread, Some(full_name)))
                 .collect())
+        })
+    }
+
+    fn can_list_all_notifications(&self) -> bool {
+        true
+    }
+
+    fn all_notifications<'a>(
+        &'a self,
+        token: &'a str,
+        last_modified: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NotificationPoll>> {
+        Box::pin(async move {
+            // Sent by hand: 304 Not Modified, the answer to most polls, is
+            // not an error here.
+            let request = Request::get(format!("{}/notifications?per_page=50", self.api));
+            let request = match last_modified {
+                Some(since) => request.header("If-Modified-Since", since),
+                None => whole_list(request),
+            };
+            let response = self
+                .client
+                .send(Self::authorize(request, Some(token)))
+                .await
+                .map_err(|message| Error::Network {
+                    host: self.host.clone(),
+                    message,
+                })?;
+            let poll_interval = response
+                .header("x-poll-interval")
+                .and_then(|seconds| seconds.trim().parse().ok());
+            let modified = response.header("last-modified").map(str::to_owned);
+            if response.status == 304 {
+                return Ok(NotificationPoll {
+                    notifications: None,
+                    last_modified: modified.or_else(|| last_modified.map(str::to_owned)),
+                    poll_interval,
+                });
+            }
+            if !response.is_success() {
+                return Err(self.error(&response));
+            }
+            let mut threads: Vec<ThreadBody> = self.parse(&response.body)?;
+            // A few more pages, while they stay on this API.
+            let mut next = response
+                .header("link")
+                .and_then(next_link)
+                .filter(|next| next.starts_with(&format!("{}/", self.api)));
+            let mut pages = 1;
+            while let Some(url) = next.take() {
+                if pages == MAX_NOTIFICATION_PAGES {
+                    break;
+                }
+                let page = self
+                    .send(whole_list(Request::get(url)), Some(token))
+                    .await?;
+                threads.extend(self.parse::<Vec<ThreadBody>>(&page.body)?);
+                next = page
+                    .header("link")
+                    .and_then(next_link)
+                    .filter(|next| next.starts_with(&format!("{}/", self.api)));
+                pages += 1;
+            }
+            Ok(NotificationPoll {
+                notifications: Some(
+                    threads
+                        .into_iter()
+                        .map(|thread| self.thread_notification(thread, None))
+                        .collect(),
+                ),
+                last_modified: modified,
+                poll_interval,
+            })
+        })
+    }
+
+    fn mark_all_notifications_read<'a>(
+        &'a self,
+        token: &'a str,
+        read_before: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let body = match read_before {
+                Some(at) => json!({ "last_read_at": at, "read": true }),
+                None => json!({ "read": true }),
+            };
+            self.send(
+                Request::put(format!("{}/notifications", self.api), body.to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
         })
     }
 
@@ -2385,6 +3112,18 @@ impl<C: HttpClient> Provider for GitHub<C> {
             }
             if let Some(labels) = &edit.labels {
                 body.insert("labels".to_owned(), json!(labels));
+            }
+            // Only the pulls endpoint changes the base.
+            if let Some(base) = &edit.base {
+                self.send(
+                    Request::patch(
+                        format!("{}/pulls/{number}", self.repo_url(full_name)?),
+                        json!({ "base": base }).to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
             }
             if body.is_empty() {
                 return Ok(());
@@ -2567,18 +3306,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
 
 /// The URL marked `rel="next"` in a `Link` header.
 pub(crate) fn next_link(link: &str) -> Option<String> {
-    link.split(',').find_map(|part| {
-        let (url, params) = part.split_once(';')?;
-        params
-            .split(';')
-            .any(|p| p.trim() == "rel=\"next\"")
-            .then(|| {
-                url.trim()
-                    .trim_start_matches('<')
-                    .trim_end_matches('>')
-                    .to_owned()
-            })
-    })
+    crate::http::link_rel(link, "next")
 }
 
 /// What the device flow shows the user.
@@ -2622,6 +3350,76 @@ struct TokenResponse {
     error: Option<String>,
     error_description: Option<String>,
     interval: Option<u64>,
+}
+
+/// The scopes a refused request would have needed, any one of them, when
+/// GitHub says which (`X-Accepted-OAuth-Scopes`) and the token, whose
+/// scopes GitHub also lists (`X-OAuth-Scopes`), has none of them. Only
+/// classic and OAuth tokens carry these.
+fn missing_scopes(response: &Response) -> Option<Vec<String>> {
+    let granted = token::scope_list(response.header("x-oauth-scopes")?);
+    let accepted = token::scope_list(response.header("x-accepted-oauth-scopes")?);
+    // GitHub names only `repo` for a repository's endpoints, though
+    // `public_repo` is enough on a public one: a refusal there is about
+    // something else, such as a protected branch or the account's role.
+    if accepted.iter().any(|scope| scope == "repo")
+        && granted.iter().any(|scope| scope == "public_repo")
+    {
+        return None;
+    }
+    (!accepted.is_empty()
+        && !accepted
+            .iter()
+            .any(|scope| token::github_covers(&granted, scope)))
+    .then_some(accepted)
+}
+
+/// The URL in `X-GitHub-SSO: required; url=https://…` that authorizes the
+/// token for the organization's single sign-on.
+fn sso_url(header: &str) -> Option<String> {
+    header
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix("url="))
+        .filter(|url| url.starts_with("https://"))
+        .map(str::to_owned)
+}
+
+/// `X-Accepted-GitHub-Permissions: contents=write; pull_requests=read`
+/// in words: each `;`-separated set is one way to be allowed, such as
+/// "Contents (write)" or "Pull requests (read)".
+fn permission_words(header: &str) -> Vec<String> {
+    header
+        .split(';')
+        .map(|set| {
+            set.split(',')
+                .filter_map(|pair| {
+                    let (name, level) = pair.trim().split_once('=')?;
+                    let name = name.replace('_', " ");
+                    let mut chars = name.chars();
+                    let first = chars.next()?.to_uppercase().collect::<String>();
+                    Some(format!("{first}{} ({level})", chars.as_str()))
+                })
+                .collect::<Vec<_>>()
+                .join(" and ")
+        })
+        .filter(|words| !words.is_empty())
+        .collect()
+}
+
+/// The token's kind from its prefix, as GitHub's token formats name them.
+fn token_kind(token: &str) -> TokenKind {
+    if token.starts_with("ghp_") {
+        TokenKind::Classic
+    } else if token.starts_with("github_pat_") {
+        TokenKind::FineGrained
+    } else if token.starts_with("gho_") {
+        TokenKind::OAuth
+    } else if token.starts_with("ghu_") || token.starts_with("ghs_") {
+        TokenKind::GitHubApp
+    } else {
+        TokenKind::Unknown
+    }
 }
 
 #[derive(Deserialize)]
@@ -2671,6 +3469,59 @@ impl Author {
             avatar_url: self.avatar_url,
         }
     }
+}
+
+/// A team, as review requests and a repository's teams name it.
+#[derive(Deserialize)]
+struct TeamBody {
+    name: String,
+    slug: String,
+}
+
+impl TeamBody {
+    fn into_reviewer(self) -> Reviewer {
+        Reviewer::Team {
+            slug: self.slug,
+            name: self.name,
+        }
+    }
+}
+
+/// Who a pull request's review is asked of now.
+#[derive(Deserialize)]
+struct RequestedReviewers {
+    #[serde(default)]
+    users: Vec<Author>,
+    #[serde(default)]
+    teams: Vec<TeamBody>,
+}
+
+/// One of a pull request's reviews.
+#[derive(Deserialize)]
+struct ReviewBody {
+    id: u64,
+    user: Option<Author>,
+    state: String,
+}
+
+/// The body that asks or stops asking `reviewers`: people by login,
+/// teams by slug.
+fn reviewers_body(reviewers: &[Reviewer]) -> serde_json::Value {
+    let people: Vec<&str> = reviewers
+        .iter()
+        .filter(|r| !r.is_team())
+        .map(Reviewer::key)
+        .collect();
+    let teams: Vec<&str> = reviewers
+        .iter()
+        .filter(|r| r.is_team())
+        .map(Reviewer::key)
+        .collect();
+    let mut body = json!({ "reviewers": people });
+    if !teams.is_empty() {
+        body["team_reviewers"] = json!(teams);
+    }
+    body
 }
 
 #[derive(Deserialize)]
@@ -2751,10 +3602,73 @@ struct ReviewComment {
     /// The first line of a comment on several lines.
     #[serde(default)]
     start_line: Option<u32>,
+    /// The side `start_line` is on.
+    #[serde(default)]
+    start_side: Option<String>,
     side: Option<String>,
     user: Option<CommentUser>,
     body: Option<String>,
     created_at: String,
+}
+
+impl ReviewComment {
+    fn into_line_comment(self, resolved: bool) -> LineComment {
+        let left = self.side.as_deref() == Some("LEFT");
+        // A range's start takes its end's side when GitHub leaves it out.
+        let start_left = match self.start_side.as_deref() {
+            Some(side) => side == "LEFT",
+            None => left,
+        };
+        let start = self.start_line.filter(|start| {
+            // The same line twice is a comment on one line.
+            !(start_left == left && Some(*start) == self.line)
+        });
+        LineComment {
+            path: self.path,
+            line: if left { None } else { self.line },
+            old_line: if left { self.line } else { None },
+            start_line: start.filter(|_| !start_left),
+            old_start_line: start.filter(|_| start_left),
+            thread: self.in_reply_to_id.unwrap_or(self.id).to_string(),
+            resolved,
+            comment: CommentBody {
+                id: self.id,
+                user: self.user,
+                body: self.body,
+                created_at: self.created_at,
+                reactions: None,
+            }
+            .into_comment(),
+        }
+    }
+}
+
+/// Where a review comment goes: its last line and side, and for a
+/// comment on several lines its first line and side too.
+fn line_fields(target: &LineTarget) -> Result<serde_json::Value> {
+    let side = |new: Option<u32>, old: Option<u32>| match (new, old) {
+        (Some(line), _) => Some((line, "RIGHT")),
+        (None, Some(line)) => Some((line, "LEFT")),
+        (None, None) => None,
+    };
+    let Some((line, end_side)) = side(target.new_line, target.old_line) else {
+        return Err(Error::Rejected("Pick a line to comment on.".into()));
+    };
+    let mut fields = json!({ "line": line, "side": end_side });
+    if let Some((start, start_side)) = target
+        .start
+        .and_then(|start| match (end_side, start.old_line) {
+            // An unchanged first line is on both sides: it takes the last
+            // line's, so the range stays on one side where it can.
+            ("LEFT", Some(old)) => Some((old, "LEFT")),
+            _ => side(start.new_line, start.old_line),
+        })
+        .filter(|start| *start != (line, end_side))
+    {
+        fields["start_line"] = json!(start);
+        fields["start_side"] = json!(start_side);
+    }
+    Ok(fields)
 }
 
 #[derive(Deserialize)]
@@ -2858,6 +3772,29 @@ struct PullFile {
     patch: Option<String>,
 }
 
+/// A commit's combined status: each context's newest status.
+#[derive(Deserialize)]
+struct CombinedStatus {
+    #[serde(default)]
+    statuses: Vec<CommitStatus>,
+}
+
+#[derive(Deserialize)]
+struct CommitStatus {
+    context: String,
+    /// `error`, `failure`, `pending` or `success`.
+    state: String,
+    target_url: Option<String>,
+}
+
+fn status_state(state: &str) -> CheckState {
+    match state {
+        "success" => CheckState::Success,
+        "failure" | "error" => CheckState::Failure,
+        _ => CheckState::Pending,
+    }
+}
+
 #[derive(Deserialize)]
 struct CheckRuns {
     check_runs: Vec<CheckRun>,
@@ -2896,6 +3833,36 @@ fn run_state(status: &str, conclusion: Option<&str>) -> CheckState {
         ("completed", _) => CheckState::Skipped,
         _ => CheckState::Pending,
     }
+}
+
+/// An environment a workflow run waits on.
+#[derive(Deserialize)]
+struct PendingDeployment {
+    environment: PendingEnvironment,
+    #[serde(default)]
+    current_user_can_approve: bool,
+    #[serde(default)]
+    reviewers: Vec<DeploymentReviewer>,
+}
+
+#[derive(Deserialize)]
+struct PendingEnvironment {
+    id: u64,
+    #[serde(default)]
+    name: String,
+}
+
+/// A user (`login`) or team (`slug`, `name`) who may approve.
+#[derive(Deserialize)]
+struct DeploymentReviewer {
+    reviewer: Option<ReviewerName>,
+}
+
+#[derive(Deserialize)]
+struct ReviewerName {
+    login: Option<String>,
+    slug: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3012,6 +3979,8 @@ struct Pull {
     #[serde(default)]
     requested_reviewers: Vec<Author>,
     #[serde(default)]
+    requested_teams: Vec<TeamBody>,
+    #[serde(default)]
     assignees: Vec<Author>,
     milestone: Option<MilestoneBody>,
     comments: Option<u32>,
@@ -3065,7 +4034,12 @@ impl Pull {
             reviewers: self
                 .requested_reviewers
                 .into_iter()
-                .map(|r| r.login)
+                .map(|r| Reviewer::Person(r.login))
+                .chain(
+                    self.requested_teams
+                        .into_iter()
+                        .map(TeamBody::into_reviewer),
+                )
                 .collect(),
             assignees: self.assignees.into_iter().map(|a| a.login).collect(),
             milestone: self.milestone.map(MilestoneBody::into_milestone),
@@ -3230,6 +4204,13 @@ struct ThreadBody {
     reason: String,
     updated_at: String,
     subject: ThreadSubject,
+    repository: Option<ThreadRepository>,
+}
+
+#[derive(Deserialize)]
+struct ThreadRepository {
+    full_name: String,
+    html_url: Option<String>,
 }
 
 #[derive(Deserialize)]

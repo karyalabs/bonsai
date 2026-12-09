@@ -9,7 +9,7 @@ use std::{
 
 use bonsai_git::{
     Change, ChangeKind, DiffTarget, EntryStatus, IgnoreRule, InProgress, LineCount, LineCounts,
-    OperationAction, Side, Snapshot, sensitive_name,
+    LineEndings, OperationAction, Side, Snapshot, sensitive_name,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -348,6 +348,8 @@ pub enum ChangesEvent {
     Stash(Vec<PathBuf>),
     /// The active row is this conflicted file: show the resolver.
     Conflict(PathBuf, bonsai_git::ConflictKind),
+    /// Steps… was chosen on a paused rebase: change what it does next.
+    EditRemainingSteps(Entity<RepositoryModel>),
 }
 
 impl ChangeRow {
@@ -363,6 +365,10 @@ impl ChangeRow {
     }
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about a paused operation"
+)]
 pub struct ChangesView {
     model: Entity<RepositoryModel>,
     /// Shared with each frame's row builder, which would otherwise copy
@@ -396,6 +402,8 @@ pub struct ChangesView {
     /// Whether a rebase stopped at an `edit` step, checked once per
     /// snapshot rather than on every frame.
     stopped_to_edit: bool,
+    /// A paused rebase has commits left whose steps can be changed.
+    has_plan: bool,
     /// A rebase stopped because the command it runs after each commit
     /// failed, and whether it set uncommitted changes aside to do so.
     stopped_on_command: Option<bool>,
@@ -549,6 +557,7 @@ impl ChangesView {
             filter: None,
             filter_text: String::new(),
             stopped_to_edit: false,
+            has_plan: false,
             stopped_on_command: None,
             stopped_at_merge: false,
             _events: events,
@@ -576,6 +585,7 @@ impl ChangesView {
                 .exists()
         });
         self.stopped_at_merge = rebasing && repository.rebase_stopped_at_merge();
+        self.has_plan = rebasing && repository.rebase_has_plan();
     }
 
     /// Commits with the composer's message, as Cmd+Enter does.
@@ -883,6 +893,166 @@ impl ChangesView {
         });
     }
 
+    /// Sets or clears the executable bit of files: `staged` ones in the
+    /// index too, so the staged version matches, `rest` on disk only.
+    fn set_executable(
+        &mut self,
+        staged: Vec<PathBuf>,
+        rest: Vec<PathBuf>,
+        executable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let all = [staged.as_slice(), rest.as_slice()].concat();
+        let name = describe(
+            if executable {
+                "Make executable:"
+            } else {
+                "Make not executable:"
+            },
+            &all,
+        );
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    if !staged.is_empty() {
+                        repository.set_executable(&staged, executable, true)?;
+                    }
+                    if !rest.is_empty() {
+                        repository.set_executable(&rest, executable, false)?;
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+        });
+    }
+
+    /// The selected regular files whose executable bit would change: whether
+    /// the item removes the bit (every file has it) or adds it (to those
+    /// without), then the staged files and the others. A staged file goes by
+    /// its index mode, an unstaged one by its mode as Git sees it, an
+    /// untracked one by its mode on disk. `None` when none fits, or the
+    /// selection is too large to check on each menu.
+    fn mode_targets(
+        &self,
+        targets: &Targets,
+        cx: &gpui_kit::App,
+    ) -> Option<(bool, Vec<PathBuf>, Vec<PathBuf>)> {
+        const MOST: usize = 100;
+        let candidates = targets.staged.len() + targets.unstaged.len() + targets.untracked.len();
+        if candidates == 0 || candidates > MOST {
+            return None;
+        }
+        let model = self.model.read(cx);
+        let snapshot = model.snapshot()?;
+        let root = model.repository().root();
+        let file_modes: HashMap<&Path, bonsai_git::FileModes> = snapshot
+            .changes
+            .iter()
+            .filter(|change| !change.submodule)
+            .filter_map(|change| Some((change.path.as_path(), change.modes?)))
+            .collect();
+        let executable = |mode: u32| match mode {
+            bonsai_git::FileModes::EXECUTABLE => Some(true),
+            bonsai_git::FileModes::REGULAR => Some(false),
+            _ => None,
+        };
+        let mut staged = Vec::new();
+        let mut rest = Vec::new();
+        // Each file with whether it has the bit now.
+        let mut found: Vec<(bool, bool, &PathBuf)> = Vec::new();
+        for path in &targets.staged {
+            if let Some(now) = file_modes
+                .get(path.as_path())
+                .and_then(|m| executable(m.index))
+            {
+                found.push((true, now, path));
+            }
+        }
+        for path in &targets.unstaged {
+            if targets.staged.contains(path) {
+                continue;
+            }
+            if let Some(now) = file_modes
+                .get(path.as_path())
+                .and_then(|m| executable(m.work_tree))
+            {
+                found.push((false, now, path));
+            }
+        }
+        // Without Unix permissions there is no bit on disk to read or set.
+        if cfg!(unix) {
+            for path in &targets.untracked {
+                if let Some(now) = bonsai_git::file_is_executable(&root.join(path)) {
+                    found.push((false, now, path));
+                }
+            }
+        }
+        if found.is_empty() {
+            return None;
+        }
+        let remove = found.iter().all(|(_, now, _)| *now);
+        for (in_index, now, path) in found {
+            if now != remove {
+                continue;
+            }
+            if in_index {
+                staged.push(path.clone());
+            } else {
+                rest.push(path.clone());
+            }
+        }
+        Some((remove, staged, rest))
+    }
+
+    /// Rewrites `files` on disk with `to` line endings.
+    fn set_line_endings(&mut self, files: Vec<PathBuf>, to: LineEndings, cx: &mut Context<Self>) {
+        let name = describe(&format!("Convert to {} line endings:", to.name()), &files);
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.set_line_endings(&files, to).map(|_| ()),
+                cx,
+            );
+        });
+    }
+
+    /// The selected files whose line endings could be converted: on disk
+    /// and not submodules. Reading them waits for the conversion itself, off
+    /// the main thread, which skips any that don't need it.
+    fn ending_targets(&self, targets: &Targets, cx: &gpui_kit::App) -> Vec<PathBuf> {
+        let Some(snapshot) = self.model.read(cx).snapshot() else {
+            return Vec::new();
+        };
+        let gone: HashSet<&Path> = snapshot
+            .changes
+            .iter()
+            .filter(|change| {
+                change.submodule
+                    || matches!(
+                        change.kind,
+                        ChangeKind::Tracked {
+                            work_tree: Some(EntryStatus::Deleted),
+                            ..
+                        }
+                    )
+            })
+            .map(|change| change.path.as_path())
+            .collect();
+        let mut paths: Vec<PathBuf> = targets
+            .staged
+            .iter()
+            .chain(&targets.unstaged)
+            .chain(&targets.untracked)
+            .filter(|path| !gone.contains(path.as_path()))
+            .cloned()
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     /// The selected files Git can skip: tracked, edited only in the work
     /// tree, and not submodules.
     fn skippable(&self, targets: &Targets, cx: &gpui_kit::App) -> Vec<PathBuf> {
@@ -997,6 +1167,15 @@ impl ChangesView {
         });
     }
 
+    /// Ignores `rule` in this repository's `info/exclude`: on this
+    /// computer only, never committed.
+    pub fn ignore_locally(&mut self, rule: IgnoreRule, cx: &mut Context<Self>) {
+        let name = format!("Ignore {} just for you", rule.pattern());
+        self.model.update(cx, |model, cx| {
+            model.run(name, move |repository| repository.ignore_locally(&rule), cx);
+        });
+    }
+
     fn resolve_with(&mut self, paths: Vec<PathBuf>, side: Side, cx: &mut Context<Self>) {
         let name = describe(
             if side == Side::Ours {
@@ -1066,10 +1245,25 @@ impl ChangesView {
             )
         } else if operation == InProgress::Rebase && self.stopped_to_edit {
             "Rebase paused. Commit the parts, then continue.".to_owned()
+        } else if operation == InProgress::Merge {
+            "Merge ready to commit: nothing left to resolve. Commit it, or Continue to use the \
+             prepared message."
+                .to_owned()
         } else {
             format!("{name} in progress. Every conflict is resolved.")
         };
         let mut buttons = div().flex().gap(px(4.));
+        if operation == InProgress::Rebase && self.has_plan {
+            let model = self.model.clone();
+            buttons = buttons.child(
+                Button::new("changes.op.steps")
+                    .variant(ButtonVariant::Ghost)
+                    .label("Steps…")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ChangesEvent::EditRemainingSteps(model.clone()));
+                    })),
+            );
+        }
         for (action, label, id) in [
             (OperationAction::Abort, "Abort", "changes.op.abort"),
             (OperationAction::Skip, "Skip", "changes.op.skip"),
@@ -1287,7 +1481,8 @@ impl ChangesView {
                 .disabled(targets.discardable() == 0)
                 .on_click(action(&this, Self::ask_discard)),
         );
-        if let Some(path) = targets.single() {
+        // Only an untracked file: ignoring a tracked one changes nothing.
+        if let Some(path) = targets.single().filter(|_| targets.untracked.len() == 1) {
             let mut ignore = vec![
                 MenuItem::new(
                     "changes.ignore.path",
@@ -1336,8 +1531,89 @@ impl ChangesView {
                     }),
                 );
             }
+            ignore.extend([
+                MenuItem::separator(),
+                MenuItem::new(
+                    "changes.ignore.local",
+                    format!("Ignore “{}” Just for Me", path.to_string_lossy()),
+                )
+                .description("Not shared: only on this computer, never committed")
+                .on_click({
+                    let this = this.clone();
+                    let path = path.to_path_buf();
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |view, cx| {
+                            view.ignore_locally(IgnoreRule::Path(path.clone()), cx);
+                        });
+                    }
+                }),
+            ]);
             items.push(
                 MenuItem::submenu("changes.ignore", "Ignore", ignore).icon(LucideIcon::EyeOff),
+            );
+        }
+        if let Some((remove, staged, rest)) = self.mode_targets(&targets, cx) {
+            let count = staged.len() + rest.len();
+            let label = match (remove, count) {
+                (true, 1) => "Make Not Executable".to_owned(),
+                (false, 1) => "Make Executable".to_owned(),
+                (true, count) => format!("Make {count} Files Not Executable"),
+                (false, count) => format!("Make {count} Files Executable"),
+            };
+            let description = match (remove, count) {
+                (true, 1) => "Stops it running as a program",
+                (true, _) => "Stops them running as programs",
+                (false, 1) => "Lets it run as a program, such as a script",
+                (false, _) => "Lets them run as programs, such as scripts",
+            };
+            items.push(
+                MenuItem::new("changes.executable", label)
+                    .icon(LucideIcon::SquareTerminal)
+                    .description(description)
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            let (staged, rest) = (staged.clone(), rest.clone());
+                            let _ = this.update(cx, |view, cx| {
+                                view.set_executable(staged, rest, !remove, cx);
+                            });
+                        }
+                    }),
+            );
+        }
+        let ending_files = self.ending_targets(&targets, cx);
+        if !ending_files.is_empty() {
+            let count = ending_files.len();
+            let item = |id: &'static str, label: &'static str, to: LineEndings| {
+                let this = this.clone();
+                let files = ending_files.clone();
+                MenuItem::new(id, label).on_click(move |_, _, cx| {
+                    let files = files.clone();
+                    let _ = this.update(cx, |view, cx| view.set_line_endings(files, to, cx));
+                })
+            };
+            items.push(
+                MenuItem::submenu(
+                    "changes.line-endings",
+                    if count == 1 {
+                        "Convert Line Endings".to_owned()
+                    } else {
+                        format!("Convert Line Endings of {count} Files")
+                    },
+                    vec![
+                        item(
+                            "changes.line-endings.lf",
+                            "To LF (macOS, Linux)",
+                            LineEndings::Lf,
+                        ),
+                        item(
+                            "changes.line-endings.crlf",
+                            "To CRLF (Windows)",
+                            LineEndings::Crlf,
+                        ),
+                    ],
+                )
+                .icon(LucideIcon::CornerDownLeft),
             );
         }
         let skippable = self.skippable(&targets, cx);
@@ -2418,6 +2694,7 @@ mod tests {
             original_path: None,
             kind,
             submodule: false,
+            modes: None,
         }
     }
 

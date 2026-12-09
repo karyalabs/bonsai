@@ -5,13 +5,16 @@ pub mod accounts_sheet;
 pub mod activity_panel;
 pub mod app_sheets;
 pub mod askpass;
+pub mod attach;
 pub mod authors_sheet;
 pub mod avatar;
 pub mod bisect_bar;
 pub mod blame_view;
 pub mod branch_pull;
 pub mod changes;
+pub mod ci_notify;
 pub mod commands;
+pub mod commit_pulls;
 pub mod compare_view;
 pub mod composer;
 pub mod confirm;
@@ -19,15 +22,23 @@ pub mod conflict_view;
 pub mod create_pull_sheet;
 pub mod custom_commands;
 pub mod diff_pane;
+pub mod dock;
 pub mod existing_sign_in;
 pub mod file_icon;
 pub mod files;
+pub mod global_inbox;
+pub mod global_inbox_view;
 pub mod history;
 pub mod hosted;
 pub mod http;
+pub mod inbox_reads;
 pub mod inbox_view;
 pub mod insights_view;
+pub mod job_log;
+pub mod log_viewer;
+pub mod markdown_images;
 pub mod new_issue_sheet;
+pub mod pending_comments;
 pub mod publish_sheet;
 pub mod purge_sheet;
 pub mod rebase_sheet;
@@ -39,6 +50,7 @@ pub mod remote_browser;
 pub mod repo_settings_sheet;
 pub mod repository;
 pub mod review_progress;
+pub mod run_inputs_sheet;
 pub mod runs_view;
 pub mod session;
 pub mod settings;
@@ -87,6 +99,14 @@ pub fn run() {
             cx,
         );
         updater::install_global(http::default_client(), cx);
+        global_inbox::install(
+            hosted::HostedEnv {
+                accounts_path: accounts::accounts_path(&data_dir),
+                store: std::sync::Arc::from(bonsai_keychain::default_store()),
+                client: http::default_client(),
+            },
+            cx,
+        );
         cx.on_action(|_: &commands::Quit, cx| quit(cx));
         cx.on_action(|_: &commands::HideApp, cx| cx.hide());
         cx.on_action(|_: &commands::HideOtherApps, cx| cx.hide_other_apps());

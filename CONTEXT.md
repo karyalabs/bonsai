@@ -143,6 +143,9 @@ _Avoid_: Init (the Git command), template repository
 Finding text inside the tracked files, in the work tree or at a chosen
 commit, from the Files view (`git grep`). A query in lowercase matches any
 case; one with a capital letter matches exactly. Binary files are skipped.
+It can match whole words only, or read the query as a regular expression
+(Perl's syntax where Git has PCRE, else POSIX extended with `\d`, `\w`
+and `\s` read as Perl reads them).
 _Avoid_: Find in files, filter (Files' filter matches names)
 
 **Branch description**:
@@ -242,6 +245,13 @@ _Avoid_: Host, integration, forge
 
 **Account**:
 One signed-in identity on one provider host. Tokens live in the macOS Keychain.
+Accounts shows what the host says about each token: its kind and scopes,
+when it expires (a warning from 14 days out), and what Bonsai can't do
+with those scopes and which scope to add. GitHub reports a classic or
+OAuth token's scopes and expiry, GitLab an access or OAuth token's, and
+Bitbucket a token's scopes; a fine-grained GitHub token, Gitea, Forgejo
+and Azure DevOps report none, and Bonsai doesn't guess. A request a host
+refuses for a missing scope, permission or SSO authorization says which.
 
 **Remote repository**:
 A repository listed by a provider account. It may or may not be cloned
@@ -251,18 +261,134 @@ on the host the account can see (Everywhere), or one organization's
 (a group's on GitLab, subgroups included).
 _Avoid_: Cloud repo, online repo
 
+**Inbox**:
+An account's unread notifications (to-dos on GitLab): review requests,
+mentions, assignments and the rest, on GitHub, GitLab, Gitea and Forgejo.
+Bitbucket and Azure DevOps have no notifications, so Bonsai makes them from
+open pull requests: ones that ask the account for a review it hasn't given
+yet (no approval or change request on Bitbucket, no vote on Azure DevOps),
+and its own ones where someone else commented, approved or asked for
+changes, or a build failed, the newest of those its reason. Those hosts
+keep no read state, so marking one read is kept on this Mac (by the item
+and when it last changed) and it comes back when there's news. Reading
+them asks several lists, so they're read every five minutes at most and
+look only so far: Bitbucket's first five workspaces and their ten most
+recently updated repositories for review requests, Azure DevOps' ten most
+recently changed projects, and the builds, comments and votes of the
+account's five newest pull requests.
+A repository's Inbox lists the ones for that repository (This Repository),
+or every connected account's in every repository, grouped by repository
+(Everywhere); a repository with no hosted remote shows Everywhere. Welcome
+shows the Everywhere list too. Bonsai reads every account's inbox in the
+background at the pace the host asks for (at least a minute apart; GitHub's
+`X-Poll-Interval`, asking only for changes since the last read), backs off
+while a read fails, and stops reading after half an hour in the
+background. The Dock icon counts the unread ones, and a new review request
+or mention while Bonsai is in the background is a system notification
+(from the app bundle only). One cloned here opens in its tab, at the pull
+request or issue; one that isn't offers Clone and Open in Browser.
+_Avoid_: Notifications (for the view), feed
+
 **Pull request**:
 A request on a provider to merge one branch into another; GitLab calls it a
 merge request. Bonsai lists a repository's pull requests and issues from the
 first remote, `origin` first, on a host with a signed-in account. The
 Welcome screen also lists an account's open pull requests across every
 repository: Review Requests (waiting for its review) and Your Pull Requests
-(ones it opened), on GitHub, GitLab and Gitea; Open goes to one in a local
-clone. New Pull Request can also ask for reviewers (the code owners of the
+(ones it opened), on GitHub, GitLab, Gitea and Azure DevOps (across the
+organization's projects, where Review Requests are the ones still
+waiting for its vote); Open goes to one in a local clone. New Pull Request can also ask for reviewers (the code owners of the
 files the branch changes first), assign it, label it and put it in a
 milestone, as far as the provider allows; they are set right after it
 opens, and any that don't apply are named with Try Again.
+A commit's details in History name the pull requests that hold it (ones
+it is in or that merged it; on Gitea and Forgejo only the one merged as
+that commit), read once the selection rests on it; each opens in Pull
+Requests. Open Pull Request from Here in a commit's menu makes a branch at
+it, named from its title, pushes it and opens New Pull Request for it.
+The list's filter matches the loaded ones at once and, once typing
+pauses, searches the host for more of the same state (every host but Azure
+DevOps pull requests, which filter only what is loaded).
+Merging can set the commit's title and message (a squash starts as the
+title and `#number`) and delete the branch (never a fork's). Delete
+branch starts as the host's own setting for that pull request would
+leave it (GitHub's and Gitea's repository setting, GitLab's merge
+request's, Bitbucket's pull request's, Azure DevOps's completion
+options), and the merge says either way, so it does what the box shows;
+only GitHub's repository setting deletes the branch whatever the merge
+says, and the box says so. Merging is only
+for the head commit shown: if the branch has moved on since, the host
+refuses and Bonsai reads the pull request again. Its base branch can be
+changed from the remote's branches in its header.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
+
+**Reviewer**:
+A person or a team asked to review a pull request, or someone who has
+reviewed it. A pull request's Reviewers row shows each with where their
+review stands: pending, approved, changes requested, commented, dismissed
+(or declined on Azure DevOps). Teams can be asked on GitHub (the teams
+with access to the repository) and Gitea and Forgejo (the organization's
+teams); Azure DevOps groups show but are asked on the web. A reviewer's
+menu takes back a request still pending (every host), asks someone who has reviewed to review again
+(GitHub, GitLab, Gitea and Forgejo) and dismisses an approval or a change
+request with a message (GitHub, Gitea and Forgejo).
+_Avoid_: Approver (one who approved), assignee
+
+**Run input**:
+A value a CI workflow or pipeline asks for when it's started by hand,
+declared in its file as the branch has it: `on.workflow_dispatch.inputs`
+(GitHub, Gitea, Forgejo), `spec:inputs` (GitLab), a custom pipeline's
+`variables` (Bitbucket) or runtime `parameters` (Azure DevOps). Run
+Workflow asks for each as text, a checkbox, a choice or a number, from its
+default; on GitLab it also takes free-form pipeline variables.
+_Avoid_: Parameter (except on Azure DevOps), argument
+
+**Manual job**:
+A GitLab job that waits for someone to start it (`when: manual`), such as
+a deploy. CI Runs shows it as waiting to be run by hand, with Run.
+_Avoid_: Skipped, blocked
+
+**Deployment approval**:
+A CI run held before it deploys to a protected environment until a
+reviewer approves it: a GitHub environment's required reviewers, a
+GitLab protected environment's approval rules (Premium) or an Azure
+Pipelines approval check. CI Runs shows such a run as "Waiting for
+approval: production" with who may approve, and Approve and Deploy or
+Reject send the decision with a comment. On GitLab a deploy job that
+waits to be run by hand still needs Run afterwards. Gitea, Forgejo and
+Bitbucket have no such API.
+_Avoid_: Gate, sign-off, review (that's a pull request's)
+
+**CI notification**:
+A system notification when CI finishes on a branch pushed from this Mac:
+Bonsai remembers each push it makes (the branch, its head commit and
+when), and for six hours reads that head's CI runs every minute while the
+branch is checked out. When they go from running to failed, or passed
+(off unless Settings > Notifications turns it on), it says so once for
+that commit and outcome; a run already finished when first read says
+nothing unless it started after the push. Clicking it opens CI Runs at
+that run, with its first failed job's log.
+_Avoid_: Alert, build notification
+
+**Line comment**:
+A review comment on a pull request's diff, under the line it's on. On
+GitHub, GitLab and Azure DevOps one can cover several lines of one hunk
+("lines 12–18"): drag across them, Shift-click the last, or right-click
+them for Comment on Lines; Suggest then starts a suggested change from
+all of them. Gitea, Forgejo and Bitbucket take one line, since their APIs
+don't say how to send more.
+_Avoid_: Inline comment, annotation (that's CI's)
+
+**Attachment**:
+An image or other file added to a comment, review or description: picked
+with the paperclip, dropped on the text or pasted into it. It uploads to the
+host, and the Markdown that shows it goes where the caret was ("Uploading
+name…" holds the place meanwhile). GitLab and Azure DevOps take them
+anywhere; Gitea and Forgejo once the pull request or issue exists; GitHub
+and Bitbucket have no API for it, so Bonsai offers none there. Images the
+host keeps show in the conversation, read with the account's sign-in;
+others show as a link.
+_Avoid_: Upload (the act), asset (a release's file)
 
 **Merge blocker**:
 One reason the host gives that a pull request can't be merged yet:
@@ -271,6 +397,8 @@ failing or still running, approvals missing, changes requested,
 unresolved conversations, a draft, or a rule or policy in the host's own
 words. The merge box lists them with what to do about each. A base branch
 with a merge queue (GitHub) takes Add to Merge Queue in place of Merge.
+On Azure DevOps, Merge When Checks Pass sets the pull request to
+auto-complete, which waits for every required policy.
 _Avoid_: Merge check (Bitbucket's term), merge status
 
 **Viewed file**:

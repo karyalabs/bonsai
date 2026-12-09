@@ -1,13 +1,13 @@
 //! Remove Ignored Files: what `.gitignore` keeps out of Git (build output,
 //! caches, dependencies), listed with sizes and deleted on request.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use bonsai_git::IgnoredEntry;
+use bonsai_git::{IgnoreSource, IgnoredEntry};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
-    px,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -36,6 +36,8 @@ pub struct RemoveIgnoredDialog {
     model: Entity<RepositoryModel>,
     status: Status,
     selected: BTreeSet<String>,
+    /// The rule that ignores each entry, by path, where Git could tell.
+    sources: HashMap<String, IgnoreSource>,
 }
 
 impl EventEmitter<RemoveIgnoredEvent> for RemoveIgnoredDialog {}
@@ -46,6 +48,7 @@ impl RemoveIgnoredDialog {
             model,
             status: Status::Loading,
             selected: BTreeSet::new(),
+            sources: HashMap::new(),
         };
         this.load(cx);
         this
@@ -53,12 +56,25 @@ impl RemoveIgnoredDialog {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         let repository = self.model.read(cx).repository().clone();
-        let task = cx.background_spawn(async move { repository.ignored_entries() });
+        let task = cx.background_spawn(async move {
+            let entries = repository.ignored_entries()?;
+            let paths: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+            // Where each rule is matters less than the list itself.
+            let sources: HashMap<String, IgnoreSource> = repository
+                .ignore_sources(&paths)
+                .unwrap_or_default()
+                .into_iter()
+                .zip(paths)
+                .filter_map(|(source, path)| Some((path, source?)))
+                .collect();
+            Ok::<_, bonsai_git::Error>((entries, sources))
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.status = match result {
-                    Ok(entries) => {
+                    Ok((entries, sources)) => {
+                        this.sources = sources;
                         // Folders are usually build output or caches that
                         // tools recreate; single files are often local
                         // settings or secrets such as `.env`, so they start
@@ -175,6 +191,7 @@ impl Render for RemoveIgnoredDialog {
                     } else {
                         "File; may hold local settings or secrets".to_owned()
                     };
+                    let rule = self.sources.get(&entry.path).map(IgnoreSource::describe);
                     div()
                         .flex()
                         .items_center()
@@ -204,7 +221,16 @@ impl Render for RemoveIgnoredDialog {
                                             c.warning
                                         })
                                         .child(detail),
-                                ),
+                                )
+                                .when_some(rule, |this, rule| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c.muted_foreground)
+                                            .truncate()
+                                            .child(rule),
+                                    )
+                                }),
                         )
                         .child(
                             div()

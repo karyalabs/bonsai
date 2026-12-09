@@ -1,5 +1,7 @@
 //! Bitbucket Cloud: OAuth 2 or an Atlassian API token, and the 2.0 API.
 
+mod inbox;
+
 use std::collections::VecDeque;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -8,12 +10,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest,
-    NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, Workflow, form_encode,
-    oauth::Tokens, percent_encode,
+    Account, BITBUCKET_CUSTOM, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
+    Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
+    ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, MergeOptions,
+    NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page, Person,
+    Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request,
+    Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter, Verdict,
+    Workflow, form_encode,
+    oauth::Tokens,
+    percent_encode,
+    token::{Expiry, TokenInfo, TokenKind},
 };
 
 const HOST: &str = "bitbucket.org";
@@ -293,6 +299,23 @@ fn decode_cursor(cursor: &str) -> Result<VecDeque<String>> {
     Ok(cursor.lines().map(str::to_owned).collect())
 }
 
+/// The scopes Bitbucket says a refused request needs, from
+/// `{"error": {"message": "Your credentials lack one or more required
+/// privilege scopes.", "detail": {"required": [...], "granted": [...]}}}`.
+fn required_scopes(body: &[u8]) -> Option<Vec<String>> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let scopes: Vec<String> = body
+        .get("error")?
+        .get("detail")?
+        .get("required")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    (!scopes.is_empty()).then_some(scopes)
+}
+
 fn error(response: &Response) -> Error {
     let message = serde_json::from_slice::<Value>(&response.body)
         .ok()
@@ -326,6 +349,10 @@ fn error(response: &Response) -> Error {
         401 => Error::Unauthorized(HOST.to_owned()),
         429 => Error::RateLimited("Bitbucket".to_owned(), None),
         404 => Error::NotFound,
+        403 if required_scopes(&response.body).is_some() => Error::MissingScope {
+            host: HOST.to_owned(),
+            scopes: required_scopes(&response.body).unwrap_or_default(),
+        },
         400 | 403 | 409 => message.map_or(
             Error::Status {
                 host: HOST.to_owned(),
@@ -410,6 +437,19 @@ impl<C: HttpClient> Bitbucket<C> {
         )
         .await?;
         Ok(())
+    }
+
+    /// Pull request `number`'s reviewers and participants, which only its
+    /// own URL lists.
+    async fn pull_reviewers(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<PullReviewers> {
+        let url = format!("{}/pullrequests/{number}", repo_url(full_name)?);
+        let response = self.send(Request::get(url), Some(token)).await?;
+        parse(&response.body)
     }
 
     /// The pipeline with this build number, from the latest 100: steps and
@@ -498,6 +538,7 @@ impl Pipeline {
         };
         let pattern = text("/selector/pattern");
         CiRun {
+            awaiting_approval: false,
             id: self.build_number,
             state: pipeline_state(&self.state),
             name: if pattern.is_empty() {
@@ -560,6 +601,44 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 username: user.username,
                 display_name: user.display_name.filter(|n| !n.is_empty()),
                 avatar_url: user.links.and_then(|l| l.avatar).map(|a| a.href),
+            })
+        })
+    }
+
+    /// Bitbucket lists the credential's scopes in `X-OAuth-Scopes` and its
+    /// kind in `X-Credential-Type`; it reports no expiry.
+    fn token_info<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<TokenInfo>> {
+        Box::pin(async move {
+            let response = self
+                .send(Request::get(format!("{API}/user")), Some(token))
+                .await?;
+            let api_token = matches!(
+                BitbucketCredential::decode(token),
+                BitbucketCredential::ApiToken { .. }
+            );
+            let kind = if api_token {
+                TokenKind::ApiToken
+            } else if response
+                .header("x-credential-type")
+                .is_some_and(|kind| kind.ends_with("access_token"))
+            {
+                TokenKind::AccessToken
+            } else {
+                TokenKind::OAuth
+            };
+            let scopes = response
+                .header("x-oauth-scopes")
+                .map(crate::token::scope_list);
+            Ok(TokenInfo {
+                kind,
+                shortfalls: scopes
+                    .as_deref()
+                    .map_or_default(|scopes| crate::token::bitbucket_shortfalls(scopes, api_token)),
+                note: scopes
+                    .is_none()
+                    .then(|| "Bitbucket didn't report this token's scopes.".to_owned()),
+                scopes,
+                expiry: Expiry::Unknown,
             })
         })
     }
@@ -656,6 +735,28 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 first.push_str("&state=");
                 first.push_str(state);
             }
+            if let Some(search) = &query.search {
+                // Bitbucket's pull requests have no labels or milestones,
+                // so nothing matches a search for them.
+                let Some(q) = crate::search::bbql_query(search) else {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next: None,
+                    });
+                };
+                if !q.is_empty() {
+                    // The states go in the query too: a `q` stands in
+                    // for the default state, so it can't be left to
+                    // the `state` parameters alone.
+                    let states = states
+                        .iter()
+                        .map(|state| format!("state = \"{state}\""))
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    first.push_str("&q=");
+                    first.push_str(&percent_encode(&format!("({states}) AND {q}")));
+                }
+            }
             let url = page_url(first, query.cursor.as_ref())?;
             let response = self.send(Request::get(url), Some(token)).await?;
             let page: Values<Pull> = parse(&response.body)?;
@@ -668,6 +769,10 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 next: page.next,
             })
         })
+    }
+
+    fn searches_items(&self, kind: ItemKind) -> bool {
+        kind == ItemKind::PullRequest
     }
 
     /// Bitbucket Cloud took its issue tracker and the API for it away
@@ -746,24 +851,68 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>> {
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
-            let strategy = match method {
+            let url = format!("{}/pullrequests/{number}", repo_url(full_name)?);
+            // Bitbucket's merge takes no head commit, so it is checked
+            // first. Bitbucket gives a short hash.
+            if let Some(expected) = &options.expected_head {
+                let response = self.send(Request::get(url.clone()), Some(token)).await?;
+                let current: Value = parse(&response.body)?;
+                if let Some(hash) = current
+                    .pointer("/source/commit/hash")
+                    .and_then(Value::as_str)
+                    .filter(|h| !h.is_empty())
+                    && !(expected.starts_with(hash) || hash.starts_with(expected.as_str()))
+                {
+                    return Err(Error::HeadMoved);
+                }
+            }
+            let strategy = match options.method {
                 MergeMethod::Merge => "merge_commit",
                 MergeMethod::Squash => "squash",
                 MergeMethod::Rebase => "fast_forward",
             };
+            let mut body = json!({ "type": "pullrequest", "merge_strategy": strategy });
+            if options.writes_commit()
+                && let Some(message) = options.full_message()
+            {
+                body["message"] = json!(message);
+            }
+            // Left out, the pull request's own "Close source branch"
+            // (`close_source_branch`) decides.
+            if let Some(delete) = options.delete_branch {
+                body["close_source_branch"] = json!(delete);
+            }
             self.send(
-                Request::post(
-                    format!("{}/pullrequests/{number}/merge", repo_url(full_name)?),
-                    json!({ "merge_strategy": strategy }).to_string(),
-                )
-                .header("Content-Type", "application/json"),
+                Request::post(format!("{url}/merge"), body.to_string())
+                    .header("Content-Type", "application/json"),
                 Some(token),
             )
             .await?;
-            Ok(())
+            Ok(None)
+        })
+    }
+
+    /// The pull request's "Close source branch after the pull request is
+    /// merged" (`close_source_branch`), which its author ticks or the
+    /// repository's default sets.
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async move {
+            let url = format!("{}/pullrequests/{number}", repo_url(full_name)?);
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let pull: Value = parse(&response.body)?;
+            Ok(Some(
+                pull.get("close_source_branch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ))
         })
     }
 
@@ -859,6 +1008,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                     let place = places.get(&thread)?.clone();
                     Some(LineComment {
                         start_line: None,
+                        old_start_line: None,
                         path: place.path,
                         line: place.line,
                         old_line: place.old_line,
@@ -925,6 +1075,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             let comment: CommentBody = parse(&response.body)?;
             Ok(LineComment {
                 start_line: None,
+                old_start_line: None,
                 path: target.path.clone(),
                 line: target.new_line,
                 old_line: target
@@ -1174,18 +1325,33 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         &'a self,
         token: &'a str,
         full_name: &'a str,
-        _workflow: &'a str,
+        workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!("{}/pipelines/", repo_url(full_name)?);
-            let body = json!({
+            let mut body = json!({
                 "target": {
                     "type": "pipeline_ref_target",
                     "ref_type": "branch",
                     "ref_name": branch,
                 }
             });
+            // A custom pipeline is picked by name, and takes the variables
+            // it declares.
+            if let Some(custom) = workflow.strip_prefix(BITBUCKET_CUSTOM) {
+                body["target"]["selector"] = json!({ "type": "custom", "pattern": custom });
+                let variables: Vec<serde_json::Value> = inputs
+                    .inputs
+                    .iter()
+                    .map(|(key, value)| json!({ "key": key, "value": value.as_text() }))
+                    .chain(inputs.variables_as_list())
+                    .collect();
+                if !variables.is_empty() {
+                    body["variables"] = serde_json::Value::Array(variables);
+                }
+            }
             self.send(
                 Request::post(url, body.to_string()).header("Content-Type", "application/json"),
                 Some(token),
@@ -1210,6 +1376,49 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             );
             self.send(Request::post(url, ""), Some(token)).await?;
             Ok(())
+        })
+    }
+
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/commit/{}/pullrequests?pagelen={COMMIT_PULLS}",
+                repo_url(full_name)?,
+                percent_encode(sha)
+            );
+            let found: Values<PullId> = match self.send(Request::get(url), Some(token)).await {
+                // 202: Bitbucket is still indexing the repository's pull
+                // request commits, and has nothing to list yet.
+                Ok(response) if response.status == 202 => return Ok(Vec::new()),
+                Ok(response) => parse(&response.body)?,
+                // Also what Bitbucket answers before it has indexed the
+                // repository's pull request commits.
+                Err(Error::NotFound) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            };
+            // The list names each pull request by its id, title and links
+            // alone, so each is read for its state and branches.
+            let mut pulls = Vec::new();
+            for PullId { id } in found.values.into_iter().take(COMMIT_PULLS) {
+                let url = format!("{}/pullrequests/{id}", repo_url(full_name)?);
+                match self.send(Request::get(url), Some(token)).await {
+                    Ok(response) => {
+                        pulls.push(parse::<Pull>(&response.body)?.into_pull_request(full_name));
+                    }
+                    Err(Error::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(pulls)
         })
     }
 
@@ -1312,16 +1521,27 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        usernames: &'a [String],
+        reviewers: &'a [Reviewer],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            let mut usernames = Vec::new();
+            for reviewer in reviewers {
+                match reviewer {
+                    Reviewer::Person(name) => usernames.push(name.clone()),
+                    Reviewer::Team { .. } => {
+                        return Err(Error::Rejected(
+                            "Bitbucket can't ask a group to review.".to_owned(),
+                        ));
+                    }
+                }
+            }
             let members = if usernames.iter().all(|name| name.starts_with('{')) {
                 Vec::new()
             } else {
                 self.members(token, full_name, MAX_MEMBER_PAGES).await?
             };
             let mut asked = Vec::new();
-            for name in usernames {
+            for name in &usernames {
                 asked.push(if name.starts_with('{') {
                     name.clone()
                 } else {
@@ -1344,6 +1564,88 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                     }
                 }
                 fields.insert("reviewers".to_owned(), Value::Array(reviewers));
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    /// Each reviewer, with their approval or change request from the
+    /// pull request's participants.
+    fn reviewer_states<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<ReviewerStatus>>>> {
+        Box::pin(async move {
+            let PullReviewers {
+                reviewers,
+                participants,
+            } = self.pull_reviewers(token, full_name, number).await?;
+            Ok(Some(
+                reviewers
+                    .into_iter()
+                    .map(|reviewer| {
+                        let took_part = participants.iter().find(|p| {
+                            let uuid = p.user.as_ref().and_then(|u| u.uuid.as_deref());
+                            uuid.is_some() && uuid == reviewer.uuid.as_deref()
+                        });
+                        let state = match took_part {
+                            Some(p) if p.state.as_deref() == Some("changes_requested") => {
+                                ReviewState::ChangesRequested
+                            }
+                            Some(p) if p.approved || p.state.as_deref() == Some("approved") => {
+                                ReviewState::Approved
+                            }
+                            Some(p) if p.participated_on.is_some() => ReviewState::Commented,
+                            _ => ReviewState::Requested,
+                        };
+                        let person = reviewer.into_person();
+                        ReviewerStatus {
+                            reviewer: Reviewer::Person(person.username),
+                            display_name: person.display_name,
+                            avatar_url: person.avatar_url,
+                            state,
+                            review_id: None,
+                        }
+                    })
+                    .collect(),
+            ))
+        })
+    }
+
+    fn can_remove_reviewers(&self) -> bool {
+        true
+    }
+
+    /// Sends the pull request back with its reviewers less `reviewer`,
+    /// keeping its other fields.
+    fn remove_reviewer<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let Reviewer::Person(name) = reviewer else {
+                return Err(Error::NotFound);
+            };
+            let pull = self.pull_reviewers(token, full_name, number).await?;
+            let uuid = if name.starts_with('{') {
+                name.clone()
+            } else {
+                member_uuid(&pull.reviewers, name)?
+            };
+            self.update_pull(token, full_name, number, |fields| {
+                if let Some(Value::Array(reviewers)) = fields.get_mut("reviewers") {
+                    reviewers.retain(|r| {
+                        !r["uuid"]
+                            .as_str()
+                            .is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
+                    });
+                }
                 Ok(())
             })
             .await
@@ -1450,6 +1752,48 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             out.sort_by(|a, b| b.pull.updated_at.cmp(&a.pull.updated_at));
             Ok(out)
         })
+    }
+
+    fn can_list_notifications(&self) -> bool {
+        true
+    }
+
+    fn notifications<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Notification>>> {
+        Box::pin(self.repository_inbox(token, full_name))
+    }
+
+    fn can_list_all_notifications(&self) -> bool {
+        true
+    }
+
+    fn all_notifications<'a>(
+        &'a self,
+        token: &'a str,
+        _last_modified: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NotificationPoll>> {
+        Box::pin(self.whole_inbox(token))
+    }
+
+    fn keeps_read_state(&self) -> bool {
+        false
+    }
+
+    /// Bitbucket keeps no read state: the app keeps it.
+    fn mark_notification_read<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Bitbucket keeps no read state: the app keeps it.
+    fn mark_all_notifications_read<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn can_fork(&self) -> bool {
@@ -1644,6 +1988,12 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             if let Some(text) = &edit.body {
                 fields.insert("description".to_owned(), json!(text));
             }
+            if let Some(base) = &edit.base {
+                fields.insert(
+                    "destination".to_owned(),
+                    json!({ "branch": { "name": base } }),
+                );
+            }
             if fields.is_empty() {
                 return Ok(());
             }
@@ -1806,6 +2156,27 @@ struct Participant {
     uuid: Option<String>,
 }
 
+/// A pull request's reviewers and how each took part.
+#[derive(Deserialize)]
+struct PullReviewers {
+    #[serde(default)]
+    reviewers: Vec<Participant>,
+    #[serde(default)]
+    participants: Vec<ReviewParticipant>,
+}
+
+/// Someone's part in a pull request.
+#[derive(Deserialize)]
+struct ReviewParticipant {
+    user: Option<Participant>,
+    #[serde(default)]
+    approved: bool,
+    /// `approved`, `changes_requested` or none.
+    state: Option<String>,
+    /// When they last approved or commented.
+    participated_on: Option<String>,
+}
+
 /// One of a workspace's members.
 #[derive(Deserialize)]
 struct Membership {
@@ -1847,6 +2218,15 @@ struct Endpoint {
     repository: Option<FullName>,
 }
 
+/// How many of the pull requests that hold a commit are read.
+const COMMIT_PULLS: usize = 10;
+
+/// A pull request as the list of those that hold a commit names it.
+#[derive(Deserialize)]
+struct PullId {
+    id: u64,
+}
+
 #[derive(Deserialize)]
 struct Pull {
     id: u64,
@@ -1860,6 +2240,9 @@ struct Pull {
     destination: Endpoint,
     #[serde(default)]
     reviewers: Vec<Participant>,
+    /// Only when asked for with `fields`.
+    #[serde(default)]
+    participants: Vec<inbox::PullParticipant>,
     comment_count: Option<u32>,
     created_on: String,
     updated_on: String,
@@ -1895,7 +2278,7 @@ impl Pull {
             reviewers: self
                 .reviewers
                 .into_iter()
-                .map(|r| r.into_person().username)
+                .map(|r| Reviewer::Person(r.into_person().username))
                 .collect(),
             comments: self.comment_count,
             created_at: self.created_on,
