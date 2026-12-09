@@ -163,8 +163,6 @@ pub struct SyncBar {
     options_request: Option<PushRequest>,
     options_picked: PushChoices,
     options_more: Option<Entity<TextareaState>>,
-    /// Redraws as the options are typed, for the Push button.
-    _options_typed: Option<Subscription>,
     _events: Subscription,
 }
 
@@ -276,7 +274,6 @@ impl SyncBar {
             options_request: None,
             options_picked: PushChoices::default(),
             options_more: None,
-            _options_typed: None,
             _events: events,
         };
         this.load_stack(cx);
@@ -470,11 +467,13 @@ impl SyncBar {
                     .rows(3)
                     .placeholder("Other options, one per line, as key=value")
             });
-            self._options_typed = Some(cx.subscribe(&more, |_, _, event: &InputEvent, cx| {
+            // Redraws as the options are typed, for the Push button.
+            cx.subscribe(&more, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
-            }));
+            })
+            .detach();
             self.options_more = Some(more);
         }
         // The picks and typed options stay from last time, so a push that
