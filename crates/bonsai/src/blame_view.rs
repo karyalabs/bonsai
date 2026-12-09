@@ -18,7 +18,7 @@ use gpui_kit::{
 use crate::{
     activity_panel::ago,
     avatar::avatar,
-    repository::RepositoryModel,
+    repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         theme::{ThemeMode, UiTheme},
@@ -41,6 +41,8 @@ struct Links {
     /// The file the lines were moved or copied from, when Blame follows
     /// moved lines and they came from another file.
     moved_from: Option<String>,
+    /// The pointer is over this commit's lines, so rarer actions show.
+    hovered: bool,
 }
 
 pub enum BlameEvent {
@@ -80,6 +82,8 @@ pub struct BlameView {
     copied: Option<usize>,
     /// How far to look for where moved or copied lines came from.
     moves: BlameMoves,
+    /// Reloads when the commits blame skips change.
+    _skips: gpui_kit::Subscription,
 }
 
 impl EventEmitter<BlameEvent> for BlameView {}
@@ -105,6 +109,15 @@ impl BlameView {
             web: None,
             copied: None,
             moves: crate::settings::get(cx).blame_moves,
+            _skips: cx.subscribe(model, |this, _, event, cx| {
+                if let RepositoryEvent::OperationFinished {
+                    name, error: None, ..
+                } = event
+                    && name.ends_with(SKIP_IN_BLAME)
+                {
+                    this.load(cx);
+                }
+            }),
         };
         view.load(cx);
         view
@@ -471,6 +484,7 @@ impl BlameView {
                                             && !commit.path.as_os_str().is_empty()
                                             && commit.path != self.path)
                                             .then(|| commit.path.to_string_lossy().into_owned()),
+                                        hovered,
                                     },
                                     dark,
                                     &theme,
@@ -684,8 +698,76 @@ impl BlameView {
                         ),
                 )
             })
+            // Git can only look past a commit that changed lines an
+            // earlier one wrote, and editing a tracked file is rare: show
+            // it on hover.
+            .when(links.hovered && commit.previous.is_some() && !commit.boundary, |this| {
+                this.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "blame.skip.{}.{line}",
+                        commit.oid.as_str()
+                    )))
+                    .flex_none()
+                    .p(px(2.))
+                    .rounded(px(4.))
+                    .hover(|style| style.bg(c.muted))
+                    .tooltip(|_, cx| {
+                        text_tooltip(
+                            "Skip in Blame: look past this commit, as for reformatting. Adds it to .git-blame-ignore-revs, which GitHub and GitLab read too.".into(),
+                            cx,
+                        )
+                    })
+                    .on_click({
+                        let oid = commit.oid.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            skip_in_blame(&this.model, oid.clone(), cx);
+                        })
+                    })
+                    .child(
+                        lucide(LucideIcon::EyeOff)
+                            .size(px(12.))
+                            .text_color(c.muted_foreground),
+                    ),
+                )
+            })
             .into_any_element()
     }
+}
+
+/// How the operation that adds a commit to the ones blame skips ends its
+/// name, so Blame can reload after it, its Undo and its Redo.
+const SKIP_IN_BLAME: &str = " in Blame";
+
+/// Adds `oid` to the commits blame looks past, with Undo restoring the
+/// file as it was.
+pub(crate) fn skip_in_blame(model: &Entity<RepositoryModel>, oid: Oid, cx: &mut gpui_kit::App) {
+    model.update(cx, |model, cx| {
+        let backup = model
+            .repository()
+            .ignore_revs_path()
+            .map_or_default(|path| vec![path]);
+        let hints = UndoHints {
+            backup,
+            reset: None,
+            irreversible: false,
+        };
+        model.run_with(
+            format!("Skip {}{SKIP_IN_BLAME}", oid.short()),
+            hints,
+            move |repository| {
+                if repository.skip_in_blame(oid.as_str())? {
+                    Ok(())
+                } else {
+                    Err(bonsai_git::Error::Refused(
+                        "Blame already skips this commit.".into(),
+                    ))
+                }
+            },
+            cx,
+        );
+    });
 }
 
 /// "1 line", "2 lines".

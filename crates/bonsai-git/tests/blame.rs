@@ -210,3 +210,141 @@ fn starts_a_run_where_a_commits_lines_were_apart() {
         "line 2 came from elsewhere in the file"
     );
 }
+
+fn head(root: &Path) -> String {
+    let g = git();
+    g.run(&g.command(["rev-parse", "HEAD"]).cwd(root))
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn skipping_a_commit_in_blame_credits_the_one_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("notes.txt"), "one\ntwo\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    std::fs::write(root.join("notes.txt"), "one \ntwo \n").unwrap();
+    commit(&root, "Grace", "grace@example.com", "Reformat");
+    let reformat = head(&root);
+
+    assert!(repository.skip_in_blame("HEAD").unwrap());
+    let text = std::fs::read_to_string(root.join(".git-blame-ignore-revs")).unwrap();
+    assert_eq!(text, format!("# Reformat\n{reformat}\n"));
+    // Listing it twice changes nothing.
+    assert!(!repository.skip_in_blame(&reformat[..10]).unwrap());
+
+    let blame = repository.blame(Path::new("notes.txt"), None).unwrap();
+    assert_eq!(blame.ignored_revs, 1);
+    assert_eq!(blame.commit_of(0).unwrap().author_name, "Ada");
+}
+
+#[test]
+fn skipping_adds_to_the_configured_file_after_what_it_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::create_dir(root.join("tools")).unwrap();
+    std::fs::write(
+        root.join("tools/ignore"),
+        "# Old\n0123456789abcdef0123456789abcdef01234567",
+    )
+    .unwrap();
+    std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    let g = git();
+    g.run(
+        &g.command(["config", "blame.ignoreRevsFile", "tools/ignore"])
+            .cwd(&root),
+    )
+    .unwrap();
+
+    assert_eq!(
+        repository.ignore_revs_path().unwrap(),
+        Path::new("tools/ignore")
+    );
+    repository.skip_in_blame("HEAD").unwrap();
+    let text = std::fs::read_to_string(root.join("tools/ignore")).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "# Old\n0123456789abcdef0123456789abcdef01234567\n\n# Start the notes\n{}\n",
+            head(&root)
+        )
+    );
+    assert!(!root.join(".git-blame-ignore-revs").exists());
+}
+
+#[test]
+fn refuses_to_skip_a_commit_no_remote_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    let g = git();
+    g.run(
+        &g.command(["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .cwd(&root),
+    )
+    .unwrap();
+    std::fs::write(root.join("notes.txt"), "one\ntwo\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Add two");
+
+    let error = repository.skip_in_blame("HEAD").unwrap_err();
+    assert!(
+        error.to_string().starts_with("Push this commit first"),
+        "{error}"
+    );
+    assert!(!root.join(".git-blame-ignore-revs").exists());
+}
+
+#[test]
+fn explains_a_missing_configured_ignore_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    let g = git();
+    g.run(
+        &g.command(["config", "blame.ignoreRevsFile", "missing-file"])
+            .cwd(&root),
+    )
+    .unwrap();
+
+    let error = repository.blame(Path::new("notes.txt"), None).unwrap_err();
+    assert!(error.to_string().contains("names missing-file"), "{error}");
+    // Skipping a commit creates it, and blame works again.
+    repository.skip_in_blame("HEAD").unwrap();
+    assert!(repository.blame(Path::new("notes.txt"), None).is_ok());
+}
+
+#[test]
+fn skips_when_a_remote_was_added_but_never_fetched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("notes.txt"), "one\r\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    std::fs::write(root.join(".git-blame-ignore-revs"), "# Old\r\nabc\r\n").unwrap();
+    let g = git();
+    g.run(
+        &g.command(["remote", "add", "origin", "https://example.com/x.git"])
+            .cwd(&root),
+    )
+    .unwrap();
+
+    assert!(repository.skip_in_blame("HEAD").unwrap());
+    let text = std::fs::read_to_string(root.join(".git-blame-ignore-revs")).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "# Old\r\nabc\r\n\r\n# Start the notes\r\n{}\r\n",
+            head(&root)
+        )
+    );
+}

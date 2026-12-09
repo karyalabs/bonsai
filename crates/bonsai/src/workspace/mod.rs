@@ -5300,6 +5300,7 @@ pub fn past_tense(operation: &str) -> String {
         ("Drop", "Dropped"),
         ("Move", "Moved"),
         ("Sign", "Signed"),
+        ("Skip", "Skipped"),
         ("Reset", "Reset"),
         ("Fetch all remotes", "Fetched all remotes"),
         ("Fetch", "Fetched"),

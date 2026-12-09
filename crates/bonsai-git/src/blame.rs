@@ -288,31 +288,38 @@ impl Repository {
         args.extend(moves.args().iter().map(|&arg| arg.to_owned()));
         // Git reads `blame.ignoreRevsFile` itself; the conventional file
         // GitHub and GitLab honour is used when that isn't set.
-        let configured = self
-            .git()
-            .run_unchecked(
-                &self
-                    .git()
-                    .command(["config", "--path", "--get", "blame.ignoreRevsFile"])
-                    .cwd(self.root()),
-            )
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| output.stdout_lossy().trim().to_owned())
-            .filter(|path| !path.is_empty());
-        let ignore_file = if let Some(path) = &configured {
-            Some(self.root().join(path))
+        let configured = self.configured_ignore_revs_files();
+        let configured_none = configured.is_empty();
+        let files: Vec<String> = if configured.is_empty() {
+            vec![IGNORE_REVS_FILE.to_owned()]
         } else {
-            let conventional = self.root().join(IGNORE_REVS_FILE);
-            conventional.is_file().then(|| {
-                args.push("--ignore-revs-file".to_owned());
-                args.push(IGNORE_REVS_FILE.to_owned());
-                conventional
-            })
+            // Git reads these itself and stops with "could not open object
+            // name list" when one is missing, as after switching to a branch
+            // without it; nothing on the command line clears them.
+            if let Some(missing) = configured
+                .iter()
+                .find(|file| !self.root().join(file).is_file())
+            {
+                return Err(crate::Error::Refused(format!(
+                    "Blame can't run: the blame.ignoreRevsFile setting names {missing}, which isn't in this checkout. Create the file, or remove the setting."
+                )));
+            }
+            configured
         };
-        let ignored_revs = ignore_file
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map_or(0, |text| count_ignored_revs(&text));
+        let mut ignored_revs = 0;
+        for file in files {
+            let full = self.root().join(&file);
+            if !full.is_file() {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&full) {
+                ignored_revs += count_ignored_revs(&text);
+            }
+            if configured_none {
+                args.push("--ignore-revs-file".to_owned());
+                args.push(file);
+            }
+        }
         if let Some(rev) = rev {
             args.push(rev.to_owned());
         }
@@ -322,5 +329,183 @@ impl Repository {
         let mut blame = parse_porcelain(&output.stdout_lossy()).map_err(crate::Error::Parse)?;
         blame.ignored_revs = ignored_revs;
         Ok(blame)
+    }
+
+    /// The files `blame.ignoreRevsFile` names, as Git reads them: every
+    /// value after the last empty one, which clears the list.
+    fn configured_ignore_revs_files(&self) -> Vec<String> {
+        let Some(output) = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["config", "--path", "--get-all", "blame.ignoreRevsFile"])
+                    .cwd(self.root()),
+            )
+            .ok()
+            .filter(|output| output.status.success())
+        else {
+            return Vec::new();
+        };
+        let text = output.stdout_lossy();
+        let values: Vec<&str> = text.lines().map(str::trim).collect();
+        let start = values
+            .iter()
+            .rposition(|value| value.is_empty())
+            .map_or(0, |i| i + 1);
+        values[start..]
+            .iter()
+            .map(|&value| value.to_owned())
+            .collect()
+    }
+
+    /// The file [`Repository::skip_in_blame`] adds to, relative to the work
+    /// tree: the one `blame.ignoreRevsFile` names, or
+    /// [`IGNORE_REVS_FILE`] at the root, which GitHub and GitLab read.
+    ///
+    /// # Errors
+    /// When `blame.ignoreRevsFile` names a file outside the work tree.
+    pub fn ignore_revs_path(&self) -> Result<std::path::PathBuf> {
+        let Some(configured) = self.configured_ignore_revs_files().pop() else {
+            return Ok(IGNORE_REVS_FILE.into());
+        };
+        let path = Path::new(&configured);
+        let relative = if path.is_absolute() {
+            let root = self
+                .root()
+                .canonicalize()
+                .unwrap_or_else(|_| self.root().to_owned());
+            let parent = path.parent().and_then(|parent| parent.canonicalize().ok());
+            parent
+                .and_then(|parent| {
+                    parent
+                        .strip_prefix(&root)
+                        .ok()
+                        .map(|inside| inside.join(path.file_name().unwrap_or_default()))
+                })
+                .ok_or_else(|| {
+                    crate::Error::Refused(format!(
+                        "blame.ignoreRevsFile names {configured}, outside this repository. Add the commit there yourself."
+                    ))
+                })?
+        } else {
+            path.to_owned()
+        };
+        if relative.components().any(|part| {
+            !matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return Err(crate::Error::Refused(format!(
+                "blame.ignoreRevsFile names {configured}, outside this repository. Add the commit there yourself."
+            )));
+        }
+        Ok(relative)
+    }
+
+    /// Adds `commit` to the commits blame looks past (see
+    /// [`Repository::ignore_revs_path`]), with its summary as a comment
+    /// above it, as GitHub's docs show. Returns `false` when it was
+    /// already listed.
+    ///
+    /// Only commits a remote has can be added: the file lists exact
+    /// commit ids, and a commit that is only here may still be rewritten.
+    ///
+    /// # Errors
+    /// When `commit` isn't a commit, isn't on any remote branch while the
+    /// repository has remotes, or the file can't be written.
+    pub fn skip_in_blame(&self, commit: &str) -> Result<bool> {
+        let output = self.git().run(
+            &self
+                .git()
+                .command([
+                    "log",
+                    "-1",
+                    "--format=%H%x00%s",
+                    &format!("{commit}^{{commit}}"),
+                    "--",
+                ])
+                .cwd(self.root()),
+        )?;
+        let text = output.stdout_lossy();
+        let (oid, summary) = text
+            .trim_end()
+            .split_once('\0')
+            .ok_or_else(|| crate::Error::Parse(text.clone()))?;
+        // Only when there are remote branches to compare with: a repository
+        // that was never pushed or fetched has nothing to rewrite against.
+        let remote_refs = self.git().run(
+            &self
+                .git()
+                .command(["for-each-ref", "--count=1", "--format=x", "refs/remotes"])
+                .cwd(self.root()),
+        )?;
+        if !remote_refs.stdout_lossy().trim().is_empty() {
+            let only_here = self.git().run(
+                &self
+                    .git()
+                    .command(["rev-list", "-1", oid, "--not", "--remotes"])
+                    .cwd(self.root()),
+            )?;
+            if !only_here.stdout_lossy().trim().is_empty() {
+                return Err(crate::Error::Refused(
+                    "Push this commit first. Blame skips commits by their exact id, and a commit that hasn't been pushed may still be rewritten and get a new one.".into(),
+                ));
+            }
+        }
+        let relative = self.ignore_revs_path()?;
+        let path = self.root().join(&relative);
+        if path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(crate::Error::Refused(format!(
+                "{} is a link. Add the commit to the file it points to yourself.",
+                relative.display()
+            )));
+        }
+        let existing = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(source) => return Err(crate::Error::Io { path, source }),
+        };
+        // Git reads only full ids from the file, so only those count.
+        let listed = existing.lines().any(|line| {
+            line.split('#')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case(oid)
+        });
+        if listed {
+            return Ok(false);
+        }
+        let newline = if existing.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut text = existing;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push_str(newline);
+        }
+        if !text.is_empty() && !text.ends_with(&format!("{newline}{newline}")) {
+            text.push_str(newline);
+        }
+        let summary: String = summary.chars().filter(|c| !c.is_control()).collect();
+        text.push_str("# ");
+        text.push_str(&summary);
+        text.push_str(newline);
+        text.push_str(oid);
+        text.push_str(newline);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| crate::Error::Io {
+                path: parent.to_owned(),
+                source,
+            })?;
+        }
+        std::fs::write(&path, text).map_err(|source| crate::Error::Io { path, source })?;
+        Ok(true)
     }
 }
