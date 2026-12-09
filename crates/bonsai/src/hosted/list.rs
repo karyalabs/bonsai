@@ -26,7 +26,8 @@ use crate::{
 };
 
 use super::{
-    Availability, ForkState, HostedEvent, HostedKind, HostedView, Item,
+    Availability, HostedEvent, HostedKind, HostedView, Item,
+    actions::ForkState,
     display::{comment_count, item_color, item_icon, state_icon, when},
     host_name,
 };

@@ -22,10 +22,12 @@ use crate::ui::{
 };
 
 use super::{
-    Checks, Commits, Conversation, Entry, Files, HostedKind, HostedView, MERGE_METHODS,
-    behind_note, check_color, check_icon, checks_summary, conflict_note,
+    Checks, Commits, Conversation, Entry, Files, HostedKind, HostedView, check_color, check_icon,
+    checks_summary,
     display::{branch_chip, comment_count, item_color, item_icon, item_state_label, when},
-    label_color, merge_blockers, merge_options, timeline,
+    label_color,
+    merge::{MERGE_METHODS, behind_note, conflict_note},
+    merge_blockers, merge_options, timeline,
 };
 
 /// What a pull request's detail shows below its description.

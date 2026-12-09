@@ -13,7 +13,7 @@ use gpui_kit::{
     Styled as _, div, prelude::FluentBuilder as _, px,
 };
 
-use super::{Availability, Checks, HostedView, Item, RERUN_SETTLE};
+use super::{Availability, Checks, HostedView, Item, checks::RERUN_SETTLE};
 use crate::{
     remote_browser::repository_key,
     ui::{
