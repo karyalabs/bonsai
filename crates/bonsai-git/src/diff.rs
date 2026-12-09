@@ -33,9 +33,66 @@ pub enum Whitespace {
     IgnoreAll,
 }
 
+/// How Git lines up the old and new lines of a file. Every choice gives a
+/// correct patch; they differ in which lines they pair, so one can read far
+/// better than another when code was added between similar blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DiffAlgorithm {
+    /// Whatever `diff.algorithm` says, or Git's own Myers.
+    #[default]
+    Default,
+    /// Lines up rare lines first, like patience, but faster. Usually
+    /// the most readable for code.
+    Histogram,
+    /// Lines up lines that appear once on each side first.
+    Patience,
+    /// Myers, spending extra time to find the smallest diff.
+    Minimal,
+}
+
+impl DiffAlgorithm {
+    pub const ALL: [Self; 4] = [
+        Self::Default,
+        Self::Histogram,
+        Self::Patience,
+        Self::Minimal,
+    ];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Git Default",
+            Self::Histogram => "Histogram",
+            Self::Patience => "Patience",
+            Self::Minimal => "Minimal",
+        }
+    }
+
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Default => "Uses diff.algorithm, or Myers when it isn't set",
+            Self::Histogram => "Pairs up rare lines first; reads best for code",
+            Self::Patience => "Pairs up lines that appear once on each side",
+            Self::Minimal => "Myers, searching for the smallest diff",
+        }
+    }
+
+    fn arg(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Histogram => Some("--diff-algorithm=histogram"),
+            Self::Patience => Some("--diff-algorithm=patience"),
+            Self::Minimal => Some("--diff-algorithm=minimal"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffOptions {
     pub whitespace: Whitespace,
+    /// How Git lines the two sides up.
+    pub algorithm: DiffAlgorithm,
     /// Lines of context around each change.
     pub context: u32,
     /// Patches larger than this are not returned; `None` loads any size.
@@ -46,6 +103,7 @@ impl Default for DiffOptions {
     fn default() -> Self {
         Self {
             whitespace: Whitespace::Show,
+            algorithm: DiffAlgorithm::Default,
             context: 3,
             max_bytes: Some(4 * 1024 * 1024),
         }
@@ -120,6 +178,9 @@ impl Repository {
                 ],
             );
             args.push(format!("--unified={}", options.context).into());
+            if let Some(algorithm) = options.algorithm.arg() {
+                push(args, &[algorithm]);
+            }
             match options.whitespace {
                 Whitespace::Show => {}
                 Whitespace::IgnoreChanges => push(args, &["--ignore-space-change"]),

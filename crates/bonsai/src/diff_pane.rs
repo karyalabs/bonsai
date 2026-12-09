@@ -613,6 +613,7 @@ impl DiffPane {
         let repository = self.model.read(cx).repository().clone();
         let options = DiffOptions {
             whitespace: self.whitespace,
+            algorithm: crate::settings::get(cx).diff_algorithm,
             max_bytes: if any_size {
                 None
             } else {
@@ -969,7 +970,38 @@ impl DiffPane {
                 );
             }
         }
+        if !items.is_empty() {
+            items.push(MenuItem::separator());
+        }
+        let current = crate::settings::get(cx).diff_algorithm;
+        let pane = cx.entity().downgrade();
+        items.push(MenuItem::submenu(
+            "diff.more.algorithm",
+            format!("Diff Algorithm: {}", current.label()),
+            bonsai_git::DiffAlgorithm::ALL.map(|algorithm| {
+                let pane = pane.clone();
+                MenuItem::new(
+                    SharedString::from(format!("diff.algorithm.{algorithm:?}")),
+                    algorithm.label(),
+                )
+                .description(algorithm.description())
+                .radio(algorithm == current)
+                .on_click(move |_, _, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.set_algorithm(algorithm, cx));
+                })
+            }),
+        ));
         self.more.update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Lines up diffs with `algorithm` from now on, in every repository,
+    /// and shows this one again with it.
+    pub fn set_algorithm(&mut self, algorithm: bonsai_git::DiffAlgorithm, cx: &mut Context<Self>) {
+        if crate::settings::get(cx).diff_algorithm == algorithm {
+            return;
+        }
+        let _ = crate::settings::update(cx, |settings| settings.diff_algorithm = algorithm);
+        self.load(false, cx);
     }
 
     /// The line actions the shown diff offers: none for untracked
@@ -2142,7 +2174,7 @@ impl DiffPane {
                     )
                 },
             )
-            .when(path.is_some(), |this| {
+            .when(path.is_some() || diff_tools, |this| {
                 this.child(
                     Menu::new(&self.more, "More")
                         .trigger_style_with(ghost_trigger(theme, ButtonSize::IconSm))
@@ -3060,6 +3092,57 @@ index 0000000..2222222
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| {
             assert_eq!(pane.status(), &PaneStatus::Nothing);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn shows_diffs_with_the_chosen_algorithm(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        let block = |name: &str| format!("fn {name}() {{\n    {name}_body();\n}}\n\n");
+        std::fs::write(dir.path().join("a.rs"), block("frob") + &block("main")).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        std::fs::write(
+            dir.path().join("a.rs"),
+            block("fib") + &block("frob") + &block("main"),
+        )
+        .unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["a.rs".into()])),
+                "a.rs".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let changed = |pane: &DiffPane, cx: &gpui_kit::App| {
+            let file = &pane.state().read(cx).files()[0];
+            (file.additions(), file.deletions())
+        };
+        pane.read_with(cx, |pane, cx| assert_eq!(changed(pane, cx), (4, 0)));
+
+        pane.update(cx, |pane, cx| {
+            pane.set_algorithm(bonsai_git::DiffAlgorithm::Patience, cx);
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.status(), &PaneStatus::Ready);
+            assert_eq!(changed(pane, cx), (4, 0));
+            assert_eq!(
+                crate::settings::get(cx).diff_algorithm,
+                bonsai_git::DiffAlgorithm::Patience,
+                "remembered for every diff"
+            );
         });
     }
 

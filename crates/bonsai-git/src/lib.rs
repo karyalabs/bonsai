@@ -72,8 +72,8 @@ pub use compare::Comparison;
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};
 pub use deleted::{DeletedFile, parse_deleted};
 pub use diff::{
-    DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts, Whitespace,
-    parse_numstat,
+    DiffAlgorithm, DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts,
+    Whitespace, parse_numstat,
 };
 pub use dropped::DroppedStash;
 pub use error::{Error, Result};
