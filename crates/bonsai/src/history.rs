@@ -159,7 +159,8 @@ pub struct Search {
 }
 
 /// Reads the search field. `code:` finds commits that add or remove the
-/// rest of the text, and `lines:path:10-20` (or `lines:path:10-20@revision`)
+/// rest of the text, `changed:` those whose changed lines match the rest
+/// as a regular expression, and `lines:path:10-20` (or `lines:path:10-20@revision`)
 /// follows those lines. Otherwise these narrow the search and combine:
 /// `author:`, `path:`, `since:` (or `after:`) and `until:` (or `before:`),
 /// taking a word or a "quoted phrase", and dates such as `2w` or
@@ -174,6 +175,10 @@ pub fn parse_search(text: &str) -> Search {
     }
     if let Some(code) = text.strip_prefix("code:") {
         search.filter.code = Some(code.trim().to_owned()).filter(|c| !c.is_empty());
+        return search;
+    }
+    if let Some(pattern) = text.strip_prefix("changed:") {
+        search.filter.changed = Some(pattern.trim().to_owned()).filter(|c| !c.is_empty());
         return search;
     }
     if let Some(lines) = text.strip_prefix("lines:") {
@@ -220,26 +225,50 @@ pub fn parse_search(text: &str) -> Search {
 
 /// The filters the search field understands, with what each narrows to,
 /// as the search filters popover lists them.
-pub const SEARCH_FILTERS: [(&str, &str); 4] = [
+pub const SEARCH_FILTERS: [(&str, &str); 5] = [
     ("author:", "Who wrote it"),
     ("path:", "A file or folder it touched"),
     ("since:", "Newer than, such as 2 weeks"),
     ("code:", "Text it added or removed"),
+    ("changed:", "Lines matching a pattern"),
 ];
+
+/// Filters that take the whole field, so they only work at its start.
+const WHOLE_FIELD_FILTERS: [&str; 2] = ["code:", "changed:"];
+
+/// `text` as an extended regular expression that matches it literally.
+fn escape_pattern(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len());
+    for c in text.chars() {
+        if r".^$*+?()[]{}|\".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
 
 /// The search field's `text` with the filter `prefix` added at its end,
 /// after a space when needed. A filter still waiting for its value at the
 /// end (`author:` picked before `path:`) is dropped first, as the parser
-/// would read the new filter as its value. `code:` only works at the start
-/// and takes the rest of the field, so it goes in front and keeps only the
-/// words the field searched messages for: the other filters don't combine
-/// with it.
+/// would read the new filter as its value. `code:` and `changed:` only
+/// work at the start and take the rest of the field, so they go in front
+/// and keep only the words the field searched messages for: the other
+/// filters don't combine with them.
 #[must_use]
 pub fn add_search_filter(text: &str, prefix: &str) -> String {
-    if prefix == "code:" {
+    if WHOLE_FIELD_FILTERS.contains(&prefix) {
         let rest = text.trim();
-        if rest.starts_with("code:") {
+        if rest.starts_with(prefix) {
             return rest.to_owned();
+        }
+        // Switching between the two keeps the text searched for; text
+        // searched for as code becomes a pattern matching it.
+        if let Some(code) = rest.strip_prefix("code:") {
+            return format!("{prefix}{}", escape_pattern(code.trim()));
+        }
+        if let Some(other) = rest.strip_prefix("changed:") {
+            return format!("{prefix}{}", other.trim());
         }
         let search = parse_search(rest);
         let words = if search.hash.is_some() {
@@ -247,7 +276,7 @@ pub fn add_search_filter(text: &str, prefix: &str) -> String {
         } else {
             search.filter.message.unwrap_or_default()
         };
-        return format!("code:{words}");
+        return format!("{prefix}{words}");
     }
     let text = text.trim_end();
     let text = match text.rsplit_once(char::is_whitespace) {
@@ -3147,6 +3176,20 @@ mod tests {
             );
             assert_eq!(add_search_filter("lines:a.rs:1-2", "code:"), "code:");
             assert_eq!(add_search_filter("abc1234", "code:"), "code:abc1234");
+            assert_eq!(add_search_filter("crash", "changed:"), "changed:crash");
+            assert_eq!(add_search_filter("code:retry", "changed:"), "changed:retry");
+            assert_eq!(
+                add_search_filter("code:retry(3)", "changed:"),
+                "changed:retry\\(3\\)"
+            );
+            assert_eq!(add_search_filter("changed:a|b", "code:"), "code:a|b");
+            assert_eq!(
+                parse_search("changed: retry\\(3 ")
+                    .filter
+                    .changed
+                    .as_deref(),
+                Some("retry\\(3")
+            );
             // A filter still waiting for its value gives way to the next.
             assert_eq!(add_search_filter("author:", "path:"), "path:");
             assert_eq!(add_search_filter("crash author: ", "path:"), "crash path:");
