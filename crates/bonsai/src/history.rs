@@ -717,6 +717,8 @@ pub struct HistoryView {
     first_parent: bool,
     /// Leave out merge commits.
     no_merges: bool,
+    /// Only commits a branch or tag points at.
+    decorated_only: bool,
     scope_menu: Entity<MenuState>,
     tasks: Vec<Task<()>>,
     subscriptions: Vec<Subscription>,
@@ -919,6 +921,7 @@ impl HistoryView {
             scope: HistoryScope::All,
             first_parent: false,
             no_merges: false,
+            decorated_only: false,
             scope_menu,
             tasks: Vec::new(),
             subscriptions,
@@ -1102,6 +1105,7 @@ impl HistoryView {
         let mut filter = self.search.filter.clone();
         filter.first_parent = self.first_parent;
         filter.no_merges = self.no_merges;
+        filter.decorated_only = self.decorated_only;
         let scope = self.scope.log_scope(snapshot);
         // A new read for the first page; otherwise the next page of the
         // current one.
@@ -1166,9 +1170,16 @@ impl HistoryView {
                 parents: if self.no_merges {
                     Vec::new()
                 } else if self.first_parent {
-                    c.parents.iter().take(1).cloned().collect()
+                    c.graph_parents
+                        .as_ref()
+                        .unwrap_or(&c.parents)
+                        .iter()
+                        .take(1)
+                        .cloned()
+                        .collect()
                 } else {
-                    c.parents.clone()
+                    // An outline draws each to the nearest listed ancestor.
+                    c.graph_parents.clone().unwrap_or_else(|| c.parents.clone())
                 },
             })
             .collect();
@@ -1266,10 +1277,12 @@ impl HistoryView {
         let had_filter = !self.search.filter.is_empty()
             || self.scope != HistoryScope::All
             || self.first_parent
-            || self.no_merges;
+            || self.no_merges
+            || self.decorated_only;
         self.scope = HistoryScope::All;
         self.first_parent = false;
         self.no_merges = false;
+        self.decorated_only = false;
         self.search = Search {
             filter: LogFilter::default(),
             hash: Some(oid.as_str().to_owned()),
@@ -1313,6 +1326,19 @@ impl HistoryView {
             return;
         }
         self.no_merges = on;
+        self.started = true;
+        self.paging = Paging::More;
+        self.rebuild_scope_menu(cx);
+        self.load(0, PAGE, cx);
+        cx.notify();
+    }
+
+    /// Shows only the commits a branch or tag points at, or everything.
+    pub fn set_decorated_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on == self.decorated_only {
+            return;
+        }
+        self.decorated_only = on;
         self.started = true;
         self.paging = Paging::More;
         self.rebuild_scope_menu(cx);
@@ -1420,8 +1446,28 @@ impl HistoryView {
             MenuItem::new("history.no-merges", "Hide Merges")
                 .icon(LucideIcon::GitMerge)
                 .checked(no_merges)
+                .on_click({
+                    let this = this.clone();
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |view, cx| view.set_no_merges(!no_merges, cx));
+                    }
+                }),
+        );
+        let decorated_only = self.decorated_only;
+        let follows_path = self.search.filter.path.is_some() || self.search.filter.lines.is_some();
+        items.push(
+            MenuItem::new("history.decorated-only", "Only Branch Tips and Tags")
+                .description(if follows_path {
+                    "Not while following a file or folder"
+                } else {
+                    "Skip the commits in between"
+                })
+                .disabled(follows_path && !decorated_only)
+                .icon(LucideIcon::Tags)
+                .checked(decorated_only)
                 .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |view, cx| view.set_no_merges(!no_merges, cx));
+                    let _ =
+                        this.update(cx, |view, cx| view.set_decorated_only(!decorated_only, cx));
                 }),
         );
         self.scope_menu
@@ -3021,7 +3067,7 @@ impl Render for HistoryView {
         let len = commits.len();
         let empty = if self.paging == Paging::Loading {
             "Reading the history…"
-        } else if self.search.filter.is_empty() && !self.no_merges {
+        } else if self.search.filter.is_empty() && !self.no_merges && !self.decorated_only {
             "No commits yet."
         } else {
             "No commits match."
@@ -3084,11 +3130,16 @@ impl Render for HistoryView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .max_w(px(if self.first_parent || self.no_merges {
-                                        260.
-                                    } else {
-                                        180.
-                                    }))
+                                    .max_w(px(
+                                        if self.first_parent
+                                            || self.no_merges
+                                            || self.decorated_only
+                                        {
+                                            260.
+                                        } else {
+                                            180.
+                                        },
+                                    ))
                                     .child(
                                         gpui_icons::lucide(if self.scope == HistoryScope::All {
                                             LucideIcon::GitFork
@@ -3106,6 +3157,9 @@ impl Render for HistoryView {
                                         }
                                         if self.no_merges {
                                             label.push_str(", no merges");
+                                        }
+                                        if self.decorated_only {
+                                            label.push_str(", tips and tags");
                                         }
                                         label
                                     }))
@@ -3320,6 +3374,7 @@ mod tests {
         CommitInfo {
             oid: Oid::new(oid),
             parents: parents.iter().map(|p| Oid::new(*p)).collect(),
+            graph_parents: None,
             author_name: "Ada Lovelace".into(),
             author_email: "ada@example.com".into(),
             author_time: 0,
