@@ -176,8 +176,7 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
 
     let reviews = pull
         .latest_opinionated_reviews
-        .map(|r| r.nodes.into_iter().flatten().collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|r| r.nodes.into_iter().flatten().collect::<Vec<_>>());
     let by = |state: &str| -> Vec<String> {
         reviews
             .iter()
@@ -202,8 +201,7 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
                 .filter(|n| *n > 0);
             let requested = pull
                 .review_requests
-                .map(|r| r.nodes.into_iter().flatten().collect::<Vec<_>>())
-                .unwrap_or_default()
+                .map_or_default(|r| r.nodes.into_iter().flatten().collect::<Vec<_>>())
                 .into_iter()
                 .filter_map(|r| r.requested_reviewer)
                 .filter_map(|r| r.login.or(r.slug))
@@ -225,16 +223,13 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
                 .as_ref()
                 .is_some_and(|p| p.thread_resolution == Some(true))
         });
-    let unresolved = pull
-        .review_threads
-        .map(|t| {
-            t.nodes
-                .into_iter()
-                .flatten()
-                .filter(|t| !t.is_resolved)
-                .count()
-        })
-        .unwrap_or_default();
+    let unresolved = pull.review_threads.map_or_default(|t| {
+        t.nodes
+            .into_iter()
+            .flatten()
+            .filter(|t| !t.is_resolved)
+            .count()
+    });
     if resolve && unresolved > 0 {
         blockers.push(MergeBlocker::UnresolvedConversations(
             u32::try_from(unresolved).ok(),
