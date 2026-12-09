@@ -195,3 +195,101 @@ fn classifies_gpg_status_lines() {
         SignatureStatus::GoodUntrusted
     );
 }
+
+#[test]
+fn moves_tags_keeping_their_kind_and_message() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["tag", "light"]);
+    let message = "Release 1,\nwrapped\n\n# Changes\n\n\n#12 fixed  \n";
+    run(
+        root,
+        &["tag", "-a", "v1", "--cleanup=verbatim", "-m", message],
+    );
+    let first = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    run(root, &["commit", "-q", "--allow-empty", "-m", "fix"]);
+    let second = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    repository.move_tag("light", "HEAD").unwrap();
+    repository.move_tag("v1", &second).unwrap();
+    assert_eq!(run(root, &["rev-parse", "light^{commit}"]).trim(), second);
+    assert_eq!(run(root, &["cat-file", "-t", "light"]).trim(), "commit");
+    assert_eq!(run(root, &["rev-parse", "v1^{commit}"]).trim(), second);
+    assert_eq!(run(root, &["cat-file", "-t", "v1"]).trim(), "tag");
+    let raw = run(root, &["cat-file", "tag", "v1"]);
+    assert!(raw.ends_with(&format!("\n\n{message}")), "{raw:?}");
+    assert!(repository.move_tag("missing", &first).is_err());
+
+    // Signed tags are signed again.
+    let key = root.join(".git/test-key");
+    let made = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+        .arg(&key)
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        return;
+    }
+    run(root, &["config", "gpg.format", "ssh"]);
+    run(root, &["config", "user.signingkey", key.to_str().unwrap()]);
+    run(root, &["tag", "-s", "v2", "-m", "Signed", &first]);
+    repository.move_tag("v2", &second).unwrap();
+    let contents = run(
+        root,
+        &["for-each-ref", "--format=%(contents)", "refs/tags/v2"],
+    );
+    assert!(contents.starts_with("Signed\n"), "{contents}");
+    assert!(contents.contains("BEGIN SSH SIGNATURE"), "{contents}");
+    assert_eq!(contents.matches("BEGIN SSH SIGNATURE").count(), 1);
+}
+
+#[test]
+fn replaces_a_tag_on_the_remote() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    let remote = tempfile::tempdir().unwrap();
+    run(remote.path(), &["init", "-q", "--bare"]);
+    run(
+        root,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    run(root, &["tag", "v1"]);
+    let first = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    repository.push_tag("origin", "v1").unwrap();
+    run(root, &["commit", "-q", "--allow-empty", "-m", "fix"]);
+    run(root, &["commit", "-q", "--allow-empty", "-m", "fix 2"]);
+    let fix = run(root, &["rev-parse", "HEAD~1"]).trim().to_owned();
+    run(root, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    repository.move_tag("v1", "HEAD").unwrap();
+    // A plain push is refused: the tag exists there.
+    assert!(repository.push_tag("origin", "v1").is_err());
+    let seen = repository.remote_tag("origin", "v1").unwrap();
+    assert_eq!(seen.ours, run(root, &["rev-parse", "HEAD"]).trim());
+    assert_eq!(seen.theirs.as_deref(), Some(first.as_str()));
+    // Someone else moved it after the dialog looked: left alone.
+    run(remote.path(), &["tag", "-f", "v1", &fix]);
+    assert!(
+        repository
+            .replace_remote_tag("origin", "v1", seen.theirs.as_deref())
+            .is_err()
+    );
+    let seen = repository.remote_tag("origin", "v1").unwrap();
+    repository
+        .replace_remote_tag("origin", "v1", seen.theirs.as_deref())
+        .unwrap();
+    assert_eq!(
+        run(remote.path(), &["rev-parse", "v1"]).trim(),
+        run(root, &["rev-parse", "HEAD"]).trim()
+    );
+    // And a tag the remote doesn't have yet is simply added.
+    run(root, &["tag", "v2"]);
+    let seen = repository.remote_tag("origin", "v2").unwrap();
+    assert_eq!(seen.theirs, None);
+    // An annotated tag there names its commit too.
+    run(root, &["tag", "-a", "v3", "-m", "Three", &first]);
+    repository.push_tag("origin", "v3").unwrap();
+    let annotated = repository.remote_tag("origin", "v3").unwrap();
+    assert_eq!(annotated.theirs.as_deref(), Some(annotated.ours.as_str()));
+    assert_eq!(annotated.theirs_commit.as_deref(), Some(first.as_str()));
+    repository.replace_remote_tag("origin", "v2", None).unwrap();
+    assert_eq!(run(remote.path(), &["tag", "--list"]).trim(), "v1\nv2\nv3");
+}

@@ -149,7 +149,7 @@ pub use submodules::{
 pub use subtree::{
     Subtree, SubtreeAction, parse_subtree_dirs, subtree_folder_for, subtree_prefix_problem,
 };
-pub use sync::{Progress, PullMode, PushRequest, RewrittenBranch, SyncFailure, TagSync};
+pub use sync::{Progress, PullMode, PushRequest, RemoteTag, RewrittenBranch, SyncFailure, TagSync};
 pub use tag_check::{TagCheck, TagSignature};
 pub use undo::{FileBackup, HeadRef, RefState, Undo, UndoReset, UndoStep, plan_undo};
 pub use version::GitVersion;

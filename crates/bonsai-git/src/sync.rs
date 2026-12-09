@@ -748,6 +748,73 @@ impl Repository {
         )
     }
 
+    /// Where `remote`'s tag `name` points, to show before replacing it.
+    /// Asks the remote, so it needs the network.
+    ///
+    /// # Errors
+    /// When the remote can't be reached or there's no local tag `name`.
+    pub fn remote_tag(&self, remote: &str, name: &str) -> Result<RemoteTag> {
+        let refname = format!("refs/tags/{name}");
+        let git = self.git();
+        let ours = git
+            .run(
+                &git.command(["rev-parse", "--verify", &refname])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        // The peeled line, for an annotated tag's commit, only comes when
+        // asked for by name.
+        let peeled = format!("{refname}^{{}}");
+        let listed = git.run(
+            &git.command(["ls-remote", "--", remote, &refname, &peeled])
+                .cwd(self.root()),
+        )?;
+        let listed = listed.stdout_lossy();
+        let find = |wanted: &str| {
+            listed.lines().find_map(|line| {
+                let (oid, listed) = line.split_once(char::is_whitespace)?;
+                (listed.trim() == wanted).then(|| oid.to_owned())
+            })
+        };
+        let theirs = find(&refname);
+        let theirs_commit = find(&peeled).or_else(|| theirs.clone());
+        Ok(RemoteTag {
+            ours,
+            theirs,
+            theirs_commit,
+        })
+    }
+
+    /// Pushes tag `name` to `remote` over the tag of that name there, as
+    /// after moving it, but only if the remote's tag is still `theirs`
+    /// (from [`Self::remote_tag`]; `None` when it had none): a tag someone
+    /// else changed since is left alone.
+    ///
+    /// # Errors
+    /// When the remote refuses, has changed, or can't be reached.
+    pub fn replace_remote_tag(&self, remote: &str, name: &str, theirs: Option<&str>) -> Result<()> {
+        let refname = format!("refs/tags/{name}");
+        self.network(
+            vec![
+                "push".into(),
+                // Empty when the remote had no such tag: then it must not
+                // have gained one.
+                format!(
+                    "--force-with-lease={refname}:{}",
+                    theirs.unwrap_or_default()
+                )
+                .into(),
+                "--".into(),
+                remote.into(),
+                format!("{refname}:{refname}").into(),
+            ],
+            None,
+            None,
+        )
+    }
+
     /// How this repository's tags and `remote`'s differ. Asks the remote,
     /// so it needs the network.
     ///
@@ -882,6 +949,18 @@ impl Repository {
     pub fn remove_remote(&self, name: &str) -> Result<()> {
         self.config_remote(&["remote", "remove", "--", name])
     }
+}
+
+/// Where a remote's tag points next to the local one: see
+/// [`Repository::remote_tag`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteTag {
+    /// The local tag's object.
+    pub ours: String,
+    /// The remote's tag object, if it has the tag.
+    pub theirs: Option<String>,
+    /// The commit the remote's tag points to.
+    pub theirs_commit: Option<String>,
 }
 
 /// How a repository's tags and a remote's differ: see
