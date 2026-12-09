@@ -175,3 +175,78 @@ fn a_nested_merge_names_the_one_on_main() {
     let merged = repository.commit_reach(&deep).unwrap().merged_in.unwrap();
     assert_eq!(merged.merge, outer);
 }
+
+fn commit_at(root: &Path, message: &str, date: &str) -> Oid {
+    std::fs::write(root.join(message), message).unwrap();
+    run(root, &["add", "--all"]);
+    let date_arg = format!("--date={date}");
+    git()
+        .run(
+            &git()
+                .command([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    date_arg.as_str(),
+                    "-m",
+                    message,
+                ])
+                .env("GIT_COMMITTER_DATE", date)
+                .cwd(root),
+        )
+        .unwrap();
+    Oid::new(run(root, &["rev-parse", "HEAD"]))
+}
+
+#[test]
+fn skewed_clocks_and_a_tag_named_main_still_find_the_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    commit_at(root, "base", "2020-01-01T00:00:00");
+    run(root, &["switch", "-q", "-c", "topic"]);
+    let topic = commit_at(root, "topic", "2020-01-02T00:00:00");
+    run(root, &["switch", "-q", "main"]);
+    commit_at(root, "main-one", "2020-01-03T00:00:00");
+    git()
+        .run(
+            &git()
+                .command([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "merge",
+                    "-q",
+                    "--no-ff",
+                    "-m",
+                    "Merge topic",
+                    "topic",
+                ])
+                .env("GIT_COMMITTER_DATE", "2030-01-01T00:00:00")
+                .cwd(root),
+        )
+        .unwrap();
+    let merge = Oid::new(run(root, &["rev-parse", "HEAD"]));
+    // Committed after the merge with an older clock.
+    commit_at(root, "skewed", "2019-01-01T00:00:00");
+    run(root, &["switch", "-q", "-c", "side"]);
+    commit_at(root, "side", "2021-01-01T00:00:00");
+    run(root, &["switch", "-q", "main"]);
+    commit_at(root, "main-two", "2021-01-02T00:00:00");
+    run(
+        root,
+        &["merge", "-q", "--no-ff", "-m", "Merge side", "side"],
+    );
+    // A tag named like the branch must not be walked instead.
+    run(root, &["tag", "main", "topic"]);
+
+    let merged = repository.commit_reach(&topic).unwrap().merged_in.unwrap();
+    assert_eq!(merged.merge, merge);
+    assert_eq!(merged.branch, "main");
+}

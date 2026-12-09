@@ -26,12 +26,12 @@ pub struct CommitReach {
 pub struct MergedIn {
     pub merge: Oid,
     pub summary: String,
-    /// The line it is on, such as `main` or `origin/main`.
+    /// The line's branch name, such as `main` (also for `origin/main`).
     pub branch: String,
 }
 
-/// How far back a merge is looked for: past this many commits on the
-/// path to the main line, it's left unsaid rather than slow.
+/// How long a main line is followed back: past this many commits after
+/// the one asked about, the merge is left unsaid.
 const MERGE_SEARCH_LIMIT: usize = 20_000;
 
 impl Repository {
@@ -94,58 +94,87 @@ impl Repository {
     }
 
     /// The branch that counts as the main line among those containing the
-    /// commit: the remote's default branch, a usual main branch name, or
-    /// the current branch.
+    /// commit, as a full ref: a remote's default branch, else a usual main
+    /// branch name, locally or on a remote.
     fn main_line(&self, reach: &CommitReach) -> Option<String> {
         let git = self.git();
-        let read = |args: &[&str]| {
-            git.run_unchecked(&git.command(args.iter().copied()).cwd(self.root()))
+        let mut candidates = Vec::new();
+        for remote in ["origin", "upstream"] {
+            let head = format!("refs/remotes/{remote}/HEAD");
+            if let Some(default) = git
+                .run_unchecked(
+                    &git.command(["symbolic-ref", "--quiet", head.as_str()])
+                        .cwd(self.root()),
+                )
                 .ok()
                 .filter(|o| o.status.success())
                 .map(|o| o.stdout_lossy().trim().to_owned())
-                .filter(|text| !text.is_empty())
-        };
-        let mut candidates = Vec::new();
-        if let Some(default) = read(&[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ]) {
-            candidates.push(default);
+                .filter(|text| text.starts_with("refs/remotes/"))
+            {
+                candidates.push(default);
+            }
         }
         for name in ["main", "master", "trunk", "develop"] {
-            candidates.push(name.to_owned());
-            candidates.push(format!("origin/{name}"));
+            candidates.push(format!("refs/heads/{name}"));
+            candidates.push(format!("refs/remotes/origin/{name}"));
+            candidates.push(format!("refs/remotes/upstream/{name}"));
         }
-        if let Some(current) = read(&["symbolic-ref", "--quiet", "--short", "HEAD"]) {
-            candidates.push(current);
-        }
-        candidates
-            .into_iter()
-            .find(|name| reach.branches.contains(name) || reach.remote_branches.contains(name))
+        candidates.into_iter().find(|full| {
+            if let Some(name) = full.strip_prefix("refs/heads/") {
+                reach.branches.iter().any(|b| b == name)
+            } else if let Some(name) = full.strip_prefix("refs/remotes/") {
+                reach.remote_branches.iter().any(|b| b == name)
+            } else {
+                false
+            }
+        })
     }
 
-    /// The merge on `branch`'s first-parent line that brought `oid` in:
-    /// the oldest commit both on that line and descended from `oid`. None
-    /// when `oid` was committed on the line itself, or it's too far back.
-    fn merged_in(&self, oid: &Oid, branch: &str) -> Option<MergedIn> {
+    /// The merge on `line`'s first-parent chain that brought `oid` in: the
+    /// oldest commit on that chain descended from `oid`. None when `oid`
+    /// was committed on the line itself, or the history is too long.
+    ///
+    /// A merge whose first parent is the topic (as `git pull` makes) and
+    /// that the line then fast-forwarded to is taken at its word, as Git's
+    /// own first-parent view does.
+    fn merged_in(&self, oid: &Oid, line: &str) -> Option<MergedIn> {
         let git = self.git();
+        let range = format!("{}..{line}", oid.as_str());
         let list = |extra: &str| -> Option<Vec<String>> {
-            let range = format!("{}..{branch}", oid.as_str());
             let cap = format!("--max-count={}", MERGE_SEARCH_LIMIT + 1);
-            let mut args = vec!["rev-list", extra, cap.as_str()];
-            args.extend(["--end-of-options", range.as_str()]);
+            let args = [
+                "rev-list",
+                extra,
+                cap.as_str(),
+                "--end-of-options",
+                range.as_str(),
+            ];
             let output = git.run(&git.command(args).cwd(self.root())).ok()?;
             let commits: Vec<String> = output.stdout_lossy().lines().map(str::to_owned).collect();
             (commits.len() <= MERGE_SEARCH_LIMIT).then_some(commits)
         };
-        let line: std::collections::HashSet<String> = list("--first-parent")?.into_iter().collect();
-        // Newest first, so the last match is the oldest.
-        let merge = list("--ancestry-path")?
+        // Descendants of `oid`: every one is printed anyway, so no cap.
+        let descendants: std::collections::HashSet<String> = git
+            .run(
+                &git.command([
+                    "rev-list",
+                    "--ancestry-path",
+                    "--end-of-options",
+                    range.as_str(),
+                ])
+                .cwd(self.root()),
+            )
+            .ok()?
+            .stdout_lossy()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // The first-parent chain is in chain order whatever the dates say,
+        // newest first, so the last descendant on it is the oldest.
+        let merge = list("--first-parent")?
             .into_iter()
-            .filter(|c| line.contains(c))
-            .last()?;
+            .rev()
+            .find(|c| descendants.contains(c))?;
         let details = git
             .run(
                 &git.command(["log", "-1", "--format=%P%x00%s", merge.as_str()])
@@ -168,6 +197,14 @@ impl Repository {
         if on_line {
             return None;
         }
+        let branch = line
+            .strip_prefix("refs/heads/")
+            .or_else(|| {
+                line.strip_prefix("refs/remotes/")
+                    .and_then(|r| r.split_once('/'))
+                    .map(|(_, name)| name)
+            })
+            .unwrap_or(line);
         Some(MergedIn {
             merge: Oid::new(merge),
             summary: summary.to_owned(),
