@@ -89,6 +89,7 @@ impl DiffAlgorithm {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "independent view options")]
 pub struct DiffOptions {
     pub whitespace: Whitespace,
     /// How Git lines the two sides up.
@@ -111,6 +112,9 @@ pub struct DiffOptions {
     pub ignore_matching: Option<String>,
     /// Patches larger than this are not returned; `None` loads any size.
     pub max_bytes: Option<usize>,
+    /// Shows files that have a text converter (a `diff` attribute whose
+    /// driver sets `textconv`) as they are stored, not converted.
+    pub no_textconv: bool,
 }
 
 impl DiffOptions {
@@ -135,6 +139,7 @@ impl Default for DiffOptions {
             ignore_blank_lines: false,
             ignore_matching: None,
             max_bytes: Some(4 * 1024 * 1024),
+            no_textconv: false,
         }
     }
 }
@@ -427,6 +432,9 @@ impl Repository {
             if options.function_context {
                 push(args, &["--function-context"]);
             }
+            if options.no_textconv {
+                push(args, &["--no-textconv"]);
+            }
             if let Some(algorithm) = options.algorithm.arg() {
                 push(args, &[algorithm]);
             }
@@ -581,6 +589,64 @@ pub fn parse_numstat(output: &[u8]) -> HashMap<PathBuf, LineCount> {
 }
 
 impl Repository {
+    /// Which of `paths` Git shows converted to text in a diff, each with
+    /// its converter's name: a `diff` attribute naming a driver that sets
+    /// `diff.<driver>.textconv`. Such a diff can't be applied back, so
+    /// its lines can't be staged.
+    ///
+    /// # Errors
+    /// When Git can't be run.
+    pub fn text_converters(&self, paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let git = self.git();
+        let drivers = git
+            .run_unchecked(
+                &git.command(["config", "--get-regexp", r"^diff\..*\.textconv$"])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy();
+        let drivers: Vec<String> = drivers
+            .lines()
+            .filter_map(|line| {
+                let key = line.split_whitespace().next()?;
+                let driver = key.strip_prefix("diff.")?.strip_suffix(".textconv")?;
+                Some(driver.to_owned())
+            })
+            .collect();
+        if drivers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(&path_bytes(path));
+            input.push(0);
+        }
+        let output = git.run(
+            &git.command(["check-attr", "-z", "--stdin", "diff"])
+                .stdin(input)
+                .cwd(self.root()),
+        )?;
+        let fields: Vec<&[u8]> = output.stdout.split(|b| *b == 0).collect();
+        Ok(fields
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter_map(|chunk| {
+                let value = String::from_utf8_lossy(chunk[2]);
+                // Git's words for no driver.
+                if matches!(value.as_ref(), "set" | "unset" | "unspecified") {
+                    return None;
+                }
+                drivers
+                    .iter()
+                    .find(|driver| **driver == value)
+                    .map(|driver| (bytes_to_path(chunk[0].to_vec()), driver.clone()))
+            })
+            .collect())
+    }
+
     /// Counts the lines each changed file adds and removes, staged and
     /// unstaged, lined up by `algorithm` so the counts match the diffs.
     /// Untracked files are not counted.
@@ -606,6 +672,17 @@ impl Repository {
             unstaged: read(false)?,
         })
     }
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &std::path::Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &std::path::Path) -> Vec<u8> {
+    path.to_string_lossy().as_bytes().to_vec()
 }
 
 #[cfg(unix)]

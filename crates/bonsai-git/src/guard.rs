@@ -111,6 +111,8 @@ impl Repository {
             "-U0",
             "--no-color",
             "--no-ext-diff",
+            // What gets committed, not a text converter's view of it.
+            "--no-textconv",
             "--no-renames",
             "--diff-filter=ACMR",
             // A submodule as its commit, not the diff of its files that
@@ -156,6 +158,7 @@ impl Repository {
             "--check",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             "--submodule=short",
         ];
         args.extend(base);
