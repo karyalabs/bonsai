@@ -1756,10 +1756,9 @@ impl HostedView {
             // off the main thread.
             let (result, facts) = cx
                 .background_spawn(async move {
-                    let facts = result
-                        .as_ref()
-                        .map(|files| files.iter().map(FileFacts::new).collect::<Vec<_>>())
-                        .unwrap_or_default();
+                    let facts = result.as_ref().map_or_default(|files| {
+                        files.iter().map(FileFacts::new).collect::<Vec<_>>()
+                    });
                     (result, facts)
                 })
                 .await;
@@ -2114,11 +2113,7 @@ impl HostedView {
         let Some(item) = self.selected().filter(|item| item.pull.is_some()).cloned() else {
             return;
         };
-        let asked = item
-            .pull
-            .as_ref()
-            .map(|p| p.reviewers.clone())
-            .unwrap_or_default();
+        let asked = item.pull.as_ref().map_or_default(|p| p.reviewers.clone());
         let owners = self.owners_of(&item);
         let key = (item.number, asked, owners.clone());
         if self.reviewers_menu_for.as_ref() == Some(&key) {

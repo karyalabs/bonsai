@@ -303,7 +303,7 @@ fn error(response: &Response) -> Error {
             let fields = error
                 .get("fields")
                 .and_then(Value::as_object)
-                .map(|fields| {
+                .map_or_default(|fields| {
                     fields
                         .iter()
                         .flat_map(|(_, problems)| {
@@ -315,8 +315,7 @@ fn error(response: &Response) -> Error {
                                 .map(str::to_owned)
                         })
                         .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+                });
             Some(if fields.is_empty() {
                 message
             } else {
@@ -509,10 +508,7 @@ impl Pipeline {
             title: format!("Pipeline #{}", self.build_number),
             branch,
             sha: text("/commit/hash"),
-            event: self
-                .trigger
-                .map(|t| t.name.to_ascii_lowercase())
-                .unwrap_or_default(),
+            event: self.trigger.map_or_default(|t| t.name.to_ascii_lowercase()),
             created_at: self.created_on,
             url: format!(
                 "https://{HOST}/{full_name}/pipelines/results/{}",
@@ -1878,10 +1874,7 @@ impl Pull {
             number: self.id,
             title: self.title,
             body: self.description.unwrap_or_default(),
-            author: self
-                .author
-                .map(Participant::into_person)
-                .unwrap_or_default(),
+            author: self.author.map_or_default(Participant::into_person),
             state,
             head_sha: self.source.commit.map(|c| c.hash),
             head: self.source.branch.name,
@@ -1947,7 +1940,7 @@ impl CommentBody {
     fn into_comment(self) -> Comment {
         Comment {
             id: crate::types::comment_id(self.id),
-            author: self.user.map(Participant::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(Participant::into_person),
             body: self.content.and_then(|c| c.raw).unwrap_or_default(),
             created_at: self.created_on,
             reactions: Vec::new(),

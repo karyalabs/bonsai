@@ -211,7 +211,7 @@ impl CreatePullSheet {
         let title = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("Title");
             input.set_value(
-                head.as_deref().map(title_from_branch).unwrap_or_default(),
+                head.as_deref().map_or_default(title_from_branch),
                 window,
                 cx,
             );

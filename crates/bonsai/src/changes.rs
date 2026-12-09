@@ -467,8 +467,7 @@ impl ChangesView {
                 let path = row
                     .change
                     .as_ref()
-                    .map(|c| c.path.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|c| c.path.to_string_lossy().into_owned());
                 (
                     row.diff_target(),
                     format!("{path} · {}", row.group.title()).into(),
@@ -616,7 +615,7 @@ impl ChangesView {
             .model
             .read(cx)
             .snapshot()
-            .map(|snapshot: &Snapshot| {
+            .map_or_default(|snapshot: &Snapshot| {
                 if filter.is_empty() {
                     group_rows(&snapshot.changes)
                 } else {
@@ -628,8 +627,7 @@ impl ChangesView {
                         .collect();
                     group_rows(&matching)
                 }
-            })
-            .unwrap_or_default();
+            });
         let items = rows
             .iter()
             .map(|row| {
@@ -839,8 +837,7 @@ impl ChangesView {
             .model
             .read(cx)
             .snapshot()
-            .map(|s| s.skipped.clone())
-            .unwrap_or_default();
+            .map_or_default(|s| s.skipped.clone());
         let this = cx.entity().downgrade();
         let track = |id: SharedString, label: String, paths: Vec<PathBuf>| {
             let this = this.clone();

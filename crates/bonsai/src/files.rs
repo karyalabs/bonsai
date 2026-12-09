@@ -334,8 +334,7 @@ pub struct Syntax {
 pub fn language(path: &Path) -> &'static str {
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().to_lowercase());
     match name.as_str() {
         "makefile" | "gnumakefile" => return "make",
         "cmakelists.txt" => return "cmake",
@@ -615,8 +614,7 @@ impl FilesView {
     fn query(&self, cx: &gpui_kit::App) -> String {
         self.filter
             .as_ref()
-            .map(|(input, _)| input.read(cx).value().to_string())
-            .unwrap_or_default()
+            .map_or_default(|(input, _)| input.read(cx).value().to_string())
     }
 
     /// Searches the files' contents for the text in the box.
@@ -1185,8 +1183,7 @@ impl FilesView {
                         );
                         let folder = path
                             .parent()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
+                            .map_or_default(|p| p.to_string_lossy().into_owned());
                         div()
                             .id(("files.result", index))
                             .h(px(HIT_ROW))

@@ -9,12 +9,10 @@ use gpui_icons::LucideIcon;
 pub fn file_icon(path: &Path) -> LucideIcon {
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().to_lowercase());
     let extension = path
         .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|e| e.to_string_lossy().to_lowercase());
     if name == ".env" || name.starts_with(".env.") || matches!(extension.as_str(), "pem" | "key") {
         return LucideIcon::FileKey;
     }

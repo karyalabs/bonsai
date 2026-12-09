@@ -272,8 +272,7 @@ impl PurgeSheet {
         self.repository(cx)
             .root()
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|n| n.to_string_lossy().into_owned())
     }
 
     fn load_history(&mut self, cx: &mut Context<Self>) {
@@ -514,8 +513,7 @@ impl PurgeSheet {
         let pushed = self
             .pushed
             .lock()
-            .map(|mut list| std::mem::take(&mut *list))
-            .unwrap_or_default();
+            .map_or_default(|mut list| std::mem::take(&mut *list));
         for (remote, result) in pushed {
             self.pushes.insert(remote, Some(result.map_err(Into::into)));
         }
@@ -557,8 +555,7 @@ impl PurgeSheet {
         self.model
             .read(cx)
             .snapshot()
-            .map(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
-            .unwrap_or_default()
+            .map_or_default(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
     }
 
     /// Restores a backup bundle: the one this purge wrote, or one the user

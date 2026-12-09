@@ -1170,8 +1170,7 @@ impl DiffPane {
             u64::try_from(time)
                 .ok()
                 .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
-                .map(crate::activity_panel::ago)
-                .unwrap_or_default()
+                .map_or_default(crate::activity_panel::ago)
         };
         let (signature, signature_color, signature_icon) = match details.signature {
             SignatureStatus::Unsigned => (None, c.muted_foreground, LucideIcon::Shield),
@@ -2206,11 +2205,7 @@ impl DiffPane {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let c = &theme.colors;
         let mono = theme.fonts.mono.clone();
-        let short = |oid: &Option<Oid>| {
-            oid.as_ref()
-                .map(|o| o.short().to_string())
-                .unwrap_or_default()
-        };
+        let short = |oid: &Option<Oid>| oid.as_ref().map_or_default(|o| o.short().to_string());
         let headline = match (&moved.from, &moved.to) {
             (Some(_), Some(_)) => {
                 format!("Moved from {} to {}", short(&moved.from), short(&moved.to))

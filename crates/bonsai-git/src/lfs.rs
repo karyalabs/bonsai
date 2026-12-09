@@ -42,7 +42,7 @@ pub fn parse_lfs_locks(json: &str) -> Result<Vec<LfsLock>> {
         .map(|lock| LfsLock {
             id: lock.id,
             path: lock.path,
-            owner: lock.owner.map(|o| o.name).unwrap_or_default(),
+            owner: lock.owner.map_or_default(|o| o.name),
             locked_at: lock.locked_at,
         })
         .collect();

@@ -207,8 +207,7 @@ fn update(updater: &gpui_kit::Entity<Updater>, close: Close, cx: &mut App) -> gp
     let date = latest
         .date
         .as_ref()
-        .map(|d| format!(", released {d}"))
-        .unwrap_or_default();
+        .map_or_default(|d| format!(", released {d}"));
     let skipping = offer.releases.len();
     let subtitle = if skipping > 1 {
         format!("You have {current}. This brings {skipping} releases' worth of changes{date}.")

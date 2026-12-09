@@ -1854,8 +1854,7 @@ impl Workspace {
             };
             let name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|n| n.to_string_lossy().into_owned());
             model.update(cx, |model, cx| {
                 model.run(
                     format!("Apply {name}"),
@@ -3496,8 +3495,7 @@ impl Workspace {
             .tabs
             .get(self.active)
             .filter(|_| !self.welcome)
-            .map(|tab| SharedString::from(tab.id.to_string()))
-            .unwrap_or_default();
+            .map_or_default(|tab| SharedString::from(tab.id.to_string()));
         let mut tabs = Tabs::new("workspace.tabs")
             .aria_label("Open repositories")
             .selected(selected)
@@ -3726,10 +3724,7 @@ impl Workspace {
             let accounts = Accounts::load(path, store);
             *cache = Some((Instant::now(), accounts.list().to_vec()));
         }
-        let connected = cache
-            .as_ref()
-            .map(|(_, list)| list.as_slice())
-            .unwrap_or_default();
+        let connected = cache.as_ref().map_or_default(|(_, list)| list.as_slice());
         if crate::http::replaying() {
             return None;
         }
@@ -3943,8 +3938,7 @@ impl Workspace {
                 let name = self
                     .tabs
                     .get(self.active)
-                    .map(|tab| tab.title.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|tab| tab.title.clone());
                 tools_hub::render(name, hosted, cx).into_any_element()
             }
             (Section::Inbox, Some(_), _) => match self.inbox_view() {

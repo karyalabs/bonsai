@@ -141,8 +141,7 @@ impl AuthorsSheet {
         self.repository(cx)
             .root()
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|n| n.to_string_lossy().into_owned())
     }
 
     fn confirmed(&self, cx: &gpui_kit::App) -> bool {
@@ -314,8 +313,7 @@ impl AuthorsSheet {
         let pushed = self
             .pushed
             .lock()
-            .map(|mut list| std::mem::take(&mut *list))
-            .unwrap_or_default();
+            .map_or_default(|mut list| std::mem::take(&mut *list));
         for (remote, result) in pushed {
             self.pushes.insert(remote, Some(result.map_err(Into::into)));
         }
@@ -326,8 +324,7 @@ impl AuthorsSheet {
         self.model
             .read(cx)
             .snapshot()
-            .map(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
-            .unwrap_or_default()
+            .map_or_default(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
     }
 
     /// Force pushes one remote's rewritten branches, each with a lease on
@@ -879,8 +876,7 @@ impl AuthorsSheet {
     ) -> gpui_kit::AnyElement {
         let file = bundle
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().into_owned());
         let restore = bundle.to_path_buf();
         div()
             .flex()

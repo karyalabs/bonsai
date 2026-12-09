@@ -551,8 +551,7 @@ impl RefsPanel {
         let typed = self
             .inputs
             .as_ref()
-            .map(|i| i.folder.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
+            .map_or_default(|i| i.folder.read(cx).value().trim().to_owned());
         if !typed.is_empty() {
             return expand_home(&typed);
         }
@@ -779,17 +778,13 @@ impl RefsPanel {
         let name = format!("Reset to {target}");
         // A hard reset throws away uncommitted changes; save them for undo.
         let backup = if mode == ResetMode::Hard {
-            self.model
-                .read(cx)
-                .snapshot()
-                .map(|s| {
-                    s.changes
-                        .iter()
-                        .filter(|c| c.kind != bonsai_git::ChangeKind::Untracked)
-                        .map(|c| c.path.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
+            self.model.read(cx).snapshot().map_or_default(|s| {
+                s.changes
+                    .iter()
+                    .filter(|c| c.kind != bonsai_git::ChangeKind::Untracked)
+                    .map(|c| c.path.clone())
+                    .collect()
+            })
         } else {
             Vec::new()
         };
@@ -893,15 +888,13 @@ impl RefsPanel {
     fn name_value(&self, cx: &gpui_kit::App) -> String {
         self.inputs
             .as_ref()
-            .map(|i| i.name.read(cx).value().trim().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|i| i.name.read(cx).value().trim().to_owned())
     }
 
     fn url_value(&self, cx: &gpui_kit::App) -> String {
         self.inputs
             .as_ref()
-            .map(|i| i.url.read(cx).value().trim().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|i| i.url.read(cx).value().trim().to_owned())
     }
 
     fn can_confirm(&self, cx: &gpui_kit::App) -> bool {
@@ -936,18 +929,14 @@ impl RefsPanel {
     /// Where the Add Submodule dialog puts the submodule: the folder typed,
     /// or one named after the repository.
     fn submodule_path(&self, cx: &gpui_kit::App) -> PathBuf {
-        let typed = self
-            .inputs
-            .as_ref()
-            .map(|i| {
-                i.folder
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .trim_matches('/')
-                    .to_owned()
-            })
-            .unwrap_or_default();
+        let typed = self.inputs.as_ref().map_or_default(|i| {
+            i.folder
+                .read(cx)
+                .value()
+                .trim()
+                .trim_matches('/')
+                .to_owned()
+        });
         if !typed.is_empty() {
             return PathBuf::from(typed);
         }
@@ -1122,8 +1111,7 @@ impl RefsPanel {
                 let text = self
                     .inputs
                     .as_ref()
-                    .map(|i| i.message.read(cx).value().trim().to_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|i| i.message.read(cx).value().trim().to_owned());
                 self.run(
                     format!("Describe branch {name}"),
                     move |repository| repository.set_branch_description(&name, &text),
@@ -1160,8 +1148,7 @@ impl RefsPanel {
                 let message = self
                     .inputs
                     .as_ref()
-                    .map(|i| i.stash_message.read(cx).value().trim().to_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|i| i.stash_message.read(cx).value().trim().to_owned());
                 let options = self.stash_options;
                 let paths = std::mem::take(&mut self.stash_paths);
                 let name = match paths.as_slice() {
@@ -1290,8 +1277,7 @@ impl RefsPanel {
     fn stash_message_value(&self, cx: &gpui_kit::App) -> String {
         self.inputs
             .as_ref()
-            .map(|i| i.stash_message.read(cx).value().trim().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|i| i.stash_message.read(cx).value().trim().to_owned())
     }
 
     /// Prepares the inputs when a dialog opens.
@@ -1924,13 +1910,10 @@ impl RefsPanel {
         };
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let current = self
-            .snapshot(cx)
-            .map(|s| match &s.head {
-                Head::Branch { name, .. } => name.clone(),
-                Head::Detached { oid } => oid.short().to_owned(),
-            })
-            .unwrap_or_default();
+        let current = self.snapshot(cx).map_or_default(|s| match &s.head {
+            Head::Branch { name, .. } => name.clone(),
+            Head::Detached { oid } => oid.short().to_owned(),
+        });
         let (title, description, confirm, destructive) = match &open {
             RefDialog::CreateBranch { start } => (
                 "New Branch".to_owned(),

@@ -172,11 +172,7 @@ impl AccountsSheet {
     }
 
     fn load_keys(&mut self) {
-        self.keys = self
-            .ssh_dir
-            .as_deref()
-            .map(ssh_keys::list_keys)
-            .unwrap_or_default();
+        self.keys = self.ssh_dir.as_deref().map_or_default(ssh_keys::list_keys);
         self.signing = ssh_keys::signing_key(self.git_config.as_deref());
     }
 
@@ -417,8 +413,7 @@ impl AccountsSheet {
         let text = cx
             .read_from_clipboard()
             .and_then(|item| item.text())
-            .map(|t| t.trim().to_owned())
-            .unwrap_or_default();
+            .map_or_default(|t| t.trim().to_owned());
         if text.is_empty() || text.contains(char::is_whitespace) {
             self.error = Some("The clipboard doesn't hold a token.".into());
             cx.notify();
