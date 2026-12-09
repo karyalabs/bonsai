@@ -281,6 +281,10 @@ pub struct CommitComposer {
     sign_off: bool,
     /// Skips the commit hooks for the next commit only.
     skip_hooks: bool,
+    /// The next commit records only the message (`--allow-empty`).
+    empty: bool,
+    /// Where HEAD was when that started; it ends if HEAD moves.
+    empty_head: Option<Head>,
     /// Push once the commit in flight lands.
     push_after: bool,
     /// The commit operation in flight, matched against finished operations.
@@ -357,6 +361,8 @@ impl CommitComposer {
                     match error {
                         None => {
                             this.amend = false;
+                            this.empty = false;
+                            this.empty_head = None;
                             if this.skip_hooks {
                                 this.set_skip_hooks(false, cx);
                             }
@@ -382,6 +388,18 @@ impl CommitComposer {
                 // or not, started here or in a terminal) leaves a message
                 // ready for the commit that finishes it.
                 RepositoryEvent::SnapshotChanged | RepositoryEvent::OperationFinished { .. } => {
+                    // Something to commit after all, another branch, or an
+                    // operation under way: the empty commit no longer fits.
+                    if this.empty {
+                        let snapshot = this.model.read(cx).snapshot();
+                        let moved = snapshot.is_none_or(|s| {
+                            s.operation.is_some() || Some(&s.head) != this.empty_head.as_ref()
+                        });
+                        if moved || this.staged_count(cx) > 0 || this.tracked_count(cx) > 0 {
+                            this.empty = false;
+                            this.empty_head = None;
+                        }
+                    }
                     this.load_prepared(window, cx);
                     cx.notify();
                 }
@@ -411,6 +429,8 @@ impl CommitComposer {
             commit_menu,
             sign_off: false,
             skip_hooks: false,
+            empty: false,
+            empty_head: None,
             push_after: false,
             pending: None,
             checking: None,
@@ -435,6 +455,15 @@ impl CommitComposer {
                     let this = this.clone();
                     move |_, _, cx| {
                         let _ = this.update(cx, CommitComposer::commit_and_push);
+                    }
+                }),
+            MenuItem::new("composer.commit-empty", "Commit Without Changes")
+                .icon(LucideIcon::GitCommitHorizontal)
+                .description("Records just the message, such as to run CI again")
+                .on_click({
+                    let this = this.clone();
+                    move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.set_empty(true, window, cx));
                     }
                 }),
             MenuItem::separator(),
@@ -496,6 +525,57 @@ impl CommitComposer {
     #[must_use]
     pub fn is_amending(&self) -> bool {
         self.amend
+    }
+
+    /// Writing a commit with no changes, such as to run CI again.
+    #[must_use]
+    pub fn is_committing_empty(&self) -> bool {
+        self.empty
+    }
+
+    /// Starts (or stops) writing a commit that records only its message.
+    /// Only with nothing staged or changed to commit, on this branch, with
+    /// no operation under way: any of those changing ends it. Stopping
+    /// clears the draft.
+    pub fn set_empty(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() || self.checking.is_some() {
+            return;
+        }
+        self.push_after = false;
+        if !on {
+            self.empty = false;
+            self.empty_head = None;
+            self.error = None;
+            self.reset_message(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.staged_count(cx) > 0 || self.tracked_count(cx) > 0 {
+            self.error = Some(
+                "There are changes to commit. Commit Without Changes is for when there are none."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(snapshot) = self
+            .model
+            .read(cx)
+            .snapshot()
+            .filter(|s| s.operation.is_none())
+        else {
+            return;
+        };
+        self.empty_head = Some(snapshot.head.clone());
+        self.set_amend(false, window, cx);
+        self.empty = true;
+        self.error = None;
+        // The composer is drawn from the next frame on.
+        let summary = self.summary.clone();
+        window.on_next_frame(move |window, cx| {
+            summary.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.notify();
     }
 
     pub fn set_message(&mut self, message: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -874,7 +954,11 @@ impl CommitComposer {
             Some("Committing…")
         } else if self.checking.is_some() {
             Some("Checking the changes…")
-        } else if !self.amend && self.staged_count(cx) == 0 && self.tracked_count(cx) == 0 {
+        } else if !self.amend
+            && !self.empty
+            && self.staged_count(cx) == 0
+            && self.tracked_count(cx) == 0
+        {
             Some(NEEDS_STAGED)
         } else if self.summary.read(cx).value().trim().is_empty() {
             Some(NEEDS_SUMMARY)
@@ -1100,6 +1184,7 @@ impl CommitComposer {
 
     fn commit_now(&mut self, cx: &mut Context<Self>) {
         if self.blocker(cx).is_some() {
+            self.push_after = false;
             return;
         }
         let message =
@@ -1108,10 +1193,18 @@ impl CommitComposer {
             amend: self.amend,
             sign_off: self.sign_off,
             skip_hooks: self.skip_hooks,
+            allow_empty: self.empty && !self.amend,
         };
         let amend = self.amend;
         let stage = self.commits_all(cx);
-        let name: SharedString = if amend { "Amend commit" } else { "Commit" }.into();
+        let name: SharedString = if amend {
+            "Amend commit"
+        } else if options.allow_empty {
+            "Commit without changes"
+        } else {
+            "Commit"
+        }
+        .into();
         self.pending = Some(name.clone());
         self.error = None;
         self.model.update(cx, |model, cx| {
@@ -1149,6 +1242,9 @@ impl CommitComposer {
 
     pub(crate) fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.amend = amend;
+        if amend {
+            self.empty = false;
+        }
         let last = self.recent.first().cloned();
         if amend {
             // Prefill the last message unless the user already wrote one.
@@ -1317,6 +1413,7 @@ impl Render for CommitComposer {
         };
         let label = match (self.amend, staged) {
             (true, _) => "Amend Last Commit".to_owned(),
+            (false, 0) if self.empty && all == 0 => "Commit Without Changes".to_owned(),
             (false, 0) if all == 1 => format!("Commit 1 Changed File{target}"),
             (false, 0) if all > 1 => format!("Commit All {all} Files{target}"),
             (false, 0) => "Commit".to_owned(),
@@ -1441,6 +1538,18 @@ impl Render for CommitComposer {
                                 )
                             }),
                     )
+                    .when(self.empty, |this| {
+                        this.child(
+                            Button::new("composer.empty.cancel")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Cancel Empty Commit")
+                                .disabled(self.pending.is_some() || self.checking.is_some())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_empty(false, window, cx);
+                                })),
+                        )
+                    })
                     .when(self.sign_off || self.skip_hooks, |this| {
                         let text = match (self.sign_off, self.skip_hooks) {
                             (true, true) => "Signed off · hooks skipped",
@@ -2346,5 +2455,56 @@ mod tests {
         composer.read_with(cx, |composer, cx| {
             assert_eq!(composer.message(cx), "fix(io): write files");
         });
+    }
+
+    #[gpui_kit::test]
+    fn commits_without_changes_until_something_changes(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let repository =
+            Repository::init(&Git::locate(None).unwrap(), dir.path(), Some("main")).unwrap();
+        git(dir.path(), &["config", "user.name", "Ada Lovelace"]);
+        git(dir.path(), &["config", "user.email", "ada@example.com"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        git(dir.path(), &["add", "a.txt"]);
+        git(dir.path(), &["commit", "-qm", "Add a"]);
+        let model = cx.new(|cx| RepositoryModel::new(repository.clone(), false, cx));
+        let (composer, cx) =
+            cx.add_window_view(|window, cx| CommitComposer::new(model.clone(), window, cx));
+        cx.run_until_parked();
+
+        composer.update_in(cx, |composer, window, cx| {
+            assert_eq!(composer.blocker(cx), Some(NEEDS_STAGED));
+            composer.set_empty(true, window, cx);
+            composer.set_message("Run CI again", window, cx);
+            assert_eq!(composer.blocker(cx), None);
+            composer.commit(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(repository.commit_message("HEAD").unwrap(), "Run CI again");
+        composer.read_with(cx, |composer, _| assert!(!composer.is_committing_empty()));
+
+        // A change to commit ends it.
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_empty(true, window, cx);
+        });
+        std::fs::write(dir.path().join("a.txt"), "b").unwrap();
+        model.update(cx, RepositoryModel::refresh);
+        cx.run_until_parked();
+        composer.read_with(cx, |composer, _| assert!(!composer.is_committing_empty()));
+
+        // So does another branch.
+        git(dir.path(), &["checkout", "-q", "--", "a.txt"]);
+        model.update(cx, RepositoryModel::refresh);
+        cx.run_until_parked();
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_empty(true, window, cx);
+        });
+        composer.read_with(cx, |composer, _| assert!(composer.is_committing_empty()));
+        git(dir.path(), &["checkout", "-q", "-b", "other"]);
+        model.update(cx, RepositoryModel::refresh);
+        cx.run_until_parked();
+        composer.read_with(cx, |composer, _| assert!(!composer.is_committing_empty()));
     }
 }
