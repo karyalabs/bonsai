@@ -53,6 +53,10 @@ pub struct RebaseStep {
     /// A new message: for [`RebaseAction::Reword`], or for the commit a
     /// group of squashes ends as (set on any step of the group).
     pub new_message: Option<String>,
+    /// The commit's author as `Name <email>`.
+    pub author: String,
+    /// A new author, as `Name <email>`, for a kept (not folded) commit.
+    pub new_author: Option<String>,
 }
 
 impl RebaseStep {
@@ -174,6 +178,14 @@ pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<Strin
             "pick"
         };
         let _ = writeln!(todo, "{word} {}", step.oid);
+        if let Some(author) = step.new_author.as_deref().filter(|_| !step.action.joins()) {
+            let _ = writeln!(
+                todo,
+                "exec {} commit --amend --allow-empty --no-verify --no-edit -q --author={}",
+                quote(&git.to_string_lossy()),
+                quote(author)
+            );
+        }
         if let Some(message) = &step.new_message {
             let file = dir.join(format!("message-{index}"));
             std::fs::write(&file, message).map_err(io)?;
@@ -199,7 +211,7 @@ impl Repository {
                 .command([
                     "log",
                     "--reverse",
-                    "--format=%H%x1f%P%x1f%B%x1e",
+                    "--format=%H%x1f%P%x1f%an <%ae>%x1f%B%x1e",
                     range.as_str(),
                 ])
                 .cwd(self.root()),
@@ -208,9 +220,9 @@ impl Repository {
         let mut steps = Vec::new();
         for record in text.split('\u{1e}') {
             let record = record.trim_start_matches('\n');
-            let mut fields = record.splitn(3, '\u{1f}');
-            let (Some(oid), Some(parents), Some(message)) =
-                (fields.next(), fields.next(), fields.next())
+            let mut fields = record.splitn(4, '\u{1f}');
+            let (Some(oid), Some(parents), Some(author), Some(message)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
             else {
                 continue;
             };
@@ -225,6 +237,8 @@ impl Repository {
                 oid: Oid::new(oid),
                 message: message.trim_end().to_owned(),
                 new_message: None,
+                author: author.to_owned(),
+                new_author: None,
             });
         }
         Ok(steps)
@@ -373,6 +387,8 @@ impl Repository {
                 oid: Oid::new(&fixup),
                 message: format!("fixup! {target}"),
                 new_message: None,
+                author: String::new(),
+                new_author: None,
             },
         );
         // Named so undoing it is a soft reset that leaves the changes staged
@@ -421,6 +437,8 @@ mod tests {
             oid: Oid::new(oid),
             message: summary.to_owned(),
             new_message: None,
+            author: String::new(),
+            new_author: None,
         }
     }
 
@@ -457,6 +475,8 @@ mod tests {
             oid: Oid::new(oid),
             message: format!("commit {oid}"),
             new_message: new_message.map(str::to_owned),
+            author: String::new(),
+            new_author: None,
         }
     }
 

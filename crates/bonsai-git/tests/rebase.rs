@@ -253,3 +253,32 @@ fn splits_a_commit_into_parts_and_continues() {
         ["base", "one", "two, part one", "three", "four", "five"]
     );
 }
+
+#[test]
+fn changes_a_commits_author_and_keeps_the_rest() {
+    let f = Fixture::new();
+    let base = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    let mut steps = f.repository.rebase_steps(Some(&base)).unwrap();
+    assert_eq!(steps[0].author, "Ada Lovelace <ada@example.com>");
+    // three gets a new author and keeps its message, even with four folded
+    // into it.
+    steps[0].action = RebaseAction::Reword;
+    steps[0].new_author = Some("Grace Hopper <grace@example.com>".into());
+    steps[1].action = RebaseAction::Fixup;
+
+    let result = f
+        .repository
+        .rebase_interactive(Some(&base), &steps)
+        .unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    let authors = f.run(&["log", "--format=%s|%an <%ae>|%cn", "-3"]);
+    assert_eq!(
+        authors.lines().collect::<Vec<_>>(),
+        [
+            "five|Ada Lovelace <ada@example.com>|Ada Lovelace",
+            "three|Grace Hopper <grace@example.com>|Ada Lovelace",
+            "two|Ada Lovelace <ada@example.com>|Ada Lovelace",
+        ]
+    );
+}
