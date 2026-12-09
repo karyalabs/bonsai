@@ -24,7 +24,7 @@ pub use http::{
     multipart_file, percent_encode,
 };
 pub use oauth::{Pkce, Tokens};
-pub use readiness::{ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
+pub use readiness::{Bypass, ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
 pub use remote_url::hosted_repository;
 /// Azure DevOps helpers for the app: its host, an account's organization
 /// or a server's collection, where it lives,

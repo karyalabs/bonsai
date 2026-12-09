@@ -826,6 +826,9 @@ pub struct HostedView {
     /// What each open pull request's host says stands between it and its
     /// merge, by number, asked each time it is selected.
     readiness: std::collections::HashMap<u64, merge_blockers::Readiness>,
+    /// Asks again about the selected pull request's merge after something
+    /// here may have changed it; replaced, so a burst asks once.
+    readiness_refresh: Option<Task<()>>,
     /// The pull request whose failed checks are being started again.
     rerunning: Option<u64>,
     /// Each pull request's changed files, loaded when Files is first shown.
@@ -1110,6 +1113,17 @@ pub enum Files {
     Failed(SharedString),
 }
 
+/// A diff line's text without its leading `+`, `-` or space, which the
+/// row's bar shows instead. A `\ No newline at end of file` note has no
+/// such mark, so it stays whole.
+#[must_use]
+pub fn line_text(line: &str) -> &str {
+    if line.starts_with('\\') {
+        return line;
+    }
+    line.get(1..).unwrap_or_default()
+}
+
 /// Each line of a unified diff's hunks with its old and new line number:
 /// `None` on the side a line isn't on, and for `@@` headers.
 #[must_use]
@@ -1324,6 +1338,7 @@ impl HostedView {
             opening_commit: 0,
             checks: std::collections::HashMap::new(),
             readiness: std::collections::HashMap::new(),
+            readiness_refresh: None,
             checks_poll: None,
             rerunning: None,
             files: std::collections::HashMap::new(),
@@ -1459,6 +1474,9 @@ impl HostedView {
             self.started = true;
             self.selected = None;
             self.reload(cx);
+        } else if let Some(number) = self.selected {
+            // Shown again: its merge may have moved on meanwhile.
+            self.refresh_readiness(number, cx);
         }
     }
 
@@ -1604,6 +1622,11 @@ impl HostedView {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        // What the host says about the shown pull request's merge may have
+        // changed with the rest.
+        if let Some(number) = self.selected {
+            self.refresh_readiness(number, cx);
+        }
         self.items.clear();
         self.relist();
         self.next = None;
@@ -2846,6 +2869,7 @@ impl HostedView {
                                 item.title = title;
                             }
                         }
+                        this.refresh_readiness(number, cx);
                     }
                     Err(error) => {
                         let what = if draft {
@@ -2901,6 +2925,7 @@ impl HostedView {
                         {
                             pull.reviewers.push(username);
                         }
+                        this.refresh_readiness(number, cx);
                     }
                     Err(error) => {
                         this.action_error = Some((
@@ -3187,6 +3212,7 @@ impl HostedView {
                             }
                         }
                         this.expanded_threads.remove(&thread);
+                        this.refresh_readiness(number, cx);
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
                 }
@@ -3396,7 +3422,7 @@ impl HostedView {
             .lines()
             .zip(line_numbers(patch))
             .find(|(line, (_, new))| *new == Some(new_line) && !line.starts_with('-'))
-            .map(|(line, _)| line.get(1..).unwrap_or_default().to_owned())
+            .map(|(line, _)| line_text(line).to_owned())
     }
 
     /// Whether the host turns a ```` ```suggestion ```` block into a change
@@ -3527,6 +3553,7 @@ impl HostedView {
                         if let Some(verdict) = verdict {
                             this.reviewed.insert(number, verdict);
                         }
+                        this.refresh_readiness(number, cx);
                         if !drafts.is_empty() {
                             this.drafts.remove(&number);
                             // Read the line comments again, now with these.
@@ -4286,6 +4313,9 @@ impl HostedView {
                         if this.editing.as_ref().is_some_and(|e| e.number == number) {
                             this.editing = None;
                         }
+                        // A title can make a Gitea pull request a draft,
+                        // and GitLab's rules can read it.
+                        this.refresh_readiness(number, cx);
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
                 }
@@ -4540,7 +4570,11 @@ impl HostedView {
                             );
                         });
                     }
-                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                    Err(error) => {
+                        // Refused: what stands in the way may have changed.
+                        this.refresh_readiness(number, cx);
+                        this.action_error = Some((number, error.to_string().into()));
+                    }
                 }
                 cx.notify();
             });
@@ -5533,9 +5567,10 @@ impl HostedView {
             .is_some_and(|q| q.position.is_some());
         let blocked_count = readiness.as_ref().map_or(0, merge_blockers::blocking_count);
         let blocked_tip = merge_blockers::blocked_tip(blocked_count);
-        let waits_on_others = readiness
-            .as_ref()
-            .is_none_or(merge_blockers::waits_on_others);
+        let blocked = readiness.as_ref().is_some_and(merge_blockers::blocks_merge);
+        let admin_label = readiness.as_ref().and_then(merge_blockers::admin_label);
+        let offers_auto_merge =
+            merge_blockers::offers_auto_merge(readiness.as_ref(), checks_pending);
         let is_queue = queue_label.is_some();
         let blockers_box = merge_blockers::render(view, &item, cx);
         let updating_branch = this.updating_branch == Some(item.number);
@@ -5603,14 +5638,16 @@ impl HostedView {
                     on_method.update(cx, |this, cx| this.set_merge_method(*method, cx));
                 }
             });
-            let label = MERGE_METHODS
-                .iter()
-                .find(|(m, _, _)| *m == merge_method)
-                .map_or("Merge Pull Request", |(_, _, label)| label);
+            let label = admin_label.unwrap_or_else(|| {
+                MERGE_METHODS
+                    .iter()
+                    .find(|(m, _, _)| *m == merge_method)
+                    .map_or("Merge Pull Request", |(_, _, label)| label)
+            });
             let on_merge = view.clone();
             // Merging can't work while the box above lists anything to do,
-            // so the button says so instead of inviting a click that fails.
-            let blocked = blocked_count > 0;
+            // unless the host lets this viewer past it, so the button says
+            // so instead of inviting a click that fails.
             let merge_button = match queue_label {
                 Some(queue_label) => Button::new("hosted.enqueue")
                     .size(ButtonSize::Sm)
@@ -5648,25 +5685,23 @@ impl HostedView {
                     });
             // Checks or reviews still to come: the host can merge it once
             // they do. While merging itself can't, this is the box's primary.
-            let auto_button = (can_auto_merge
-                && (auto_merge || (checks_pending && waits_on_others)))
-                .then(|| {
-                    let on_auto = view.clone();
-                    Button::new("hosted.auto-merge")
-                        .when(!blocked || auto_merge, |b| {
-                            b.variant(ButtonVariant::Outline)
-                        })
-                        .size(ButtonSize::Sm)
-                        .label(match (setting_auto_merge, auto_merge) {
-                            (true, _) => "Saving…",
-                            (false, true) => "Cancel Auto-Merge",
-                            (false, false) => "Merge When Checks Pass",
-                        })
-                        .disabled(setting_auto_merge)
-                        .on_click(move |_, _, cx| {
-                            on_auto.update(cx, |this, cx| this.set_auto_merge(!auto_merge, cx));
-                        })
-                });
+            let auto_button = (can_auto_merge && (auto_merge || offers_auto_merge)).then(|| {
+                let on_auto = view.clone();
+                Button::new("hosted.auto-merge")
+                    .when(!blocked || auto_merge, |b| {
+                        b.variant(ButtonVariant::Outline)
+                    })
+                    .size(ButtonSize::Sm)
+                    .label(match (setting_auto_merge, auto_merge) {
+                        (true, _) => "Saving…",
+                        (false, true) => "Cancel Auto-Merge",
+                        (false, false) => "Merge When Checks Pass",
+                    })
+                    .disabled(setting_auto_merge)
+                    .on_click(move |_, _, cx| {
+                        on_auto.update(cx, |this, cx| this.set_auto_merge(!auto_merge, cx));
+                    })
+            });
             // One layout for every pull request: what's going on at the
             // left, the actions at the right, and under it when it's narrow.
             div()
@@ -7251,7 +7286,7 @@ impl HostedView {
                             (None, row)
                         };
                         // The leading +, - or space is the bar's job now.
-                        let text = line.get(1..).unwrap_or_default();
+                        let text = line_text(line);
                         let line_number = |n: Option<u32>| {
                             div()
                                 .w(px(36.))
@@ -8676,6 +8711,18 @@ mod tests {
         ] {
             assert!(!matches_query(&item, query), "{query:?} doesn't match");
         }
+    }
+
+    #[test]
+    fn keeps_a_no_newline_note_whole() {
+        assert_eq!(line_text("+new"), "new");
+        assert_eq!(line_text(" keep"), "keep");
+        assert_eq!(line_text("-"), "");
+        assert_eq!(line_text(""), "");
+        assert_eq!(
+            line_text("\\ No newline at end of file"),
+            "\\ No newline at end of file"
+        );
     }
 
     #[test]

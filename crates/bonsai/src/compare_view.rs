@@ -173,10 +173,12 @@ impl CompareView {
     }
 
     /// Called when the view is hidden. A comparison since a review belongs
-    /// to its pull request, so the next visit from Tools starts afresh.
+    /// to its pull request, so the next visit from Tools starts afresh,
+    /// and its load still running is dropped rather than landing on that.
     pub fn deactivate(&mut self) {
         self.active = false;
         if self.since_review.take().is_some() {
+            self.load = None;
             self.base = None;
             self.head = None;
             self.selected = None;
