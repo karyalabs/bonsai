@@ -349,15 +349,23 @@ pub fn head_remote(snapshot: &Snapshot, target: &Target, head: &str) -> (String,
             .then_some((remote.name.as_str(), full_name))
         })
         .collect();
-    let tracked = snapshot
-        .branches
-        .iter()
-        .find(|b| b.name == head)
+    let branch = snapshot.branches.iter().find(|b| b.name == head);
+    let pushes_to = branch
+        .and_then(|b| b.push.as_ref())
+        .map(|p| p.remote.as_str());
+    let tracked = branch
         .and_then(|b| b.upstream.as_ref())
         .map(|upstream| upstream.name.as_str());
+    // Where the branch pushes first, then where it tracks, then a fork
+    // named like the repository.
     let fork = forks
         .iter()
-        .find(|(remote, _)| tracked.is_some_and(|t| t.starts_with(&format!("{remote}/"))))
+        .find(|(remote, _)| pushes_to == Some(*remote))
+        .or_else(|| {
+            forks
+                .iter()
+                .find(|(remote, _)| tracked.is_some_and(|t| t.starts_with(&format!("{remote}/"))))
+        })
         .or_else(|| {
             forks.iter().find(|(_, full_name)| {
                 full_name
@@ -375,11 +383,14 @@ pub fn head_remote(snapshot: &Snapshot, target: &Target, head: &str) -> (String,
 /// `remote`, or is ahead of it.
 #[must_use]
 pub fn needs_push(snapshot: &Snapshot, remote: &str, head: &str) -> bool {
-    let tracked = snapshot
-        .branches
-        .iter()
-        .find(|b| b.name == head)
-        .and_then(|b| b.upstream.as_ref());
+    let branch = snapshot.branches.iter().find(|b| b.name == head);
+    // A branch that pushes to `remote` instead of its upstream's.
+    if let Some(push) = branch.and_then(|b| b.push.as_ref())
+        && push.remote == remote
+    {
+        return push.tracking.as_ref().is_none_or(|t| t.ahead > 0);
+    }
+    let tracked = branch.and_then(|b| b.upstream.as_ref());
     match tracked {
         Some(upstream) => {
             upstream.gone || upstream.ahead > 0 || !upstream.name.starts_with(&format!("{remote}/"))
@@ -1248,11 +1259,23 @@ impl CreatePullSheet {
         self.push = Some(name.clone());
         self.create_after_push = create;
         self.phase = Phase::Pushing;
+        // A branch that pulls from its upstream and pushes here (a fork)
+        // keeps that upstream.
+        let keep_upstream = self.model.read(cx).snapshot().is_some_and(|s| {
+            s.branches
+                .iter()
+                .any(|b| b.name == head && b.push.as_ref().is_some_and(|p| p.remote == remote))
+        });
         self.model.update(cx, |model, cx| {
             model.run_network(
                 name,
                 move |repository, progress, cancel| {
-                    let request = PushRequest::new(remote, head).set_upstream();
+                    let request = PushRequest::new(remote, head);
+                    let request = if keep_upstream {
+                        request
+                    } else {
+                        request.set_upstream()
+                    };
                     let pushing = crate::ci_notify::pushing(repository, &request);
                     repository.push(&request, Some(progress), Some(cancel))?;
                     crate::ci_notify::record_push(pushing);

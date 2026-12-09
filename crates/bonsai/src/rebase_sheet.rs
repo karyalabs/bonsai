@@ -481,11 +481,15 @@ impl RebaseSheet {
         cx.emit(RebaseEvent::Dismissed);
     }
 
-    /// Commits that are already on the branch's upstream.
+    /// Commits that are already pushed: to the remote the branch pushes
+    /// to once it is there, else its upstream.
     fn pushed(&self, cx: &gpui_kit::App) -> Option<(usize, String)> {
         let snapshot = self.model.read(cx).snapshot()?;
         let branch = snapshot.branches.iter().find(|b| b.is_head)?;
-        let upstream = branch.upstream.as_ref().filter(|u| !u.gone)?;
+        let upstream = branch
+            .outgoing()
+            .or(branch.upstream.as_ref())
+            .filter(|u| !u.gone)?;
         let ahead = usize::try_from(upstream.ahead).unwrap_or(usize::MAX);
         let pushed = self.original.len().saturating_sub(ahead);
         (pushed > 0).then(|| (pushed, upstream.name.clone()))

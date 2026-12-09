@@ -68,6 +68,9 @@ pub struct Snapshot {
     /// Each local branch's description (`branch.<name>.description`), by
     /// branch name.
     pub descriptions: BTreeMap<String, String>,
+    /// The remote a push goes to when the branch names none of its own
+    /// (`remote.pushDefault`).
+    pub push_default: Option<String>,
     /// Branches and tags History's graph leaves out, as full ref names
     /// (`bonsai.hide` in the repository's config).
     pub hidden: Vec<String>,
@@ -174,6 +177,36 @@ pub struct Branch {
     pub oid: Oid,
     pub is_head: bool,
     pub upstream: Option<Tracking>,
+    /// Where pushes go when that isn't the upstream's remote: a fork
+    /// pushed to through `branch.<name>.pushRemote` or
+    /// `remote.pushDefault`, while pulls come from the upstream.
+    pub push: Option<PushTarget>,
+}
+
+impl Branch {
+    /// What the branch has to push, and what is new there: the push
+    /// target's tracking when it pushes elsewhere, else the upstream's.
+    /// `None` also when the push target has no copy of the branch yet.
+    #[must_use]
+    pub fn outgoing(&self) -> Option<&Tracking> {
+        match &self.push {
+            Some(push) => push.tracking.as_ref(),
+            None => self.upstream.as_ref(),
+        }
+    }
+}
+
+/// A branch's push destination on a remote other than its upstream's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushTarget {
+    /// The remote, as Git resolved it; may name no configured remote
+    /// (`.` or a URL), which Bonsai doesn't push to.
+    pub remote: String,
+    /// The branch's name there: the local name, as `git push` uses.
+    pub branch: String,
+    /// How the branch and its copy there differ, for the current branch
+    /// only; `None` before the first push.
+    pub tracking: Option<Tracking>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,13 +317,72 @@ impl Repository {
         })
     }
 
+    /// Fills in how the current branch and its copy on its push remote
+    /// differ, when it pushes somewhere other than its upstream: no Git
+    /// at all when the copy is at the branch or at the upstream.
+    fn track_push(&self, refs: &mut refs::Refs) {
+        let Some(branch) = refs.branches.iter_mut().find(|b| b.is_head) else {
+            return;
+        };
+        let Some(push) = branch.push.as_mut() else {
+            return;
+        };
+        let name = format!("{}/{}", push.remote, push.branch);
+        // Joined, since remote names may contain `/`.
+        let Some(copy) = refs
+            .remote_branches
+            .iter()
+            .find(|r| format!("{}/{}", r.remote, r.name) == name)
+        else {
+            return;
+        };
+        let upstream_oid = branch.upstream.as_ref().and_then(|u| {
+            refs.remote_branches
+                .iter()
+                .find(|r| format!("{}/{}", r.remote, r.name) == u.name)
+                .map(|r| &r.oid)
+        });
+        let (ahead, behind) = if copy.oid == branch.oid {
+            (0, 0)
+        } else if upstream_oid == Some(&copy.oid)
+            && let Some(upstream) = &branch.upstream
+        {
+            (upstream.ahead, upstream.behind)
+        } else {
+            let range = format!("refs/heads/{}...refs/remotes/{name}", branch.name);
+            // The copy is there even when counting fails, so the counts
+            // are only unknown, not "never pushed".
+            let counts = self
+                .git()
+                .run(
+                    &self
+                        .git()
+                        .command(["rev-list", "--left-right", "--count", range.as_str()])
+                        .cwd(self.root()),
+                )
+                .map(|output| output.stdout_lossy())
+                .unwrap_or_default();
+            let mut counts = counts.split_whitespace().map(str::parse::<u32>);
+            match (counts.next(), counts.next()) {
+                (Some(Ok(ahead)), Some(Ok(behind))) => (ahead, behind),
+                _ => (0, 0),
+            }
+        };
+        push.tracking = Some(Tracking {
+            name,
+            gone: false,
+            ahead,
+            behind,
+        });
+    }
+
     /// Reads a [`Snapshot`]. Status, refs, remotes and stashes are read in
     /// parallel.
     pub fn snapshot(&self) -> Result<Snapshot> {
         let git = self.git();
         let root = self.root();
-        let (status, refs, remotes, stashes, worktrees, submodules, skipped) =
-            thread::scope(|scope| {
+        let (status, refs, remotes, stashes, worktrees, submodules, skipped) = thread::scope(
+            |scope| {
                 let status = (!self.is_bare()).then(|| {
                     scope.spawn(|| {
                         git.run(
@@ -305,15 +397,21 @@ impl Repository {
                         )
                     })
                 });
-                let refs =
-                    scope.spawn(|| git.run(&git.command(["for-each-ref", refs::FORMAT]).cwd(root)));
+                // The current branch's push counts need the refs, so they
+                // are read here, alongside status.
+                let refs = scope.spawn(|| -> Result<refs::Refs> {
+                    let output = git.run(&git.command(["for-each-ref", refs::FORMAT]).cwd(root))?;
+                    let mut refs = refs::parse(&output.stdout_lossy());
+                    self.track_push(&mut refs);
+                    Ok(refs)
+                });
                 let remotes = scope.spawn(|| {
                     git.run_unchecked(
                         &git.command([
                             "config",
                             "-z",
                             "--get-regexp",
-                            r"^(remote\..*\.(url|pushurl)|branch\..*\.description|bonsai\.hide)$",
+                            r"^(remote\..*\.(url|pushurl)|remote\.pushdefault|branch\..*\.description|bonsai\.hide)$",
                         ])
                         .cwd(root),
                     )
@@ -338,10 +436,24 @@ impl Repository {
                     submodules.join().expect("submodule thread"),
                     skipped.join().expect("skipped thread"),
                 )
-            });
+            },
+        );
 
-        let refs = refs::parse(&refs?.stdout_lossy());
+        let mut refs = refs?;
         let remotes = remotes?;
+        let remote_list = parse_remotes(&remotes.stdout);
+        // A push remote that isn't a remote here (`.`, a URL, or a
+        // pushDefault from global config naming a remote this repository
+        // lacks) leaves pushes going to the upstream.
+        for branch in &mut refs.branches {
+            if branch
+                .push
+                .as_ref()
+                .is_some_and(|p| !remote_list.iter().any(|r| r.name == p.remote))
+            {
+                branch.push = None;
+            }
+        }
         let head = match status.transpose()? {
             Some(output) => {
                 let status = status::parse(&output.stdout)?;
@@ -362,8 +474,9 @@ impl Repository {
             remote_branches: refs.remote_branches,
             tags: refs.tags,
             // `git config` exits 1 when nothing matches.
-            remotes: parse_remotes(&remotes.stdout),
+            remotes: remote_list,
             descriptions: parse_descriptions(&remotes.stdout),
+            push_default: parse_push_default(&remotes.stdout),
             hidden: parse_hidden(&remotes.stdout),
             stashes: parse_stashes(&stashes?.stdout_lossy()),
             worktrees: crate::parse_worktrees(&worktrees?.stdout_lossy()),
@@ -444,6 +557,20 @@ fn parse_hidden(bytes: &[u8]) -> Vec<String> {
     hidden.sort();
     hidden.dedup();
     hidden
+}
+
+/// `remote.pushDefault` from `git config -z --get-regexp` output; the
+/// last one wins, as it does for Git.
+fn parse_push_default(bytes: &[u8]) -> Option<String> {
+    bytes
+        .split(|b| *b == 0)
+        .filter_map(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            let (key, value) = entry.split_once('\n')?;
+            (key == "remote.pushdefault").then(|| value.trim().to_owned())
+        })
+        .last()
+        .filter(|value| !value.is_empty())
 }
 
 /// Branch descriptions from `git config -z --get-regexp` output.

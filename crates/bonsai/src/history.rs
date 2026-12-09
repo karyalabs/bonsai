@@ -483,7 +483,8 @@ pub fn unpushed(snapshot: &Snapshot, commits: &[CommitInfo]) -> HashSet<Oid> {
     const UPSTREAM: u8 = 2;
     let mut out = HashSet::new();
     for branch in &snapshot.branches {
-        let Some(tracking) = branch.upstream.as_ref().filter(|t| t.ahead > 0 && !t.gone) else {
+        // Against where it pushes, which for a fork isn't the upstream.
+        let Some(tracking) = branch.outgoing().filter(|t| t.ahead > 0 && !t.gone) else {
             continue;
         };
         let Some(upstream) = snapshot
@@ -2204,7 +2205,13 @@ impl HistoryView {
     /// after the commit hides it.
     fn push_up_to_item(&mut self, commit: &CommitInfo, cx: &mut Context<Self>) -> Option<MenuItem> {
         let snapshot = self.model.read(cx).snapshot()?;
-        let head = snapshot.branches.iter().find(|b| b.is_head)?.clone();
+        // It pushes to the upstream, so not for a branch that pushes
+        // somewhere else.
+        let head = snapshot
+            .branches
+            .iter()
+            .find(|b| b.is_head && b.push.is_none())?
+            .clone();
         let tracking = head
             .upstream
             .clone()
@@ -3452,6 +3459,7 @@ mod tests {
                 name: "main".into(),
                 oid: Oid::new("m"),
                 is_head: true,
+                push: None,
                 upstream: Some(Tracking {
                     name: "origin/main".into(),
                     gone: false,
@@ -3471,6 +3479,7 @@ mod tests {
             submodules: Vec::new(),
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
+            push_default: None,
             hidden: Vec::new(),
             skipped: Vec::new(),
         };
@@ -3494,6 +3503,7 @@ mod tests {
                 name: "main".into(),
                 oid: Oid::new(tip),
                 is_head: true,
+                push: None,
                 upstream: Some(Tracking {
                     name: "origin/main".into(),
                     gone: false,
@@ -3513,6 +3523,7 @@ mod tests {
             submodules: Vec::new(),
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
+            push_default: None,
             hidden: Vec::new(),
             skipped: Vec::new(),
         }
@@ -3566,6 +3577,7 @@ mod tests {
             name: name.into(),
             oid: Oid::new("a".repeat(40)),
             is_head,
+            push: None,
             upstream: upstream.map(|u| Tracking {
                 name: u.into(),
                 gone: false,
@@ -3591,6 +3603,7 @@ mod tests {
             submodules: Vec::new(),
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
+            push_default: None,
             hidden: Vec::new(),
             skipped: Vec::new(),
         };

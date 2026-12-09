@@ -1176,6 +1176,7 @@ mod tests {
             submodules: Vec::new(),
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
+            push_default: None,
             hidden: Vec::new(),
             skipped: Vec::new(),
         }
@@ -1225,6 +1226,46 @@ mod tests {
             crate::create_pull_sheet::head_remote(&snapshot, &target, "fix"),
             ("origin".into(), Some("ada/engine".into()))
         );
+
+        // A branch pulling from origin and pushing to a fork remote with
+        // another name goes to that fork, pushed or not.
+        let mut snapshot = with_remotes(&[
+            ("origin", "https://github.com/karya/engine.git"),
+            ("old", "https://github.com/ada/engine-old.git"),
+            ("mine", "https://github.com/ada/engine-renamed.git"),
+        ]);
+        snapshot.branches.push(bonsai_git::Branch {
+            name: "fix".into(),
+            oid: bonsai_git::Oid::new("a".repeat(40)),
+            is_head: true,
+            upstream: Some(bonsai_git::Tracking {
+                name: "origin/main".into(),
+                gone: false,
+                ahead: 2,
+                behind: 0,
+            }),
+            push: Some(bonsai_git::PushTarget {
+                remote: "mine".into(),
+                branch: "fix".into(),
+                tracking: None,
+            }),
+        });
+        assert_eq!(
+            crate::create_pull_sheet::head_remote(&snapshot, &target, "fix"),
+            ("mine".into(), Some("ada/engine-renamed".into()))
+        );
+        assert!(crate::create_pull_sheet::needs_push(
+            &snapshot, "mine", "fix"
+        ));
+        snapshot.branches[0].push.as_mut().unwrap().tracking = Some(bonsai_git::Tracking {
+            name: "mine/fix".into(),
+            gone: false,
+            ahead: 0,
+            behind: 0,
+        });
+        assert!(!crate::create_pull_sheet::needs_push(
+            &snapshot, "mine", "fix"
+        ));
     }
 
     #[test]

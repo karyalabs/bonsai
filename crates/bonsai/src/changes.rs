@@ -2482,13 +2482,30 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
                     )),
                 ));
             }
-            if upstream.ahead > 0 {
+            // A branch that pushes somewhere else (a fork) counts what's
+            // not there; `None` when it isn't there at all yet.
+            let pushes_to = branch.and_then(|b| b.push.as_ref());
+            let to_push = match pushes_to {
+                Some(push) => push.tracking.as_ref().map(|t| t.ahead),
+                None => Some(upstream.ahead),
+            };
+            let push_text = match (pushes_to, to_push) {
+                (Some(push), None) => Some(format!("{branch_name} isn't on {} yet.", push.remote)),
+                (Some(push), Some(ahead)) if ahead > 0 => Some(format!(
+                    "{} on {branch_name} not pushed to {} yet.",
+                    plural(ahead, "commit"),
+                    push.remote
+                )),
+                (None, Some(ahead)) if ahead > 0 => Some(format!(
+                    "{} on {branch_name} not pushed yet.",
+                    plural(ahead, "commit")
+                )),
+                _ => None,
+            };
+            if let Some(text) = push_text {
                 rows.push(status_row(
                     LucideIcon::ArrowUp,
-                    format!(
-                        "{} on {branch_name} not pushed yet.",
-                        plural(upstream.ahead, "commit")
-                    ),
+                    text,
                     Some(action(
                         "changes.clean.push",
                         "Push".into(),
@@ -2502,10 +2519,24 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
                     )),
                 ));
             }
-            if upstream.ahead == 0 && upstream.behind == 0 {
+            if to_push == Some(0) && upstream.behind == 0 {
                 rows.push(status_row(
                     LucideIcon::CircleCheck,
-                    format!("{branch_name} is up to date with {}.", upstream.name),
+                    match pushes_to.and_then(|p| p.tracking.as_ref()) {
+                        // Pushed to a fork: the upstream gets the commits
+                        // once they are merged there.
+                        Some(pushed) if upstream.ahead > 0 => format!(
+                            "{branch_name} is pushed to {}. {} doesn't have {} of it yet.",
+                            pushed.name,
+                            upstream.name,
+                            plural(upstream.ahead, "commit")
+                        ),
+                        Some(pushed) => format!(
+                            "{branch_name} is up to date with {} and {}.",
+                            upstream.name, pushed.name
+                        ),
+                        None => format!("{branch_name} is up to date with {}.", upstream.name),
+                    },
                     None,
                 ));
             }

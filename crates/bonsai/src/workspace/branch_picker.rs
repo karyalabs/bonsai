@@ -339,12 +339,14 @@ mod tests {
                     name: "feature".into(),
                     oid: oid(),
                     is_head: false,
+                    push: None,
                     upstream: None,
                 },
                 Branch {
                     name: "main".into(),
                     oid: oid(),
                     is_head: true,
+                    push: None,
                     upstream: Some(Tracking {
                         name: "origin/main".into(),
                         gone: false,
@@ -373,6 +375,7 @@ mod tests {
             submodules: Vec::new(),
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
+            push_default: None,
             hidden: Vec::new(),
             skipped: Vec::new(),
         };

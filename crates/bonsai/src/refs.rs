@@ -3146,6 +3146,41 @@ impl RefsPanel {
             .and_then(|r| r.fetch_url.clone())
             .unwrap_or_default();
         let more_push_urls = found.as_ref().map_or(0, |r| r.more_push_urls);
+        // With two or more remotes, pushes can go to one (a fork) while
+        // each branch still pulls from its upstream.
+        let (several, is_push_default) = self.snapshot(cx).map_or((false, false), |s| {
+            (
+                s.remotes.len() > 1,
+                s.push_default.as_deref() == Some(remote),
+            )
+        });
+        let push_default = several.then(|| {
+            let name = name.clone();
+            MenuItem::new(
+                "refs.remote.push-default",
+                format!("Push to {name} by Default"),
+            )
+            .checked(is_push_default)
+            .description(if is_push_default {
+                "Pushes go here; pulls still come from each branch's upstream".to_owned()
+            } else {
+                "For a fork: pull from upstreams, push here".to_owned()
+            })
+            .icon(LucideIcon::Upload)
+            .on_click(with(&this, move |view, _, cx| {
+                let name = name.clone();
+                let (label, remote) = if is_push_default {
+                    (format!("Stop pushing to {name} by default"), None)
+                } else {
+                    (format!("Push to {name} by default"), Some(name))
+                };
+                view.run(
+                    label,
+                    move |repository| repository.set_push_default(remote.as_deref()),
+                    cx,
+                );
+            }))
+        });
         let push_url = found.and_then(|r| r.push_url);
         let copy_url_label = if push_url.is_some() {
             "Copy Fetch URL"
@@ -3159,7 +3194,7 @@ impl RefsPanel {
                     cx.write_to_clipboard(ClipboardItem::new_string(push_url.clone()));
                 })
         });
-        let mut items = vec![
+        let mut items: Vec<MenuItem> = vec![
             MenuItem::new("refs.remote.fetch", format!("Fetch {name}"))
                 .icon(LucideIcon::RefreshCw)
                 .on_click(with(&this, {
@@ -3209,6 +3244,10 @@ impl RefsPanel {
                 }),
         ];
         items.extend(copy_push_url);
+        if let Some(item) = push_default {
+            // After Fetch, with the fetch and push settings.
+            items.insert(2, item);
+        }
         items
     }
 
@@ -5511,6 +5550,20 @@ impl Render for RefsPanel {
                             } else {
                                 LucideIcon::ChevronDown
                             }))
+                            .when(snapshot.push_default.as_deref() == Some(remote), |item| {
+                                // Where pushes go, when they don't go to
+                                // each branch's upstream.
+                                item.trailing(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .text_xs()
+                                        .text_color(c.muted_foreground)
+                                        .child(lucide(LucideIcon::ArrowUp).size(px(12.)))
+                                        .child("push"),
+                                )
+                            })
                             .on_activate(with(
                                 &this,
                                 move |view, _, cx| {
@@ -5833,6 +5886,7 @@ mod tests {
             submodules: Vec::new(),
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
+            push_default: None,
             hidden: hidden.iter().map(|r| (*r).to_owned()).collect(),
             skipped: Vec::new(),
         }
@@ -5875,6 +5929,7 @@ mod tests {
                 name: name.to_owned(),
                 oid: oid(),
                 is_head: false,
+                push: None,
                 upstream: None,
             })
             .to_vec();

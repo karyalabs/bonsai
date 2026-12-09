@@ -27,7 +27,8 @@ use crate::{
 /// Where a push of the current branch goes, worked out from the snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PushPlan {
-    /// Push to the branch's upstream.
+    /// Push to the branch's upstream, or to the remote it pushes to when
+    /// that is another (`pushRemote`/`pushDefault`, as for a fork).
     Upstream(PushRequest),
     /// The branch has no upstream: publish it to one of these remotes.
     Publish {
@@ -47,12 +48,24 @@ impl PushPlan {
         if snapshot.remotes.is_empty() {
             return Self::Unavailable("Add a remote to push to.");
         }
+        // `git push` would take it there, so Push does too. The snapshot
+        // only keeps push targets that are remotes here.
+        if let Some(push) = snapshot
+            .branches
+            .iter()
+            .find(|b| b.name == *name)
+            .and_then(|b| b.push.as_ref())
+            .filter(|p| snapshot.remotes.iter().any(|r| r.name == p.remote))
+        {
+            return Self::Upstream(PushRequest::new(push.remote.clone(), push.branch.clone()));
+        }
         if let Some(request) = upstream_request(snapshot, name) {
             return Self::Upstream(request);
         }
         let mut remotes: Vec<String> = snapshot.remotes.iter().map(|r| r.name.clone()).collect();
-        // `origin` first, as Git's default.
-        remotes.sort_by_key(|r| (r != "origin", r.clone()));
+        // The remote pushes go to by default first, then `origin`, as Git.
+        let first = snapshot.push_default.as_deref().unwrap_or("origin");
+        remotes.sort_by_key(|r| (r != first, r != "origin", r.clone()));
         Self::Publish {
             branch: name.clone(),
             remotes,
@@ -296,7 +309,13 @@ impl SyncBar {
             return;
         };
         let name = name.clone();
-        let Some(onto) = main_base(snapshot, &name) else {
+        // Stack pushes go to upstreams, so not for a branch that pushes
+        // somewhere else.
+        let pushes_elsewhere = snapshot
+            .branches
+            .iter()
+            .any(|b| b.name == name && b.push.is_some());
+        let Some(onto) = main_base(snapshot, &name).filter(|_| !pushes_elsewhere) else {
             self.stack.clear();
             return;
         };
@@ -581,8 +600,12 @@ impl SyncBar {
         picked.options(&more)
     }
 
-    /// Asks before a force push with lease to the upstream.
+    /// Asks before a force push with lease to the upstream, or to the
+    /// remote the branch pushes to once it has a copy there.
     pub fn confirm_force_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.awaits_first_push(cx) {
+            return;
+        }
         if let Some(PushPlan::Upstream(request)) = self.snapshot(cx).map(PushPlan::from_snapshot) {
             self.force_requests = vec![request.force_with_lease()];
             self.force.open(window, cx);
@@ -619,12 +642,58 @@ impl SyncBar {
         (self.behind(&request.branch, cx) > 0).then_some((request, oid))
     }
 
-    /// How many upstream commits `branch` doesn't have.
+    /// How many commits `branch` doesn't have from where it pushes: the
+    /// upstream, or the remote it pushes to instead.
     fn behind(&self, branch: &str, cx: &gpui_kit::App) -> u32 {
         self.snapshot(cx)
             .and_then(|snapshot| snapshot.branches.iter().find(|b| b.name == branch))
-            .and_then(|b| b.upstream.as_ref())
+            .and_then(Branch::outgoing)
             .map_or(0, |u| u.behind)
+    }
+
+    /// Whether the current branch pushes to a remote other than its
+    /// upstream's, as to a fork.
+    #[must_use]
+    pub fn pushes_elsewhere(&self, cx: &gpui_kit::App) -> bool {
+        self.snapshot(cx)
+            .and_then(|s| s.branches.iter().find(|b| b.is_head))
+            .is_some_and(|b| b.push.is_some())
+    }
+
+    /// The remote the current branch pushes to instead of its upstream's,
+    /// when Bonsai has no copy of the branch from there: never pushed, or
+    /// pushed from elsewhere and not fetched since.
+    #[must_use]
+    pub fn unfetched_push_remote(&self, cx: &gpui_kit::App) -> Option<String> {
+        self.snapshot(cx)
+            .and_then(|s| s.branches.iter().find(|b| b.is_head))
+            .and_then(|b| b.push.as_ref())
+            .filter(|p| p.tracking.is_none())
+            .map(|p| p.remote.clone())
+    }
+
+    /// Fetches one remote.
+    pub fn fetch_remote(&mut self, remote: String, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("Fetch {remote}"),
+                move |repository, progress, cancel| {
+                    repository.fetch(Some(&remote), true, Some(progress), Some(cancel))
+                },
+                cx,
+            );
+        });
+    }
+
+    /// Whether the current branch pushes to a remote other than its
+    /// upstream's that has no copy of it yet: nothing to lease against,
+    /// so no force push.
+    fn awaits_first_push(&self, cx: &gpui_kit::App) -> bool {
+        self.snapshot(cx)
+            .and_then(|s| s.branches.iter().find(|b| b.is_head))
+            .and_then(|b| b.push.as_ref())
+            .is_some_and(|p| p.tracking.is_none())
     }
 
     /// Asks before force pushing every branch of the current stack.
@@ -783,13 +852,27 @@ impl SyncBar {
                 });
                 let branch = request.branch.clone();
                 let upstream = request.clone();
-                push.push(
+                // A branch that pushes somewhere other than it pulls from
+                // says both, and when it isn't there yet.
+                let head = self
+                    .snapshot(cx)
+                    .and_then(|s| s.branches.iter().find(|b| b.is_head));
+                let elsewhere = head.and_then(|b| Some((b.push.as_ref()?, b.upstream.as_ref()?)));
+                let first_push = self.awaits_first_push(cx);
+                let mut to_target =
                     MenuItem::new("sync.push.upstream", format!("Push to {target}"))
                         .icon(LucideIcon::ArrowUp)
                         .on_click(with(&this, move |bar, _, cx| {
                             bar.run_push(upstream.clone(), cx);
-                        })),
-                );
+                        }));
+                if let Some((push, pulls)) = elsewhere {
+                    to_target = to_target.description(if push.tracking.is_none() {
+                        format!("A new branch there; pulls still come from {}", pulls.name)
+                    } else {
+                        format!("Pulls come from {}", pulls.name)
+                    });
+                }
+                push.push(to_target);
                 let with_options = request.clone();
                 let gitlab = self.on_gitlab(&request.remote, cx);
                 push.push(
@@ -849,6 +932,7 @@ impl SyncBar {
                 push.push(MenuItem::separator());
                 push.push(
                     MenuItem::new("sync.push.force", "Force Push with Lease…")
+                        .disabled(first_push)
                         .icon(LucideIcon::TriangleExclamationPoint)
                         .on_click(with(&this, |bar, window, cx| {
                             bar.confirm_force_push(window, cx);
@@ -1112,7 +1196,7 @@ impl SyncBar {
             && self
                 .snapshot(cx)
                 .and_then(|s| s.branches.iter().find(|b| b.name == request.branch))
-                .and_then(|b| b.upstream.as_ref())
+                .and_then(Branch::outgoing)
                 .is_some_and(|u| u.ahead == 0);
         let ready = !up_to_date && !self.picked_options(cx).is_empty();
         let popup = confirm::popup("sync.options", title, body, cx)
@@ -1191,14 +1275,18 @@ impl Render for SyncBar {
         let running = model.running().cloned();
         let progress = model.progress();
         let can_cancel = model.can_cancel();
-        let (ahead, behind) = model
-            .snapshot()
-            .and_then(|s| match &s.head {
-                Head::Branch { name, .. } => s.branches.iter().find(|b| b.name == *name),
-                Head::Detached { .. } => None,
-            })
+        let head = model.snapshot().and_then(|s| match &s.head {
+            Head::Branch { name, .. } => s.branches.iter().find(|b| b.name == *name),
+            Head::Detached { .. } => None,
+        });
+        // Pull counts what's new upstream; Push what's not where it pushes.
+        // Before the first push there, everything not upstream is unsent.
+        let ahead = head
+            .and_then(|b| b.outgoing().or(b.upstream.as_ref()))
+            .map_or(0, |u| u.ahead);
+        let behind = head
             .and_then(|b| b.upstream.as_ref())
-            .map_or((0, 0), |u| (u.ahead, u.behind));
+            .map_or(0, |u| u.behind);
         let icon = |name: LucideIcon| lucide(name).size(px(14.)).text_color(c.foreground);
         let count = |n: u32| {
             (n > 0).then(|| {
@@ -1601,6 +1689,7 @@ mod tests {
                 name: "main".into(),
                 oid: Oid::new("a".repeat(40)),
                 is_head: true,
+                push: None,
                 upstream: upstream.map(|name| Tracking {
                     name: name.into(),
                     gone: false,
@@ -1624,6 +1713,7 @@ mod tests {
             submodules: Vec::new(),
             operation: None,
             descriptions: std::collections::BTreeMap::new(),
+            push_default: None,
             hidden: Vec::new(),
             skipped: Vec::new(),
         }
@@ -1649,5 +1739,40 @@ mod tests {
             PushPlan::from_snapshot(&snapshot(None, &[])),
             PushPlan::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn a_branch_that_pushes_to_a_fork_pushes_there() {
+        let with_push = |remote: &str| {
+            let mut snapshot = snapshot(Some("origin/trunk"), &["origin", "team/fork"]);
+            snapshot.branches[0].push = Some(bonsai_git::PushTarget {
+                remote: remote.into(),
+                branch: "main".into(),
+                tracking: None,
+            });
+            snapshot
+        };
+        // The same name there, and the upstream stays.
+        assert_eq!(
+            PushPlan::from_snapshot(&with_push("team/fork")),
+            PushPlan::Upstream(PushRequest::new("team/fork", "main"))
+        );
+        // `.`, a URL or a remote that's gone: to the upstream, as before.
+        for odd in [".", "https://example.com/x.git", "gone"] {
+            assert_eq!(
+                PushPlan::from_snapshot(&with_push(odd)),
+                PushPlan::Upstream(PushRequest::new("origin", "main").to_branch("trunk"))
+            );
+        }
+        // Publishing offers the push default first.
+        let mut unpublished = snapshot(None, &["fork", "origin", "zed"]);
+        unpublished.push_default = Some("zed".into());
+        assert_eq!(
+            PushPlan::from_snapshot(&unpublished),
+            PushPlan::Publish {
+                branch: "main".into(),
+                remotes: vec!["zed".into(), "origin".into(), "fork".into()],
+            }
+        );
     }
 }
