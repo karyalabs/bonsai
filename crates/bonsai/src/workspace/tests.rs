@@ -1727,6 +1727,10 @@ mod hosted {
         let root = dir.path().canonicalize().unwrap();
         let local = root.join("engine");
         Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        // Absorb's rebase commits, so it needs an identity even where Git
+        // has no global one, as on CI.
+        git(&local, &["config", "user.name", "Ada"]);
+        git(&local, &["config", "user.email", "ada@example.com"]);
         std::fs::write(local.join("a.txt"), "a1\na2\na3\n").unwrap();
         git(&local, &["add", "."]);
         git(&local, &["commit", "-q", "-m", "Add a"]);

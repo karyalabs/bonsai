@@ -3067,6 +3067,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let git = Git::locate(None).unwrap();
             let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+            // Bonsai's own commits (cherry-pick, revert) need an identity
+            // even where Git has no global one, as on CI. It differs from
+            // `run`'s, or a pick made in the same second as the original
+            // would be the very same commit.
+            run(dir.path(), &["config", "user.name", "Grace"]);
+            run(dir.path(), &["config", "user.email", "grace@example.com"]);
             std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
             run(dir.path(), &["add", "."]);
             run(dir.path(), &["commit", "-qm", "base"]);
@@ -3135,6 +3141,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let git = Git::locate(None).unwrap();
             let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+            // Bonsai's own commits (cherry-pick, revert) need an identity
+            // even where Git has no global one, as on CI. It differs from
+            // `run`'s, or a pick made in the same second as the original
+            // would be the very same commit.
+            run(dir.path(), &["config", "user.name", "Grace"]);
+            run(dir.path(), &["config", "user.email", "grace@example.com"]);
             std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
             run(dir.path(), &["add", "."]);
             run(dir.path(), &["commit", "-qm", "base"]);
