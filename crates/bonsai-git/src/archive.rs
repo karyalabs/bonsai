@@ -194,13 +194,11 @@ impl Repository {
         }
         let carried = self.bundle_heads(path)?;
         let mut saved = SavedBundle::default();
+        // A full bundle starts the chain only when there is none yet: it
+        // may be a backup the other side never gets, so it moves neither
+        // what bundles of new commits build on nor what they warn about.
         if since_last || !self.has_saved_bundle()? {
             self.remember_bundled(&carried)?;
-        } else {
-            // A full bundle may be a backup the other side never gets, so
-            // it doesn't move what bundles of new commits build on. It does
-            // send every ref, so none is left out any more.
-            self.record_sent_names(&carried)?;
         }
         if since_last {
             let left = self.refs_left_out(&tips, &carried)?;
@@ -485,8 +483,11 @@ impl SavedBundle {
     pub fn note(&self) -> Option<String> {
         (!self.left_out.is_empty()).then(|| {
             format!(
-                "{} point at commits an earlier bundle had, so this one doesn't carry them. Save a full bundle to send those.",
-                names(&self.left_out)
+                "{} {} at commits an earlier bundle had, so this one doesn't carry {}. Save a full bundle to send {}.",
+                names(&self.left_out),
+                if self.left_out.len() == 1 { "points" } else { "point" },
+                if self.left_out.len() == 1 { "it" } else { "them" },
+                if self.left_out.len() == 1 { "it" } else { "those" }
             )
         })
     }
@@ -510,8 +511,33 @@ impl FetchedBundle {
     pub fn note(&self) -> Option<String> {
         (!self.kept_tags.is_empty()).then(|| {
             format!(
-                "Tags {} differ here from the bundle's, so they were left as they are.",
-                names(&self.kept_tags)
+                "{} {} {} here from the bundle's, so {} left as {} {}.",
+                if self.kept_tags.len() == 1 {
+                    "Tag"
+                } else {
+                    "Tags"
+                },
+                names(&self.kept_tags),
+                if self.kept_tags.len() == 1 {
+                    "differs"
+                } else {
+                    "differ"
+                },
+                if self.kept_tags.len() == 1 {
+                    "it was"
+                } else {
+                    "they were"
+                },
+                if self.kept_tags.len() == 1 {
+                    "it"
+                } else {
+                    "they"
+                },
+                if self.kept_tags.len() == 1 {
+                    "is"
+                } else {
+                    "are"
+                }
             )
         })
     }
@@ -552,7 +578,9 @@ impl Repository {
         if !verify.status.success() {
             let said = String::from_utf8_lossy(&verify.stderr);
             return Err(
-                if said.contains("prerequisite") || said.contains("lacks these") {
+                if said.contains("Repository lacks these prerequisite commits")
+                    || said.contains("Repository lacks prerequisite commit")
+                {
                     Error::Refused("This bundle builds on commits this repository doesn't have yet. Fetch the earlier bundles first, oldest first, or ask for a full bundle.".to_owned())
                 } else if !said.contains("bundle")
                     || said.contains("not a bundle")
@@ -635,6 +663,26 @@ impl Repository {
             let _ = writeln!(input, "delete {name} {oid}");
             if seen.insert(oid) && !kept.iter().any(|(was, _)| was == oid) {
                 let _ = writeln!(input, "update {FETCHED}{oid} {oid}");
+            }
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        self.update_refs(input)?;
+        // Only the newest of the commits kept are needed: older ones are
+        // in their history.
+        let kept = self.ref_oids(FETCHED)?;
+        let oids: Vec<String> = kept.iter().map(|(oid, _)| oid.clone()).collect();
+        let commits = self.peel_to_commits(oids.iter())?;
+        let commits: Vec<String> = commits
+            .into_iter()
+            .filter(|oid| oids.contains(oid))
+            .collect();
+        let newest = self.independent(&commits)?;
+        let mut input = String::new();
+        for (oid, name) in &kept {
+            if commits.contains(oid) && !newest.contains(oid) {
+                let _ = writeln!(input, "delete {name} {oid}");
             }
         }
         if input.is_empty() {
