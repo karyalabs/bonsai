@@ -1550,6 +1550,17 @@ impl RefsPanel {
             .update(cx, |model, cx| model.run(name, operation, cx));
     }
 
+    /// Whether a branch called `name` exists here or on a remote: pushing
+    /// a new branch under a remote branch's name would add to that one.
+    fn branch_taken(&self, name: &str) -> bool {
+        self.lookups.local_branches.contains(name)
+            || self
+                .lookups
+                .remotes
+                .iter()
+                .any(|remote| remote.branches.iter().any(|(branch, _)| branch == name))
+    }
+
     fn name_value(&self, cx: &gpui_kit::App) -> String {
         self.inputs
             .as_ref()
@@ -1578,7 +1589,7 @@ impl RefsPanel {
             ) => is_valid_ref_name(&self.name_value(cx)),
             Some(RefDialog::PullFromHere { .. }) => {
                 let name = self.name_value(cx);
-                is_valid_ref_name(&name) && !self.lookups.local_branches.contains(&name)
+                is_valid_ref_name(&name) && !self.branch_taken(&name)
             }
             Some(RefDialog::RenameBranch { name } | RefDialog::RenameRemote { name }) => {
                 let new = self.name_value(cx);
@@ -3247,8 +3258,8 @@ impl RefsPanel {
         );
         let name_value = self.name_value(cx);
         let invalid = with_name && !name_value.is_empty() && !is_valid_ref_name(&name_value);
-        let taken = matches!(open, RefDialog::PullFromHere { .. })
-            && self.lookups.local_branches.contains(&name_value);
+        let taken =
+            matches!(open, RefDialog::PullFromHere { .. }) && self.branch_taken(&name_value);
         let can_confirm = self.can_confirm(cx);
         let inputs = self
             .inputs

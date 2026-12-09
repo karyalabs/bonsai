@@ -1253,22 +1253,34 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
     ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
         Box::pin(async move {
             let url = format!(
-                "{}/commit/{}/pullrequests?pagelen=50",
+                "{}/commit/{}/pullrequests?pagelen={COMMIT_PULLS}",
                 repo_url(full_name)?,
                 percent_encode(sha)
             );
-            let page: Values<Pull> = match self.send(Request::get(url), Some(token)).await {
+            let found: Values<PullId> = match self.send(Request::get(url), Some(token)).await {
+                // 202: Bitbucket is still indexing the repository's pull
+                // request commits, and has nothing to list yet.
+                Ok(response) if response.status == 202 => return Ok(Vec::new()),
                 Ok(response) => parse(&response.body)?,
                 // Also what Bitbucket answers before it has indexed the
                 // repository's pull request commits.
                 Err(Error::NotFound) => return Ok(Vec::new()),
                 Err(error) => return Err(error),
             };
-            Ok(page
-                .values
-                .into_iter()
-                .map(|pull| pull.into_pull_request(full_name))
-                .collect())
+            // The list names each pull request by its id, title and links
+            // alone, so each is read for its state and branches.
+            let mut pulls = Vec::new();
+            for PullId { id } in found.values.into_iter().take(COMMIT_PULLS) {
+                let url = format!("{}/pullrequests/{id}", repo_url(full_name)?);
+                match self.send(Request::get(url), Some(token)).await {
+                    Ok(response) => {
+                        pulls.push(parse::<Pull>(&response.body)?.into_pull_request(full_name));
+                    }
+                    Err(Error::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(pulls)
         })
     }
 
@@ -1904,6 +1916,15 @@ struct Endpoint {
     branch: Branch,
     commit: Option<CommitHash>,
     repository: Option<FullName>,
+}
+
+/// How many of the pull requests that hold a commit are read.
+const COMMIT_PULLS: usize = 10;
+
+/// A pull request as the list of those that hold a commit names it.
+#[derive(Deserialize)]
+struct PullId {
+    id: u64,
 }
 
 #[derive(Deserialize)]

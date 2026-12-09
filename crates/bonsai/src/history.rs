@@ -2445,6 +2445,17 @@ impl HistoryView {
                 .icon(LucideIcon::GitPullRequest),
             ),
         }
+        // Without an account the branch would be made and then neither
+        // pushed nor offered as a pull request.
+        let connected = self.hosted.as_ref().is_some_and(|env| {
+            crate::hosted::has_hosted_account(self.model.read(cx).snapshot(), env)
+        });
+        if !connected {
+            if items.len() == 1 {
+                items.clear();
+            }
+            return items;
+        }
         let refs = self.refs.downgrade();
         let start = sha.clone();
         let summary = commit.summary.clone();

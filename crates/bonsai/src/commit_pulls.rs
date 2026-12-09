@@ -35,6 +35,8 @@ pub enum Found {
 pub struct CommitPulls {
     model: Entity<RepositoryModel>,
     hosted: Option<HostedEnv>,
+    /// The hosted repository what was found is for.
+    repository: Option<String>,
     /// By full SHA, with when it was asked.
     found: HashMap<String, (Found, Instant)>,
     /// The commit waiting for the selection to settle.
@@ -49,6 +51,7 @@ impl CommitPulls {
         Self {
             model,
             hosted: None,
+            repository: None,
             found: HashMap::new(),
             pending: None,
             tasks: HashMap::new(),
@@ -124,8 +127,17 @@ impl CommitPulls {
         if !provider.can_find_commit_pulls() {
             return;
         }
+        // Another repository, such as after the remote's address changed,
+        // holds other pull requests.
+        if self.repository.as_deref() != Some(full_name.as_str()) {
+            self.found.clear();
+            self.tasks.clear();
+            self.repository = Some(full_name.clone());
+        }
+        // What was found before stays shown while it is read again.
         self.found
-            .insert(sha.clone(), (Found::Loading, Instant::now()));
+            .entry(sha.clone())
+            .or_insert((Found::Loading, Instant::now()));
         let task = cx.spawn({
             let sha = sha.clone();
             async move |this, cx| {

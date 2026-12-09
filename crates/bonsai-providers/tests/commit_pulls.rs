@@ -94,7 +94,7 @@ fn gitlab_lists_the_merge_requests_associated_with_a_commit() {
     let client = Recorded::new(vec![(
         Method::Get,
         &format!(
-            "https://gitlab.com/api/v4/projects/ada%2Fengine/repository/commits/{SHA}/merge_requests"
+            "https://gitlab.com/api/v4/projects/ada%2Fengine/repository/commits/{SHA}/merge_requests?per_page=100"
         ),
         json(
             200,
@@ -124,7 +124,7 @@ fn gitlab_finds_none_for_an_unknown_commit() {
     let client = Recorded::new(vec![(
         Method::Get,
         &format!(
-            "https://gitlab.com/api/v4/projects/ada%2Fengine/repository/commits/{SHA}/merge_requests"
+            "https://gitlab.com/api/v4/projects/ada%2Fengine/repository/commits/{SHA}/merge_requests?per_page=100"
         ),
         json(404, r#"{"message":"404 Commit Not Found"}"#),
     )]);
@@ -132,23 +132,35 @@ fn gitlab_finds_none_for_an_unknown_commit() {
     assert_eq!(list, Vec::new());
 }
 
-const BITBUCKET_URL: &str = "https://api.bitbucket.org/2.0/repositories/analytical/engine/commit/6dcb09b5b57875f334f61aebed695e2e4193db5e/pullrequests?pagelen=50";
+const BITBUCKET_URL: &str = "https://api.bitbucket.org/2.0/repositories/analytical/engine/commit/6dcb09b5b57875f334f61aebed695e2e4193db5e/pullrequests?pagelen=10";
 
 #[test]
 fn bitbucket_lists_the_pull_requests_that_contain_a_commit() {
-    let client = Recorded::new(vec![(
-        Method::Get,
-        BITBUCKET_URL,
-        json(
-            200,
-            r#"{"pagelen":50,"page":1,"size":1,"values":[{"type":"pullrequest","id":12,"title":"Faster sync","description":"Skips unchanged refs.","state":"MERGED","draft":false,
+    // The list names each pull request by its id, title and links alone.
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            BITBUCKET_URL,
+            json(
+                200,
+                r#"{"pagelen":10,"page":1,"values":[{"type":"pullrequest","id":12,"title":"Faster sync",
+  "links":{"self":{"href":"https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/12"},"html":{"href":"https://bitbucket.org/analytical/engine/pull-requests/12"}}}]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/12",
+            json(
+                200,
+                r#"{"type":"pullrequest","id":12,"title":"Faster sync","description":"Skips unchanged refs.","state":"MERGED","draft":false,
   "author":{"type":"user","display_name":"Ada Lovelace","nickname":"ada","uuid":"{a-1}"},
   "source":{"branch":{"name":"sync"},"commit":{"hash":"abc"},"repository":{"full_name":"analytical/engine"}},
   "destination":{"branch":{"name":"main"},"commit":{"hash":"def"},"repository":{"full_name":"analytical/engine"}},
   "comment_count":3,"created_on":"2026-11-10T09:00:00+00:00","updated_on":"2026-11-12T09:00:00+00:00",
-  "links":{"html":{"href":"https://bitbucket.org/analytical/engine/pull-requests/12"}}}]}"#,
+  "links":{"html":{"href":"https://bitbucket.org/analytical/engine/pull-requests/12"}}}"#,
+            ),
         ),
-    )]);
+    ]);
     let bitbucket = Bitbucket::new(&client);
     assert!(bitbucket.can_find_commit_pulls());
     let list = block_on(bitbucket.commit_pull_requests("t", "analytical/engine", SHA)).unwrap();
@@ -168,6 +180,15 @@ fn bitbucket_finds_none_before_it_has_indexed_the_commits() {
             r#"{"type":"error","error":{"message":"Pull request commit links have not been indexed yet"}}"#,
         ),
     )]);
+    let list =
+        block_on(Bitbucket::new(&client).commit_pull_requests("t", "analytical/engine", SHA))
+            .unwrap();
+    assert_eq!(list, Vec::new());
+}
+
+#[test]
+fn bitbucket_finds_none_while_it_is_indexing_the_commits() {
+    let client = Recorded::new(vec![(Method::Get, BITBUCKET_URL, json(202, ""))]);
     let list =
         block_on(Bitbucket::new(&client).commit_pull_requests("t", "analytical/engine", SHA))
             .unwrap();

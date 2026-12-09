@@ -385,6 +385,17 @@ pub fn has_hosted_remote(snapshot: Option<&Snapshot>) -> bool {
     availability(snapshot, &[]) != Availability::NoRemote
 }
 
+/// Whether the repository has a hosted remote and an account on its host,
+/// so pull requests can be opened for it.
+#[must_use]
+pub fn has_hosted_account(snapshot: Option<&Snapshot>, env: &HostedEnv) -> bool {
+    let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+    matches!(
+        availability(snapshot, accounts.list()),
+        Availability::Ready(_)
+    )
+}
+
 /// The host of this repository's hosted remote when no account is
 /// connected for it, such as `github.com`: the pages that read the host
 /// have nothing to show until one is.

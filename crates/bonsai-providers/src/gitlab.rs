@@ -1331,7 +1331,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
     ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
         Box::pin(async move {
             let url = format!(
-                "{}/repository/commits/{}/merge_requests",
+                "{}/repository/commits/{}/merge_requests?per_page=100",
                 self.project_url(full_name),
                 percent_encode(sha)
             );
