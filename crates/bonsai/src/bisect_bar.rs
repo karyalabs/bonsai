@@ -5,8 +5,9 @@
 use bonsai_git::{BisectGoal, BisectState, BisectVerdict, InProgress, Oid};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, Styled, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -15,6 +16,7 @@ use crate::{
         button::{Button, ButtonSize, ButtonVariant},
         input::{Input, InputEvent, InputState},
         theme::UiTheme,
+        tooltip::text_tooltip,
     },
 };
 
@@ -112,6 +114,17 @@ impl BisectBar {
             model.run(
                 name,
                 move |repository| repository.bisect_mark(verdict).map(drop),
+                cx,
+            );
+        });
+    }
+
+    /// Takes back the last mark, to answer it again.
+    pub fn undo_mark(&mut self, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.run(
+                "Bisect: Undo Mark",
+                |repository| repository.bisect_undo_mark().map(drop),
                 cx,
             );
         });
@@ -307,6 +320,30 @@ impl Render for BisectBar {
             (LucideIcon::Search, c.foreground, headline.into(), detail)
         };
 
+        let undo = state.last_mark.as_ref().map(|mark| {
+            let (old, new) = state.goal.terms();
+            let (good, bad) = labels(state.goal);
+            let marked = if mark.term == new {
+                format!("marked {}", bad.to_lowercase())
+            } else if mark.term == old {
+                format!("marked {}", good.to_lowercase())
+            } else {
+                "skipped".to_owned()
+            };
+            let tip: SharedString = format!("Forget that {} was {marked}", short(&mark.oid)).into();
+            div()
+                .id("bisect.undo.tip")
+                .child(
+                    Button::new("bisect.undo")
+                        .size(ButtonSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .label("Undo Mark")
+                        .aria_label(tip.clone())
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.undo_mark(cx))),
+                )
+                .tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
+        });
         let mut actions = div().flex().items_center().gap(px(4.)).flex_shrink_0();
         if let Some(found) = &state.found {
             let oid = found.oid.clone();
@@ -314,6 +351,7 @@ impl Render for BisectBar {
                 .child(button("bisect.show", "Show Commit").on_click(
                     cx.listener(move |_, _, _, cx| cx.emit(BisectEvent::ShowCommit(oid.clone()))),
                 ))
+                .children(undo)
                 .child(
                     Button::new("bisect.finish")
                         .size(ButtonSize::Sm)
@@ -350,6 +388,7 @@ impl Render for BisectBar {
                         },
                     )))
                 })
+                .children(undo)
                 .child(
                     Button::new("bisect.stop")
                         .size(ButtonSize::Sm)

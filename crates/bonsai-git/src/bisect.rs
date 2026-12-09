@@ -28,7 +28,8 @@ pub enum BisectGoal {
 
 impl BisectGoal {
     /// Git's terms for the old and the new state.
-    fn terms(self) -> (&'static str, &'static str) {
+    #[must_use]
+    pub fn terms(self) -> (&'static str, &'static str) {
         match self {
             Self::Bug => ("good", "bad"),
             Self::Fix => ("broken", "fixed"),
@@ -123,6 +124,17 @@ pub struct BisectState {
     pub goal: BisectGoal,
     /// Which commits the bisect considers, as it was started.
     pub scope: BisectScope,
+    /// The newest mark made after the start, which
+    /// [`Repository::bisect_undo_mark`] takes back.
+    pub last_mark: Option<BisectMark>,
+}
+
+/// One mark in the bisect log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BisectMark {
+    /// What the commit was marked: the bisect's old or new term, or `skip`.
+    pub term: String,
+    pub oid: Oid,
 }
 
 impl BisectState {
@@ -274,8 +286,18 @@ impl Repository {
     /// checks out the first commit to test.
     pub fn bisect_start(&self, bad: &str, good: &[&str]) -> Result<BisectState> {
         self.refuse_if_busy()?;
-        let mut args: Vec<OsString> = vec!["bisect".into(), "start".into(), bad.into()];
-        args.extend(good.iter().map(OsString::from));
+        // Git logs the start as typed, and taking back a mark replays the
+        // log: object names keep the range from moving with a branch.
+        let mut args: Vec<OsString> = vec!["bisect".into(), "start".into()];
+        for rev in std::iter::once(&bad).chain(good) {
+            let oid = self.bisect_git([
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{rev}^{{commit}}"),
+            ])?;
+            args.push(oid.trim().into());
+        }
         args.push("--".into());
         self.bisect_git(args)?;
         self.require_bisect()
@@ -366,6 +388,46 @@ impl Repository {
         self.require_bisect()
     }
 
+    /// Takes back the last mark, as if it had never been made: Git
+    /// replays the bisect's log without it, which checks out the commit
+    /// Git picks next. Marks given when the bisect started stay. When the
+    /// replay fails, the whole log is replayed to put the bisect back.
+    ///
+    /// # Errors
+    /// When there is no mark to take back, or Git can't replay.
+    pub fn bisect_undo_mark(&self) -> Result<BisectState> {
+        let log = self.bisect_git(["bisect", "log"])?;
+        let Some(kept) = without_last_mark(&log) else {
+            return Err(Error::Refused("There's no mark to take back.".to_owned()));
+        };
+        if let Err(error) = self.bisect_replay(&kept) {
+            let _ = self.bisect_replay(&log);
+            return Err(error);
+        }
+        self.require_bisect()
+    }
+
+    fn bisect_replay(&self, log: &str) -> Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or_default(|time| time.as_nanos());
+        let file = self.git_dir().join(format!(
+            "BONSAI_BISECT_REPLAY-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::write(&file, log).map_err(|source| Error::Io {
+            path: file.clone(),
+            source,
+        })?;
+        let replayed = self.bisect_git([
+            OsString::from("bisect"),
+            "replay".into(),
+            file.clone().into_os_string(),
+        ]);
+        let _ = std::fs::remove_file(&file);
+        replayed.map(drop)
+    }
+
     /// Ends the bisect and returns to the branch it started from.
     pub fn bisect_reset(&self) -> Result<()> {
         self.bisect_git(["bisect", "reset"])?;
@@ -407,6 +469,7 @@ impl Repository {
             }
         }
         let log = self.bisect_git(["bisect", "log"])?;
+        state.last_mark = last_mark(&log);
         if let Some(found) = log
             .lines()
             .find_map(|line| line.strip_prefix(&format!("# first {new} commit: [")))
@@ -449,6 +512,48 @@ impl Repository {
         }
         Ok(Some(state))
     }
+}
+
+/// Whether a bisect log line starts a bisect (and not, say, marks a
+/// commit with a term like `started`).
+fn is_start(line: &str) -> bool {
+    line.strip_prefix("git bisect start")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// Where the last mark after the start is in the log's lines.
+fn last_mark_line(lines: &[&str]) -> Option<(usize, usize)> {
+    let start = lines.iter().rposition(|line| is_start(line))?;
+    let mark = lines
+        .iter()
+        .rposition(|line| line.starts_with("git bisect ") && !is_start(line))
+        .filter(|mark| *mark > start)?;
+    Some((start, mark))
+}
+
+/// The last mark made after the start.
+fn last_mark(log: &str) -> Option<BisectMark> {
+    let lines: Vec<&str> = log.lines().collect();
+    let (_, mark) = last_mark_line(&lines)?;
+    let (term, oid) = lines[mark].strip_prefix("git bisect ")?.split_once(' ')?;
+    Some(BisectMark {
+        term: term.to_owned(),
+        oid: Oid::new(oid.trim()),
+    })
+}
+
+/// A bisect log without its last mark after the start, and the comment
+/// lines Git wrote with it and after it; `None` when there is none.
+fn without_last_mark(log: &str) -> Option<String> {
+    let lines: Vec<&str> = log.lines().collect();
+    let (start, mark) = last_mark_line(&lines)?;
+    let mut cut = mark;
+    while cut > start + 1 && lines[cut - 1].starts_with('#') {
+        cut -= 1;
+    }
+    let mut kept = lines[..cut].join("\n");
+    kept.push('\n');
+    Some(kept)
 }
 
 /// The words of `BISECT_NAMES`: each in single quotes, a quote inside

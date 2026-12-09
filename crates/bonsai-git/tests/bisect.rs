@@ -319,3 +319,124 @@ fn a_path_bisect_follows_the_file_back_through_renames() {
     assert_eq!(state.found.unwrap().oid.as_str(), broke);
     repository.bisect_reset().unwrap();
 }
+
+#[test]
+fn takes_back_a_wrong_mark() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    let state = repository.bisect_start("main", &[&commits[0]]).unwrap();
+    assert_eq!(state.last_mark, None, "marks given at the start stay");
+    let first = state.current.clone().unwrap();
+    // The wrong answer for the commit being tested.
+    let wrong = if is_broken(root) {
+        BisectVerdict::Good
+    } else {
+        BisectVerdict::Bad
+    };
+    let state = repository.bisect_mark(wrong).unwrap();
+    let mark = state.last_mark.clone().unwrap();
+    assert_eq!(mark.oid, first.oid);
+    assert_eq!(
+        mark.term,
+        if wrong == BisectVerdict::Good {
+            "good"
+        } else {
+            "bad"
+        }
+    );
+
+    let state = repository.bisect_undo_mark().unwrap();
+
+    assert_eq!(state.last_mark, None);
+    assert_eq!(
+        state.current,
+        Some(first),
+        "Git picks the same commit again"
+    );
+    assert_eq!(state.candidates, 15);
+    assert!(repository.bisect_undo_mark().is_err());
+
+    // The search then finds the right commit.
+    let mut state = state;
+    while state.found.is_none() {
+        let verdict = if is_broken(root) {
+            BisectVerdict::Bad
+        } else {
+            BisectVerdict::Good
+        };
+        state = repository.bisect_mark(verdict).unwrap();
+    }
+    assert_eq!(state.found.unwrap().oid.as_str(), commits[10]);
+    // Even once found, the last mark can be taken back.
+    assert!(
+        repository
+            .bisect_state()
+            .unwrap()
+            .unwrap()
+            .last_mark
+            .is_some()
+    );
+}
+
+#[test]
+fn taking_back_a_mark_keeps_the_terms_and_scope() {
+    let (_dir, repository, commits) = fixture();
+    repository
+        .bisect_mark_commit_in(
+            &commits[15],
+            BisectVerdict::Bad,
+            BisectGoal::Fix,
+            &BisectScope {
+                first_parent: true,
+                paths: vec!["value.txt".into()],
+            },
+        )
+        .unwrap();
+    repository
+        .bisect_mark_commit(&commits[0], BisectVerdict::Good, BisectGoal::Fix)
+        .unwrap();
+    let state = repository.bisect_undo_mark().unwrap();
+    assert_eq!(state.goal, BisectGoal::Fix);
+    assert!(state.scope.first_parent);
+    assert_eq!(state.good.len(), 0);
+    assert!(state.bad.is_some());
+}
+
+#[test]
+fn taking_back_a_mark_keeps_the_range_when_the_branch_moves() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    repository.bisect_start("main", &[&commits[0]]).unwrap();
+    let verdict = if is_broken(root) {
+        BisectVerdict::Bad
+    } else {
+        BisectVerdict::Good
+    };
+    repository.bisect_mark(verdict).unwrap();
+    // main moves back while bisecting.
+    run(root, &["update-ref", "refs/heads/main", &commits[3]]);
+
+    let state = repository.bisect_undo_mark().unwrap();
+
+    assert_eq!(state.bad.unwrap().as_str(), commits[15]);
+    assert_eq!(state.candidates, 15);
+}
+
+#[test]
+fn a_failed_take_back_keeps_the_bisect() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    repository.bisect_start("main", &[&commits[0]]).unwrap();
+    let verdict = if is_broken(root) {
+        BisectVerdict::Bad
+    } else {
+        BisectVerdict::Good
+    };
+    let before = repository.bisect_mark(verdict).unwrap();
+    // An edit Git won't carry back to main.
+    std::fs::write(root.join("value.txt"), "edited\n").unwrap();
+
+    assert!(repository.bisect_undo_mark().is_err());
+
+    assert_eq!(repository.bisect_state().unwrap().unwrap(), before);
+}
