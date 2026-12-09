@@ -5,6 +5,638 @@ notes come from its section here, so a version bump must add one (see
 docs/releasing.md). Write for people using Bonsai: what they can do now and
 what got fixed, grouped by feature, with the pull requests in brackets.
 
+## 0.32.0 (2026-12-09)
+
+History gets new ways to put things right: move a branch's commits onto
+another branch, sign commits after the fact, fix an author everywhere it
+appears, take lines out of an earlier commit, and bisect for the commit
+that fixed something. Merges and rebases say whether they'll conflict
+before you start, conflicts can be resolved by editing the text by hand,
+and a branch can be fast-forwarded or rebased without switching to it.
+Force pushes no longer overwrite commits you only fetched. Stashes can
+take just the staged changes or the lines you select, Blame can skip a
+reformatting commit, and diffs mark code that moved. Azure DevOps joins
+GitHub, GitLab, Bitbucket and Gitea as a fifth host, and one Inbox
+covers every account. Pull requests say exactly why they can't merge
+yet, take comments on several lines, and keep unsent comments when you
+quit. CI Runs come to Gitea and Forgejo, show whole logs, approve
+deployments, and tell you when the CI for your push fails. Clone works
+with any Git server URL, a folder can be split into its own repository,
+and a repository can be saved as one bundle file and cloned from it. Big
+repositories stop stalling: selecting 10,000 changes went from 953 ms to
+3.4 ms, and a 10,000-file diff from 16 s to 7 ms. Two polish passes over
+the redesign show the next step on every screen and bring the newest
+screens in line.
+
+### History
+
+- **Move Commits from Here onto ›.** Right-click a commit to move it,
+  and every later commit on your branch, onto another branch. Earlier
+  commits stay where they were. Use it when a branch was started from
+  the wrong place, or when the branch yours was stacked on was
+  squash-merged and a plain rebase would replay its commits again.
+  Uncommitted changes are kept, and ⌘Z undoes the move. (#239)
+- **Sign Commits from Here.** Re-creates a commit and every later one on
+  your branch, signed with the key Git is set up with (OpenPGP, SSH or
+  X.509), so they show as Verified. Use it when signing was off, or when
+  a repository starts requiring signed commits. Bonsai checks that
+  signing works before anything moves. If it fails partway, the branch
+  is put back as it was. Branches stacked on it move along. (#247)
+- **Fix Authors in History** (Tools › Rewrite and secure) changes a name
+  or email on every commit and tag, such as a work email used in a
+  personal project. Pick from every identity in the history, with its
+  commit and tag counts, review what will change and type the
+  repository's name to confirm. Commits before the first change keep
+  their hashes and signatures. A backup is made first, with Restore
+  Original History, and pushed branches can be force pushed from the
+  same sheet. (#244)
+- **Change a commit's author.** Edit Commits (and "Change its message or
+  author" in History's menu) has an Author field above the message,
+  prefilled with `Name <email>`. Leave it as it is to keep the author.
+  (#258)
+- **Change a commit's date, or make it yours.** Reword's editor has a
+  Date field, which sets both the author and committer date, and a Use
+  Mine button that fills in your own name and email. (#285)
+- **Remove from Commit.** Select lines in a commit on the current branch
+  and choose Remove from Commit. The lines are taken out of that commit,
+  and they stay in your files, staged, so nothing is lost. ⌘Z undoes it.
+  (#312)
+- **Cherry-pick with Options** in History's commit menu, for one commit
+  or several: Note the Original in the Message (`git cherry-pick -x`),
+  or Apply Changes without Committing, which leaves them staged so you
+  can commit them your own way. It refuses when you have staged work, so
+  your own changes never get mixed in. (#265)
+- **Cherry-pick › Onto Another Branch** copies one commit or several
+  onto a local branch without switching to it or touching your files.
+  Author, date and message are kept. If a commit would conflict, nothing
+  changes, and the message names the commit and its files. ⌘Z undoes it.
+  (#322)
+- **Test each commit** in Edit Commits: give a command such as `cargo
+  test` and Bonsai runs it after every commit it replays. When it fails,
+  the rebase pauses on that commit with the command's output, so you can
+  fix it and continue. (#267)
+- **Find the Fix.** Bisect can look for the commit that fixed something,
+  not just the one that broke it: right-click commits and choose Find
+  the Fix › Mark as Fixed or Mark as Broken. The bisect bar and Run
+  Command use the same words. (#279)
+- **Bisect what History shows.** With First Parents Only on, Bisect
+  searches along the main line, so a bad merge is found as the merge and
+  not as a commit inside the merged branch. With a `path:` filter it
+  searches only the commits that touch that path, and follows a single
+  file back through renames. The bisect bar says which is active. (#309)
+- **Search filters.** History's search now says "Search commits". A
+  filter button beside it lists `author:`, `path:`, `since:` and
+  `code:`, and adds the one you pick to the search. (#253)
+- **`changed:` search** finds commits whose added or removed lines match
+  a regular expression (`git log -G`), which catches edits `code:`
+  misses. A broken pattern gets a plain explanation. (#278)
+- **`committer:` and `until:` search.** `committer:` finds commits by
+  who committed them, and `until:` finds commits older than a date.
+  `since:` and `until:` take a unit, so `until:3 months` reads as three
+  months ago. The filter button lists both. (#321)
+- **Hide Merges and Only Branch Tips and Tags** in History's scope menu.
+  Hide Merges shows a flat list with no merge commits. Only Branch Tips
+  and Tags hides the commits in between and leaves an outline of
+  releases and branch tips. (#321, #338)
+- **A commit's pull requests.** History's commit details show the pull
+  requests that contain the commit. Click one to open it in Pull
+  Requests, or use Show Pull Request #n in the commit menu. Open Pull
+  Request from Here… makes a branch at the commit without switching to
+  it, pushes it and opens New Pull Request. (#297)
+- **Which merge brought a commit in.** Commit details say which merge
+  brought a commit into the main line, such as "Merged into main via
+  9efed21". Click it to show that merge in History. (#310)
+- **How a merge resolved its conflicts.** Merge commits get a Brought In
+  / Conflict Resolutions switch. Conflict Resolutions shows what the
+  merge's author changed, compared with what Git would have produced on
+  its own. A merge with nothing to resolve says "Merged cleanly". It
+  needs Git 2.36 or later. (#307)
+- **Patch series.** Select several commits and copy them as one patch
+  series, or save them as numbered patch files. Apply Patch takes
+  several files and applies them in order, all or nothing. (#269)
+- **Compare picks what's missing.** Compare marks commits the base
+  already has under another hash, and Cherry-pick N Missing picks the
+  rest. (#275)
+- **Show What the Last Pull Brought In** (Pull menu, Tools and ⌘K) opens
+  Compare on the commits your last pull added. (#274)
+- **Fetch older commits a few at a time.** A shallow clone's History
+  ends with Fetch older commits: 100 · 1,000 · All, instead of only
+  offering the whole history, which can take a long time in a large
+  repository. (#336)
+
+### Merging, rebasing and conflicts
+
+- **See conflicts before you merge.** Right-click a branch, remote
+  branch or tag, and badges beside Merge and Squash Merge read "No
+  conflicts", "1 conflict", "Fast-forward" or "Already merged". Rebase
+  says where it would first stop, such as "Stops at 2 of 4". Dropping a
+  branch onto the current one shows the same in its dialog, with the
+  file names. Nothing in your files is touched. The merge badges need
+  Git 2.38 or later, and the rebase detail 2.40. (#298, #322)
+- **Merge with Options…** in a branch's menu. For lines both branches
+  changed, choose Stop to Resolve, Keep Mine or Take Theirs. Ignore
+  whitespace changes stops reindenting from conflicting. Stop before
+  committing leaves the merge staged in Changes to look over, under a
+  "Merge ready to commit" banner. The same options are in the dialog you
+  get by dropping a branch, for Merge and Squash. (#302)
+- **Merge several branches at once.** Merge with Other Branches into
+  <current>… in a branch's menu opens Merge Branches. Tick the branches
+  to bring in, and they come in through one merge commit. If they
+  conflict, nothing changes, and the notice says to merge them one at a
+  time. (#287)
+- **Join unrelated histories.** When Git refuses to merge a branch that
+  shares no commit with yours, such as an imported project, the notice
+  explains why and offers Merge Anyway. (#287)
+- **Keep merge commits when rebasing.** When a branch merged in work the
+  new base doesn't have yet, Rebase keeps those merges, with a Keep
+  merge commits checkbox that says what each choice does. (#270)
+- **Change the rest of a paused rebase.** While a rebase is paused on a
+  conflict or an Edit stop, Changes shows Steps…. Reorder the steps
+  still to come, or change each to Pick, Edit, Squash, Fixup or Drop,
+  then Save Steps and carry on. Abort Rebase still undoes the whole
+  rebase. (#315)
+- **Edit a conflict by hand.** When neither side is right, Edit… beside
+  Ours, Theirs and Both opens the conflict's text. Use This Text
+  resolves it with exactly what you typed, and the region reads "Edited
+  by hand". Line endings are kept, and text that still has conflict
+  markers is refused. (#255)
+- **Show the original in conflicts** (Repository Settings › Merging:
+  Global, On or Off). With it on, each conflict also shows the lines as
+  they were before either side changed them, labelled "Original", so you
+  can see what each side did. (#304)
+- **Forget and Choose Again.** When Git fills in a conflicted file from
+  a resolution it remembered, the resolver now says so. Forget and
+  Choose Again brings the conflict back, ready to resolve differently,
+  so a wrong resolution isn't replayed on every rebase. Repository
+  Settings shows how many resolutions Git remembers, with Forget All.
+  (#293)
+
+### Branches, remotes and worktrees
+
+- **Safer force push.** Bonsai now checks that the remote's commit is in
+  your branch (or an earlier version of it) before force pushing, so a
+  background fetch can't make you overwrite a colleague's commits you
+  never looked at. When it stops a push, Overwrite… says how many
+  commits would be deleted and asks first. (#277)
+- **Push with Options…** in the Push menu (Publish with Options… for a
+  branch that isn't published yet). GitLab remotes get checkboxes: skip
+  the branch pipeline, or open a merge request, which can be a draft,
+  merge when the pipeline succeeds and delete the branch once merged.
+  Any remote takes other options, one per line. A remote that doesn't
+  accept them gets a plain notice with Push Without Options. (#290)
+- **Push Up to Here** in History's commit menu pushes the current
+  branch's commits up to that one and keeps the later ones local, for
+  when the newest aren't ready to share. (#305)
+- **Submodule commits get pushed first.** A push that points at
+  submodule commits nobody else can fetch is stopped. Push Submodules
+  First pushes them, then pushes your branch again. When that can't
+  work, Bonsai says which submodule and why, and offers Push Without
+  Them. (#335)
+- **Push to other remotes.** The Push menu lists each other remote for
+  the current branch, plus Push to All N Remotes for mirrors and
+  backups. It reports any remote that refused. (#280)
+- **Fetch from one URL, push to another.** Edit URLs… in a remote's
+  menu has Fetch from and Push to fields, for example fetching over
+  HTTPS and pushing over SSH. Create Pull Request and Fork follow the
+  push URL, so a remote that pushes to your fork opens pull requests
+  from it. (#342)
+- **Update a branch without switching to it.** A branch's menu offers
+  Fast-Forward to {upstream} when the branch is behind its upstream and
+  has nothing of its own, and Rebase <branch> onto <current> for a local
+  branch. Your files, and whatever you're working on, stay as they are.
+  If any commit would conflict, the rebase doesn't move the branch, and
+  the message names the commit and files. ⌘Z undoes the rebase. (#301,
+  #329)
+- **New Branch can start with no history.** New Branch has a choice of
+  With History, Empty or Files Only. Empty has no commits and no tracked
+  files, for something like a docs or `gh-pages` branch. Files Only
+  stages the current files for a first commit with none of the history
+  before it, for example to publish a project without its past. (#289)
+- **Recent branches first.** Switch Branch (⌘B) starts with a Recent
+  group of up to five branches you used last. Switch to Previous Branch
+  (⌘⌥B, the Repository menu and ⌘K) goes back to the branch you were on
+  before. (#311)
+- **Clean Up Branches finds squash-merged branches.** Branches whose
+  pull requests were squash- or rebase-merged are now found, though
+  their commits never reach main. Each row says where the work landed,
+  such as main or origin/main. The less certain ones start unticked.
+  (#318)
+- **Sync All Tags with a remote** pushes the tags only you have and
+  fetches the ones only the remote has. Tags that differ on each side
+  are listed and left alone; nothing is forced. (#276)
+- **Check Tag…** in an annotated tag's menu shows who made the tag and
+  when, its message, and whether its signature holds up: Verified,
+  Untrusted key, Bad signature, Can't check or Not signed, each with
+  what it means and what to do. Show in History goes to the tagged
+  commit. (#292)
+- **Move a tag, and replace it on a remote.** Move Tag Here › in
+  History's commit menu moves a tag to that commit. An annotated tag
+  keeps its message and is signed again if it was signed, and ⌘Z brings
+  the original back. Replace on origin… in a tag's menu pushes your tag
+  over the remote's, after showing where the remote's tag points. A tag
+  someone else moved meanwhile is left alone. (#334)
+- **Worktrees:** Move…, Lock and Unlock in a worktree's menu, and Find
+  Moved Folder… reconnects one whose folder was moved by hand. (#271)
+- **Custom commands.** Add your own shell commands in Settings, for the
+  repository, a commit, a branch or a file. They show in a Custom
+  Commands submenu and the palette, and get what you chose as
+  `$BONSAI_COMMIT`, `$BONSAI_BRANCH` or `$BONSAI_FILE`. (#273)
+
+### Repositories
+
+- **Split Folder into New Repository.** Right-click a folder in Files
+  (or use Tools › Rewrite and secure) to make a new repository from it.
+  Its history is the current branch's history of just that folder, with
+  the folder's contents at the root. The new repository opens in a tab,
+  and the original isn't changed. (#261)
+- **Clone from any Git server.** Paste a URL and Clone checks it as you
+  go: "Found. Default branch main · 12 branches, 4 tags.", or what's
+  wrong (not found, credentials refused, SSH key, unreachable). Pick a
+  branch or tag, and This branch only clones just that one. Self-hosted,
+  SSH-only and plain HTTPS servers all work, with no account needed.
+  (#259)
+- **Find repositories anywhere.** On GitHub, GitLab and Gitea/Forgejo
+  the repository browser on Welcome switches between Mine, Starred and
+  Everywhere (every repository you can see on the host), with an
+  Organization menu. Rows show stars and language. (#259)
+- **Subtrees…** (Tools, the Repository menu and ⌘K) keeps another
+  repository's files in a folder of this one, with its history. Add
+  brings a branch of another repository into a new folder, Pull merges
+  what's new on that branch, and Push sends your commits to the folder
+  back to it. Subtrees already here are listed, including ones added
+  outside Bonsai. Unlike a submodule, everyone who clones gets the
+  files. (#288)
+- **Check for Damage** (Tools › Recover and ⌘K) looks for missing or
+  corrupt objects in the background and says what it found, with advice
+  on what to do next. Objects that are intact but malformed, and
+  oddities Git tolerates, are listed separately. (#337)
+
+### Bundles
+
+- **Save as Bundle…** (Tools › Workflow, the Repository menu and ⌘K)
+  writes every local branch and tag, with all their history, into one
+  `.bundle` file and checks it. Use it for a backup, or to move a
+  repository to another Mac without a server. Remote-tracking branches,
+  stashes and notes aren't included. (#252)
+- **Clone from a bundle.** Clone Repository takes a `.bundle` file as
+  its URL, with Choose Bundle… to pick one. (#252)
+
+### Changes and committing
+
+- **Stage part of a new file.** Select lines in an untracked file's diff
+  and choose Stage Lines, or use a hunk's Stage button. Only those lines
+  are staged, and the rest of the file stays unstaged. (#341)
+- **Commit says what's missing.** The Commit button no longer just greys
+  out. Its tooltip says "Stage a file to commit" or "Write a summary to
+  commit", and clicking it without a summary takes you to the summary.
+  (#253)
+- **Stage and Unstage are always on the row.** Discard appears when you
+  hover over or select a file. (#253)
+- **Leftover conflict markers are caught.** When a file being committed
+  still has `<<<<<<<`, `=======` or `>>>>>>>` lines, Bonsai warns "This
+  commit may still have conflict markers", names each file and where its
+  first marker is, and offers Cancel and Commit Anyway. (#330)
+- **Secrets files stand out.** An unstaged or untracked file that looks
+  like it holds secrets (`.env`, private keys, keystores, credentials
+  files, Terraform state) shows a warning shield. An untracked one's
+  menu starts with Add to .gitignore. A tracked one's tooltip points to
+  Purge from History, in case it was ever pushed. (#254)
+- **Ignore a file just for me.** Ignore "file" Just for Me in an
+  untracked file's Ignore submenu ignores it on this Mac only, with
+  nothing to commit. Remove Ignored Files now shows, under each file,
+  which rule ignores it and where that rule is, such as `.gitignore:3
+  *.log`. (#306)
+- **Make Executable and Make Not Executable** in the Changes menu, for
+  one file or several. The diff names the change ("Made executable", "No
+  longer executable") instead of showing raw `old mode / new mode`
+  lines. (#327)
+- **Convert Line Endings ›** To LF or To CRLF in the Changes menu, for
+  one file or several. When a file's only change is its line endings,
+  the diff says "Only line endings changed", from what to what, instead
+  of showing every line removed and added. Show Changed Lines shows them
+  anyway. When Git sets the endings itself, Bonsai says so. (#328)
+- The icon buttons beside Commit (Absorb, Add co-author, Close an issue
+  and Recent messages) now say what they do when you hover over them.
+  (#251)
+
+### Stashes
+
+- **Stashes you can act on.** A stash's diff says where and when it was
+  stashed ("Stashed on main · 49 s ago"), with Apply and Apply and Drop
+  buttons. It's titled with the stash's message instead of Git's "On
+  main: …". Pop in the stash menu is now called Apply and Drop. (#251,
+  #253)
+- **Stash only staged changes.** Stash Changes has an Only staged
+  changes box. It puts aside just what's staged and leaves unstaged
+  edits and untracked files where they are. It needs Git 2.35 or later.
+  (#300)
+- **Stash Lines.** Select unstaged lines in a file's diff and choose
+  Stash Lines. Only those lines go into a new stash, and everything else
+  stays as it was. ⌘Z drops the stash and puts the lines back. (#314)
+- **Apply, Keeping What Was Staged** in a stash's menu brings the files
+  that were staged when you stashed back staged, instead of every change
+  landing unstaged. If the staged part no longer applies, nothing
+  changes, and Bonsai suggests plain Apply. (#333)
+- **Find Dropped Stashes** in Reflog lists stashes that were dropped or
+  cleared but are still in the repository, with Restore. (#266)
+
+### Blame
+
+- **Blame through moved lines.** A Moved lines switch in Blame's header
+  (Off, In File, Across Files) credits code to the commit that first
+  wrote it, not the one that moved it, and names the file it came from.
+  (#281)
+- **Skip in Blame** tells Blame to look past a commit such as a
+  reformat, so each line shows the commit before it. It's in History's
+  commit menu, and on a run of lines in Blame when you hover over it.
+  The commit is added to `.git-blame-ignore-revs`, which GitHub and
+  GitLab read too, and the change shows in Changes, ready to commit.
+  (#316)
+- **Ignore whitespace.** With this switch on in Blame's header, a commit
+  that only reindented a line or changed its spacing doesn't take the
+  credit. The setting is remembered. (#332)
+- **Where did this line go?** When Blame shows an older version of a
+  file, point at a line and click Where did this line go?. Bonsai
+  follows it forward and answers "Changed or removed in abc1234", which
+  opens that commit in History, or "Still in the current commit, at line
+  N", naming the new file if it was renamed. (#326)
+
+### Diffs and files
+
+- **Clearer file headers** in History, Compare, stashes and Changes: the
+  file's name, its folder, whether it was added, deleted or renamed, and
+  its +/− line counts, with the full path on hover. A rename reads old →
+  new. A long name is shortened so the counts and file actions stay in
+  view. (#254)
+- **Moved lines are marked.** Diffs mark code that moved without
+  changing, in the same file or another, with a blue tint over the usual
+  red or green. It's on by default, and Mark Moved Lines in the diff
+  pane's More menu turns it off. (#296)
+- **Show Whole Functions** in the More menu shows each change with the
+  whole function around it, instead of three lines either side. The
+  choice is remembered. (#294)
+- **Hide Blank Line Changes and Hide Lines Matching…** in the More menu
+  hide changes made only of empty lines, or only of lines that match a
+  pattern, such as version bumps or import shuffles. While something is
+  hidden, a strip says so and offers Show All. (#319)
+- **Files shown converted to text.** For a file Git shows converted to
+  text, such as an office document or an SQLite file, the diff now says
+  so and turns off line and hunk actions, which could never apply to the
+  real file. Show as Stored and Show Converted switch between the two.
+  (#340)
+- **Search file contents your way.** Files' content search has Match
+  Whole Words and Use Regular Expression beside the box, and results
+  highlight what matched. A pattern that isn't valid gets a plain
+  explanation. (#295)
+- The diff pane shows a focus ring when you reach it with the keyboard.
+  (#254)
+
+### Pull requests and hosting
+
+- **Why it can't merge yet.** Instead of "Ready to merge" when the host
+  would refuse, a "Before this can merge" box lists each reason with
+  what to do: conflicts with the base (Resolve Locally merges the base
+  for you so they show in Changes), a branch that's out of date (Update
+  Branch), failing or missing required checks by name, missing approvals
+  ("1 of 2"), changes requested, unresolved conversations, and the
+  host's own rules. With a GitHub merge queue, Merge becomes Add to
+  Merge Queue and then shows the queue position. GitHub, GitLab,
+  Gitea/Forgejo and Azure DevOps. (#264)
+- **More in the merge box.** Edit Commit Message is prefilled the way
+  the host would write it. Delete branch starts from the host's own
+  setting, and unticked means keep; for a pull request from a fork, the
+  fork's own choice decides. A branch that moved since you looked isn't
+  merged, and Bonsai says so. After merging the branch you have checked
+  out, Switch to {base} and Clean Up… tidies up. (#297, #313, #320)
+- **Change a pull request's base** from the Merge Into menu on its base
+  branch. GitHub commit statuses, from Jenkins and other outside CI, now
+  show with the checks. (#297)
+- **Comment on several lines.** In a pull request's Files tab, drag
+  across lines or Shift-click the last one, then comment on the range.
+  The right-click menu has Comment on Lines 19–23 and Suggest a Change,
+  which suggests a replacement for all of them. GitHub, GitLab and Azure
+  DevOps. (#291)
+- **Attach images and files to comments.** An Attach button in the
+  comment box, and under New Pull Request and New Issue descriptions,
+  uploads a file; dropping or pasting one works too. GitLab,
+  Gitea/Forgejo and Azure DevOps; GitHub and Bitbucket offer no way to
+  upload. Comments and descriptions show the host's own images inline.
+  (#308)
+- **Reviewers and labels when opening a pull request.** New Pull Request
+  has a Reviewers · Assignees · Labels · Milestone row, with code owners
+  of the changed files listed first. (#272)
+- **Manage reviewers.** The reviewers row shows each person or team with
+  where their review stands: Pending, Approved, Changes requested,
+  Commented, Dismissed or Declined. A reviewer's menu has Remove
+  Reviewer, Re-request Review and Dismiss Review…. Request Review lists
+  teams where the host has them. (#324)
+- **Open pull requests stay fresh.** An open pull request used to be
+  read once. Its conversation, files, commits and checks now update when
+  it changes, on Reload and when you come back to the window. Reload
+  keeps your selection, scroll position and what you've typed. (#323)
+- **Unsent comments survive quitting.** Held review comments and unsent
+  replies are saved, and come back when you reopen the pull request or
+  issue. One written on an older commit is marked "Older commit · Not
+  sent" and left out of the review. (#323)
+- **Search the host from the filter.** The pull request and issue filter
+  still matches what's loaded at once. When you pause typing, it also
+  searches the host for more. `author:`, `label:` and `milestone:`
+  narrow the search. Azure DevOps pull requests filter only what's
+  loaded. (#286)
+- **One Inbox for every account.** Notifications from every signed-in
+  account show in one Inbox and are counted on the Dock icon, with mark
+  read and mark all read for each host. Bitbucket Cloud and Azure DevOps
+  have no notifications of their own, so for them the Inbox shows pull
+  requests waiting for your review, and comments, approvals, change
+  requests and failed builds on your own. (#286, #317)
+- **Token health in Accounts.** Accounts shows each token's kind, scopes
+  and expiry, warns when it expires within 14 days, and lists what
+  Bonsai can't do with it. When a host refuses a request, Bonsai names
+  the missing scope or permission, or says "Authorize this token for
+  SSO", instead of a bare 403. (#303)
+- **Viewed files stay in step with GitHub.** The Viewed boxes in a pull
+  request's Files tab show and save GitHub's own viewed state. Files
+  changed since you viewed them unfold and say so, and Changes Since
+  Your Last Review opens just what's new. GitHub pull requests now list
+  all their changed files, up to GitHub's 3,000, not just the first 100.
+  (#259)
+- **Resolve Locally for forks.** Pull requests from forks can be checked
+  out and merged with their base locally on GitHub, GitLab and Gitea,
+  with a warning when the author hasn't allowed maintainers to push.
+  (#268)
+- **GitLab and Gitea reviews catch up:** reactions on comments, GitLab
+  comments sent as one review, Request Changes on GitLab 19.2 and later,
+  and Attach Files on GitLab releases. (#272)
+- **Edit releases.** Change a release's title and notes, and on GitHub
+  and Gitea its Draft and Pre-release state, so turning Draft off
+  publishes it. Generate Notes fills in the notes, and Attach Files
+  uploads files to a GitHub or Gitea release. (#250)
+- **Azure DevOps.** Connect an organization on dev.azure.com (or
+  `{org}.visualstudio.com`) with a personal access token. Browse and
+  clone its repositories, and work with pull requests: create (also as
+  drafts), review with line comments, approve or request changes, and
+  complete with merge, squash or rebase. CI Runs shows Azure Pipelines
+  builds with their jobs and logs, and Issues shows Azure Boards work
+  items. `#123` links to work item 123. (#257)
+- **Azure DevOps Server.** Connect an on-premises collection (2020 and
+  later) as well as dev.azure.com. (#268)
+- **Azure DevOps catches up.** Request reviews from the project's team
+  members, use Convert to Draft and Mark Ready, and set auto-complete
+  with Merge When Checks Pass. Welcome lists Review Requests and Your
+  Pull Requests across the organization's projects. You can edit and
+  delete your own comments. (#291)
+- **Bitbucket Cloud catches up.** Request reviewers from the workspace's
+  members, use Convert to Draft and Ready for Review, fork a repository
+  into your workspace, and see your pull requests on Welcome. (#245)
+- **Keeping up with Bitbucket's changes.** Browsing your Bitbucket
+  repositories to clone works again, after Bitbucket retired the API it
+  used. Bitbucket removed its issue tracker, so Issues now says the
+  repository has none. Review Requests on Welcome and the To Review
+  filter are hidden for Bitbucket, which offers no way to list them.
+  (#245)
+
+### CI Runs
+
+- **CI Runs on Gitea and Forgejo**, including Codeberg and self-hosted
+  servers. See runs, their jobs and each job's log, re-run a run, and
+  start a workflow on the current branch from the Run menu. Cancel works
+  on Forgejo; Gitea has no way to cancel yet. History's CI marks show on
+  these hosts too. (#243)
+- **Read a job's whole log.** A log viewer shows the full log with
+  collapsible step groups, error lines highlighted with a list to jump
+  between them, and ⌘F to find. (#286)
+- **Know when your CI finishes.** After you push a branch from Bonsai, a
+  notification tells you when that commit's CI fails. Clicking it opens
+  CI Runs at that run, with the failed job's log. A notification when it
+  passes can be turned on in Settings › Notifications. (#323)
+- **Approve deployments.** A run waiting on a protected environment
+  reads "Waiting for approval: production". Its details show who may
+  approve, with a comment field and Approve and Deploy or Reject.
+  GitHub, GitLab (Premium and Ultimate) and Azure DevOps. (#313)
+- **Run Workflow asks for inputs.** Starting a run asks for the
+  workflow's inputs (text, number, checkbox or choice), with their
+  defaults, on all five hosts. Bitbucket custom pipelines and Azure
+  DevOps pipelines are now in the Run menu. GitLab manual jobs show as
+  waiting, with a Run button, instead of Skipped. (#291, #303)
+- **CI artifacts and annotations.** A run lists its artifacts with their
+  size and how long they're kept, and Download saves one and shows it in
+  Finder (GitHub and GitLab). A failed GitHub job lists its annotations;
+  click one to open the file at that line. (#250)
+- **Artifacts on more hosts.** Runs list and download their artifacts on
+  Azure DevOps, Gitea 1.24 and later, and Forgejo 16 and later. (#323)
+
+### Performance
+
+- **Selecting all 10,000 changes:** 953 ms → 3.4 ms. In a repository
+  with 100,000 commits and 10,000 changes, opening went from 78 ms to 64
+  ms and refreshing from 78 ms to 44 ms. (#246, #260)
+- **Diff hunks:** working them out for a 10,000-file diff went from
+  about 16 s to 7 ms (a 500-file diff took 160 ms), and it happens off
+  the main thread, so the window stays responsive. (#242)
+- **A pull request's Files tab:** 6.9 ms → 0.33 ms a frame for 100 files
+  of 500 lines, and 6.5 ms → 0.005 ms for one 50,000-line file. Lists of
+  1,000 pull requests or issues: 0.28 ms → 0.0001 ms a frame. (#248)
+- **History's ↑ unpushed marks** no longer walk the upstream's whole
+  history each time a page loads. With all of a 100,000-commit history
+  loaded they take 6 µs. (#246)
+- **Less waiting on the main thread.** Selecting many commits in History
+  is a lookup instead of a scan of every loaded commit. Typing in the
+  Files filter no longer rebuilds the tree in the foreground. Repository
+  Settings opens at once, and switching period in Insights is instant.
+  (#241)
+- **Fewer requests to hosts.** Opening a pull request sends fewer
+  requests and makes the ones that don't depend on each other together.
+  Line comments and viewed files load when the Files tab shows. Data
+  that hasn't changed on the host isn't downloaded again, which on
+  GitHub also doesn't count against your rate limit. (#325)
+- The sidebar no longer copies the whole repository state every frame.
+  (#240)
+
+### Fixes
+
+- **Absorb** no longer risks writing the wrong lines into a file that
+  Git shows converted to text. The commit checks for secrets and
+  conflict markers read such files as they're stored, too. (#340)
+- The commit checks for secrets and large files now also run on a
+  repository's first commit when it commits every change. (#330)
+- Applying a stash while files still have conflicts says so plainly,
+  instead of reporting that the stash conflicted. (#333)
+- Fetching all of a shallow clone's history uses the remote the current
+  branch tracks. Before, it could deepen the wrong remote or do nothing.
+  (#336)
+- Blame's header wraps in a narrow pane, instead of pushing its
+  controls, the close button included, out of view. (#332)
+- Long pull request conversations show their newest comments, instead of
+  stopping at the first 100. (#297)
+- Marking an item read in the Inbox's Everywhere view no longer crashes.
+  (#317)
+- Large downloads from a host, such as a long CI log, no longer time out
+  early. (#286)
+- Attaching a large file to a release no longer reads it all into memory
+  first. (#264)
+- **Staging lines and hunks during a merge** works again for the file
+  listed before a conflicted one, whose hunks were hidden. Staging part
+  of a file whose type changed, or of swapped renames, picks the right
+  part. (#249)
+- Git settings such as `diff.noprefix`, `diff.mnemonicPrefix` and
+  `diff.submodule` no longer break staging lines, Absorb or the commit
+  guard. Absorb skips submodule changes instead of failing, and file
+  names with quotes or control characters are read correctly. (#249)
+- **Purge from History** refuses a shallow clone, where a force push
+  would cut the remote's history short, and no longer offers an Undo
+  that points at commits it removed. Its backup is the way back. (#244)
+- Requests to hosting services are stricter: a request body is never
+  read as a file name, and a token is never sent on to another host when
+  a request is redirected. (#250)
+- Editing a Bitbucket pull request's title, description, reviewers or
+  draft state can no longer clear its other fields. (#245)
+
+### Look and feel
+
+- **A tidier History menu.** The commit menu fits the window again:
+  Copy, Export, Cherry-pick and Rewrite are submenus, and every rewrite
+  says what it does. (#282)
+- **Notices say what happened.** "Moved 2 commits from feature onto main
+  · Undo with ⌘Z" instead of the command's name. (#282)
+- **Merge only when you can.** While "Before this can merge" lists
+  anything, Merge is inactive and says what's left. Merge When Checks
+  Pass comes first when only checks or reviews are outstanding, admins
+  can still Merge as Admin, and the merge box has one layout everywhere.
+  (#284)
+- **Pull request diffs match the rest of Bonsai,** with line numbers and
+  no raw `@@` lines. Since Your Review opens Compare with a way back to
+  the pull request and plain labels. (#284)
+- **Editing a conflict by hand** uses the code font, and its buttons are
+  Edit Text and Choose Again. (#282)
+- **Clone explains itself.** The Branch row is always there, Clone stays
+  inactive until the URL is found, and a bundle clones the branch it
+  shows as its default. (#282)
+- **One inactive look.** Buttons you can't use yet are all grey with a
+  reason on hover, including destructive confirms. "Reveal in Finder" is
+  now "Show in Finder" everywhere. (#282)
+- **Hosted pages line up.** Headings show their count the same way, CI
+  wording is consistent ("Re-run Failed Jobs", "Run Workflow…"), Azure
+  DevOps work items show their type and state as text, and the remote
+  browser's Everywhere tab explains each state. (#284)
+- **Settings stays in view.** The title and Done stay put while the
+  sections scroll, so the sheet fits short windows, and it's placed like
+  Accounts. Settings › Git says which Git Bonsai uses and where it was
+  found. (#251, #254)
+- **Clearer dark mode.** Menus and the command palette stand apart from
+  the window behind them. (#254)
+- **One name per page.** Command Log drops its second "Activity" heading
+  and shows the command count instead ("No commands yet" when empty, and
+  no more "1 commands"). Recover Lost Commits is headed "Everywhere HEAD
+  has been", with an "Only lost commits" switch. (#253)
+- **Empty panes look alike.** Command Log and Recover Lost Commits say
+  what to pick when nothing is selected, the same way Files and diffs
+  do. (#251, #253)
+- On Welcome, with no account yet, a Connect an Account… button sits
+  under the sentence that explains it. (#253)
+- The Pull menu marks the chosen mode with a check like other menus, the
+  palette's Go to heading is in sentence case, and the Compare summary
+  is a quieter card. (#251, #254)
+
 ## 0.31.0 (2026-12-03)
 
 A redesign from the ground up. Bonsai has its own look, a sidebar built
