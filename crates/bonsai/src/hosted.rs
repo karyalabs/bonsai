@@ -552,6 +552,60 @@ pub enum Involves {
     Assigned,
 }
 
+/// Whether `item` belongs in the list under `involves`, for the account
+/// `me`.
+fn involves_me(item: &Item, me: Option<&str>, involves: Involves) -> bool {
+    let Some(me) = me else {
+        return involves == Involves::Everyone;
+    };
+    match involves {
+        Involves::Everyone => true,
+        Involves::Mine => item.author.username.eq_ignore_ascii_case(me),
+        Involves::ReviewRequested => item
+            .pull
+            .as_ref()
+            .is_some_and(|pull| pull.reviewers.iter().any(|r| r.eq_ignore_ascii_case(me))),
+        Involves::Assigned => item.assignees.iter().any(|a| a.eq_ignore_ascii_case(me)),
+    }
+}
+
+/// What the list shows of the loaded items, and the counts its header
+/// shows, worked out when the items, whose they are or the query change
+/// rather than on every frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ListCache {
+    /// The positions in the items of those shown, in order.
+    shown: Vec<usize>,
+    /// Each item's position in the items, by number: the first, should a
+    /// page repeat one.
+    positions: std::collections::HashMap<u64, usize>,
+    /// Pull requests waiting on the account's review.
+    to_review: usize,
+    /// Issues assigned to the account.
+    assigned: usize,
+    /// Open items, drafts included.
+    open: usize,
+    /// Whether an item has changed since, so the list and counts may be
+    /// out of date. Positions stay right: items keep their numbers.
+    stale: bool,
+}
+
+impl ListCache {
+    fn new(items: &[Item], me: Option<&str>, involves: Involves, query: &str) -> Self {
+        let mut cache = Self::default();
+        for (i, item) in items.iter().enumerate() {
+            cache.positions.entry(item.number).or_insert(i);
+            if involves_me(item, me, involves) && matches_query(item, query) {
+                cache.shown.push(i);
+            }
+            cache.to_review += usize::from(involves_me(item, me, Involves::ReviewRequested));
+            cache.assigned += usize::from(involves_me(item, me, Involves::Assigned));
+            cache.open += usize::from(matches!(item.state, ItemState::Open | ItemState::Draft));
+        }
+        cache
+    }
+}
+
 const FILTERS: [(StateFilter, &str); 3] = [
     (StateFilter::Open, "Open"),
     (StateFilter::Closed, "Closed"),
@@ -581,22 +635,29 @@ impl ViewedFiles {
     }
 
     /// The file and its diff, so a changed diff reads as not viewed.
+    /// Saved marks must keep matching, so this must not change.
     fn mark(file: &ChangedFile) -> String {
         // FNV-1a: stable across runs and builds, unlike std's hasher.
-        let text = file.patch.as_deref().map_or_else(
-            || format!("{}+{}-{}", file.path, file.additions, file.deletions),
-            str::to_owned,
-        );
-        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
+        let fnv = |bytes: &[u8]| {
+            bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+            })
+        };
+        let hash = match &file.patch {
+            Some(patch) => fnv(patch.as_bytes()),
+            None => fnv(format!("{}+{}-{}", file.path, file.additions, file.deletions).as_bytes()),
+        };
         format!("{}\u{0}{hash:016x}", file.path)
     }
 
     fn contains(&self, key: &str, file: &ChangedFile) -> bool {
+        self.contains_mark(key, &Self::mark(file))
+    }
+
+    fn contains_mark(&self, key: &str, mark: &str) -> bool {
         self.marks
             .get(key)
-            .is_some_and(|marks| marks.contains(&Self::mark(file)))
+            .is_some_and(|marks| marks.contains(mark))
     }
 
     fn set(&mut self, key: &str, file: &ChangedFile, viewed: bool) {
@@ -720,7 +781,10 @@ pub struct HostedView {
     query: String,
     /// Built on first render, which has the window an input needs.
     search: Option<Entity<InputState>>,
+    /// Change these only where [`Self::relist`] follows.
     items: Vec<Item>,
+    /// What the list shows of `items`: see [`ListCache`].
+    list: ListCache,
     next: Option<String>,
     loading: bool,
     /// An item asked for by number that the list didn't hold yet.
@@ -752,6 +816,9 @@ pub struct HostedView {
     rerunning: Option<u64>,
     /// Each pull request's changed files, loaded when Files is first shown.
     files: std::collections::HashMap<u64, Files>,
+    /// What the Files tab shows of each loaded file, by pull request, in
+    /// the order of `files`.
+    file_facts: std::collections::HashMap<u64, Vec<FileFacts>>,
     /// Each pull request's line comments, loaded with its files.
     line_comments: std::collections::HashMap<u64, Vec<LineComment>>,
     /// The editor for a new line comment, and the line it is for.
@@ -1032,42 +1099,69 @@ pub enum Files {
 /// `None` on the side a line isn't on, and for `@@` headers.
 #[must_use]
 pub fn line_numbers(patch: &str) -> Vec<(Option<u32>, Option<u32>)> {
+    line_numbers_iter(patch).collect()
+}
+
+/// [`line_numbers`] a line at a time, so a caller can stop early.
+fn line_numbers_iter(patch: &str) -> impl Iterator<Item = (Option<u32>, Option<u32>)> + '_ {
     let (mut old, mut new) = (0u32, 0u32);
-    patch
-        .lines()
-        .map(|line| {
-            if let Some(header) = line.strip_prefix("@@ ") {
-                // @@ -12,3 +14,5 @@
-                let mut parts = header.split_whitespace();
-                let start = |part: Option<&str>, sign: char| {
-                    part.and_then(|p| p.strip_prefix(sign))
-                        .and_then(|p| p.split(',').next())
-                        .and_then(|n| n.parse::<u32>().ok())
-                        .unwrap_or(1)
-                };
-                old = start(parts.next(), '-');
-                new = start(parts.next(), '+');
-                (None, None)
-            } else if line.starts_with('+') {
-                new += 1;
-                (None, Some(new - 1))
-            } else if line.starts_with('-') {
-                old += 1;
-                (Some(old - 1), None)
-            } else if line.starts_with('\\') {
-                // "\ No newline at end of file"
-                (None, None)
-            } else {
-                old += 1;
-                new += 1;
-                (Some(old - 1), Some(new - 1))
-            }
-        })
-        .collect()
+    patch.lines().map(move |line| {
+        if let Some(header) = line.strip_prefix("@@ ") {
+            // @@ -12,3 +14,5 @@
+            let mut parts = header.split_whitespace();
+            let start = |part: Option<&str>, sign: char| {
+                part.and_then(|p| p.strip_prefix(sign))
+                    .and_then(|p| p.split(',').next())
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(1)
+            };
+            old = start(parts.next(), '-');
+            new = start(parts.next(), '+');
+            (None, None)
+        } else if line.starts_with('+') {
+            new += 1;
+            (None, Some(new - 1))
+        } else if line.starts_with('-') {
+            old += 1;
+            (Some(old - 1), None)
+        } else if line.starts_with('\\') {
+            // "\ No newline at end of file"
+            (None, None)
+        } else {
+            old += 1;
+            new += 1;
+            (Some(old - 1), Some(new - 1))
+        }
+    })
 }
 
 /// Lines of one file's diff shown before pointing to the browser.
 const PATCH_LINES: usize = 400;
+
+/// What the Files tab needs of a changed file that would otherwise be
+/// worked out again on every frame, from its whole diff: worked out once
+/// when the files load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileFacts {
+    /// The file's viewed mark: see [`ViewedFiles::mark`].
+    mark: String,
+    /// Lines in its diff.
+    lines: usize,
+    /// The old and new line numbers of the diff lines shown, up to
+    /// [`PATCH_LINES`].
+    numbers: Vec<(Option<u32>, Option<u32>)>,
+}
+
+impl FileFacts {
+    fn new(file: &ChangedFile) -> Self {
+        let patch = file.patch.as_deref().unwrap_or_default();
+        Self {
+            mark: ViewedFiles::mark(file),
+            lines: patch.lines().count(),
+            numbers: line_numbers_iter(patch).take(PATCH_LINES).collect(),
+        }
+    }
+}
 
 /// How often running checks are read again.
 const CHECKS_POLL: Duration = Duration::from_secs(20);
@@ -1199,6 +1293,7 @@ impl HostedView {
             query: String::new(),
             search: None,
             items: Vec::new(),
+            list: ListCache::default(),
             next: None,
             loading: false,
             seeking: None,
@@ -1215,6 +1310,7 @@ impl HostedView {
             checks_poll: None,
             rerunning: None,
             files: std::collections::HashMap::new(),
+            file_facts: std::collections::HashMap::new(),
             line_comments: std::collections::HashMap::new(),
             line_composer: None,
             line_target: None,
@@ -1303,8 +1399,32 @@ impl HostedView {
 
     #[must_use]
     pub fn selected(&self) -> Option<&Item> {
-        let number = self.selected?;
-        self.items.iter().find(|item| item.number == number)
+        self.item(self.selected?)
+    }
+
+    /// Item `number` of the list, if it holds it.
+    fn item(&self, number: u64) -> Option<&Item> {
+        self.list
+            .positions
+            .get(&number)
+            .and_then(|&i| self.items.get(i))
+            .filter(|item| item.number == number)
+            // Should `items` have changed without `relist`.
+            .or_else(|| self.items.iter().find(|item| item.number == number))
+    }
+
+    /// Item `number`, to change: the list works out again what it shows
+    /// before it is next drawn.
+    fn item_mut(&mut self, number: u64) -> Option<&mut Item> {
+        self.list.stale = true;
+        let i = *self.list.positions.get(&number)?;
+        self.items.get_mut(i).filter(|item| item.number == number)
+    }
+
+    /// Works out again what the list shows, after the items, whose they are
+    /// or the query change.
+    fn relist(&mut self) {
+        self.list = ListCache::new(&self.items, self.me(), self.involves, &self.query);
     }
 
     fn accounts(&self) -> Accounts {
@@ -1318,6 +1438,7 @@ impl HostedView {
         let next = availability(self.model.read(cx).snapshot(), accounts.list());
         if next != self.availability || !self.started {
             self.availability = next;
+            self.relist();
             self.started = true;
             self.selected = None;
             self.reload(cx);
@@ -1332,36 +1453,26 @@ impl HostedView {
         }
     }
 
-    /// Whether `item` belongs in the list under `involves`.
-    fn involves_me(&self, item: &Item, involves: Involves) -> bool {
-        let Some(me) = self.me() else {
-            return involves == Involves::Everyone;
-        };
-        match involves {
-            Involves::Everyone => true,
-            Involves::Mine => item.author.username.eq_ignore_ascii_case(me),
-            Involves::ReviewRequested => item
-                .pull
-                .as_ref()
-                .is_some_and(|pull| pull.reviewers.iter().any(|r| r.eq_ignore_ascii_case(me))),
-            Involves::Assigned => item.assignees.iter().any(|a| a.eq_ignore_ascii_case(me)),
-        }
-    }
-
     /// The loaded items the list shows under the current filter.
     #[must_use]
     pub fn shown(&self) -> Vec<&Item> {
-        self.items
-            .iter()
-            .filter(|item| self.involves_me(item, self.involves))
-            .filter(|item| matches_query(item, &self.query))
-            .collect()
+        if self.list.stale {
+            let me = self.me();
+            return self
+                .items
+                .iter()
+                .filter(|item| involves_me(item, me, self.involves))
+                .filter(|item| matches_query(item, &self.query))
+                .collect();
+        }
+        self.list.shown.iter().map(|&i| &self.items[i]).collect()
     }
 
     /// Shows only the loaded items that match `query`: see
     /// [`matches_query`].
     pub fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
         query.trim().clone_into(&mut self.query);
+        self.relist();
         cx.notify();
     }
 
@@ -1369,6 +1480,7 @@ impl HostedView {
     /// it is asked to review.
     pub fn set_involves(&mut self, involves: Involves, cx: &mut Context<Self>) {
         self.involves = involves;
+        self.relist();
         cx.notify();
     }
 
@@ -1444,6 +1556,7 @@ impl HostedView {
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.items.clear();
+        self.relist();
         self.next = None;
         self.fetch(None, cx);
     }
@@ -1639,15 +1752,25 @@ impl HostedView {
                 .line_comments(&api, &target.full_name, number)
                 .await
                 .unwrap_or_default();
+            // Hashing a large pull request's diffs takes milliseconds, so
+            // off the main thread.
+            let (result, facts) = cx
+                .background_spawn(async move {
+                    let facts = result
+                        .as_ref()
+                        .map(|files| files.iter().map(FileFacts::new).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    (result, facts)
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.line_comments.insert(number, comments);
-                this.files.insert(
-                    number,
-                    match result {
-                        Ok(files) => Files::Loaded(files),
-                        Err(error) => Files::Failed(error.to_string().into()),
-                    },
-                );
+                this.file_facts.insert(number, facts);
+                let files = match result {
+                    Ok(files) => Files::Loaded(files),
+                    Err(error) => Files::Failed(error.to_string().into()),
+                };
+                this.files.insert(number, files);
                 cx.notify();
             });
         }));
@@ -2150,7 +2273,7 @@ impl HostedView {
                 this.assigning = None;
                 match result {
                     Ok(()) => {
-                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                        if let Some(item) = this.item_mut(number) {
                             item.assignees = assignees;
                         }
                     }
@@ -2448,7 +2571,7 @@ impl HostedView {
                         {
                             comments.retain(|c| c.id != id);
                         }
-                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                        if let Some(item) = this.item_mut(number) {
                             item.comments = item.comments.map(|n| n.saturating_sub(1));
                         }
                     }
@@ -2599,7 +2722,7 @@ impl HostedView {
                 this.setting_milestone = None;
                 match result {
                     Ok(()) => {
-                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                        if let Some(item) = this.item_mut(number) {
                             item.milestone = milestone;
                         }
                     }
@@ -2651,7 +2774,7 @@ impl HostedView {
                 this.drafting = None;
                 match result {
                     Ok(title) => {
-                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                        if let Some(item) = this.item_mut(number) {
                             item.state = if draft {
                                 ItemState::Draft
                             } else {
@@ -2711,11 +2834,8 @@ impl HostedView {
                 this.requesting_review = None;
                 match result {
                     Ok(()) => {
-                        if let Some(pull) = this
-                            .items
-                            .iter_mut()
-                            .find(|item| item.number == number)
-                            .and_then(|item| item.pull.as_mut())
+                        if let Some(pull) =
+                            this.item_mut(number).and_then(|item| item.pull.as_mut())
                         {
                             pull.reviewers.push(username);
                         }
@@ -3151,7 +3271,7 @@ impl HostedView {
                         {
                             comments.push(comment);
                         }
-                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                        if let Some(item) = this.item_mut(number) {
                             item.comments = item.comments.map(|n| n + 1);
                         }
                         this.clear_sent(number, window, cx);
@@ -3607,7 +3727,7 @@ impl HostedView {
                 this.changing_state = None;
                 match result {
                     Ok(()) => {
-                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                        if let Some(item) = this.item_mut(number) {
                             item.state = ItemState::Closed;
                             item.not_planned = true;
                         }
@@ -3649,7 +3769,7 @@ impl HostedView {
                 this.changing_state = None;
                 match result {
                     Ok(()) => {
-                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                        if let Some(item) = this.item_mut(number) {
                             item.state = if open {
                                 ItemState::Open
                             } else {
@@ -3956,7 +4076,7 @@ impl HostedView {
                 this.saving_edit = None;
                 match result {
                     Ok(()) => {
-                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                        if let Some(item) = this.item_mut(number) {
                             if let Some(title) = edit.title {
                                 item.title = title;
                             }
@@ -4163,12 +4283,7 @@ impl HostedView {
                 this.setting_auto_merge = None;
                 match result {
                     Ok(()) => {
-                        if let Some(pull) = this
-                            .items
-                            .iter_mut()
-                            .find(|i| i.number == number)
-                            .and_then(|i| i.pull.as_mut())
-                        {
+                        if let Some(pull) = this.item_mut(number).and_then(|i| i.pull.as_mut()) {
                             pull.auto_merge = on;
                         }
                     }
@@ -4208,7 +4323,7 @@ impl HostedView {
                 this.merging = None;
                 match result {
                     Ok(()) => {
-                        if let Some(item) = this.items.iter_mut().find(|i| i.number == number) {
+                        if let Some(item) = this.item_mut(number) {
                             item.state = ItemState::Merged;
                         }
                         // Fetch so the merge shows in History.
@@ -4287,6 +4402,7 @@ impl HostedView {
                     Ok((items, next)) => {
                         let items: Vec<Item> = items;
                         this.items.extend(items);
+                        this.relist();
                         this.next = next;
                         if this.selected.is_none() {
                             this.selected = this.items.first().map(|item| item.number);
@@ -6580,12 +6696,33 @@ impl HostedView {
             }
             Some(Files::Loaded(files)) => files,
         };
+        let worked_out;
+        let facts = match this.file_facts.get(&number) {
+            Some(facts) if facts.len() == files.len() => facts.as_slice(),
+            _ => {
+                worked_out = files.iter().map(FileFacts::new).collect::<Vec<_>>();
+                worked_out.as_slice()
+            }
+        };
+        let key = this.viewed_key(number);
+        let is_viewed = |facts: &FileFacts| {
+            key.as_ref()
+                .is_some_and(|key| this.viewed.contains_mark(key, &facts.mark))
+        };
+        let mut comments_by_path: std::collections::HashMap<&str, Vec<&LineComment>> =
+            std::collections::HashMap::new();
+        for comment in this.line_comments(number) {
+            comments_by_path
+                .entry(comment.path.as_str())
+                .or_default()
+                .push(comment);
+        }
         let mut list = div()
             .flex()
             .flex_col()
             .gap(px(10.))
             .children(Self::render_review_bar(view, number, &theme, cx));
-        let viewed_count = files.iter().filter(|f| this.is_viewed(number, f)).count();
+        let viewed_count = facts.iter().filter(|facts| is_viewed(facts)).count();
         if !files.is_empty() {
             list = list.child(
                 div()
@@ -6594,10 +6731,10 @@ impl HostedView {
                     .child(format!("{viewed_count} of {} files viewed", files.len())),
             );
         }
-        for (i, file) in files.iter().enumerate() {
-            let viewed = this.is_viewed(number, file);
+        for (i, (file, facts)) in files.iter().zip(facts).enumerate() {
+            let viewed = is_viewed(facts);
             let mark = view.clone();
-            let marked = file.clone();
+            let marked = file.path.clone();
             let shown_path = match &file.old_path {
                 Some(old) => format!("{old} → {}", file.path),
                 None => file.path.clone(),
@@ -6670,7 +6807,15 @@ impl HostedView {
                                 .on_change(move |checked: &bool, _, cx| {
                                     let checked = *checked;
                                     mark.update(cx, |this, cx| {
-                                        this.set_viewed(number, &marked, checked, cx);
+                                        let Some(Files::Loaded(files)) = this.files(number) else {
+                                            return;
+                                        };
+                                        let Some(file) =
+                                            files.get(i).filter(|f| f.path == marked).cloned()
+                                        else {
+                                            return;
+                                        };
+                                        this.set_viewed(number, &file, checked, cx);
                                     });
                                 }),
                         )
@@ -6689,11 +6834,10 @@ impl HostedView {
                 );
                 continue;
             }
-            let comments: Vec<&LineComment> = this
-                .line_comments(number)
-                .iter()
-                .filter(|c| c.path == file.path)
-                .collect();
+            let comments = comments_by_path
+                .get(file.path.as_str())
+                .cloned()
+                .unwrap_or_default();
             let mut placed = vec![false; comments.len()];
             let body = match &file.patch {
                 Some(patch) => {
@@ -6703,8 +6847,8 @@ impl HostedView {
                         .py(px(4.))
                         .font_family(theme.fonts.mono.clone())
                         .text_xs();
-                    let total = patch.lines().count();
-                    let numbers = line_numbers(patch);
+                    let total = facts.lines;
+                    let numbers = facts.numbers.iter().copied();
                     for (line, (old, new)) in patch.lines().zip(numbers).take(PATCH_LINES) {
                         let mut here = Vec::new();
                         for (k, comment) in comments.iter().enumerate() {
@@ -7563,6 +7707,9 @@ fn behind_note(behind: u32, base: &str) -> String {
 
 impl Render for HostedView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.list.stale {
+            self.relist();
+        }
         self.load_conversation(cx);
         self.update_reviewers_menu(cx);
         self.update_assignees_menu(cx);
@@ -7614,11 +7761,7 @@ impl Render for HostedView {
             .is_ok_and(|(_, _, provider)| !provider.lists_reviewers());
         if self.kind == HostedKind::PullRequests {
             if lists_reviewers {
-                let waiting = self
-                    .items
-                    .iter()
-                    .filter(|item| self.involves_me(item, Involves::ReviewRequested))
-                    .count();
+                let waiting = self.list.to_review;
                 involves_options.push((
                     Involves::ReviewRequested,
                     if waiting > 0 {
@@ -7629,11 +7772,7 @@ impl Render for HostedView {
                 ));
             }
         } else {
-            let assigned = self
-                .items
-                .iter()
-                .filter(|item| self.involves_me(item, Involves::Assigned))
-                .count();
+            let assigned = self.list.assigned;
             involves_options.push((
                 Involves::Assigned,
                 if assigned > 0 {
@@ -7683,11 +7822,7 @@ impl Render for HostedView {
             HostedKind::PullRequests => "Pull requests",
             HostedKind::Issues => "Issues",
         };
-        let open = self
-            .items
-            .iter()
-            .filter(|item| matches!(item.state, ItemState::Open | ItemState::Draft))
-            .count();
+        let open = self.list.open;
         let header = div()
             .flex()
             .flex_col()
@@ -7819,11 +7954,10 @@ impl Render for HostedView {
             .overflow_y_scroll()
             .flex()
             .flex_col();
-        let items: Vec<Item> = self.shown().into_iter().cloned().collect();
-        for item in &items {
-            list = list.child(self.render_row(item, cx));
+        for &i in &self.list.shown {
+            list = list.child(self.render_row(&self.items[i], cx));
         }
-        if items.is_empty() && !self.items.is_empty() {
+        if self.list.shown.is_empty() && !self.items.is_empty() {
             list = list.child(
                 div()
                     .p(px(16.))
@@ -8187,5 +8321,108 @@ mod tests {
         ] {
             assert_eq!(suggested_change(&line_comment(body, 3, None)), None);
         }
+    }
+
+    /// `ViewedFiles::mark` as it was first written: saved marks must keep
+    /// matching.
+    fn first_mark(file: &ChangedFile) -> String {
+        let text = file.patch.as_deref().map_or_else(
+            || format!("{}+{}-{}", file.path, file.additions, file.deletions),
+            str::to_owned,
+        );
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        format!("{}\u{0}{hash:016x}", file.path)
+    }
+
+    fn changed_file(name: &str, patch: Option<String>) -> ChangedFile {
+        ChangedFile {
+            path: name.into(),
+            old_path: None,
+            change: FileChange::Modified,
+            additions: 3,
+            deletions: 1,
+            patch,
+        }
+    }
+
+    #[test]
+    fn works_out_a_files_facts_once() {
+        let long: String = std::iter::once("@@ -1,600 +1,601 @@\n".to_owned())
+            .chain((0..600).map(|n| format!("+line {n}\n")))
+            .collect();
+        for file in [
+            changed_file("src/sync.rs", Some("@@ -1 +1 @@\n-a\n+b\n".into())),
+            changed_file("big.rs", Some(long)),
+            changed_file("empty.rs", Some(String::new())),
+            changed_file("image.png", None),
+        ] {
+            let facts = FileFacts::new(&file);
+            assert_eq!(facts.mark, first_mark(&file), "{}", file.path);
+            assert_eq!(facts.mark, ViewedFiles::mark(&file));
+            let patch = file.patch.as_deref().unwrap_or_default();
+            assert_eq!(facts.lines, patch.lines().count());
+            let mut numbers = line_numbers(patch);
+            numbers.truncate(PATCH_LINES);
+            assert_eq!(facts.numbers, numbers);
+        }
+        assert_eq!(
+            ViewedFiles::mark(&changed_file("a.rs", Some(String::new()))),
+            "a.rs\u{0}cbf29ce484222325"
+        );
+    }
+
+    fn list_item(number: u64, author: &str, state: ItemState) -> Item {
+        Item {
+            number,
+            title: format!("Item {number}"),
+            body: String::new(),
+            author: Person {
+                username: author.into(),
+                display_name: None,
+                avatar_url: None,
+            },
+            state,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: None,
+            comments: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            web_url: String::new(),
+            pull: None,
+            not_planned: false,
+        }
+    }
+
+    #[test]
+    fn works_out_the_list_when_items_query_or_filter_change() {
+        let mut items = vec![
+            list_item(3, "ada", ItemState::Open),
+            list_item(2, "grace", ItemState::Draft),
+            list_item(1, "linus", ItemState::Closed),
+        ];
+        let list = ListCache::new(&items, Some("ada"), Involves::Everyone, "");
+        assert_eq!(list.shown, [0, 1, 2]);
+        assert_eq!((list.open, list.assigned, list.to_review), (2, 0, 0));
+        assert_eq!(list.positions[&1], 2);
+
+        let list = ListCache::new(&items, Some("ada"), Involves::Everyone, "#2");
+        assert_eq!(list.shown, [1]);
+        let list = ListCache::new(&items, Some("ada"), Involves::Mine, "");
+        assert_eq!(list.shown, [0]);
+        let list = ListCache::new(&items, None, Involves::Mine, "");
+        assert_eq!(list.shown, [] as [usize; 0]);
+
+        items[1].assignees.push("Ada".into());
+        items[2].state = ItemState::Open;
+        items.push(list_item(9, "ada", ItemState::Merged));
+        let list = ListCache::new(&items, Some("ada"), Involves::Assigned, "");
+        assert_eq!(list.shown, [1]);
+        assert_eq!((list.open, list.assigned), (3, 1));
+        assert_eq!(list.positions[&9], 3);
+        let list = ListCache::new(&items, Some("ada"), Involves::Mine, "item");
+        assert_eq!(list.shown, [0, 3]);
     }
 }

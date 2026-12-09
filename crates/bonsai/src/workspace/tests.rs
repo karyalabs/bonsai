@@ -1808,6 +1808,13 @@ mod hosted {
             view.set_involves(Involves::ReviewRequested, cx);
         });
         assert_eq!(shown(cx), [2]);
+        view.update(cx, |view, cx| {
+            view.set_involves(Involves::Everyone, cx);
+            view.set_query("other", cx);
+        });
+        assert_eq!(shown(cx), [1]);
+        view.update(cx, |view, cx| view.set_query("", cx));
+        assert_eq!(shown(cx), [3, 2, 1]);
     }
 
     #[gpui_kit::test]
@@ -2378,6 +2385,15 @@ mod hosted {
         cx.run_until_parked();
         let assigned = view.read_with(cx, |view, _| view.selected().unwrap().assignees.clone());
         assert_eq!(assigned, Vec::<String>::new());
+
+        // Assigning changes what Assigned to Me shows.
+        view.update(cx, |view, cx| view.set_involves(Involves::Assigned, cx));
+        view.update(cx, |view, cx| view.toggle_assignee("ada", cx));
+        cx.run_until_parked();
+        let shown = view.read_with(cx, |view, _| {
+            view.shown().iter().map(|i| i.number).collect::<Vec<_>>()
+        });
+        assert_eq!(shown, [5, 4]);
     }
 
     #[gpui_kit::test]
