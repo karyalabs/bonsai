@@ -29,14 +29,41 @@ const REBASE_PREVIEW_LIMIT: usize = 60;
 pub struct RebasePreview {
     /// The commits the rebase would replay.
     pub commits: usize,
-    /// Commits on the target the branch doesn't have: none means the
-    /// branch already sits on it, and the rebase changes nothing.
+    /// Commits on the target the branch doesn't have.
     pub behind: usize,
+    /// Commits on the branch the target doesn't have, merges and commits
+    /// the target already has included.
+    pub ahead: usize,
+    /// Merges among those, which a rebase that doesn't keep merges
+    /// flattens.
+    pub merges: usize,
     /// The first one that would stop for conflicts, if any.
     pub stop: Option<RebaseStop>,
     /// Whether every commit was tried: long branches are tried up to a
     /// limit.
     pub complete: bool,
+}
+
+impl RebasePreview {
+    /// Whether the branch already sits on the target with a straight line
+    /// of commits, so the rebase changes nothing.
+    #[must_use]
+    pub fn up_to_date(&self) -> bool {
+        self.behind == 0 && self.merges == 0
+    }
+
+    /// Whether the branch has nothing of its own, so it just moves to the
+    /// target.
+    #[must_use]
+    pub fn fast_forwards(&self) -> bool {
+        self.ahead == 0 && self.behind > 0
+    }
+}
+
+/// What replaying one commit onto another would leave.
+pub(crate) enum Replayed {
+    Tree(String),
+    Conflicts(Vec<String>),
 }
 
 /// A commit a rebase would stop at, and the files in conflict.
@@ -71,9 +98,27 @@ impl Repository {
                 "Checking a rebase for conflicts needs Git 2.40 or later.".into(),
             ));
         }
+        let command = |args: &[&str]| {
+            let command = git.command(args).cwd(self.root());
+            match cancel {
+                Some(token) => command.cancel(token.clone()),
+                None => command,
+            }
+        };
+        let count = |range: String, merges: bool| -> Result<usize> {
+            let mut args = vec!["rev-list", "--count"];
+            if merges {
+                args.push("--merges");
+            }
+            args.push(&range);
+            let text = git.run(&command(&args))?.stdout_lossy();
+            text.trim()
+                .parse()
+                .map_err(|_| Error::Refused(format!("Git counted {text:?} commits.")))
+        };
         let onto = format!("{onto}^{{commit}}");
         let listed = git.run(
-            &git.command([
+            &command(&[
                 "rev-list",
                 "--reverse",
                 "--topo-order",
@@ -84,38 +129,27 @@ impl Repository {
                 "--no-commit-header",
                 &format!("{onto}...HEAD"),
             ])
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .cwd(self.root()),
+            .env("GIT_NO_LAZY_FETCH", "1"),
         )?;
         let listed = listed.stdout_lossy();
         let commits: Vec<(&str, &str)> = listed
             .lines()
             .filter_map(|line| line.split_once('\0'))
             .collect();
-        let behind = git
-            .run(
-                &git.command(["rev-list", "--count", &format!("HEAD..{onto}")])
-                    .cwd(self.root()),
-            )?
-            .stdout_lossy()
-            .trim()
-            .parse()
-            .unwrap_or(0);
         let mut preview = RebasePreview {
             commits: commits.len(),
-            behind,
+            behind: count(format!("HEAD..{onto}"), false)?,
+            ahead: count(format!("{onto}..HEAD"), false)?,
+            merges: count(format!("{onto}..HEAD"), true)?,
             stop: None,
             complete: commits.len() <= REBASE_PREVIEW_LIMIT,
         };
-        if commits.is_empty() || behind == 0 {
+        if commits.is_empty() || preview.up_to_date() {
             return Ok(preview);
         }
-        let scratch = ScratchObjects::new(self)?;
+        let scratch = ScratchObjects::new(self, git)?;
         let mut base = git
-            .run(
-                &git.command(["rev-parse", "--verify", &onto])
-                    .cwd(self.root()),
-            )?
+            .run(&command(&["rev-parse", "--verify", &onto]))?
             .stdout_lossy()
             .trim()
             .to_owned();
@@ -123,31 +157,11 @@ impl Repository {
             if cancel.is_some_and(crate::CancelToken::is_cancelled) {
                 return Err(Error::Cancelled);
             }
-            let merge = git.run_unchecked(
-                &scratch
-                    .apply(git.command([
-                        "merge-tree",
-                        "--write-tree",
-                        "-z",
-                        "--name-only",
-                        "--no-messages",
-                        &format!("--merge-base={oid}^"),
-                        &base,
-                        oid,
-                    ]))
-                    .env("GIT_NO_LAZY_FETCH", "1")
-                    .cwd(self.root()),
-            )?;
-            let fields: Vec<&[u8]> = merge.stdout.split(|&b| b == 0).collect();
-            let tree = fields
-                .first()
-                .map(|tree| String::from_utf8_lossy(tree).trim().to_owned())
-                .filter(|tree| tree.len() >= 40 && tree.chars().all(|c| c.is_ascii_hexdigit()));
-            match (merge.status.code(), tree) {
-                (Some(0), Some(tree)) => {
+            match self.replay_commit(git, &base, oid, Some(&scratch), cancel)? {
+                Replayed::Tree(tree) => {
                     let made = git.run(
                         &scratch
-                            .apply(git.command([
+                            .apply(command(&[
                                 "commit-tree",
                                 &tree,
                                 "-p",
@@ -161,24 +175,11 @@ impl Repository {
                             .env("GIT_AUTHOR_DATE", "@0 +0000")
                             .env("GIT_COMMITTER_NAME", "Bonsai")
                             .env("GIT_COMMITTER_EMAIL", "bonsai@localhost")
-                            .env("GIT_COMMITTER_DATE", "@0 +0000")
-                            .cwd(self.root()),
+                            .env("GIT_COMMITTER_DATE", "@0 +0000"),
                     )?;
                     made.stdout_lossy().trim().clone_into(&mut base);
                 }
-                (Some(1), Some(_)) => {
-                    let mut files: Vec<String> = Vec::new();
-                    for file in fields[1..].iter().take_while(|f| !f.is_empty()) {
-                        let file = String::from_utf8_lossy(file).into_owned();
-                        if !files.contains(&file) {
-                            files.push(file);
-                        }
-                    }
-                    if files.is_empty() {
-                        return Err(Error::Failed {
-                            record: Box::new(merge.record),
-                        });
-                    }
+                Replayed::Conflicts(files) => {
                     preview.stop = Some(RebaseStop {
                         position: index + 1,
                         oid: crate::Oid::new(*oid),
@@ -187,14 +188,70 @@ impl Repository {
                     });
                     return Ok(preview);
                 }
-                _ => {
-                    return Err(Error::Failed {
-                        record: Box::new(merge.record),
-                    });
-                }
             }
         }
         Ok(preview)
+    }
+
+    /// Replays the non-merge commit `oid` onto `base` with `git merge-tree
+    /// --merge-base` (Git 2.40 or later), as cherry-picking it there
+    /// would: the tree it would leave, or the files in conflict. With
+    /// `scratch`, the objects it writes go there, and a partial clone
+    /// fetches nothing.
+    pub(crate) fn replay_commit(
+        &self,
+        git: &crate::Git,
+        base: &str,
+        oid: &str,
+        scratch: Option<&ScratchObjects>,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<Replayed> {
+        let mut command = git
+            .command([
+                "merge-tree",
+                "--write-tree",
+                "-z",
+                "--name-only",
+                "--no-messages",
+                &format!("--merge-base={oid}^"),
+                base,
+                oid,
+            ])
+            .cwd(self.root());
+        if let Some(token) = cancel {
+            command = command.cancel(token.clone());
+        }
+        if let Some(scratch) = scratch {
+            command = scratch.apply(command).env("GIT_NO_LAZY_FETCH", "1");
+        }
+        let merge = git.run_unchecked(&command)?;
+        let fields: Vec<&[u8]> = merge.stdout.split(|&b| b == 0).collect();
+        let tree = fields
+            .first()
+            .map(|tree| String::from_utf8_lossy(tree).trim().to_owned())
+            .filter(|tree| tree.len() >= 40 && tree.chars().all(|c| c.is_ascii_hexdigit()));
+        match (merge.status.code(), tree) {
+            (Some(0), Some(tree)) => Ok(Replayed::Tree(tree)),
+            (Some(1), Some(_)) => {
+                let mut files: Vec<String> = Vec::new();
+                for file in fields[1..].iter().take_while(|f| !f.is_empty()) {
+                    let file = String::from_utf8_lossy(file).into_owned();
+                    if !files.contains(&file) {
+                        files.push(file);
+                    }
+                }
+                if files.is_empty() {
+                    Err(Error::Failed {
+                        record: Box::new(merge.record),
+                    })
+                } else {
+                    Ok(Replayed::Conflicts(files))
+                }
+            }
+            _ => Err(Error::Failed {
+                record: Box::new(merge.record),
+            }),
+        }
     }
 
     /// Works out what merging `head` into `base` would meet, with

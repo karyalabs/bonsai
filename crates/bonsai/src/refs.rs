@@ -459,6 +459,9 @@ struct MergePreviewState {
     rebase: Option<Result<bonsai_git::RebasePreview, String>>,
     /// Stops the commit-by-commit check once no one is waiting for it.
     cancel: bonsai_git::CancelToken,
+    /// Whether Rebase from the menu keeps the branch's merges, which the
+    /// commit-by-commit check can't replay.
+    keeps_merges: bool,
 }
 
 impl Drop for MergePreviewState {
@@ -574,15 +577,25 @@ fn rebase_badge(item: MenuItem, panel: WeakEntity<RefsPanel>, revision: String) 
     item.trailing(move |_, cx| {
         let shown = panel.upgrade().and_then(|panel| {
             let panel = panel.read(cx);
-            match panel.rebase_outlook(&revision) {
+            let keeps_merges = panel
+                .merge_preview
+                .as_ref()
+                .is_some_and(|p| p.revision == revision && p.keeps_merges);
+            let outlook = if keeps_merges {
+                None
+            } else {
+                panel.rebase_outlook(&revision)
+            };
+            match outlook {
                 Some(RebaseOutlook::Checking) => Some(("Checking…".to_owned(), false)),
                 Some(RebaseOutlook::Ready(preview)) => match &preview.stop {
                     Some(stop) => Some((
                         format!("Stops at {} of {}", stop.position, preview.commits),
                         true,
                     )),
-                    None if preview.behind == 0 => Some(("Up to date".to_owned(), false)),
-                    None if preview.commits == 0 => Some(("Fast-forwards".to_owned(), false)),
+                    None if preview.up_to_date() => Some(("Up to date".to_owned(), false)),
+                    None if preview.fast_forwards() => Some(("Fast-forward".to_owned(), false)),
+                    None if preview.commits == 0 => Some(("Nothing to replay".to_owned(), false)),
                     None if preview.complete => Some(("No conflicts".to_owned(), false)),
                     None => panel
                         .merge_outlook(&revision)
@@ -631,8 +644,15 @@ fn rebase_note(preview: &bonsai_git::RebasePreview) -> Option<(String, bool)> {
             ),
             true,
         ),
-        None if preview.behind == 0 => ("Already up to date".to_owned(), false),
-        None if preview.commits == 0 => return None,
+        None if preview.up_to_date() => ("Up to date: nothing to rebase".to_owned(), false),
+        None if preview.fast_forwards() => (
+            "Fast-forward: the branch has no commits of its own".to_owned(),
+            false,
+        ),
+        None if preview.commits == 0 => (
+            "Nothing to replay: the target already has the branch's changes".to_owned(),
+            false,
+        ),
         None if preview.complete => (
             format!("Replays {} without conflicts", commits(preview.commits)),
             false,
@@ -643,7 +663,7 @@ fn rebase_note(preview: &bonsai_git::RebasePreview) -> Option<(String, bool)> {
 
 /// Up to two file names, then how many more; folders only where two
 /// files share a name.
-fn file_list(files: &[String]) -> String {
+pub(crate) fn file_list(files: &[String]) -> String {
     let base = |path: &String| {
         Path::new(path)
             .file_name()
@@ -688,6 +708,9 @@ pub struct RefsPanel {
     /// What merging a revision into the current branch would meet, for
     /// the menu and the Integrate dialog.
     merge_preview: Option<MergePreviewState>,
+    /// Counts merge previews asked for, so a late answer can't land in a
+    /// newer one.
+    merge_preview_generation: u64,
     /// What Subtrees does, and how.
     subtree: SubtreeChoice,
     /// The subtrees here, once read.
@@ -862,6 +885,7 @@ impl RefsPanel {
             new_history: NewHistory::Continue,
             integrate_mode: IntegrateMode::Merge,
             merge_preview: None,
+            merge_preview_generation: 0,
             merge_chosen: Vec::new(),
             subtree: SubtreeChoice::default(),
             subtrees: None,
@@ -3113,7 +3137,8 @@ impl RefsPanel {
     /// current branch would conflict, kept under `revision`. Skipped
     /// while another operation is under way, or on a detached HEAD.
     fn load_merge_preview(&mut self, revision: String, spec: String, cx: &mut Context<Self>) {
-        let generation = self.merge_preview.as_ref().map_or(0, |p| p.generation) + 1;
+        self.merge_preview_generation += 1;
+        let generation = self.merge_preview_generation;
         let Some(snapshot) = self.snapshot(cx) else {
             return;
         };
@@ -3141,26 +3166,26 @@ impl RefsPanel {
             result: None,
             rebase: None,
             cancel,
+            keeps_merges: false,
         });
         let repository = self.model.read(cx).repository().clone();
         let rebase_repository = repository.clone();
         let rebase_spec = spec.clone();
         let rebase_task = cx.background_spawn(async move {
-            // Rebase keeps the branch's merges when it has some worth
-            // keeping, and the preview can't replay those: the badge then
-            // falls back to whether merging would conflict.
-            if rebase_repository
+            // Rebase from the menu keeps the branch's merges when it has
+            // some worth keeping, which the preview can't replay: its
+            // badge then shows whether merging would conflict. Unsure
+            // counts as keeping them.
+            let keeps_merges = rebase_repository
                 .branch_merges(&rebase_spec)
-                .is_ok_and(bonsai_git::BranchMerges::keep_by_default)
-            {
-                return Err("keeps merges".to_owned());
-            }
-            rebase_repository
+                .map_or(true, bonsai_git::BranchMerges::keep_by_default);
+            let preview = rebase_repository
                 .rebase_preview(&rebase_spec, Some(&rebase_cancel))
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string());
+            (keeps_merges, preview)
         });
         cx.spawn(async move |this, cx| {
-            let result = rebase_task.await;
+            let (keeps_merges, result) = rebase_task.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(preview) = this
                     .merge_preview
@@ -3169,6 +3194,7 @@ impl RefsPanel {
                 else {
                     return;
                 };
+                preview.keeps_merges = keeps_merges;
                 preview.rebase = Some(result);
                 this.menu.update(cx, |_, cx| cx.notify());
                 cx.notify();

@@ -43,7 +43,7 @@ fn copies_commits_onto_another_branch_and_leaves_the_work_tree_alone() {
     let change = run(root, &["rev-parse", "HEAD"]);
     std::fs::write(root.join("a"), "edited\n").unwrap();
 
-    let done = repository.pick_onto("release", &[&fix], true).unwrap();
+    let done = repository.pick_onto("release", &[&fix]).unwrap();
     assert_eq!(
         done,
         PickedOnto::Done {
@@ -55,14 +55,13 @@ fn copies_commits_onto_another_branch_and_leaves_the_work_tree_alone() {
         run(root, &["log", "-1", "--format=%an %s", "release"]),
         "Test Fix the bug"
     );
-    assert!(
-        run(root, &["log", "-1", "--format=%B", "release"]).ends_with(&format!(
-            "Longer story.\n\n(cherry picked from commit {fix})"
-        ))
+    assert_eq!(
+        run(root, &["log", "-1", "--format=%B", "release"]),
+        "Fix the bug\n\nLonger story."
     );
     assert_eq!(run(root, &["show", "release:b"]), "fix");
     // Already on the branch: left out.
-    let again = repository.pick_onto("release", &[&fix], false).unwrap();
+    let again = repository.pick_onto("release", &[&fix]).unwrap();
     assert_eq!(
         again,
         PickedOnto::Done {
@@ -81,7 +80,7 @@ fn copies_commits_onto_another_branch_and_leaves_the_work_tree_alone() {
     commit(root, "a", "three\n", "Other a");
     run(root, &["switch", "-q", "main"]);
     let before = run(root, &["rev-parse", "other"]);
-    let stopped = repository.pick_onto("other", &[&change], false).unwrap();
+    let stopped = repository.pick_onto("other", &[&change]).unwrap();
     let PickedOnto::Conflicts {
         position,
         files,
@@ -97,7 +96,65 @@ fn copies_commits_onto_another_branch_and_leaves_the_work_tree_alone() {
     );
     assert_eq!(run(root, &["rev-parse", "other"]), before);
 
-    // The checked-out branch is refused.
-    assert!(repository.pick_onto("main", &[&fix], false).is_err());
-    assert!(repository.pick_onto("nope", &[&fix], false).is_err());
+    // A branch checked out here or elsewhere is refused.
+    assert!(repository.pick_onto("main", &[&fix]).is_err());
+    let elsewhere = tempfile::tempdir().unwrap();
+    let place = elsewhere.path().join("wt");
+    run(
+        root,
+        &["worktree", "add", "-q", place.to_str().unwrap(), "other"],
+    );
+    assert!(repository.pick_onto("other", &[&fix]).is_err());
+    run(
+        root,
+        &["worktree", "remove", "--force", place.to_str().unwrap()],
+    );
+    // So is one that only points at another.
+    run(
+        root,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    assert!(repository.pick_onto("alias", &[&fix]).is_err());
+    assert!(repository.pick_onto("nope", &[&fix]).is_err());
+}
+
+#[test]
+fn copies_a_latin1_commit_as_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    commit(root, "a", "one\n", "start");
+    run(root, &["branch", "old"]);
+    std::fs::write(root.join("b"), "b\n").unwrap();
+    run(root, &["add", "b"]);
+    std::fs::write(root.join("msg"), b"Caf\xe9\n").unwrap();
+    run(
+        root,
+        &[
+            "-c",
+            "i18n.commitEncoding=ISO-8859-1",
+            "commit",
+            "-q",
+            "-F",
+            "msg",
+        ],
+    );
+    let latin = run(root, &["rev-parse", "HEAD"]);
+    let done = repository.pick_onto("old", &[&latin]).unwrap();
+    assert_eq!(
+        done,
+        PickedOnto::Done {
+            copied: 1,
+            skipped: 0
+        }
+    );
+    assert_eq!(run(root, &["log", "-1", "--format=%s", "old"]), "Café");
+    assert!(!run(root, &["cat-file", "commit", "old"]).contains("encoding"));
 }

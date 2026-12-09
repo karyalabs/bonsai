@@ -12,22 +12,19 @@ pub(crate) struct ScratchObjects {
 }
 
 impl ScratchObjects {
-    pub(crate) fn new(repository: &Repository) -> Result<Self> {
-        let objects = repository
-            .git()
+    pub(crate) fn new(repository: &Repository, git: &crate::Git) -> Result<Self> {
+        let objects = git
             .run(
-                &repository
-                    .git()
-                    .command([
-                        "rev-parse",
-                        "--path-format=absolute",
-                        "--git-path",
-                        "objects",
-                    ])
-                    .cwd(repository.root()),
+                &git.command([
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "objects",
+                ])
+                .cwd(repository.root()),
             )?
             .stdout_lossy()
-            .trim()
+            .trim_end_matches(['\n', '\r'])
             .to_owned();
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -42,7 +39,7 @@ impl ScratchObjects {
             source,
         })?;
         // The variable splits on colons unless the path is C-quoted.
-        let objects = if objects.contains([':', '"', '\\']) {
+        let objects = if objects.contains([':', ';', '"', '\\']) {
             format!("\"{}\"", objects.replace('\\', "\\\\").replace('"', "\\\""))
         } else {
             objects

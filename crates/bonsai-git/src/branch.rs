@@ -248,7 +248,7 @@ impl Repository {
     /// Where `branch` (a full ref) is in use, as a phrase: checked out,
     /// or being rebased or bisected, in this or another worktree. Git
     /// shows such a worktree as detached, so its state files are read.
-    fn branch_in_use(&self, branch: &str) -> Result<Option<String>> {
+    pub(crate) fn branch_in_use(&self, branch: &str) -> Result<Option<String>> {
         let git = self.git();
         let list = git
             .run(
@@ -420,7 +420,7 @@ impl Repository {
             }
         }
         // Trial merges write objects; keep them out of the repository.
-        let scratch = ScratchObjects::new(self).ok();
+        let scratch = ScratchObjects::new(self, self.git()).ok();
         let partial = self.is_partial().unwrap_or(true);
         let mut stale = Vec::new();
         for line in output.stdout_lossy().lines() {

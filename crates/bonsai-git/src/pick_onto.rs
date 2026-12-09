@@ -2,11 +2,12 @@
 //! to it: each commit is merged onto the branch with `git merge-tree`,
 //! committed with `git commit-tree`, and the branch moves once at the end.
 
+use crate::merge_preview::Replayed;
 use crate::{Error, GitVersion, Oid, Repository, Result};
 
 /// The Git that copying onto another branch needs, for `merge-tree
 /// --merge-base`.
-pub const PICK_ONTO_SINCE: GitVersion = GitVersion::new(2, 40, 0);
+pub const PICK_ONTO_SINCE: GitVersion = crate::REBASE_PREVIEW_SINCE;
 
 /// What copying commits onto another branch did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,52 +25,39 @@ pub enum PickedOnto {
     },
 }
 
-/// A commit's author and message, as `git cat-file commit` has them.
-struct Original {
-    name: String,
-    email: String,
-    date: String,
-    message: Vec<u8>,
+/// Whether a raw commit names an encoding other than UTF-8 in its header.
+fn legacy_encoding(raw: &[u8]) -> bool {
+    let header_end = raw
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .unwrap_or(raw.len());
+    raw[..header_end]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| line.strip_prefix(b"encoding "))
+        .any(|name| !name.eq_ignore_ascii_case(b"utf-8") && !name.eq_ignore_ascii_case(b"utf8"))
 }
 
-fn parse_commit(raw: &[u8]) -> Option<Original> {
-    let split = raw.windows(2).position(|w| w == b"\n\n");
-    let (header, message) = match split {
-        Some(at) => (&raw[..at], raw[at + 2..].to_vec()),
-        None => (raw, Vec::new()),
-    };
-    let header = String::from_utf8_lossy(header);
-    let author = header
-        .lines()
-        .find_map(|line| line.strip_prefix("author "))?;
-    let (name, rest) = author.split_once(" <")?;
-    let (email, date) = rest.split_once("> ")?;
-    Some(Original {
-        name: name.to_owned(),
-        email: email.to_owned(),
-        date: format!("@{date}"),
-        message,
-    })
+/// The message of a raw commit, as stored.
+fn raw_message(raw: &[u8]) -> Vec<u8> {
+    raw.windows(2)
+        .position(|w| w == b"\n\n")
+        .map_or_else(Vec::new, |at| raw[at + 2..].to_vec())
 }
 
 impl Repository {
-    /// Copies `commits` (oldest first) onto the end of `branch`, which
-    /// must be a local branch checked out nowhere, keeping each one's
-    /// author and message, like cherry-picking onto it would. Nothing
-    /// moves unless every commit applies cleanly. Commits that would change
-    /// nothing there are left out. Hooks don't run, as Git runs none for
-    /// a branch that isn't checked out.
+    /// Copies `commits` (oldest first) onto the end of `branch`, a local
+    /// branch that isn't checked out or being rebased or bisected
+    /// anywhere, keeping each one's author and message, as cherry-picking
+    /// onto it would. Nothing moves unless every commit applies cleanly,
+    /// though a conflicting try leaves its objects for `git gc`. Commits
+    /// that would change nothing there are left out. Hooks don't run, and
+    /// merge attributes come from the checked-out tree.
     ///
     /// # Errors
-    /// When Git is older than 2.40, the branch is checked out, a commit is
-    /// a merge or has no parent, signing fails, or the branch moved while
+    /// When Git is older than 2.40, the branch is in use, a commit is a
+    /// merge or has no parent, signing fails, or the branch moved while
     /// copying.
-    pub fn pick_onto(
-        &self,
-        branch: &str,
-        commits: &[&str],
-        record_origin: bool,
-    ) -> Result<PickedOnto> {
+    pub fn pick_onto(&self, branch: &str, commits: &[&str]) -> Result<PickedOnto> {
         let git = self.git();
         if git.version() < PICK_ONTO_SINCE {
             return Err(Error::Refused(
@@ -86,17 +74,41 @@ impl Repository {
         {
             return Err(Error::Refused(format!("{branch} isn't a local branch.")));
         }
-        if self
-            .worktrees()?
-            .iter()
-            .any(|worktree| worktree.branch.as_deref() == Some(branch))
-        {
+        // A branch that only points at another would move that one.
+        let symbolic = git.run_unchecked(
+            &git.command(["symbolic-ref", "-q", &refname])
+                .cwd(self.root()),
+        )?;
+        if symbolic.status.success() {
             return Err(Error::Refused(format!(
-                "{branch} is checked out, so Bonsai would leave its files behind. Switch to it and cherry-pick there instead."
+                "{branch} stands for {}. Copy onto that branch instead.",
+                symbolic
+                    .stdout_lossy()
+                    .trim()
+                    .trim_start_matches("refs/heads/")
             )));
         }
-        let sign = text(&["config", "--type=bool", "--default=false", "commit.gpgSign"])? == "true";
+        if let Some(place) = self.branch_in_use(&refname)? {
+            return Err(Error::Refused(format!(
+                "{branch} is {place}. Cherry-pick there instead."
+            )));
+        }
         let old = text(&["rev-parse", "--verify", &format!("{refname}^{{commit}}")])?;
+        let sign = text(&["config", "--type=bool", "--default=false", "commit.gpgSign"])? == "true";
+        if sign {
+            // Sign once before anything is copied, so a missing key fails
+            // here and not as a failed copy. The probe is left dangling.
+            run(&[
+                "commit-tree",
+                "-S",
+                "-p",
+                &old,
+                "-m",
+                "probe",
+                &format!("{old}^{{tree}}"),
+            ])
+            .map_err(|error| Error::Refused(format!("Git couldn't sign: {error}")))?;
+        }
         let mut tip = old.clone();
         let (mut copied, mut skipped) = (0, 0);
         for (index, commit) in commits.iter().enumerate() {
@@ -105,7 +117,23 @@ impl Repository {
             }
             let oid = text(&["rev-parse", "--verify", &format!("{commit}^{{commit}}")])?;
             let parents = text(&["rev-list", "--parents", "-n", "1", &oid])?;
-            let summary = text(&["log", "-1", "--format=%s", &oid])?;
+            // Author and date as UTF-8, whatever the commit was stored in.
+            let about = run(&[
+                "log",
+                "-1",
+                "--encoding=UTF-8",
+                "--date=raw",
+                "--format=%an%x00%ae%x00%ad%x00%s",
+                &oid,
+            ])?
+            .stdout_lossy();
+            let mut fields = about.trim_end_matches('\n').splitn(4, '\0');
+            let (name, email, date, summary) = (
+                fields.next().unwrap_or_default().to_owned(),
+                fields.next().unwrap_or_default().to_owned(),
+                fields.next().unwrap_or_default().to_owned(),
+                fields.next().unwrap_or_default().to_owned(),
+            );
             match parents.split_whitespace().count() {
                 2 => {}
                 1 => {
@@ -119,50 +147,14 @@ impl Repository {
                     )));
                 }
             }
-            let merge = git.run_unchecked(
-                &git.command([
-                    "merge-tree",
-                    "--write-tree",
-                    "-z",
-                    "--name-only",
-                    "--no-messages",
-                    &format!("--merge-base={oid}^"),
-                    &tip,
-                    &oid,
-                ])
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .cwd(self.root()),
-            )?;
-            let fields: Vec<&[u8]> = merge.stdout.split(|&b| b == 0).collect();
-            let tree = fields
-                .first()
-                .map(|tree| String::from_utf8_lossy(tree).trim().to_owned())
-                .filter(|tree| tree.len() >= 40 && tree.chars().all(|c| c.is_ascii_hexdigit()));
-            let tree = match (merge.status.code(), tree) {
-                (Some(0), Some(tree)) => tree,
-                (Some(1), Some(_)) => {
-                    let mut files: Vec<String> = Vec::new();
-                    for file in fields[1..].iter().take_while(|f| !f.is_empty()) {
-                        let file = String::from_utf8_lossy(file).into_owned();
-                        if !files.contains(&file) {
-                            files.push(file);
-                        }
-                    }
-                    if files.is_empty() {
-                        return Err(Error::Failed {
-                            record: Box::new(merge.record),
-                        });
-                    }
+            let tree = match self.replay_commit(git, &tip, &oid, None, None)? {
+                Replayed::Tree(tree) => tree,
+                Replayed::Conflicts(files) => {
                     return Ok(PickedOnto::Conflicts {
                         position: index + 1,
                         oid: Oid::new(&oid),
                         summary,
                         files,
-                    });
-                }
-                _ => {
-                    return Err(Error::Failed {
-                        record: Box::new(merge.record),
                     });
                 }
             };
@@ -171,37 +163,25 @@ impl Repository {
                 continue;
             }
             let raw = run(&["cat-file", "commit", &oid])?.stdout;
-            let original = parse_commit(&raw).ok_or_else(|| {
-                Error::Refused(format!("Bonsai couldn't read who wrote “{summary}”."))
-            })?;
-            let mut message = original.message;
-            if record_origin {
-                while message.last() == Some(&b'\n') {
-                    message.pop();
-                }
-                message.extend_from_slice(
-                    format!("\n\n(cherry picked from commit {oid})\n").as_bytes(),
-                );
-            }
+            // Kept byte for byte, unless stored in another encoding:
+            // then as UTF-8, as cherry-pick re-encodes it.
+            let message = if legacy_encoding(&raw) {
+                run(&["log", "-1", "--encoding=UTF-8", "--format=%B", &oid])?.stdout
+            } else {
+                raw_message(&raw)
+            };
             let mut args = vec!["commit-tree", tree.as_str(), "-p", tip.as_str(), "-F", "-"];
             if sign {
                 args.push("-S");
             }
-            let made = git
-                .run(
-                    &git.command(args)
-                        .stdin(message)
-                        .env("GIT_AUTHOR_NAME", &original.name)
-                        .env("GIT_AUTHOR_EMAIL", &original.email)
-                        .env("GIT_AUTHOR_DATE", &original.date)
-                        .cwd(self.root()),
-                )
-                .map_err(|error| match error {
-                    Error::Failed { .. } if sign => {
-                        Error::Refused(format!("Git couldn't sign the copy: {error}"))
-                    }
-                    other => other,
-                })?;
+            let made = git.run(
+                &git.command(args)
+                    .stdin(message)
+                    .env("GIT_AUTHOR_NAME", &name)
+                    .env("GIT_AUTHOR_EMAIL", &email)
+                    .env("GIT_AUTHOR_DATE", format!("@{date}"))
+                    .cwd(self.root()),
+            )?;
             made.stdout_lossy().trim().clone_into(&mut tip);
             copied += 1;
         }
@@ -227,15 +207,14 @@ impl Repository {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_commit;
+    use super::{legacy_encoding, raw_message};
 
     #[test]
-    fn reads_the_author_and_message() {
-        let raw = b"tree abc\nparent def\nauthor A Person <a@x.org> 1700000000 +0100\ncommitter C <c@x> 1 +0000\n\nSubject\n\nBody\n";
-        let original = parse_commit(raw).unwrap();
-        assert_eq!(original.name, "A Person");
-        assert_eq!(original.email, "a@x.org");
-        assert_eq!(original.date, "@1700000000 +0100");
-        assert_eq!(original.message, b"Subject\n\nBody\n");
+    fn reads_the_message_and_its_encoding() {
+        let raw = b"tree abc\nauthor A <a@x> 1 +0000\nencoding ISO-8859-1\n\nSubject\n\nBody\n";
+        assert!(legacy_encoding(raw));
+        assert_eq!(raw_message(raw), b"Subject\n\nBody\n");
+        assert!(!legacy_encoding(b"tree abc\nencoding UTF-8\n\nS\n"));
+        assert!(!legacy_encoding(b"tree abc\n\nencoding latin1\n"));
     }
 }
