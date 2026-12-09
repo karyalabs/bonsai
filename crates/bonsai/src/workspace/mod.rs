@@ -1878,6 +1878,44 @@ impl Workspace {
         .detach();
     }
 
+    /// Opens Compare on the commits the current branch's last pull
+    /// brought in.
+    fn on_show_last_pull(
+        &mut self,
+        _: &commands::ShowLastPull,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let repository = model.read(cx).repository().clone();
+        let pull = cx.background_spawn(async move { repository.last_pull() });
+        cx.spawn(async move |this, cx| {
+            let pull = pull.await;
+            let _ = this.update(cx, |this, cx| {
+                // Only into the tab it was asked in.
+                if this.active_model() != Some(&model) {
+                    return;
+                }
+                match pull {
+                    Ok(Some(pull)) => {
+                        this.compare(pull.since.as_str().to_owned(), pull.after.as_str().to_owned(), cx);
+                    }
+                    Ok(None) => {
+                        this.message = Some(
+                            "Nothing pulled yet. This branch has no pull in its history, so there's nothing to show. After the next pull, this shows the commits it brought in."
+                                .into(),
+                        );
+                    }
+                    Err(error) => this.message = Some(error.to_string().into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn on_split_folder(
         &mut self,
         _: &commands::SplitFolder,
@@ -5077,6 +5115,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_save_bundle))
             .on_action(cx.listener(Self::on_split_folder))
+            .on_action(cx.listener(Self::on_show_last_pull))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_commit_and_push))
