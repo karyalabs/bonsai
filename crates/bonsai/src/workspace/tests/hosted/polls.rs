@@ -623,3 +623,123 @@ fn an_expired_sign_in_is_said_and_signing_in_again_reads(cx: &mut TestAppContext
     assert!(seen.contains(&"GET /pulls".to_owned()), "{seen:?}");
     assert_eq!(shown(cx), (2, None, false));
 }
+
+/// CI runs with one going, and the pull requests of [`pulls_host`].
+fn both_host() -> std::sync::Arc<Host> {
+    let host = runs_host();
+    host.set(
+        "/repos/ada/engine/pulls?",
+        format!(
+            "[{},{}]",
+            pull(1, "feature", "ada/engine", false),
+            pull(2, "other", "ada/engine", false)
+        ),
+    );
+    host.set("/pulls/1", pull(1, "feature", "ada/engine", false));
+    host.set("/pulls/2", pull(2, "other", "ada/engine", false));
+    host.set(
+        "/check-runs",
+        r#"{"total_count":1,"check_runs":[{"name":"build","status":"in_progress","conclusion":null,"html_url":null}]}"#
+            .to_owned(),
+    );
+    host.set(
+        "/repos/ada/engine",
+        r#"{"delete_branch_on_merge":false}"#.to_owned(),
+    );
+    host.set("/graphql", r#"{"data":{}}"#.to_owned());
+    host
+}
+
+#[gpui_kit::test]
+fn a_limit_one_screen_ran_into_holds_the_others_back(cx: &mut TestAppContext) {
+    let host = both_host();
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    host.take();
+    // CI Runs is told to ask again in ten minutes.
+    host.fail("/actions/runs", 1, 429, &[("Retry-After", "600")]);
+    assert_eq!(after(cx, &host, 21), ["GET /actions/runs"]);
+    // Pull Requests, shown for the first time a minute on, reads its
+    // first pull request: its checks, comments, events, reviewers,
+    // reviews and merge. Before, all 8 requests went to the host, as it
+    // had said not to; now none does, and each part says what CI Runs
+    // said.
+    after(cx, &host, 60);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    assert_eq!(asked(&host.take(), API), Vec::<String>::new());
+    assert_eq!(
+        view.read_with(cx, |view, _| view.checks(1).cloned()),
+        Some(Checks::Failed(
+            "GitHub is rate limiting requests. Try again in 9 minutes.".into()
+        ))
+    );
+    // Reload, a click, isn't sent either: it's answered at once, with
+    // the same words. The rows stay under them.
+    view.update(cx, crate::hosted::HostedView::reload);
+    settle(cx);
+    assert_eq!(asked(&host.take(), API), Vec::<String>::new());
+    assert_eq!(
+        view.read_with(cx, |view, _| view.error().map(ToString::to_string)),
+        Some("GitHub is rate limiting requests. Try again in 9 minutes.".to_owned())
+    );
+    // Nor is anything else for those ten minutes: 79 requests, before,
+    // most of them this pull request's checks every 20 seconds.
+    assert_eq!(requests(cx, &host, 25), 0);
+    // Once they're over, Reload reads the list.
+    after(cx, &host, 21);
+    view.update(cx, crate::hosted::HostedView::reload);
+    settle(cx);
+    assert_eq!(list_reads(&asked(&host.take(), API)), 1);
+    assert!(view.read_with(cx, |view, _| view.error().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_search_limit_does_not_hold_the_list_back(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (view, cx, _dir, _) = open_list(cx, REMOTE, false, &host);
+    after(cx, &host, 5);
+    let searches = |seen: &[String]| {
+        seen.iter()
+            .filter(|asked| asked.contains("/search/issues"))
+            .count()
+    };
+    // GitHub's search quota, 30 a minute, is spent for 40 seconds more.
+    let reset = (crate::hosted::watch::epoch_now() + 40).to_string();
+    host.fail(
+        "/search/issues",
+        1,
+        403,
+        &[
+            ("X-RateLimit-Remaining", "0"),
+            ("X-RateLimit-Reset", &reset),
+            ("X-RateLimit-Resource", "search"),
+        ],
+    );
+    view.update(cx, |view, cx| view.set_query("crash", cx));
+    assert_eq!(searches(&after(cx, &host, 2)), 1);
+    // Another search isn't sent while it lasts.
+    view.update(cx, |view, cx| view.set_query("crash on start", cx));
+    assert_eq!(searches(&after(cx, &host, 2)), 0);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.search_status().clone()),
+        crate::hosted::SearchStatus::Failed(
+            "GitHub is rate limiting requests. Try again in a minute.".into()
+        )
+    );
+    // The list and the checks, which count against another quota, are
+    // read as ever.
+    view.update(cx, |view, cx| view.set_query("", cx));
+    view.update(cx, crate::hosted::HostedView::reload);
+    settle(cx);
+    let seen = asked(&host.take(), API);
+    assert_eq!(list_reads(&seen), 1, "{seen:?}");
+    assert_eq!(check_reads(&seen), 1, "{seen:?}");
+    assert!(view.read_with(cx, |view, _| view.error().is_none()));
+    // Once the 40 seconds are over, searches are sent again.
+    after(cx, &host, 40);
+    view.update(cx, |view, cx| view.set_query("crash", cx));
+    assert_eq!(searches(&after(cx, &host, 2)), 1);
+}

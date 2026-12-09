@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use bonsai_git::{Git, Repository};
 use bonsai_keychain::{MemoryStore, TokenStore};
 use bonsai_providers::{
-    BoxFuture, ConditionalClient, HttpClient, Method, Person, Request, Response,
+    BoxFuture, ConditionalClient, HttpClient, Method, Person, RateGate, Request, Response,
 };
 
 use gpui_kit::TestAppContext;
@@ -289,8 +289,14 @@ pub(super) fn open_repository<'a>(
         ada(&root, &store);
     }
     let (workspace, cx) = setup(cx, Session::default(), None);
-    // As the app sends them: conditionally, through one cache.
-    let client: Arc<dyn HttpClient> = Arc::new(ConditionalClient::new(host.clone()));
+    // As the app sends them: conditionally, through one cache, behind
+    // the gate that holds requests back while the host limits them (by
+    // the clock the test moves).
+    let clock = cx.executor();
+    let client: Arc<dyn HttpClient> = Arc::new(RateGate::with_clock(
+        ConditionalClient::new(host.clone()),
+        move || clock.now(),
+    ));
     workspace.update(cx, |workspace, cx| {
         workspace.set_hosted_env(
             HostedEnv {
