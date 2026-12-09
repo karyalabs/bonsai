@@ -173,31 +173,27 @@ impl Repository {
     /// Appends `rule` to the root `.gitignore`, creating it if needed.
     /// A rule already present is not added twice.
     pub fn ignore(&self, rule: &IgnoreRule) -> Result<()> {
-        let path = self.work_tree()?.join(".gitignore");
-        let pattern = rule.pattern();
-        let existing = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(source) => return Err(Error::Io { path, source }),
-        };
-        if existing.lines().any(|line| line.trim_end() == pattern) {
-            return Ok(());
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|source| Error::Io {
-                path: path.clone(),
+        append_ignore_rule(self.work_tree()?.join(".gitignore"), &rule.pattern())
+    }
+
+    /// Adds `rule` to this repository's own `info/exclude`, which works
+    /// like `.gitignore` but is never committed: ignored on this computer
+    /// only.
+    pub fn ignore_locally(&self, rule: &IgnoreRule) -> Result<()> {
+        let output = self.git().run(
+            &self
+                .git()
+                .command(["rev-parse", "--git-path", "info/exclude"])
+                .cwd(self.root()),
+        )?;
+        let path = self.root().join(output.stdout_lossy().trim());
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder).map_err(|source| Error::Io {
+                path: folder.to_owned(),
                 source,
             })?;
-        let separator = if existing.is_empty() || existing.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        writeln!(file, "{separator}{pattern}").map_err(|source| Error::Io { path, source })?;
-        Ok(())
+        }
+        append_ignore_rule(path, &rule.pattern())
     }
 
     /// Whether HEAD names a branch with no commits yet.
@@ -210,6 +206,38 @@ impl Repository {
         )?;
         Ok(!output.status.success())
     }
+}
+
+/// Appends `pattern` to the ignore file at `path`, creating it if needed.
+/// A pattern already present is not added twice.
+fn append_ignore_rule(path: PathBuf, pattern: &str) -> Result<()> {
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(source) => return Err(Error::Io { path, source }),
+    };
+    // Only a line ending goes: a trailing escaped space is part of it.
+    if existing
+        .lines()
+        .any(|line| line.trim_end_matches('\r') == pattern)
+    {
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|source| Error::Io {
+            path: path.clone(),
+            source,
+        })?;
+    let separator = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    writeln!(file, "{separator}{pattern}").map_err(|source| Error::Io { path, source })?;
+    Ok(())
 }
 
 #[cfg(test)]

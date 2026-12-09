@@ -997,6 +997,15 @@ impl ChangesView {
         });
     }
 
+    /// Ignores `rule` in this repository's `info/exclude`: on this
+    /// computer only, never committed.
+    pub fn ignore_locally(&mut self, rule: IgnoreRule, cx: &mut Context<Self>) {
+        let name = format!("Ignore {} just for you", rule.pattern());
+        self.model.update(cx, |model, cx| {
+            model.run(name, move |repository| repository.ignore_locally(&rule), cx);
+        });
+    }
+
     fn resolve_with(&mut self, paths: Vec<PathBuf>, side: Side, cx: &mut Context<Self>) {
         let name = describe(
             if side == Side::Ours {
@@ -1291,7 +1300,8 @@ impl ChangesView {
                 .disabled(targets.discardable() == 0)
                 .on_click(action(&this, Self::ask_discard)),
         );
-        if let Some(path) = targets.single() {
+        // Only an untracked file: ignoring a tracked one changes nothing.
+        if let Some(path) = targets.single().filter(|_| targets.untracked.len() == 1) {
             let mut ignore = vec![
                 MenuItem::new(
                     "changes.ignore.path",
@@ -1340,6 +1350,23 @@ impl ChangesView {
                     }),
                 );
             }
+            ignore.extend([
+                MenuItem::separator(),
+                MenuItem::new(
+                    "changes.ignore.local",
+                    format!("Ignore “{}” Just for Me", path.to_string_lossy()),
+                )
+                .description("Not shared: only on this computer, never committed")
+                .on_click({
+                    let this = this.clone();
+                    let path = path.to_path_buf();
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |view, cx| {
+                            view.ignore_locally(IgnoreRule::Path(path.clone()), cx);
+                        });
+                    }
+                }),
+            ]);
             items.push(
                 MenuItem::submenu("changes.ignore", "Ignore", ignore).icon(LucideIcon::EyeOff),
             );
