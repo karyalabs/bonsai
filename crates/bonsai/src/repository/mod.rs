@@ -57,6 +57,9 @@ type Recorded = ((RefState, RefState), Option<Vec<bonsai_git::FileBackup>>);
 enum UndoRole {
     /// An ordinary operation: its undo is recorded.
     Record,
+    /// It only reads this repository, such as copying from it: nothing to
+    /// undo, and the undo history stays as it is.
+    ReadOnly,
     /// Undoing one: its reverse becomes the redo.
     Undo(Undo, Arc<Mutex<Option<Undo>>>),
     /// Redoing one: its reverse becomes the undo again.
@@ -242,6 +245,25 @@ impl RepositoryModel {
             quiet: false,
             hints: UndoHints::default(),
             history: UndoRole::Record,
+        });
+        self.pump(cx);
+    }
+
+    /// Like [`Self::run`], for an operation that only reads this
+    /// repository: it records no undo and leaves Undo and Redo as they are.
+    pub fn run_read_only(
+        &mut self,
+        name: impl Into<SharedString>,
+        operation: impl FnOnce(&Repository) -> bonsai_git::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue.push_back(PendingOperation {
+            name: name.into(),
+            run: Box::new(operation),
+            network: None,
+            quiet: false,
+            hints: UndoHints::default(),
+            history: UndoRole::ReadOnly,
         });
         self.pump(cx);
     }
@@ -494,6 +516,7 @@ impl RepositoryModel {
         reset: Option<ResetMode>,
     ) -> UndoNote {
         match history {
+            UndoRole::ReadOnly => UndoNote::None,
             UndoRole::Record => {
                 let Some(((before, after), files)) = states else {
                     return UndoNote::None;
@@ -534,7 +557,7 @@ impl RepositoryModel {
     /// Puts an undo or redo that failed back, so it can be tried again.
     fn restore_history(&mut self, history: UndoRole) {
         match history {
-            UndoRole::Record => {}
+            UndoRole::Record | UndoRole::ReadOnly => {}
             UndoRole::Undo(undo, _) => self.undo.push(undo),
             UndoRole::Redo(redo, _) => self.redo.push(redo),
         }
