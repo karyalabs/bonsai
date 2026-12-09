@@ -1941,6 +1941,8 @@ impl HistoryView {
 
     /// Push Up to Here, for an unpushed commit before the tip of the
     /// current branch, when its upstream has nothing the branch lacks.
+    /// Like Sign Commits from Here, only on the branch's own line: a merge
+    /// after the commit hides it.
     fn push_up_to_item(&mut self, commit: &CommitInfo, cx: &mut Context<Self>) -> Option<MenuItem> {
         let snapshot = self.model.read(cx).snapshot()?;
         let head = snapshot.branches.iter().find(|b| b.is_head)?.clone();

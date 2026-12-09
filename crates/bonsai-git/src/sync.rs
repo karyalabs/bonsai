@@ -528,7 +528,8 @@ impl Repository {
 
     /// Pushes `branch`'s commits up to and including `oid` to the branch
     /// it tracks, keeping the later ones local: `git push <remote>
-    /// <oid>:<upstream>`. Never forces.
+    /// <oid>:<upstream>`. Never forces. A pre-push hook sees the commit's
+    /// hash as the local ref, not the branch name.
     ///
     /// # Errors
     /// Refuses when the branch tracks nothing on a remote, when `oid`
@@ -562,7 +563,11 @@ impl Repository {
         let remote = read(&["config", "--get", &format!("branch.{branch}.remote")])?;
         let merge = read(&["config", "--get", &format!("branch.{branch}.merge")])?;
         let tracking = read(&["for-each-ref", "--format=%(upstream)", &local])?;
-        if remote.is_empty() || remote == "." || !merge.starts_with("refs/heads/") {
+        if remote.is_empty()
+            || remote == "."
+            || tracking.is_empty()
+            || !merge.starts_with("refs/heads/")
+        {
             return Err(Error::Refused(format!(
                 "{branch} doesn't track a branch on a remote. Push the whole branch to publish it."
             )));
@@ -571,6 +576,7 @@ impl Repository {
             "rev-parse",
             "--verify",
             "--quiet",
+            "--end-of-options",
             &format!("{oid}^{{commit}}"),
         ])?;
         if commit.is_empty() || !is_ancestor(&commit, &local)? {
@@ -579,10 +585,13 @@ impl Repository {
             )));
         }
         let upstream = short_ref(&tracking);
-        if !tracking.is_empty()
-            && !read(&["rev-parse", "--verify", "--quiet", &tracking])?.is_empty()
-            && !is_ancestor(&tracking, &commit)?
-        {
+        let known = !read(&["rev-parse", "--verify", "--quiet", &tracking])?.is_empty();
+        if known && is_ancestor(&commit, &tracking)? {
+            return Err(Error::Refused(format!(
+                "{upstream} already has that commit."
+            )));
+        }
+        if known && !is_ancestor(&tracking, &commit)? {
             return Err(Error::Refused(format!(
                 "{upstream} has commits that this one doesn't. Pull first, then push up to here."
             )));
