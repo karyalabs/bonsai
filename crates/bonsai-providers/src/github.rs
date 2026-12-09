@@ -978,6 +978,14 @@ fn state_param(state: StateFilter) -> &'static str {
     }
 }
 
+/// A read of notifications that wants the list itself: GitHub answers
+/// "not modified" for a list where one was only read on its website, so
+/// a client that asks conditionally by itself (`ConditionalClient`) must
+/// not for this one. It leaves a request with `Cache-Control` as it is.
+fn whole_list(request: Request) -> Request {
+    request.header("Cache-Control", "no-cache")
+}
+
 impl<C: HttpClient> Provider for GitHub<C> {
     fn kind(&self) -> ProviderKind {
         ProviderKind::GitHub
@@ -2852,7 +2860,9 @@ impl<C: HttpClient> Provider for GitHub<C> {
     ) -> BoxFuture<'a, Result<Vec<Notification>>> {
         Box::pin(async move {
             let url = format!("{}/notifications?per_page=50", self.repo_url(full_name)?);
-            let response = self.send(Request::get(url), Some(token)).await?;
+            let response = self
+                .send(whole_list(Request::get(url)), Some(token))
+                .await?;
             let threads: Vec<ThreadBody> = self.parse(&response.body)?;
             Ok(threads
                 .into_iter()
@@ -2873,10 +2883,11 @@ impl<C: HttpClient> Provider for GitHub<C> {
         Box::pin(async move {
             // Sent by hand: 304 Not Modified, the answer to most polls, is
             // not an error here.
-            let mut request = Request::get(format!("{}/notifications?per_page=50", self.api));
-            if let Some(since) = last_modified {
-                request = request.header("If-Modified-Since", since);
-            }
+            let request = Request::get(format!("{}/notifications?per_page=50", self.api));
+            let request = match last_modified {
+                Some(since) => request.header("If-Modified-Since", since),
+                None => whole_list(request),
+            };
             let response = self
                 .client
                 .send(Self::authorize(request, Some(token)))
@@ -2910,7 +2921,9 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 if pages == MAX_NOTIFICATION_PAGES {
                     break;
                 }
-                let page = self.send(Request::get(url), Some(token)).await?;
+                let page = self
+                    .send(whole_list(Request::get(url)), Some(token))
+                    .await?;
                 threads.extend(self.parse::<Vec<ThreadBody>>(&page.body)?);
                 next = page
                     .header("link")

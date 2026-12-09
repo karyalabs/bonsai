@@ -124,15 +124,19 @@ in the same list (the repository's menus are already read), with a
 
 - **GETs are conditional.** `ConditionalClient` (bonsai-providers) keeps
   each answer that carries an `ETag` or `Last-Modified` and asks again
-  with `If-None-Match` and `If-Modified-Since`; a 304 gets the kept body.
+  with `If-None-Match`, or `If-Modified-Since` where there is no `ETag`
+  and the answer came a second or more after that date; a 304 gets the
+  kept body.
   Every GET still goes to the host, so nothing is staler than before.
   GitHub doesn't count an authorized 304 against the rate limit; GitLab
   sends weak ETags and answers 304 to them, as do the others where they
   send validators. The answers are kept in memory, up to 32 MB in all,
   least recently used out first, keyed by the URL and every header sent
-  (so by account). Requests with a body, or their own conditions (the
-  inbox's), go as they are. Identical GETs in flight at once go out once:
-  GitLab's merge request, read for its merge and its branch setting.
+  (so by account). Requests with a body, or their own conditions or
+  `Cache-Control` (GitHub's notifications, whose "not modified" misses a
+  read on its website), go as they are. Identical GETs in flight at once
+  go out once: GitLab's merge request, read for its merge and its branch
+  setting. A GET sent after a write never shares one sent before it.
 - **The Files tab's extras wait for the tab.** Line comments, viewed files
   and your last review (GitHub's reviews a second time) are read when Files
   shows; `CODEOWNERS` only needs the file list.

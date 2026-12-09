@@ -7,7 +7,13 @@
 //!
 //! Every GET still goes to the host, so nothing shown is staler than
 //! without it. Identical GETs sent at the same time go out once and share
-//! the answer.
+//! the answer, unless something was written through this client since the
+//! first was sent: a read after a write is never answered from before it.
+//!
+//! An `ETag` is asked about alone. A `Last-Modified` is asked about only
+//! where there is no `ETag` and the answer's `Date` is a second or more
+//! after it: it counts in seconds, so an answer made in the second it
+//! names could change again within it and still look unmodified.
 //!
 //! Kept in memory only, and keyed by the URL and every header sent, which
 //! hold the account's credential: one account never gets another's
@@ -50,6 +56,16 @@ struct Entry {
 
 type Waiters = Vec<oneshot::Sender<Result<Response, String>>>;
 
+/// What a cacheable GET does about one like it already on its way.
+enum Turn {
+    /// Sends it, for those who ask meanwhile too.
+    Lead,
+    /// Waits for the one on its way.
+    Wait(oneshot::Receiver<Result<Response, String>>),
+    /// Sends its own: the one on its way left before a write.
+    Alone,
+}
+
 #[derive(Default)]
 struct State {
     entries: HashMap<Key, Entry>,
@@ -57,8 +73,12 @@ struct State {
     order: BTreeMap<u64, Key>,
     clock: u64,
     bytes: usize,
-    /// GETs on their way, with whoever is waiting for the same answer.
-    in_flight: HashMap<Key, Waiters>,
+    /// GETs on their way, with the count of `writes` when each left and
+    /// whoever is waiting for the same answer.
+    in_flight: HashMap<Key, (u64, Waiters)>,
+    /// Counts requests that may change what the host answers (anything
+    /// but a GET), when each is sent and again when it ends.
+    writes: u64,
 }
 
 impl State {
@@ -157,10 +177,11 @@ impl<C: HttpClient> ConditionalClient<C> {
     async fn lead(&self, key: Key, mut request: Request) -> Result<Response, String> {
         let kept = self.lock().get(&key);
         if let Some(kept) = &kept {
+            // One validator: a host that looked at the date though the
+            // ETag differs would answer 304 for a changed body.
             if let Some(etag) = kept.header("etag") {
                 request = request.header("If-None-Match", etag);
-            }
-            if let Some(modified) = kept.header("last-modified") {
+            } else if let Some(modified) = kept.header("last-modified") {
                 request = request.header("If-Modified-Since", modified);
             }
         }
@@ -212,10 +233,48 @@ fn cacheable(request: &Request) -> bool {
 /// validator, that the host doesn't forbid keeping.
 fn keepable(response: &Response) -> bool {
     response.status == 200
-        && (response.header("etag").is_some() || response.header("last-modified").is_some())
+        && (response.header("etag").is_some() || dated_before_sent(response))
         && !response
             .header("cache-control")
             .is_some_and(|c| c.to_ascii_lowercase().contains("no-store"))
+}
+
+/// Whether `response`'s `Last-Modified` is a second or more before its
+/// `Date`, so a change after this answer has a later one (RFC 9110,
+/// 8.8.2.2).
+fn dated_before_sent(response: &Response) -> bool {
+    let seconds = |name| response.header(name).and_then(http_date);
+    match (seconds("last-modified"), seconds("date")) {
+        (Some(modified), Some(sent)) => modified < sent,
+        _ => false,
+    }
+}
+
+/// The seconds since 1970 of an HTTP date, `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn http_date(text: &str) -> Option<i64> {
+    let mut parts = text.split_once(',')?.1.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = parts.next()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| m.eq_ignore_ascii_case(month))?;
+    let month = i64::try_from(month).ok()? + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':');
+    let mut field = || clock.next()?.parse::<i64>().ok();
+    let (hour, minute, second) = (field()?, field()?, field()?);
+    if parts.next() != Some("GMT") || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days since 1970 of a date in the Gregorian calendar.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year.rem_euclid(400);
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    Some(((days * 24 + hour) * 60 + minute) * 60 + second)
 }
 
 /// The key for `request`: its URL and every header, in order of name.
@@ -257,7 +316,7 @@ impl<C> Flight<'_, C> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .in_flight
             .remove(&self.key)
-            .unwrap_or_default();
+            .map_or_default(|(_, waiters)| waiters);
         std::mem::forget(self);
         for waiter in waiters {
             let _ = waiter.send(result.clone());
@@ -277,33 +336,89 @@ impl<C> Drop for Flight<'_, C> {
     }
 }
 
+/// A request that may change what the host answers, counted when it is
+/// sent and when it ends, however it ends: a GET sent after either never
+/// shares the answer to one sent before.
+struct Write<'a, C>(&'a ConditionalClient<C>);
+
+impl<'a, C> Write<'a, C> {
+    fn begin(client: &'a ConditionalClient<C>) -> Self {
+        let write = Self(client);
+        write.count();
+        write
+    }
+
+    fn count(&self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .writes += 1;
+    }
+}
+
+impl<C> Drop for Write<'_, C> {
+    fn drop(&mut self) {
+        self.count();
+    }
+}
+
+impl<C: HttpClient> ConditionalClient<C> {
+    /// Sends a request that isn't kept, counting it when it may write.
+    fn pass<'a>(
+        &'a self,
+        writes: bool,
+        send: impl FnOnce() -> BoxFuture<'a, Result<Response, String>>,
+    ) -> BoxFuture<'a, Result<Response, String>> {
+        if !writes {
+            return send();
+        }
+        let write = Write::begin(self);
+        let answer = send();
+        Box::pin(async move {
+            let result = answer.await;
+            drop(write);
+            result
+        })
+    }
+}
+
 impl<C: HttpClient> HttpClient for ConditionalClient<C> {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
         if !cacheable(&request) {
-            return self.inner.send(request);
+            let writes = request.method != Method::Get;
+            return self.pass(writes, || self.inner.send(request));
         }
         let key = key(&request);
         Box::pin(async move {
             loop {
-                let waiting = {
+                let turn = {
                     let mut state = self.lock();
-                    if let Some(waiters) = state.in_flight.get_mut(&key) {
-                        let (tx, rx) = oneshot::channel();
-                        waiters.push(tx);
-                        Some(rx)
-                    } else {
-                        state.in_flight.insert(key, Vec::new());
-                        None
+                    let writes = state.writes;
+                    match state.in_flight.get_mut(&key) {
+                        Some((since, waiters)) if *since == writes => {
+                            let (tx, rx) = oneshot::channel();
+                            waiters.push(tx);
+                            Turn::Wait(rx)
+                        }
+                        // Sent before something was written: its answer
+                        // may be from before the write.
+                        Some(_) => Turn::Alone,
+                        None => {
+                            state.in_flight.insert(key, (writes, Vec::new()));
+                            Turn::Lead
+                        }
                     }
                 };
-                match waiting {
-                    Some(rx) => {
+                match turn {
+                    Turn::Wait(rx) => {
                         if let Ok(result) = rx.await {
                             return result;
                         }
                         // The one sending it stopped: try again.
                     }
-                    None => break,
+                    Turn::Alone => return self.lead(key, request).await,
+                    Turn::Lead => break,
                 }
             }
             let flight = Flight { client: self, key };
@@ -322,7 +437,7 @@ impl<C: HttpClient> HttpClient for ConditionalClient<C> {
     }
 
     fn upload(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
-        self.inner.upload(request)
+        self.pass(true, || self.inner.upload(request))
     }
 }
 
@@ -343,6 +458,8 @@ mod tests {
         seen: Mutex<Vec<Request>>,
         /// Answers carry `Last-Modified` instead of an `ETag`.
         dated: bool,
+        /// The `Date` of dated answers, when not well after they changed.
+        sent_at: Option<&'static str>,
         /// Answers wait a turn, so others can be sent meanwhile.
         slow: bool,
     }
@@ -369,7 +486,12 @@ mod tests {
                 .iter()
                 .find(|(u, _)| request.url.starts_with(u.as_str()))
                 .map_or_else(String::new, |(_, b)| b.clone());
-            let validator = format!("\"{}-{}\"", body.len(), &body[..body.len().min(3)]);
+            let validator = if self.dated {
+                let second = body.bytes().map(u32::from).sum::<u32>() % 60;
+                format!("Sun, 06 Nov 1994 08:49:{second:02} GMT")
+            } else {
+                format!("\"{}-{}\"", body.len(), &body[..body.len().min(3)])
+            };
             let (name, asked) = if self.dated {
                 ("Last-Modified", request.header_value("If-Modified-Since"))
             } else {
@@ -379,6 +501,10 @@ mod tests {
                 (name.to_owned(), validator.clone()),
                 ("X-RateLimit-Remaining".to_owned(), "41".to_owned()),
             ];
+            if self.dated {
+                let sent_at = self.sent_at.unwrap_or("Sun, 06 Nov 1994 08:50:00 GMT");
+                headers.push(("Date".to_owned(), sent_at.to_owned()));
+            }
             if request.url.contains("page=1") {
                 headers.push((
                     "Link".to_owned(),
@@ -447,7 +573,12 @@ mod tests {
             } else {
                 seen[1].header_value("If-None-Match")
             };
-            assert_eq!(asked, Some("\"3-one\""));
+            let validator = if dated {
+                "Sun, 06 Nov 1994 08:49:22 GMT"
+            } else {
+                "\"3-one\""
+            };
+            assert_eq!(asked, Some(validator));
             // A change comes back whole, and is kept in its place.
             host.set("https://h/pulls/1", "two");
             let changed = block_on(client.send(get("https://h/pulls/1", "a"))).unwrap();
@@ -455,6 +586,69 @@ mod tests {
             let after = block_on(client.send(get("https://h/pulls/1", "a"))).unwrap();
             assert_eq!(after.body, b"two");
         }
+    }
+
+    #[test]
+    fn asks_about_a_date_only_when_the_answer_came_after_it() {
+        // Sent in the second it changed, or with no date of its own: it
+        // could change again in that second and keep its date.
+        for sent_at in ["Sun, 06 Nov 1994 08:49:22 GMT", "soon"] {
+            let host = Arc::new(Host {
+                dated: true,
+                sent_at: Some(sent_at),
+                ..Host::default()
+            });
+            host.set("https://h/pulls/1", "one");
+            let client = ConditionalClient::new(host.clone());
+            for _ in 0..2 {
+                block_on(client.send(get("https://h/pulls/1", "a"))).unwrap();
+            }
+            assert_eq!(host.seen()[1].header_value("If-Modified-Since"), None);
+            assert_eq!(client.kept_bytes(), 0);
+        }
+        assert_eq!(super::http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            super::http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            super::http_date("Thu, 29 Feb 2024 23:59:59 GMT"),
+            Some(1_709_251_199)
+        );
+        assert_eq!(super::http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+    }
+
+    #[test]
+    fn asks_about_an_etag_alone() {
+        struct Both(Mutex<Vec<Request>>);
+        impl HttpClient for Both {
+            fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+                self.0.lock().unwrap().push(request);
+                Box::pin(async {
+                    Ok(Response {
+                        status: 200,
+                        headers: vec![
+                            ("ETag".to_owned(), "W/\"1\"".to_owned()),
+                            (
+                                "Last-Modified".to_owned(),
+                                "Sun, 06 Nov 1994 08:49:37 GMT".to_owned(),
+                            ),
+                        ],
+                        body: b"x".to_vec(),
+                    })
+                })
+            }
+        }
+        let client = ConditionalClient::new(Both(Mutex::new(Vec::new())));
+        for _ in 0..2 {
+            block_on(client.send(get("https://h/x", "a"))).unwrap();
+        }
+        // And not at all for a request that asks for the answer itself.
+        block_on(client.send(get("https://h/x", "a").header("Cache-Control", "no-cache"))).unwrap();
+        let seen = client.inner.0.lock().unwrap();
+        assert_eq!(seen[1].header_value("If-None-Match"), Some("W/\"1\""));
+        assert_eq!(seen[1].header_value("If-Modified-Since"), None);
+        assert_eq!(seen[2].header_value("If-None-Match"), None);
     }
 
     #[test]
@@ -592,5 +786,43 @@ mod tests {
         drop(leader);
         let waiting = block_on(waiter);
         assert!(waiting.is_ok());
+    }
+
+    #[test]
+    fn a_get_after_a_write_does_not_share_one_sent_before_it() {
+        let host = Arc::new(Host {
+            slow: true,
+            ..Host::default()
+        });
+        host.set("https://h/comments", "old");
+        let client = ConditionalClient::new(host.clone());
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        // Read before the write, and still on its way after it.
+        let mut before = client.send(get("https://h/comments", "a"));
+        assert!(before.poll_unpin(&mut context).is_pending());
+        block_on(client.send(Request::post("https://h/comments", "{}"))).unwrap();
+        host.set("https://h/comments", "new");
+        let after = client.send(get("https://h/comments", "a"));
+        let (before, after) = block_on(futures::future::join(before, after));
+        assert_eq!(before.unwrap().body, b"old");
+        assert_eq!(after.unwrap().body, b"new");
+        // And the newer answer is what the next read gets.
+        let next = block_on(client.send(get("https://h/comments", "a"))).unwrap();
+        assert_eq!(next.body, b"new");
+        // A write whose answer nobody waits for counts all the same.
+        host.seen();
+        let mut before = client.send(get("https://h/comments", "a"));
+        assert!(before.poll_unpin(&mut context).is_pending());
+        drop(client.send(Request::post("https://h/comments", "{}")));
+        let mut after = client.send(get("https://h/comments", "a"));
+        assert!(after.poll_unpin(&mut context).is_pending());
+        assert_eq!(
+            host.seen()
+                .iter()
+                .filter(|r| r.method == crate::http::Method::Get)
+                .count(),
+            2
+        );
     }
 }
