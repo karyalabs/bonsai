@@ -37,6 +37,7 @@ pub mod job_log;
 pub mod log_viewer;
 pub mod markdown_images;
 pub mod new_issue_sheet;
+pub mod pending_comments;
 pub mod publish_sheet;
 pub mod purge_sheet;
 pub mod rebase_sheet;

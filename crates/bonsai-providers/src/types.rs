@@ -532,7 +532,7 @@ pub struct LineComment {
 }
 
 /// The line of a pull request's diff a new comment is on.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LineTarget {
     pub path: String,
     /// The path before a rename.
@@ -548,7 +548,7 @@ pub struct LineTarget {
 
 /// The first line of a comment on several lines of a diff, all in one
 /// hunk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RangeStart {
     /// The old file's line: set for removed and unchanged lines.
     pub old_line: Option<u32>,
@@ -564,7 +564,7 @@ pub struct RangeStart {
 }
 
 /// A line comment held back to be sent with a review.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftComment {
     pub target: LineTarget,
     pub body: String,

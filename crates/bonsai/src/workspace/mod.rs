@@ -308,6 +308,9 @@ pub struct Workspace {
     /// Saves the window's frame a moment after it stops moving.
     window_save: Option<Task<()>>,
     window_bounds: Option<Subscription>,
+    /// Reads the pull requests or issues shown again when the window comes
+    /// back to the front after a while.
+    _window_activation: Subscription,
 }
 
 impl Workspace {
@@ -421,6 +424,16 @@ impl Workspace {
             updater_events: Vec::new(),
             window_save: None,
             window_bounds: None,
+            _window_activation: cx.observe_window_activation(
+                window,
+                |this: &mut Self, window, cx| {
+                    if window.is_window_active()
+                        && let Some(view) = this.hosted_view()
+                    {
+                        view.update(cx, HostedView::window_activated);
+                    }
+                },
+            ),
         };
         this.connect_global_inbox(window, cx);
         for path in &session.tabs {

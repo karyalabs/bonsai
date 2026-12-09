@@ -187,6 +187,13 @@ impl HostedView {
         }
     }
 
+    /// Drops the listed rows, keeping what the search found, for a new
+    /// first page of the list to take their place.
+    pub(super) fn keep_only_found(&mut self) {
+        let found = &self.host_search.found;
+        self.items.retain(|item| found.contains(&item.number));
+    }
+
     /// Adds a page of the list before what the search found, leaving out
     /// items it already holds. One the search found becomes the list's own.
     pub(super) fn add_listed(&mut self, page: Vec<Item>) {

@@ -5519,7 +5519,7 @@ mod hosted {
         view.update_in(cx, HostedView::add_to_review);
         view.read_with(cx, |view, _| {
             assert_eq!(view.drafts(7).len(), 1);
-            assert_eq!(view.drafts(7)[0].body, "Name this");
+            assert_eq!(view.drafts(7)[0].draft.body, "Name this");
         });
         // Picking rows 1 to 3 (`-old` to `+more`) comments on them all,
         // but a suggestion can't start on a removed line.
@@ -6072,6 +6072,342 @@ mod hosted {
                 Some(crate::hosted::Checks::Loaded(_))
             ));
         });
+    }
+
+    /// Answers like [`Routes`], from routes a test can change, counting
+    /// the requests for each.
+    #[derive(Default)]
+    struct Live {
+        routes: std::sync::Mutex<Vec<(bonsai_providers::Method, &'static str, String)>>,
+        asked: std::sync::Mutex<Vec<String>>,
+        sent: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    impl Live {
+        fn set(&self, method: bonsai_providers::Method, key: &'static str, body: String) {
+            let mut routes = self.routes.lock().unwrap();
+            routes.retain(|(m, k, _)| !(*m == method && *k == key));
+            routes.push((method, key, body));
+        }
+
+        fn asked(&self, part: &str) -> usize {
+            self.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|url| url.contains(part))
+                .count()
+        }
+    }
+
+    impl HttpClient for Live {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            self.asked.lock().unwrap().push(request.url.clone());
+            if !request.body.is_empty() {
+                self.sent.lock().unwrap().push((
+                    request.url.clone(),
+                    serde_json::from_slice(&request.body).unwrap_or_default(),
+                ));
+            }
+            let body = self
+                .routes
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(method, key, _)| *method == request.method && request.url.contains(key))
+                .map(|(_, _, body)| body.clone());
+            Box::pin(async move {
+                body.map(|body| Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.into_bytes(),
+                })
+                .ok_or_else(|| format!("unexpected request: {}", request.url))
+            })
+        }
+    }
+
+    fn comment(id: u64, login: &str, body: &str) -> String {
+        format!(
+            r#"{{"id":{id},"user":{{"login":"{login}"}},"body":"{body}","created_at":"2026-11-12T09:00:00Z"}}"#
+        )
+    }
+
+    /// Pull request 7 of `ada/engine` with its head at `sha`.
+    fn pull_at(sha: &str, updated: &str) -> String {
+        pull(7, "feature/sync", "ada/engine", false)
+            .replace("\"sha\":\"abc7\"", &format!("\"sha\":\"{sha}\""))
+            .replace("2026-11-12T09:00:00Z", updated)
+    }
+
+    /// A repository with `origin` on GitHub, Ada's account, and its pull
+    /// requests shown with pull request 7 selected.
+    fn open_pulls<'a>(
+        cx: &'a mut TestAppContext,
+        root: &std::path::Path,
+        client: Arc<Live>,
+    ) -> (
+        gpui_kit::Entity<super::Workspace>,
+        &'a mut gpui_kit::VisualTestContext,
+        gpui_kit::Entity<HostedView>,
+    ) {
+        use bonsai_providers::Method;
+        let local = root.join("engine");
+        if !local.exists() {
+            Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+            git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+            git(
+                &local,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/ada/engine.git",
+                ],
+            );
+        }
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(root, &store);
+        client.set(
+            Method::Get,
+            "/pulls?",
+            format!("[{}]", pull_at("abc7", "2026-11-12T09:00:00Z")),
+        );
+        client.set(Method::Get, "/pulls/7/files", r#"[{"filename":"src/sync.rs","status":"modified","additions":2,"deletions":1,"patch":"@@ -1,2 +1,3 @@\n-old\n+new\n+more"}]"#.into());
+        client.set(Method::Get, "/pulls/7/comments", "[]".into());
+        client.set(Method::Get, "/pulls/7/commits", "[]".into());
+        client.set(Method::Get, "/check-runs", r#"{"check_runs":[]}"#.into());
+        client.set(Method::Post, "/pulls/7/reviews", "{}".into());
+        if client.asked("/issues/7/comments") == 0 {
+            client.set(
+                Method::Get,
+                "/issues/7/comments",
+                format!("[{}]", comment(1, "grace", "First")),
+            );
+        }
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(7, cx));
+        view.update(cx, HostedView::load_conversation);
+        cx.run_until_parked();
+        (workspace, cx, view)
+    }
+
+    fn bodies(
+        view: &gpui_kit::Entity<HostedView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Vec<String> {
+        view.read_with(cx, |view, _| match view.conversation(7) {
+            Some(crate::hosted::Conversation::Loaded(comments)) => {
+                comments.iter().map(|c| c.body.clone()).collect()
+            }
+            other => panic!("the conversation shows: {other:?}"),
+        })
+    }
+
+    #[gpui_kit::test]
+    fn reload_reads_an_opened_pull_request_again_without_emptying_it(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let client = Arc::new(Live::default());
+        let (_workspace, cx, view) = open_pulls(cx, &root, client.clone());
+        assert_eq!(bodies(&view, cx), ["First"]);
+        let composer = view
+            .read_with(cx, |view, _| view.composer().cloned())
+            .expect("the comment box is shown");
+        composer.update_in(cx, |input, window, cx| {
+            input.set_value("Half a thought", window, cx);
+        });
+
+        // A teammate replies; the pull request's time doesn't even move.
+        client.set(
+            Method::Get,
+            "/issues/7/comments",
+            format!(
+                "[{},{}]",
+                comment(1, "grace", "First"),
+                comment(2, "grace", "Second")
+            ),
+        );
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            assert_eq!(view.items().len(), 1, "the rows stay while it reads");
+        });
+        assert_eq!(
+            bodies(&view, cx),
+            ["First"],
+            "the old conversation stays meanwhile"
+        );
+        cx.run_until_parked();
+        assert_eq!(bodies(&view, cx), ["First", "Second"]);
+        view.read_with(cx, |view, _| assert_eq!(view.selected_number(), Some(7)));
+        assert_eq!(
+            composer.read_with(cx, |input, _| input.value().to_string()),
+            "Half a thought",
+            "what was being written stays"
+        );
+
+        // Coming back to the window reads it again, but not straight away.
+        client.set(
+            Method::Get,
+            "/issues/7/comments",
+            format!(
+                "[{},{},{}]",
+                comment(1, "grace", "First"),
+                comment(2, "grace", "Second"),
+                comment(3, "grace", "Third")
+            ),
+        );
+        let now = std::time::Instant::now();
+        view.update(cx, |view, cx| view.window_activated_at(now, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            bodies(&view, cx),
+            ["First", "Second"],
+            "read less than a minute ago"
+        );
+        view.update(cx, |view, cx| {
+            view.window_activated_at(now + std::time::Duration::from_secs(61), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(bodies(&view, cx), ["First", "Second", "Third"]);
+
+        // A new push reads the commits and files again too.
+        view.update(cx, |view, cx| {
+            view.show_section(crate::hosted::DetailSection::Commits, cx);
+        });
+        cx.run_until_parked();
+        let commits = client.asked("/pulls/7/commits");
+        client.set(
+            Method::Get,
+            "/pulls?",
+            format!("[{}]", pull_at("def7", "2026-11-13T09:00:00Z")),
+        );
+        view.update(cx, HostedView::reload);
+        cx.run_until_parked();
+        assert_eq!(client.asked("/pulls/7/commits"), commits + 1);
+    }
+
+    #[gpui_kit::test]
+    fn unsent_comments_outlast_the_tab_and_mark_an_older_commit(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let client = Arc::new(Live::default());
+        let (workspace, cx, view) = open_pulls(cx, &root, client.clone());
+        view.update(cx, |view, cx| view.show_files(true, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.set_line_target(
+                Some(bonsai_providers::LineTarget {
+                    path: "src/sync.rs".into(),
+                    old_path: None,
+                    old_line: None,
+                    new_line: Some(3),
+                    start: None,
+                }),
+                cx,
+            );
+        });
+        let line_composer = view
+            .read_with(cx, |view, _| view.line_composer().cloned())
+            .unwrap();
+        line_composer.update_in(cx, |input, window, cx| {
+            input.set_value("Name this", window, cx);
+        });
+        view.update_in(cx, HostedView::add_to_review);
+        let composer = view
+            .read_with(cx, |view, _| view.composer().cloned())
+            .unwrap();
+        composer.update_in(cx, |input, window, cx| {
+            input.set_value("Half a thought", window, cx);
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        let saved = std::fs::read_to_string(root.join("unsent-comments.json")).unwrap();
+        assert!(
+            saved.contains("github.com/ada ada/engine pull#7"),
+            "{saved}"
+        );
+        assert!(saved.contains("Half a thought"), "{saved}");
+
+        // Closing the tab and opening the repository again makes a new view.
+        workspace.update(cx, |workspace, cx| {
+            workspace.close_tab(0, cx);
+            workspace.open_path(&root.join("engine"), true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let reopened = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        assert_ne!(reopened, view, "a new view");
+        reopened.update(cx, |view, cx| view.select(7, cx));
+        cx.run_until_parked();
+        reopened.read_with(cx, |view, _| {
+            assert_eq!(view.drafts(7).len(), 1);
+            assert_eq!(view.drafts(7)[0].draft.body, "Name this");
+            assert_eq!(view.drafts(7)[0].head.as_deref(), Some("abc7"));
+            assert!(!view.is_stale_draft(7, &view.drafts(7)[0]));
+        });
+        let composer = reopened
+            .read_with(cx, |view, _| view.composer().cloned())
+            .unwrap();
+        assert_eq!(
+            composer.read_with(cx, |input, _| input.value().to_string()),
+            "Half a thought"
+        );
+
+        // Someone pushes: the draft stays, marked, and isn't sent.
+        client.set(
+            Method::Get,
+            "/pulls?",
+            format!("[{}]", pull_at("def7", "2026-11-13T09:00:00Z")),
+        );
+        reopened.update(cx, HostedView::reload);
+        cx.run_until_parked();
+        reopened.read_with(cx, |view, _| {
+            assert_eq!(view.drafts(7).len(), 1, "kept, not re-anchored");
+            assert!(view.is_stale_draft(7, &view.drafts(7)[0]));
+            assert_eq!(view.current_drafts(7), []);
+        });
+        composer.update_in(cx, |input, window, cx| {
+            input.set_value("Looks good", window, cx);
+        });
+        reopened.update_in(cx, |view, window, cx| view.submit_review(None, window, cx));
+        cx.run_until_parked();
+        let sent = client.sent.lock().unwrap().clone();
+        let review = &sent
+            .iter()
+            .find(|(url, _)| url.ends_with("/pulls/7/reviews"))
+            .unwrap()
+            .1;
+        assert_eq!(review["commit_id"], "def7");
+        assert!(
+            review["comments"].as_array().is_none_or(Vec::is_empty),
+            "the older commit's draft stays behind: {review}"
+        );
+        reopened.read_with(cx, |view, _| assert_eq!(view.drafts(7).len(), 1));
+
+        // Discarded: it goes from the file too.
+        reopened.update(cx, |view, cx| view.discard_drafts(7, cx));
+        let saved = std::fs::read_to_string(root.join("unsent-comments.json")).unwrap();
+        assert!(!saved.contains("Name this"), "{saved}");
     }
 }
 
