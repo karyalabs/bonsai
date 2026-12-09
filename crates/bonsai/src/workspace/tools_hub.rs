@@ -127,6 +127,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::Eraser,
             ),
             tool(
+                "repository.fix-authors",
+                "Fix Authors in History",
+                "Change a name or email on every commit, such as a work email in a personal project.",
+                LucideIcon::UserPen,
+            ),
+            tool(
                 "repository.absorb",
                 "Absorb Staged Changes",
                 "Fold staged fixes into the earlier commits they belong to.",

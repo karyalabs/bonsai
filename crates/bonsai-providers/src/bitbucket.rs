@@ -1,20 +1,31 @@
 //! Bitbucket Cloud: OAuth 2 or an Atlassian API token, and the 2.0 API.
 
+use std::collections::VecDeque;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures::stream::{self, StreamExt as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
-    LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request,
-    Response, Result, StateFilter, Verdict, Workflow, form_encode, oauth::Tokens, percent_encode,
+    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
+    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest,
+    NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository,
+    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, Workflow, form_encode,
+    oauth::Tokens, percent_encode,
 };
 
 const HOST: &str = "bitbucket.org";
 const API: &str = "https://api.bitbucket.org/2.0";
 const PER_PAGE: u32 = 50;
+/// The most workspaces searched for the account's own pull requests, and
+/// the most pages of repositories read for one page of the list.
+const MAX_WORKSPACES: usize = 20;
+/// How many of them are asked at once.
+const WORKSPACES_AT_ONCE: usize = 5;
+/// The most pages of 100 members read to find a reviewer by name.
+const MAX_MEMBER_PAGES: usize = 10;
 
 /// How a request authenticates.
 #[derive(Clone, PartialEq, Eq)]
@@ -168,51 +179,118 @@ impl<C: HttpClient> Bitbucket<C> {
         }
     }
 
-    /// Workspaces the account can create repositories in, by slug.
+    /// Workspaces the account can reach, by slug, the first 100. Bitbucket
+    /// says whether a repository can be made in one only when asked to.
     pub async fn workspaces(&self, token: &str) -> Result<Vec<String>> {
         let response = self
             .send(
-                Request::get(format!("{API}/user/permissions/workspaces?pagelen=100")),
+                Request::get(format!("{API}/user/workspaces?pagelen=100")),
                 Some(token),
             )
             .await?;
-        let page: Values<WorkspacePermission> = parse(&response.body)?;
-        Ok(page
-            .values
-            .into_iter()
-            .filter(|p| p.permission != "member")
-            .map(|p| p.workspace.slug)
-            .collect())
+        let page: Values<WorkspaceAccess> = parse(&response.body)?;
+        Ok(page.values.into_iter().map(|a| a.workspace.slug).collect())
     }
 
+    /// Repositories the account is a member of across its workspaces.
+    /// Bitbucket retired `GET /repositories`, which listed them all at once
+    /// (CHANGE-2770), so this asks each workspace for a page and shows
+    /// those together, newest change first. The cursor is the pages still
+    /// to read, one URL a line: a workspace's next page takes its turn
+    /// after the workspaces not yet asked.
     async fn list(&self, token: &str, query: &RepositoryQuery) -> Result<Page<RemoteRepository>> {
-        let url = if let Some(cursor) = &query.cursor {
-            if !cursor.starts_with(&format!("{API}/")) {
-                return Err(Error::Rejected(
-                    "That page link is not from Bitbucket.".to_owned(),
-                ));
-            }
-            cursor.clone()
+        let mut urls: VecDeque<String> = if let Some(cursor) = &query.cursor {
+            decode_cursor(cursor)?
         } else {
-            let mut url =
-                format!("{API}/repositories?role=member&sort=-updated_on&pagelen={PER_PAGE}");
             let search = query.search.trim();
-            if !search.is_empty() {
-                let escaped = search.replace('\\', "\\\\").replace('"', "\\\"");
-                url.push_str("&q=");
-                url.push_str(&percent_encode(&format!(
-                    "name ~ \"{escaped}\" OR description ~ \"{escaped}\""
-                )));
-            }
-            url
+            self.workspaces(token)
+                .await?
+                .iter()
+                .map(|workspace| first_repositories_url(workspace, search))
+                .collect()
         };
-        let response = self.send(Request::get(url), Some(token)).await?;
-        let page: Values<Repo> = parse(&response.body)?;
+        let mut repos: Vec<Repo> = Vec::new();
+        // Goes on past pages with nothing to show, so a search isn't left
+        // looking empty while workspaces remain.
+        while repos.is_empty() && !urls.is_empty() {
+            let now: Vec<String> = urls.drain(..urls.len().min(MAX_WORKSPACES)).collect();
+            let pages: Vec<(String, Result<Values<Repo>>)> = stream::iter(now)
+                .map(|url| async move {
+                    let page = self
+                        .send(Request::get(url.clone()), Some(token))
+                        .await
+                        .and_then(|response| parse(&response.body));
+                    (url, page)
+                })
+                .buffered(WORKSPACES_AT_ONCE)
+                .collect()
+                .await;
+            let mut answered = false;
+            let mut failed = None;
+            for (url, page) in pages {
+                match page {
+                    Ok(page) => {
+                        answered = true;
+                        repos.extend(page.values);
+                        urls.extend(page.next.filter(|next| is_api_url(next)));
+                    }
+                    // A workspace that refuses, say for wanting single
+                    // sign-on, doesn't hide the others' repositories. One
+                    // that couldn't be reached is asked again next time.
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            Error::Network { .. } | Error::RateLimited(..) | Error::Status { .. }
+                        ) {
+                            urls.push_back(url);
+                        }
+                        failed.get_or_insert(error);
+                    }
+                }
+            }
+            if let (false, Some(error)) = (answered, failed) {
+                return Err(error);
+            }
+        }
+        // RFC 3339 in UTC sorts as text; the sort keeps a workspace's own
+        // order on a tie.
+        repos.sort_by(|a, b| b.updated_on.cmp(&a.updated_on));
         Ok(Page {
-            items: page.values.into_iter().map(Repo::into_remote).collect(),
-            next: page.next,
+            items: repos.into_iter().map(Repo::into_remote).collect(),
+            next: (!urls.is_empty()).then(|| Vec::from(urls).join("\n")),
         })
     }
+}
+
+fn first_repositories_url(workspace: &str, search: &str) -> String {
+    let mut url = format!(
+        "{API}/repositories/{}?role=member&sort=-updated_on&pagelen={PER_PAGE}",
+        percent_encode(workspace)
+    );
+    if !search.is_empty() {
+        let escaped = search.replace('\\', "\\\\").replace('"', "\\\"");
+        url.push_str("&q=");
+        url.push_str(&percent_encode(&format!(
+            "name ~ \"{escaped}\" OR description ~ \"{escaped}\""
+        )));
+    }
+    url
+}
+
+/// Whether a URL is Bitbucket's API, which is all the token may go to.
+fn is_api_url(url: &str) -> bool {
+    url.starts_with(&format!("{API}/"))
+}
+
+/// Reads a cursor from [`Bitbucket::list`]: every line must be a
+/// Bitbucket API URL, since the token goes along with it.
+fn decode_cursor(cursor: &str) -> Result<VecDeque<String>> {
+    if cursor.is_empty() || !cursor.lines().all(is_api_url) {
+        return Err(Error::Rejected(
+            "That page link is not from Bitbucket.".to_owned(),
+        ));
+    }
+    Ok(cursor.lines().map(str::to_owned).collect())
 }
 
 fn error(response: &Response) -> Error {
@@ -264,6 +342,77 @@ fn error(response: &Response) -> Error {
 }
 
 impl<C: HttpClient> Bitbucket<C> {
+    /// The members of the repository's workspace, from at most `pages`
+    /// pages of 100.
+    async fn members(
+        &self,
+        token: &str,
+        full_name: &str,
+        pages: usize,
+    ) -> Result<Vec<Participant>> {
+        let (workspace, _) = full_name.split_once('/').ok_or(Error::NotFound)?;
+        let mut url = format!(
+            "{API}/workspaces/{}/members?pagelen=100",
+            percent_encode(workspace)
+        );
+        let mut members = Vec::new();
+        for _ in 0..pages {
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let page: Values<Membership> = parse(&response.body)?;
+            members.extend(page.values.into_iter().map(|m| m.user));
+            match page.next {
+                Some(next) if next.starts_with(&format!("{API}/")) => url = next,
+                _ => break,
+            }
+        }
+        Ok(members)
+    }
+
+    /// Changes a pull request. Bitbucket's PUT takes the whole pull
+    /// request and can reset what the body leaves out, its reviewers
+    /// above all, so this reads the pull request and sends back what it
+    /// has, with whatever `change` sets on top.
+    async fn update_pull(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+        change: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<()>,
+    ) -> Result<()> {
+        let url = format!("{}/pullrequests/{number}", repo_url(full_name)?);
+        // Only a pull request's own URL lists its reviewers.
+        let response = self.send(Request::get(url.clone()), Some(token)).await?;
+        let current: Value = parse(&response.body)?;
+        let mut fields = serde_json::Map::new();
+        for key in ["title", "description", "draft", "close_source_branch"] {
+            if let Some(value) = current.get(key).filter(|v| !v.is_null()) {
+                fields.insert(key.to_owned(), value.clone());
+            }
+        }
+        if let Some(branch) = current.pointer("/destination/branch/name") {
+            fields.insert(
+                "destination".to_owned(),
+                json!({ "branch": { "name": branch } }),
+            );
+        }
+        if let Some(reviewers) = current.get("reviewers").and_then(Value::as_array) {
+            let reviewers: Vec<Value> = reviewers
+                .iter()
+                .filter_map(|r| r.get("uuid").filter(|u| u.is_string()))
+                .map(|uuid| json!({ "uuid": uuid }))
+                .collect();
+            fields.insert("reviewers".to_owned(), Value::Array(reviewers));
+        }
+        change(&mut fields)?;
+        self.send(
+            Request::put(url, Value::Object(fields).to_string())
+                .header("Content-Type", "application/json"),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// The pipeline with this build number, from the latest 100: steps and
     /// stopping take its UUID.
     async fn pipeline(&self, token: &str, full_name: &str, number: u64) -> Result<Pipeline> {
@@ -525,39 +674,15 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
+    /// Bitbucket Cloud took its issue tracker and the API for it away
+    /// (CHANGE-3071), so no repository has one.
     fn issues<'a>(
         &'a self,
-        token: &'a str,
-        full_name: &'a str,
-        query: &'a ItemQuery,
+        _: &'a str,
+        _: &'a str,
+        _: &'a ItemQuery,
     ) -> BoxFuture<'a, Result<Page<Issue>>> {
-        Box::pin(async move {
-            let mut first = format!(
-                "{}/issues?pagelen={PER_PAGE}&sort=-updated_on",
-                repo_url(full_name)?
-            );
-            let states: &[&str] = match query.state {
-                StateFilter::Open => &OPEN_ISSUE,
-                StateFilter::Closed => &CLOSED_ISSUE,
-                StateFilter::All => &[],
-            };
-            if !states.is_empty() {
-                let q = states
-                    .iter()
-                    .map(|s| format!("state = \"{s}\""))
-                    .collect::<Vec<_>>()
-                    .join(" OR ");
-                first.push_str("&q=");
-                first.push_str(&percent_encode(&q));
-            }
-            let url = page_url(first, query.cursor.as_ref())?;
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let page: Values<IssueBody> = parse(&response.body)?;
-            Ok(Page {
-                items: page.values.into_iter().map(IssueBody::into_issue).collect(),
-                next: page.next,
-            })
-        })
+        Box::pin(async { Err(Error::NotFound) })
     }
 
     fn create_pull_request<'a>(
@@ -606,7 +731,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             let url = format!(
                 "{}/{}/{number}/comments?pagelen=100&sort=created_on",
                 repo_url(full_name)?,
-                item_path(kind)
+                item_path(kind)?
             );
             let response = self.send(Request::get(url), Some(token)).await?;
             let page: Values<CommentBody> = parse(&response.body)?;
@@ -648,21 +773,11 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
 
     fn create_issue<'a>(
         &'a self,
-        token: &'a str,
-        full_name: &'a str,
-        new: &'a NewIssue,
+        _: &'a str,
+        _: &'a str,
+        _: &'a NewIssue,
     ) -> BoxFuture<'a, Result<Issue>> {
-        Box::pin(async move {
-            let body = json!({ "title": new.title, "content": { "raw": new.body } });
-            let response = self
-                .send(
-                    Request::post(format!("{}/issues", repo_url(full_name)?), body.to_string())
-                        .header("Content-Type", "application/json"),
-                    Some(token),
-                )
-                .await?;
-            Ok(parse::<IssueBody>(&response.body)?.into_issue())
-        })
+        Box::pin(async { Err(no_issues()) })
     }
 
     fn review<'a>(
@@ -1165,6 +1280,219 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
+    fn can_request_reviewers(&self) -> bool {
+        true
+    }
+
+    fn lists_reviewers(&self) -> bool {
+        false
+    }
+
+    /// The workspace's members, by nickname: Bitbucket asks for reviewers
+    /// by UUID, and [`Provider::request_reviewers`] looks them up again.
+    fn reviewer_candidates<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(async move {
+            Ok(self
+                .members(token, full_name, 1)
+                .await?
+                .into_iter()
+                .map(Participant::into_person)
+                .collect())
+        })
+    }
+
+    /// Sets the pull request's reviewers to the ones it has plus
+    /// `usernames`. Each is a member's nickname, or a `{UUID}`.
+    fn request_reviewers<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let members = if usernames.iter().all(|name| name.starts_with('{')) {
+                Vec::new()
+            } else {
+                self.members(token, full_name, MAX_MEMBER_PAGES).await?
+            };
+            let mut asked = Vec::new();
+            for name in usernames {
+                asked.push(if name.starts_with('{') {
+                    name.clone()
+                } else {
+                    member_uuid(&members, name)?
+                });
+            }
+            self.update_pull(token, full_name, number, |fields| {
+                let mut reviewers = match fields.remove("reviewers") {
+                    Some(Value::Array(reviewers)) => reviewers,
+                    _ => Vec::new(),
+                };
+                for uuid in asked {
+                    let has = reviewers.iter().any(|r| {
+                        r["uuid"]
+                            .as_str()
+                            .is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
+                    });
+                    if !has {
+                        reviewers.push(json!({ "uuid": uuid }));
+                    }
+                }
+                fields.insert("reviewers".to_owned(), Value::Array(reviewers));
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn can_set_draft(&self) -> bool {
+        true
+    }
+
+    /// Bitbucket keeps drafts in their own `draft` flag, not the title.
+    fn set_draft<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            self.update_pull(token, full_name, number, |fields| {
+                fields.insert("draft".to_owned(), json!(draft));
+                Ok(())
+            })
+            .await?;
+            Ok(None)
+        })
+    }
+
+    fn can_list_involved(&self) -> bool {
+        true
+    }
+
+    fn can_list_review_requests(&self) -> bool {
+        false
+    }
+
+    /// The account's own open pull requests, from each workspace it can
+    /// see. Bitbucket can't list the ones that ask it for a review across
+    /// repositories.
+    fn involved_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        involvement: Involvement,
+    ) -> BoxFuture<'a, Result<Vec<InvolvedPull>>> {
+        Box::pin(async move {
+            if involvement == Involvement::ReviewRequested {
+                return Err(Error::Rejected(
+                    "Bitbucket can't list the pull requests that ask you for a review across repositories."
+                        .to_owned(),
+                ));
+            }
+            let response = self
+                .send(Request::get(format!("{API}/user")), Some(token))
+                .await?;
+            let user: User = parse(&response.body)?;
+            let me = user.uuid.unwrap_or(user.username);
+            let workspaces = self.workspaces(token).await?;
+            let me = &me;
+            let pages: Vec<Result<Values<Pull>>> =
+                stream::iter(workspaces.into_iter().take(MAX_WORKSPACES))
+                    .map(|workspace| async move {
+                        let url = format!(
+                            "{API}/workspaces/{}/pullrequests/{}?state=OPEN&sort=-updated_on&pagelen={PER_PAGE}",
+                            percent_encode(&workspace),
+                            percent_encode(me)
+                        );
+                        let response = self.send(Request::get(url), Some(token)).await?;
+                        parse(&response.body)
+                    })
+                    .buffered(WORKSPACES_AT_ONCE)
+                    .collect()
+                    .await;
+            // A workspace that refuses, say for wanting single sign-on,
+            // doesn't hide the others' pull requests.
+            let mut out = Vec::new();
+            let mut failed = None;
+            let mut answered = false;
+            for page in pages {
+                let page = match page {
+                    Ok(page) => page,
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                        continue;
+                    }
+                };
+                answered = true;
+                for pull in page.values {
+                    let Some(repository) = pull
+                        .destination
+                        .repository
+                        .as_ref()
+                        .map(|r| r.full_name.clone())
+                    else {
+                        continue;
+                    };
+                    let pull = pull.into_pull_request(&repository);
+                    out.push(InvolvedPull { repository, pull });
+                }
+            }
+            if let (false, Some(error)) = (answered, failed) {
+                return Err(error);
+            }
+            // RFC 3339 in UTC sorts as text.
+            out.sort_by(|a, b| b.pull.updated_at.cmp(&a.pull.updated_at));
+            Ok(out)
+        })
+    }
+
+    fn can_fork(&self) -> bool {
+        true
+    }
+
+    /// Forks into the workspace named after the account, or the only one
+    /// it has: Bitbucket needs the workspace named.
+    fn fork<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteRepository>> {
+        Box::pin(async move {
+            let username = self.current_user(token).await?.username;
+            let mut workspaces = self.workspaces(token).await?;
+            let workspace = if let Some(own) = workspaces
+                .iter()
+                .find(|slug| slug.eq_ignore_ascii_case(&username))
+            {
+                own.clone()
+            } else if workspaces.len() == 1 {
+                workspaces.remove(0)
+            } else {
+                return Err(Error::Rejected(
+                    "None of your workspaces is named after your account, so Bonsai can't tell which to fork into. Fork it on Bitbucket instead."
+                        .to_owned(),
+                ));
+            };
+            let response = self
+                .send(
+                    Request::post(
+                        format!("{}/forks", repo_url(full_name)?),
+                        json!({ "workspace": { "slug": workspace } }).to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            Ok(parse::<Repo>(&response.body)?.into_remote())
+        })
+    }
+
     fn add_comment<'a>(
         &'a self,
         token: &'a str,
@@ -1177,7 +1505,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             let url = format!(
                 "{}/{}/{number}/comments",
                 repo_url(full_name)?,
-                item_path(kind)
+                item_path(kind)?
             );
             let response = self
                 .send(
@@ -1233,7 +1561,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             let url = format!(
                 "{}/{}/{number}/comments/{id}",
                 repo_url(full_name)?,
-                item_path(kind)
+                item_path(kind)?
             );
             self.send(
                 Request::put(url, json!({ "content": { "raw": body } }).to_string())
@@ -1257,7 +1585,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             let url = format!(
                 "{}/{}/{number}/comments/{id}",
                 repo_url(full_name)?,
-                item_path(kind)
+                item_path(kind)?
             );
             self.send(Request::delete(url), Some(token)).await?;
             Ok(())
@@ -1283,10 +1611,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                         "Bitbucket can't reopen a declined pull request.".to_owned(),
                     ));
                 }
-                (ItemKind::Issue, open) => Request::put(
-                    format!("{repo}/issues/{number}"),
-                    json!({ "state": if open { "open" } else { "resolved" } }).to_string(),
-                ),
+                (ItemKind::Issue, _) => return Err(no_issues()),
             };
             self.send(
                 request.header("Content-Type", "application/json"),
@@ -1309,36 +1634,24 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             if edit.labels.is_some() {
                 return Err(Error::Rejected("Bitbucket has no labels.".to_owned()));
             }
+            if kind == ItemKind::Issue {
+                return Err(no_issues());
+            }
             let mut fields = serde_json::Map::new();
             if let Some(title) = &edit.title {
                 fields.insert("title".to_owned(), json!(title));
             }
             if let Some(text) = &edit.body {
-                // Pull requests have a plain description; issues have
-                // content with its raw Markdown.
-                match kind {
-                    ItemKind::PullRequest => fields.insert("description".to_owned(), json!(text)),
-                    ItemKind::Issue => fields.insert("content".to_owned(), json!({ "raw": text })),
-                };
+                fields.insert("description".to_owned(), json!(text));
             }
             if fields.is_empty() {
                 return Ok(());
             }
-            let repo = repo_url(full_name)?;
-            let path = match kind {
-                ItemKind::PullRequest => "pullrequests",
-                ItemKind::Issue => "issues",
-            };
-            self.send(
-                Request::put(
-                    format!("{repo}/{path}/{number}"),
-                    serde_json::Value::Object(fields).to_string(),
-                )
-                .header("Content-Type", "application/json"),
-                Some(token),
-            )
-            .await?;
-            Ok(())
+            self.update_pull(token, full_name, number, |current| {
+                current.extend(fields);
+                Ok(())
+            })
+            .await
         })
     }
 
@@ -1419,15 +1732,49 @@ struct BuildStatus {
     url: Option<String>,
 }
 
-fn item_path(kind: ItemKind) -> &'static str {
+/// Where a pull request's conversation lives. Issues have none: Bitbucket
+/// Cloud took its issue tracker away (CHANGE-3071).
+fn item_path(kind: ItemKind) -> Result<&'static str> {
     match kind {
-        ItemKind::PullRequest => "pullrequests",
-        ItemKind::Issue => "issues",
+        ItemKind::PullRequest => Ok("pullrequests"),
+        ItemKind::Issue => Err(no_issues()),
     }
 }
 
-const OPEN_ISSUE: [&str; 3] = ["new", "open", "on hold"];
-const CLOSED_ISSUE: [&str; 5] = ["resolved", "invalid", "duplicate", "wontfix", "closed"];
+fn no_issues() -> Error {
+    Error::Rejected("Bitbucket no longer has an issue tracker.".to_owned())
+}
+
+/// The UUID of the member called `name`: a nickname, which Bitbucket
+/// doesn't keep unique, or failing that a display name.
+fn member_uuid(members: &[Participant], name: &str) -> Result<String> {
+    let mut named: Vec<&str> = members
+        .iter()
+        .filter(|m| {
+            m.nickname
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .filter_map(|m| m.uuid.as_deref())
+        .collect();
+    if named.is_empty() {
+        named = members
+            .iter()
+            .filter(|m| m.display_name.as_deref() == Some(name))
+            .filter_map(|m| m.uuid.as_deref())
+            .collect();
+    }
+    named.dedup();
+    match named[..] {
+        [uuid] => Ok(uuid.to_owned()),
+        [] => Err(Error::Rejected(format!(
+            "{name} isn't a member of this repository's workspace."
+        ))),
+        _ => Err(Error::Rejected(format!(
+            "More than one member of this workspace is called {name}. Ask them on Bitbucket instead."
+        ))),
+    }
+}
 
 fn repo_url(full_name: &str) -> Result<String> {
     let (workspace, slug) = full_name.split_once('/').ok_or(Error::NotFound)?;
@@ -1455,6 +1802,19 @@ struct Participant {
     display_name: Option<String>,
     nickname: Option<String>,
     links: Option<UserLinks>,
+    /// `{…}`, which is how reviewers are asked for.
+    uuid: Option<String>,
+}
+
+/// One of a workspace's members.
+#[derive(Deserialize)]
+struct Membership {
+    user: Participant,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceAccess {
+    workspace: Slug,
 }
 
 impl Participant {
@@ -1600,50 +1960,6 @@ struct Content {
     raw: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct IssueBody {
-    id: u64,
-    title: String,
-    content: Option<Content>,
-    reporter: Option<Participant>,
-    assignee: Option<Participant>,
-    state: String,
-    created_on: String,
-    updated_on: String,
-    links: HtmlLinks,
-}
-
-impl IssueBody {
-    fn into_issue(self) -> Issue {
-        Issue {
-            number: self.id,
-            title: self.title,
-            body: self.content.and_then(|c| c.raw).unwrap_or_default(),
-            author: self
-                .reporter
-                .map(Participant::into_person)
-                .unwrap_or_default(),
-            state: if OPEN_ISSUE.contains(&self.state.as_str()) {
-                ItemState::Open
-            } else {
-                ItemState::Closed
-            },
-            labels: Vec::new(),
-            assignees: self
-                .assignee
-                .map(|a| a.into_person().username)
-                .into_iter()
-                .collect(),
-            milestone: None,
-            comments: None,
-            created_at: self.created_on,
-            updated_at: self.updated_on,
-            web_url: self.links.html.href,
-            not_planned: false,
-        }
-    }
-}
-
 /// Bitbucket's slug for a name: lowercase, with runs of other characters
 /// turned into one `-`.
 #[must_use]
@@ -1680,17 +1996,12 @@ struct User {
     username: String,
     display_name: Option<String>,
     links: Option<UserLinks>,
+    uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Slug {
     slug: String,
-}
-
-#[derive(Deserialize)]
-struct WorkspacePermission {
-    permission: String,
-    workspace: Slug,
 }
 
 #[derive(Deserialize)]

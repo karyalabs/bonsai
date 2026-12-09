@@ -45,6 +45,7 @@ use crate::{
     accounts_sheet::{AccountsEvent, AccountsSheet},
     activity_panel::ActivityPanel,
     app_sheets::AppSheet,
+    authors_sheet::{AuthorsEvent, AuthorsSheet},
     bisect_bar::{BisectBar, BisectEvent},
     branch_pull::BranchPull,
     changes::{ChangesEvent, ChangesView},
@@ -207,6 +208,8 @@ pub struct Workspace {
     purge_handle: DialogHandle,
     purge: Option<Entity<PurgeSheet>>,
     purge_events: Option<Subscription>,
+    authors_handle: DialogHandle,
+    authors: Option<(Entity<AuthorsSheet>, Subscription)>,
     rebase_handle: DialogHandle,
     rebase: Option<Entity<RebaseSheet>>,
     rebase_events: Option<Subscription>,
@@ -321,6 +324,8 @@ impl Workspace {
             purge_handle: DialogHandle::new(false),
             purge: None,
             purge_events: None,
+            authors_handle: DialogHandle::new(false),
+            authors: None,
             rebase_handle: DialogHandle::new(false),
             rebase: None,
             rebase_events: None,
@@ -1195,6 +1200,43 @@ impl Workspace {
             .when_some(self.rebase.clone(), gpui_kit::ParentElement::child);
         dialog("workspace.rebase", &self.rebase_handle, popup, window, cx)
             .on_cancel(move |_, _, _| true)
+    }
+
+    /// Opens Fix Authors in History for the active repository.
+    pub fn show_fix_authors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().cloned().filter(|_| !self.welcome) else {
+            return;
+        };
+        let backups = backup_dir(self.session_path.as_deref());
+        let sheet = cx.new(|cx| AuthorsSheet::new(model, backups, window, cx));
+        let events = cx.subscribe_in(
+            &sheet,
+            window,
+            |this, _, event: &AuthorsEvent, window, cx| match event {
+                AuthorsEvent::Dismissed => {
+                    this.authors_handle.close(window, cx);
+                    this.authors = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.authors = Some((sheet, events));
+        self.authors_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn authors_sheet(&self) -> Option<&Entity<AuthorsSheet>> {
+        self.authors.as_ref().map(|(sheet, _)| sheet)
+    }
+
+    fn on_fix_authors(
+        &mut self,
+        _: &commands::FixAuthors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_fix_authors(window, cx);
     }
 
     #[must_use]
@@ -2645,6 +2687,25 @@ impl Workspace {
         )
     }
 
+    fn render_authors(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let content = self.authors.as_ref().map(|(sheet, _)| sheet.clone());
+        let popup = dialog_popup("workspace.authors.popup", "Fix Authors in History", cx)
+            .max_w(px(620.))
+            .when_some(content.clone(), gpui_kit::ParentElement::child);
+        dialog("workspace.authors", &self.authors_handle, popup, window, cx).on_cancel(
+            move |_, _, cx| {
+                // A running rewrite can't be interrupted safely.
+                !content
+                    .as_ref()
+                    .is_some_and(|sheet| sheet.read(cx).is_running())
+            },
+        )
+    }
+
     pub fn show_clone(&mut self, url: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(git) = self.git.clone() else { return };
         let parent = self
@@ -3470,7 +3531,7 @@ impl Workspace {
         icon: LucideIcon,
         section: Section,
         badge: Option<String>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> SidebarItem {
         let theme = UiTheme::read(cx);
         let selected = if section == Section::Tools {
@@ -3496,7 +3557,7 @@ impl Workspace {
     fn render_sidebar(
         &self,
         snapshot: Option<&Snapshot>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
@@ -3780,7 +3841,7 @@ impl Workspace {
         &self,
         snapshot: Option<&Snapshot>,
         error: Option<SharedString>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = UiTheme::read(cx);
         let c = &theme.colors;
@@ -4608,25 +4669,28 @@ impl Render for Workspace {
             None => self.render_welcome(cx).into_any_element(),
             Some(model) => {
                 let model = model.read(cx);
-                let snapshot = model.snapshot().cloned();
+                let snapshot = model.snapshot();
                 let error = model.snapshot_error().cloned();
                 // Changes with nothing to show needs no diff pane: its clean
                 // state fills the window instead.
                 let clean = self.section == Section::Changes
-                    && snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.changes.is_empty() && s.operation.is_none());
-                let needed = self.account_needed(snapshot.as_ref());
+                    && snapshot.is_some_and(|s| s.changes.is_empty() && s.operation.is_none());
+                let needed = self.account_needed(snapshot);
                 let signed_out = needed.is_some();
+                let loaded = snapshot.is_some();
                 let activity = (matches!(self.section, Section::Activity | Section::Tools)
-                    && snapshot.is_some())
+                    && loaded)
                     || clean
                     || signed_out;
+                // Built while the snapshot is borrowed from the model, which
+                // ends before the views below that need the context mutably.
+                let sidebar = self
+                    .session
+                    .sidebar_open
+                    .then(|| self.render_sidebar(snapshot, cx));
                 let list = match &needed {
                     Some(host) => self.render_connect(host, cx).into_any_element(),
-                    None => self
-                        .render_list(snapshot.as_ref(), error, cx)
-                        .into_any_element(),
+                    None => self.render_list(snapshot, error, cx).into_any_element(),
                 };
                 let detail = self.render_detail(cx);
                 // The activity log lays out its own list and detail.
@@ -4650,7 +4714,7 @@ impl Render for Workspace {
                     .into_any_element()
                 };
                 let panes = match self.section.tool_title() {
-                    Some(title) if snapshot.is_some() => div()
+                    Some(title) if loaded => div()
                         .size_full()
                         .flex()
                         .flex_col()
@@ -4659,13 +4723,13 @@ impl Render for Workspace {
                         .into_any_element(),
                     _ => panes,
                 };
-                if self.session.sidebar_open {
+                if let Some(sidebar) = sidebar {
                     Resizable::new(
                         "workspace.sidebar-split",
                         "Resize sidebar",
                         px(self.session.sidebar_width),
                     )
-                    .first(self.render_sidebar(snapshot.as_ref(), cx))
+                    .first(sidebar)
                     .second(panes)
                     .first_limits(PaneLimits::new(px(180.), px(480.)))
                     .second_limits(PaneLimits::new(px(600.), px(4000.)))
@@ -4722,6 +4786,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_pull))
             .on_action(cx.listener(Self::on_push))
             .on_action(cx.listener(Self::on_purge))
+            .on_action(cx.listener(Self::on_fix_authors))
             .on_action(cx.listener(Self::on_scan_history))
             .on_action(cx.listener(Self::on_start_bisect))
             .on_action(cx.listener(Self::on_add_submodule))
@@ -4769,6 +4834,7 @@ impl Render for Workspace {
             .child(self.render_clone(window, cx))
             .child(self.render_new_repo(window, cx))
             .child(self.render_purge(window, cx))
+            .child(self.render_authors(window, cx))
             .child(self.render_rebase(window, cx))
             .child(self.render_accounts(window, cx))
             .child(self.render_settings(window, cx))

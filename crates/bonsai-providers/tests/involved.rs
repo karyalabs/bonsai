@@ -136,8 +136,96 @@ fn gitea_searches_pulls_to_review_and_opened() {
 }
 
 #[test]
-fn other_providers_say_they_cant() {
-    let bitbucket = Bitbucket::new(Offline);
-    assert!(!bitbucket.can_list_involved());
-    assert!(block_on(bitbucket.involved_pull_requests("t", Involvement::Authored)).is_err());
+fn bitbucket_lists_its_own_pulls_in_each_workspace() {
+    let pull = |id: u64, repo: &str, updated: &str, draft: bool| {
+        format!(
+            r#"{{"type":"pullrequest","id":{id},"title":"Pull {id}","description":"","state":"OPEN","draft":{draft},
+  "author":{{"type":"user","display_name":"Ada Lovelace","nickname":"ada","uuid":"{{a-1}}","account_id":"5f"}},
+  "source":{{"branch":{{"name":"topic-{id}"}},"commit":{{"hash":"abc{id}"}},"repository":{{"full_name":"{repo}","type":"repository"}}}},
+  "destination":{{"branch":{{"name":"main"}},"commit":{{"hash":"def"}},"repository":{{"full_name":"{repo}","type":"repository"}}}},
+  "comment_count":2,"task_count":0,"close_source_branch":true,
+  "created_on":"2026-12-01T09:00:00.000000+00:00","updated_on":"{updated}",
+  "links":{{"html":{{"href":"https://bitbucket.org/{repo}/pull-requests/{id}"}}}}}}"#
+        )
+    };
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/user",
+            json(
+                200,
+                r#"{"type":"user","username":"ada","display_name":"Ada Lovelace","uuid":"{a-1}","account_id":"5f"}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/user/workspaces?pagelen=100",
+            json(
+                200,
+                r#"{"pagelen":100,"page":1,"size":2,"values":[
+  {"type":"workspace_access","administrator":true,"workspace":{"type":"workspace_base","slug":"ada","uuid":"{w-1}"}},
+  {"type":"workspace_access","administrator":false,"workspace":{"type":"workspace_base","slug":"analytical","uuid":"{w-2}"}},
+  {"type":"workspace_access","administrator":false,"workspace":{"type":"workspace_base","slug":"locked","uuid":"{w-3}"}}]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/workspaces/ada/pullrequests/%7Ba-1%7D?state=OPEN&sort=-updated_on&pagelen=50",
+            json(
+                200,
+                &format!(
+                    r#"{{"pagelen":50,"page":1,"values":[{}]}}"#,
+                    pull(3, "ada/notes", "2026-12-02T09:00:00.000000+00:00", false)
+                ),
+            ),
+        ),
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/workspaces/analytical/pullrequests/%7Ba-1%7D?state=OPEN&sort=-updated_on&pagelen=50",
+            json(
+                200,
+                &format!(
+                    r#"{{"pagelen":50,"page":1,"values":[{}]}}"#,
+                    pull(
+                        12,
+                        "analytical/engine",
+                        "2026-12-03T09:00:00.000000+00:00",
+                        true
+                    )
+                ),
+            ),
+        ),
+        // A workspace that refuses doesn't hide the others' pull requests.
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/workspaces/locked/pullrequests/%7Ba-1%7D?state=OPEN&sort=-updated_on&pagelen=50",
+            json(
+                403,
+                r#"{"type":"error","error":{"message":"Sign in with single sign-on."}}"#,
+            ),
+        ),
+    ]);
+    let bitbucket = Bitbucket::new(&client);
+    assert!(bitbucket.can_list_involved());
+    assert!(!bitbucket.can_list_review_requests());
+    let pulls = block_on(bitbucket.involved_pull_requests("t", Involvement::Authored)).unwrap();
+    let rows: Vec<(&str, u64, ItemState)> = pulls
+        .iter()
+        .map(|p| (p.repository.as_str(), p.pull.number, p.pull.state))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("analytical/engine", 12, ItemState::Draft),
+            ("ada/notes", 3, ItemState::Open),
+        ]
+    );
+    assert_eq!(pulls[1].pull.head, "topic-3");
+    assert_eq!(pulls[1].pull.head_fork, None);
+    assert!(client.finished());
+    assert!(block_on(bitbucket.involved_pull_requests("t", Involvement::ReviewRequested)).is_err());
+    assert!(
+        block_on(Bitbucket::new(Offline).involved_pull_requests("t", Involvement::Authored))
+            .is_err()
+    );
 }

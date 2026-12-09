@@ -596,8 +596,8 @@ pub struct InvolvedPull {
     pub pull: PullRequest,
 }
 
-/// One CI run on the repository: a GitHub Actions workflow run or a GitLab
-/// pipeline.
+/// One CI run on the repository: a GitHub, Gitea or Forgejo Actions workflow
+/// run, or a GitLab or Bitbucket pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CiRun {
     pub id: u64,
@@ -1030,9 +1030,17 @@ pub trait Provider: Send + Sync {
     }
 
     /// Whether open pull requests across all repositories can be listed by
-    /// how the account is involved: GitHub, GitLab and Gitea can.
+    /// how the account is involved: GitHub, GitLab and Gitea can, and
+    /// Bitbucket can list the account's own.
     fn can_list_involved(&self) -> bool {
         false
+    }
+
+    /// Whether [`Provider::involved_pull_requests`] can list the pull
+    /// requests that ask the account for a review, not only the ones it
+    /// opened. Bitbucket has no search for them across repositories.
+    fn can_list_review_requests(&self) -> bool {
+        self.can_list_involved()
     }
 
     /// Open pull requests across the account's repositories that ask it
@@ -1074,8 +1082,9 @@ pub trait Provider: Send + Sync {
     }
 
     /// Whether the repository's CI runs can be listed, run again and
-    /// cancelled from Bonsai: GitHub Actions, GitLab pipelines and Bitbucket
-    /// Pipelines can.
+    /// cancelled from Bonsai: GitHub Actions, GitLab pipelines, Bitbucket
+    /// Pipelines and Gitea and Forgejo Actions can (how much of it depends on
+    /// the Gitea or Forgejo version).
     fn can_list_runs(&self) -> bool {
         false
     }
@@ -1142,8 +1151,9 @@ pub trait Provider: Send + Sync {
         })
     }
 
-    /// Whether CI can be started by hand from Bonsai: GitHub Actions
-    /// workflows that allow it, GitLab pipelines and Bitbucket Pipelines.
+    /// Whether CI can be started by hand from Bonsai: GitHub, Gitea and
+    /// Forgejo Actions workflows that allow it, GitLab pipelines and Bitbucket
+    /// Pipelines.
     fn can_start_runs(&self) -> bool {
         false
     }
@@ -1192,6 +1202,12 @@ pub trait Provider: Send + Sync {
     /// Whether reviewers can be asked for on a pull request from Bonsai.
     fn can_request_reviewers(&self) -> bool {
         false
+    }
+
+    /// Whether listed pull requests say who was asked to review them.
+    /// Bitbucket only says on each pull request's own page.
+    fn lists_reviewers(&self) -> bool {
+        true
     }
 
     /// The people who can be asked to review a repository's pull requests,
