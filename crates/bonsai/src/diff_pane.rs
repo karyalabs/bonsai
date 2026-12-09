@@ -39,6 +39,7 @@ use crate::{
         menu::{Menu, MenuItem, MenuState},
         textarea::{Textarea, TextareaState},
         theme::UiTheme,
+        toggle_group::{ToggleGroup, ToggleGroupItem},
         tooltip::text_tooltip,
     },
     workspace::title_bar::ghost_trigger,
@@ -242,6 +243,9 @@ pub struct DiffPane {
     algorithm: bonsai_git::DiffAlgorithm,
     /// Whether the shown diff includes the whole function around each change.
     function_context: bool,
+    /// For a merge commit: show how its conflicts were resolved (what
+    /// changed against Git's own merge) instead of what it brought in.
+    remerge: bool,
     state: Entity<DiffState>,
     target: Option<DiffTarget>,
     title: SharedString,
@@ -408,6 +412,7 @@ impl DiffPane {
         Self {
             algorithm: crate::settings::get(cx).diff_algorithm,
             function_context: crate::settings::get(cx).diff_function_context,
+            remerge: false,
             model,
             state,
             target: None,
@@ -738,6 +743,7 @@ impl DiffPane {
             whitespace: self.whitespace,
             algorithm: self.algorithm,
             function_context: self.function_context,
+            remerge: self.remerge,
             max_bytes: if any_size {
                 None
             } else {
@@ -1222,6 +1228,8 @@ impl DiffPane {
             Some(DiffTarget::Staged(_)) => {
                 vec![DiffAction::new("unstage", "Unstage Lines").icon(LucideIcon::Minus)]
             }
+            // Resolutions are against a merge Git never wrote down.
+            Some(DiffTarget::Commit(_)) if self.maybe_resolutions() => Vec::new(),
             Some(DiffTarget::Commit(_)) => vec![
                 DiffAction::new("apply", "Apply Lines").icon(LucideIcon::Cherry),
                 DiffAction::new("revert", "Revert Lines").icon(LucideIcon::Undo2),
@@ -1270,6 +1278,7 @@ impl DiffPane {
             Some(DiffTarget::Staged(_)) => {
                 Some(DiffAction::new("unstage", "Unstage Hunk").icon(LucideIcon::Minus))
             }
+            Some(DiffTarget::Commit(_)) if self.maybe_resolutions() => None,
             Some(DiffTarget::Commit(_)) => {
                 Some(DiffAction::new("revert", "Revert Hunk").icon(LucideIcon::Undo2))
             }
@@ -1474,6 +1483,93 @@ impl DiffPane {
         self.details.as_ref()
     }
 
+    /// Whether the pane shows a merge commit's conflict resolutions.
+    #[must_use]
+    pub fn showing_resolutions(&self) -> bool {
+        self.remerge && self.details.as_ref().is_some_and(|d| d.parents.len() > 1)
+    }
+
+    /// Whether the patch may be a merge's resolutions, which apply to no
+    /// real tree: true until the commit is known not to be a merge.
+    fn maybe_resolutions(&self) -> bool {
+        let Some(DiffTarget::Commit(oid)) = &self.target else {
+            return false;
+        };
+        self.remerge
+            && !self
+                .details
+                .as_ref()
+                .is_some_and(|d| d.oid == *oid && d.parents.len() < 2)
+    }
+
+    /// Shows a merge commit's conflict resolutions, or what it brought in.
+    pub fn set_remerge(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.remerge != on {
+            self.remerge = on;
+            self.load(false, cx);
+        }
+    }
+
+    /// For a merge commit, when Git can tell: the choice between what the
+    /// merge brought in and how its conflicts were resolved.
+    fn render_merge_view(
+        &self,
+        details: &CommitDetails,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        if details.parents.len() < 2
+            || self.model.read(cx).repository().git().version() < bonsai_git::REMERGE_DIFF_SINCE
+        {
+            return None;
+        }
+        let c = &theme.colors;
+        let views = [(false, "Brought In"), (true, "Conflict Resolutions")];
+        let mut group = ToggleGroup::new("diff.merge-view")
+            .aria_label("What the merge shows")
+            .segmented(true)
+            .value(Some(SharedString::from(if self.remerge {
+                "1"
+            } else {
+                "0"
+            })));
+        for (i, (_, label)) in views.iter().enumerate() {
+            group = group.item(
+                ToggleGroupItem::new(
+                    SharedString::from(format!("diff.merge-view.{i}")),
+                    i.to_string(),
+                )
+                .aria_label(*label)
+                .child(div().text_xs().child(*label)),
+            );
+        }
+        let view = cx.entity().downgrade();
+        let group = group.on_change(move |next, _, cx| {
+            if let Some((on, _)) = next
+                .first()
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| views.get(i))
+            {
+                let on = *on;
+                let _ = view.update(cx, |view, cx| view.set_remerge(on, cx));
+            }
+        });
+        let hint = if self.remerge {
+            "What was changed by hand, against the merge Git would make on its own: how conflicts were settled, and any other edits."
+        } else {
+            "What the merge brought into the first parent."
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().flex().child(group))
+                .child(div().text_xs().text_color(c.muted_foreground).child(hint))
+                .into_any_element(),
+        )
+    }
+
     fn render_details(
         &self,
         details: &CommitDetails,
@@ -1552,6 +1648,7 @@ impl DiffPane {
         });
         let note = self.render_note(details, theme, cx);
         let files = self.state.read(cx).files().to_vec();
+        let merge_view = self.render_merge_view(details, theme, cx);
         let file_rows = files.iter().enumerate().map(|(ix, file)| {
             let path = file.path().clone();
             let (folder, name) = path
@@ -1825,6 +1922,7 @@ impl DiffPane {
             .children(reach)
             .children(pulls)
             .children(checks)
+            .children(merge_view)
             .when(files.len() > 1, |this| {
                 this.child(
                     div()
@@ -2897,6 +2995,16 @@ impl Render for DiffPane {
                 .text_color(c.muted_foreground)
                 .child("Loading the diff…")
                 .into_any_element(),
+            PaneStatus::Empty if self.showing_resolutions() => Self::render_message(
+                LucideIcon::GitMerge,
+                "Merged cleanly",
+                Some(
+                    "Nothing was changed by hand: the result is the merge Git makes on its own."
+                        .to_owned(),
+                ),
+                &theme,
+            )
+            .into_any_element(),
             PaneStatus::Empty => Self::render_message(
                 LucideIcon::Equal,
                 "No differences",
@@ -3300,6 +3408,71 @@ index 0000000..2222222
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| {
             assert_eq!(pane.status(), &PaneStatus::Nothing);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn shows_how_a_merge_resolved_its_conflicts(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = Git::locate(None).unwrap();
+        if git.version() < bonsai_git::REMERGE_DIFF_SINCE {
+            return;
+        }
+        let repository = Repository::init(&git, root, Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec![
+                "-c",
+                "user.name=B",
+                "-c",
+                "user.email=b@e",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            full.extend_from_slice(args);
+            git.run_unchecked(&git.command(full).cwd(root)).unwrap()
+        };
+        std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        run(&["switch", "-qc", "topic"]);
+        std::fs::write(root.join("f.txt"), "a\nT\nc\n").unwrap();
+        run(&["commit", "-qam", "topic"]);
+        run(&["switch", "-q", "main"]);
+        std::fs::write(root.join("f.txt"), "a\nM\nc\n").unwrap();
+        run(&["commit", "-qam", "main"]);
+        run(&["merge", "-q", "topic"]);
+        std::fs::write(root.join("f.txt"), "a\nM+T\nc\n").unwrap();
+        run(&["commit", "-qam", "merged"]);
+        let merge = Oid::new(run(&["rev-parse", "HEAD"]).stdout_lossy().trim());
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            pane.show(Some(DiffTarget::Commit(merge)), "merged".into(), cx);
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(!pane.showing_resolutions());
+            assert!(
+                !pane
+                    .patch
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("<<<<<<<")
+            );
+        });
+        pane.update(cx, |pane, cx| pane.set_remerge(true, cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.showing_resolutions());
+            let patch = pane.patch.as_deref().unwrap_or_default();
+            assert!(patch.contains("-<<<<<<<"), "{patch}");
+            assert!(patch.contains("+M+T"), "{patch}");
+            assert_eq!(pane.line_actions().len(), 1, "only Find Where This Changed");
+            assert!(pane.hunk_action().is_none());
         });
     }
 
