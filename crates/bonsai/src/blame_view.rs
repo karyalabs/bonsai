@@ -154,7 +154,9 @@ impl BlameView {
         }
         let run = self.blame.lines[index..]
             .iter()
-            .take_while(|line| line.commit == first.commit);
+            .enumerate()
+            .take_while(|(offset, _)| *offset == 0 || !self.blame.starts_run(index + offset))
+            .map(|(_, line)| line);
         let (start, end) = run.fold((u32::MAX, 0), |(lo, hi), line| {
             (lo.min(line.original_line), hi.max(line.original_line))
         });
@@ -465,7 +467,7 @@ impl BlameView {
                                     Links {
                                         web: self.web.is_some(),
                                         copied: self.copied == Some(index),
-                                        moved_from: (self.moves != BlameMoves::Off
+                                        moved_from: (self.moves == BlameMoves::AcrossFiles
                                             && !commit.path.as_os_str().is_empty()
                                             && commit.path != self.path)
                                             .then(|| commit.path.to_string_lossy().into_owned()),

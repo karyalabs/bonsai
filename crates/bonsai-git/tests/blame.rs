@@ -194,3 +194,19 @@ fn keeps_one_entry_per_file_a_commit_gave_lines_from() {
     assert_eq!(blame.lines[1].original_line, 5);
     assert!(blame.commit_of(0).unwrap().previous.is_some());
 }
+
+#[test]
+fn starts_a_run_where_a_commits_lines_were_apart() {
+    let a = "1111111111111111111111111111111111111111";
+    let text = format!(
+        "{a} 20 1 2\nauthor Ada\nsummary Start\nfilename f.rs\n\tx\n{a} 21 2\n\ty\n{a} 2 3 1\n\tz\n"
+    );
+    let blame = bonsai_git::parse_porcelain(&text).unwrap();
+    assert_eq!(blame.lines.len(), 3);
+    assert!(blame.starts_run(0));
+    assert!(!blame.starts_run(1), "20 then 21 sat together");
+    assert!(
+        blame.starts_run(2),
+        "line 2 came from elsewhere in the file"
+    );
+}

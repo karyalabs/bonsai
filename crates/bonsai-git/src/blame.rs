@@ -87,7 +87,9 @@ impl Blame {
         oids.len()
     }
 
-    /// Whether line `index` starts a run of lines from one commit.
+    /// Whether line `index` starts a run of lines from one commit: lines
+    /// that sat together in it, so a run never spans lines from two places,
+    /// as moved code can.
     #[must_use]
     pub fn starts_run(&self, index: usize) -> bool {
         index == 0
@@ -95,7 +97,9 @@ impl Blame {
                 .lines
                 .get(index)
                 .zip(self.lines.get(index - 1))
-                .is_some_and(|(line, before)| line.commit != before.commit)
+                .is_some_and(|(line, before)| {
+                    line.commit != before.commit || line.original_line != before.original_line + 1
+                })
     }
 
     /// Author times of the oldest and newest commits, for shading by age.
