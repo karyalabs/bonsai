@@ -1024,4 +1024,43 @@ fn a_conflict_from_an_earlier_rebase_step_isnt_offered_again() {
         "stopped to edit"
     );
     assert_eq!(snapshot.resolved_conflicts, Vec::<PathBuf>::new());
+fn signs_off_commits_from_one_on() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    commit(root, "b.txt", "b\n", "add b");
+    let first = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    run(root, &["branch", "stacked"]);
+    commit(root, "d.txt", "d\n", "add d");
+    run(root, &["commit", "-q", "--amend", "--signoff", "--no-edit"]);
+    std::fs::write(root.join("a.txt"), "dirty\n").unwrap();
+
+    let result = repository.sign_off_commits_from(&first).unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    let trailer = "Signed-off-by: Ada <ada@example.com>";
+    assert_eq!(
+        run(root, &["log", "-1", "--format=%B", "HEAD~1"]).trim(),
+        format!("add b\n\n{trailer}")
+    );
+    assert_eq!(
+        run(root, &["log", "-1", "--format=%B", "HEAD"]).trim(),
+        format!("add d\n\n{trailer}"),
+        "signed off once"
+    );
+    assert_eq!(
+        run(root, &["log", "-1", "--format=%B", "HEAD~2"]).trim(),
+        "base",
+        "commits before it stay"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "dirty\n"
+    );
+    if git().version() >= bonsai_git::UPDATE_REFS_SINCE {
+        assert_eq!(
+            run(root, &["rev-parse", "stacked"]),
+            run(root, &["rev-parse", "HEAD~1"]),
+            "the stacked branch moved along"
+        );
+    }
 }
