@@ -508,7 +508,18 @@ impl SyncBar {
             .options_more
             .as_ref()
             .map_or_default(|more| more.read(cx).value().to_string());
-        self.options_picked.options(&more)
+        // The checkboxes only show for GitLab; picks kept from a GitLab
+        // remote don't go to another.
+        let gitlab = self
+            .options_request
+            .as_ref()
+            .is_some_and(|r| self.on_gitlab(&r.remote, cx));
+        let picked = if gitlab {
+            self.options_picked
+        } else {
+            PushChoices::default()
+        };
+        picked.options(&more)
     }
 
     /// Asks before a force push with lease to the upstream.
