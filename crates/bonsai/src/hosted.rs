@@ -877,10 +877,13 @@ pub struct HostedView {
     /// `updated_at` when they were read so a newer item reads them again.
     /// `None` while loading; a host that fails to give them gives none.
     events: std::collections::HashMap<u64, (String, Option<Vec<TimelineEvent>>)>,
-    /// The work tree's `CODEOWNERS` rules, read when a pull request's files
-    /// are loaded.
+    /// The work tree's `CODEOWNERS` rules, read once for the repository
+    /// when a pull request is first shown, and again on Reload.
     code_owners: Option<CodeOwners>,
-    /// The pull request `code_owners` was last read for.
+    /// Counts the times `code_owners` was let go (another repository,
+    /// Reload), so only the newest read lands.
+    code_owners_reads: u64,
+    /// The count `code_owners` was read, or is being read, for.
     code_owners_for: Option<u64>,
     /// Counts clicks on a pull request's commits, so only the newest one
     /// opens, and only while its pull request's commits are still shown.
@@ -1665,6 +1668,7 @@ impl HostedView {
             conversations: std::collections::HashMap::new(),
             events: std::collections::HashMap::new(),
             code_owners: None,
+            code_owners_reads: 0,
             code_owners_for: None,
             opening_commit: 0,
             checks: std::collections::HashMap::new(),
@@ -1856,6 +1860,8 @@ impl HostedView {
             self.files_head.clear();
             self.line_comments.clear();
             self.file_facts.clear();
+            // Another repository has its own.
+            self.forget_code_owners();
             self.commits.clear();
             self.checks.clear();
             self.load_unsent(cx);
@@ -2042,7 +2048,13 @@ impl HostedView {
     /// Reads the list again, and the shown item's conversation, files and
     /// commits with it, keeping what shows until the answers are in.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.forget_code_owners();
         self.refresh(false, cx);
+    }
+
+    /// Has `CODEOWNERS` read again when files next load.
+    fn forget_code_owners(&mut self) {
+        self.code_owners_reads += 1;
     }
 
     /// Reads the list from its start, for another filter or repository:
@@ -2227,29 +2239,31 @@ impl HostedView {
         }));
     }
 
+    /// Reads the selected pull request's changed files when they show, or
+    /// when `CODEOWNERS` needs them to say who should review; and, while
+    /// they show, its line comments, viewed files and your last review.
     fn load_files(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.selected() else {
             return;
         };
-        let number = item.number;
-        let stamp = self.stamp(item);
-        if item.pull.is_none()
-            || (self.files.contains_key(&number)
-                && self.is_fresh(number, fresh::Part::Files, &stamp))
-        {
+        if item.pull.is_none() {
             return;
         }
+        let number = item.number;
+        let stamp = self.stamp(item);
         let head = item.pull.as_ref().and_then(|p| p.head_sha.clone());
-        if self.code_owners_for != Some(number) {
-            // Read off the main thread; the files load again once it's in,
-            // in case the rules ask for them.
-            self.code_owners_for = Some(number);
+        if self.code_owners_for != Some(self.code_owners_reads) {
+            // Read once for the repository (and again on Reload), off the
+            // main thread; the files load again once it's in, in case the
+            // rules ask for them.
+            self.code_owners_for = Some(self.code_owners_reads);
             let repository = self.model.read(cx).repository().clone();
             let read = cx.background_spawn(async move { repository.code_owners() });
+            let reading = self.code_owners_reads;
             self.tasks.push(cx.spawn(async move |this, cx| {
                 let owners = read.await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.code_owners_for == Some(number) {
+                    if this.code_owners_reads == reading {
                         this.code_owners = owners;
                         this.load_files(cx);
                         cx.notify();
@@ -2259,9 +2273,27 @@ impl HostedView {
         }
         // With code owners, the files also say who should review.
         let owned = self.code_owners.as_ref().is_some_and(|o| !o.is_empty());
-        if self.section != DetailSection::Files && !owned {
+        let showing = self.section == DetailSection::Files;
+        if !showing && !owned {
             return;
         }
+        if !(self.files.contains_key(&number) && self.is_fresh(number, fresh::Part::Files, &stamp))
+        {
+            self.read_files(number, stamp.clone(), head.clone(), cx);
+        }
+        if showing && !self.is_fresh(number, fresh::Part::Review, &stamp) {
+            self.read_file_review(number, stamp, head, cx);
+        }
+    }
+
+    /// Reads pull request `number`'s changed files for `stamp`.
+    fn read_files(
+        &mut self,
+        number: u64,
+        stamp: fresh::Stamp,
+        head: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let (target, api, provider) = match self.session() {
             Ok(session) => session,
             Err(error) => {
@@ -2274,16 +2306,10 @@ impl HostedView {
         if !matches!(self.files.get(&number), Some(Files::Loaded(_))) {
             self.files.insert(number, Files::Loading);
         }
-        let edits = self.edits;
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider
                 .changed_files(&api, &target.full_name, number)
                 .await;
-            // Without line comments the files still show.
-            let comments = provider
-                .line_comments(&api, &target.full_name, number)
-                .await
-                .unwrap_or_default();
             // Hashing a large pull request's diffs takes milliseconds, so
             // off the main thread.
             let (result, facts) = cx
@@ -2294,41 +2320,70 @@ impl HostedView {
                     (result, facts)
                 })
                 .await;
-            // Without the host's viewed files, they're kept on this Mac.
-            let views = if provider.can_sync_viewed() && result.is_ok() {
-                provider
-                    .viewed_files(&api, &target.full_name, number)
-                    .await
-                    .ok()
-            } else {
-                None
-            };
-            let review = provider
-                .last_review(
-                    &api,
-                    &target.full_name,
-                    number,
-                    &target.connected.account.username,
-                )
-                .await
-                .ok()
-                .flatten();
             let _ = this.update(cx, |this, cx| {
                 if !this.is_fresh(number, fresh::Part::Files, &stamp) {
-                    return;
-                }
-                if this.edits != edits {
-                    // Asked before a line comment was sent or changed
-                    // here, so it may lack it: read again.
-                    this.invalidate(number, fresh::Part::Files);
-                    cx.notify();
                     return;
                 }
                 if result.is_err() && matches!(this.files.get(&number), Some(Files::Loaded(_))) {
                     return;
                 }
                 if result.is_ok() {
-                    this.files_head.insert(number, head.clone());
+                    this.files_head.insert(number, head);
+                }
+                this.file_facts.insert(number, facts);
+                let files = match result {
+                    Ok(files) => Files::Loaded(files),
+                    Err(error) => Files::Failed(error.to_string().into()),
+                };
+                this.files.insert(number, files);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Reads what the Files tab shows beside the files, all at once: the
+    /// line comments, the host's viewed files and your last review.
+    fn read_file_review(
+        &mut self,
+        number: u64,
+        stamp: fresh::Stamp,
+        head: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((target, api, provider)) = self.session() else {
+            return;
+        };
+        self.reading(number, fresh::Part::Review, stamp.clone());
+        let edits = self.edits;
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let repo = target.full_name.as_str();
+            let username = target.connected.account.username.as_str();
+            // Without the host's viewed files, they're kept on this Mac.
+            let views = async {
+                if provider.can_sync_viewed() {
+                    provider.viewed_files(&api, repo, number).await.ok()
+                } else {
+                    None
+                }
+            };
+            let (comments, views, review) = futures::join!(
+                provider.line_comments(&api, repo, number),
+                views,
+                provider.last_review(&api, repo, number, username),
+            );
+            // Without line comments the files still show.
+            let comments = comments.unwrap_or_default();
+            let review = review.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                if !this.is_fresh(number, fresh::Part::Review, &stamp) {
+                    return;
+                }
+                if this.edits != edits {
+                    // Asked before a line comment was sent or changed
+                    // here, so it may lack it: read again.
+                    this.invalidate(number, fresh::Part::Review);
+                    cx.notify();
+                    return;
                 }
                 if let Some(views) = views {
                     this.progress.set_host(number, views);
@@ -2340,12 +2395,6 @@ impl HostedView {
                 this.progress.set_reviewed_at(number, reviewed_at);
                 this.load_since_review(number, review.map(|r| r.commit), head, cx);
                 this.line_comments.insert(number, comments);
-                this.file_facts.insert(number, facts);
-                let files = match result {
-                    Ok(files) => Files::Loaded(files),
-                    Err(error) => Files::Failed(error.to_string().into()),
-                };
-                this.files.insert(number, files);
                 cx.notify();
             });
         }));
@@ -4374,7 +4423,7 @@ impl HostedView {
                             }
                             this.keep_unsent_now(number, cx);
                             // Read the line comments again, now with these.
-                            this.invalidate(number, fresh::Part::Files);
+                            this.invalidate(number, fresh::Part::Review);
                             this.load_files(cx);
                         }
                         if !body.is_empty() {

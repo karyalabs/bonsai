@@ -1225,6 +1225,8 @@ mod hosted {
         session::Session,
     };
 
+    mod open_requests;
+
     /// Answers each request with the first body whose key the URL contains.
     struct Canned(Vec<(&'static str, String)>);
 

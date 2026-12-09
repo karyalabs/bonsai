@@ -1,5 +1,5 @@
 //! Keeping an opened pull request or issue up to date. Its conversation,
-//! files and line comments, commits and checks are read for the item as
+//! files, line comments, commits and checks are read for the item as
 //! the list last had it (when it was updated, and a pull request's head
 //! commit) and for the list's last read: a newer item, a new push, Reload
 //! or coming back to the window after a while reads them again. What was
@@ -20,8 +20,11 @@ pub(super) const REFRESH_AFTER: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Part {
     Conversation,
-    /// The changed files, with the line comments.
+    /// The changed files.
     Files,
+    /// What the Files tab shows beside them: the line comments, the
+    /// viewed files and your last review.
+    Review,
     Commits,
     Checks,
 }

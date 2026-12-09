@@ -1723,13 +1723,24 @@ impl<C: HttpClient> Provider for GitHub<C> {
         sha: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Check>>> {
         Box::pin(async move {
-            let url = format!(
-                "{}/commits/{}/check-runs?per_page=100",
-                self.repo_url(full_name)?,
-                percent_encode(sha)
+            let repo = self.repo_url(full_name)?;
+            let sha = percent_encode(sha);
+            // Commit statuses, the older API that many CI services still
+            // use, are checks too: the combined status keeps each
+            // context's newest. One a check run already names isn't
+            // listed twice. They're extra, so a failure to read them
+            // leaves the check runs. Both are asked at once.
+            let (runs, statuses) = futures::join!(
+                self.send(
+                    Request::get(format!("{repo}/commits/{sha}/check-runs?per_page=100")),
+                    Some(token),
+                ),
+                self.send(
+                    Request::get(format!("{repo}/commits/{sha}/status?per_page=100")),
+                    Some(token),
+                ),
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let runs: CheckRuns = self.parse(&response.body)?;
+            let runs: CheckRuns = self.parse(&runs?.body)?;
             let mut checks: Vec<Check> = runs
                 .check_runs
                 .into_iter()
@@ -1740,17 +1751,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     url: run.html_url,
                 })
                 .collect();
-            // Commit statuses, the older API that many CI services still
-            // use, are checks too: the combined status keeps each
-            // context's newest. One a check run already names isn't
-            // listed twice. They're extra, so a failure to read them
-            // leaves the check runs.
-            let url = format!(
-                "{}/commits/{}/status?per_page=100",
-                self.repo_url(full_name)?,
-                percent_encode(sha)
-            );
-            if let Ok(response) = self.send(Request::get(url), Some(token)).await
+            if let Ok(response) = statuses
                 && let Ok(combined) = self.parse::<CombinedStatus>(&response.body)
             {
                 for status in combined.statuses {
@@ -2343,18 +2344,17 @@ impl<C: HttpClient> Provider for GitHub<C> {
     ) -> BoxFuture<'a, Result<Option<Vec<ReviewerStatus>>>> {
         Box::pin(async move {
             let pull = format!("{}/pulls/{number}", self.repo_url(full_name)?);
-            let response = self
-                .send(
+            // Who is asked and who reviewed, asked at once.
+            let (response, pages) = futures::join!(
+                self.send(
                     Request::get(format!("{pull}/requested_reviewers")),
                     Some(token),
-                )
-                .await?;
-            let requested: RequestedReviewers = self.parse(&response.body)?;
+                ),
+                self.pages(token, format!("{pull}/reviews?per_page=100")),
+            );
+            let requested: RequestedReviewers = self.parse(&response?.body)?;
             let mut reviews = Vec::new();
-            for page in self
-                .pages(token, format!("{pull}/reviews?per_page=100"))
-                .await?
-            {
+            for page in pages? {
                 reviews.extend(self.parse::<Vec<ReviewBody>>(&page.body)?);
             }
             let mut standing =

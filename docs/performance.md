@@ -108,6 +108,40 @@ since November. Every budget still holds. Two new measurements found misses:
   paints commits in the order Git lists them and stops once nothing left can
   be unpushed, usually within a few rows.
 
+## Hosted requests
+
+Measured on 2026-12-09 by `workspace::tests::hosted::open_requests`, which
+counts what a fake host is sent when a pull request opens beside another
+in the same list (the repository's menus are already read), with a
+`CODEOWNERS` file, so the changed files are read for the reviewer menu:
+
+| What | Before | After |
+|---|---|---|
+| Open a GitHub pull request | 11 | 8 |
+| Open a GitLab merge request | 11 | 9, 1 of them a 304 |
+| Reload it, nothing changed (GitHub) | 9 full answers | 6 answers of 304 Not Modified |
+| Reload it, nothing changed (GitLab) | 8 full answers | 7 answers of 304 |
+
+- **GETs are conditional.** `ConditionalClient` (bonsai-providers) keeps
+  each answer that carries an `ETag` or `Last-Modified` and asks again
+  with `If-None-Match` and `If-Modified-Since`; a 304 gets the kept body.
+  Every GET still goes to the host, so nothing is staler than before.
+  GitHub doesn't count an authorized 304 against the rate limit; GitLab
+  sends weak ETags and answers 304 to them, as do the others where they
+  send validators. The answers are kept in memory, up to 32 MB in all,
+  least recently used out first, keyed by the URL and every header sent
+  (so by account). Requests with a body, or their own conditions (the
+  inbox's), go as they are. Identical GETs in flight at once go out once:
+  GitLab's merge request, read for its merge and its branch setting.
+- **The Files tab's extras wait for the tab.** Line comments, viewed files
+  and your last review (GitHub's reviews a second time) are read when Files
+  shows; `CODEOWNERS` only needs the file list.
+- **`CODEOWNERS` is read once a repository**, and again on Reload, not for
+  every pull request.
+- **A load's requests go at once**: GitHub's check runs and statuses, and
+  who's asked and who reviewed; GitLab's merge request and approvals, and
+  its three event lists.
+
 ## Known limits
 
 - The first History page waits on `git log --topo-order` over every branch

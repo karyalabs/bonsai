@@ -1427,9 +1427,22 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 item_path(kind)
             );
             let mut events = Vec::new();
-            let labels: Vec<LabelEvent> = self
-                .newest_pages(token, format!("{base}/resource_label_events?per_page=100"))
-                .await?;
+            // Three lists, asked at once.
+            let (labels, milestones, states) = futures::join!(
+                self.newest_pages::<LabelEvent>(
+                    token,
+                    format!("{base}/resource_label_events?per_page=100")
+                ),
+                self.newest_pages::<MilestoneEvent>(
+                    token,
+                    format!("{base}/resource_milestone_events?per_page=100"),
+                ),
+                self.newest_pages::<StateEvent>(
+                    token,
+                    format!("{base}/resource_state_events?per_page=100")
+                ),
+            );
+            let labels = labels?;
             events.extend(labels.into_iter().filter_map(|e| {
                 let label = e.label?.name;
                 Some(TimelineEvent {
@@ -1442,12 +1455,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     },
                 })
             }));
-            let milestones: Vec<MilestoneEvent> = self
-                .newest_pages(
-                    token,
-                    format!("{base}/resource_milestone_events?per_page=100"),
-                )
-                .await?;
+            let milestones = milestones?;
             events.extend(milestones.into_iter().filter_map(|e| {
                 let title = e.milestone?.title;
                 Some(TimelineEvent {
@@ -1460,9 +1468,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     },
                 })
             }));
-            let states: Vec<StateEvent> = self
-                .newest_pages(token, format!("{base}/resource_state_events?per_page=100"))
-                .await?;
+            let states = states?;
             events.extend(states.into_iter().filter_map(|e| {
                 let kind = match e.state.as_str() {
                     "closed" => EventKind::Closed,
