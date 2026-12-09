@@ -12,8 +12,8 @@ use crate::{
     CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull,
     Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
     LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository,
-    Notification, NotificationPoll, NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit,
-    PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
+    Notification, NotificationPoll, NotificationSubject, Page, Person, Provider, ProviderKind,
+    PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
     RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
     draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
 };
