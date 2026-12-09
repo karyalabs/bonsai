@@ -1006,7 +1006,9 @@ impl DiffPane {
         let whole = crate::settings::get(cx).diff_function_context;
         items.push(
             MenuItem::new("diff.more.function-context", "Show Whole Functions")
-                .description("Every changed function in full, not just a few lines around")
+                .description(
+                    "Shows each changed function in full instead of a few lines of context",
+                )
                 .checked(whole)
                 .on_click(move |_, _, cx| {
                     let _ = pane.update(cx, |pane, cx| pane.set_function_context(!whole, cx));

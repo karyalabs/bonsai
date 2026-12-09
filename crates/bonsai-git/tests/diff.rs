@@ -304,3 +304,35 @@ fn whole_functions_keep_the_users_own_attributes() {
     assert!(whole.contains(" fn second(&self)"), "{whole}");
     assert_eq!(whole.matches("let v0 = 0;").count(), 1, "{whole}");
 }
+
+#[test]
+fn whole_functions_too_large_to_show_fall_back_to_a_few_lines() {
+    let (_dir, root, repository) = fixture();
+    // No function starts anywhere, so the whole file would show.
+    let lines = |changed: &str| {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        for i in 0..2000 {
+            let _ = writeln!(text, "    line {i}");
+        }
+        text.push_str(changed);
+        text
+    };
+    std::fs::write(root.join("big.json"), lines("    end\n")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "big"]);
+    std::fs::write(root.join("big.json"), lines("    END\n")).unwrap();
+    let options = DiffOptions {
+        function_context: true,
+        max_bytes: Some(4096),
+        ..DiffOptions::default()
+    };
+    let DiffOutput::Patch(patch) = repository
+        .diff(&DiffTarget::Unstaged(Vec::new()), options)
+        .unwrap()
+    else {
+        panic!("expected the short patch");
+    };
+    assert!(patch.contains("+    END"), "{patch}");
+    assert!(!patch.contains("line 10\n"), "{patch}");
+}

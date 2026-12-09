@@ -116,6 +116,9 @@ impl Default for DiffOptions {
 
 /// Git's built-in function patterns (`diff=<driver>`) for common file
 /// types, which `--function-context` uses to find where functions begin.
+/// Only languages whose pattern narrows the result: Markdown, HTML and
+/// TeX patterns only match headings, so a change far from one would show
+/// the whole file. These come ahead of the system-wide attributes too.
 const FUNCTION_DRIVERS: &str = "\
 *.c diff=cpp
 *.h diff=cpp
@@ -124,28 +127,36 @@ const FUNCTION_DRIVERS: &str = "\
 *.cxx diff=cpp
 *.hh diff=cpp
 *.hpp diff=cpp
+*.hxx diff=cpp
+*.c++ diff=cpp
+*.h++ diff=cpp
 *.m diff=objc
 *.mm diff=objc
 *.cs diff=csharp
 *.css diff=css
+*.scss diff=css
 *.ex diff=elixir
 *.exs diff=elixir
 *.go diff=golang
-*.html diff=html
-*.htm diff=html
 *.java diff=java
 *.kt diff=kotlin
 *.kts diff=kotlin
-*.md diff=markdown
 *.pl diff=perl
 *.pm diff=perl
 *.php diff=php
 *.py diff=python
+*.pyi diff=python
 *.rb diff=ruby
+*.rake diff=ruby
 *.rs diff=rust
 *.sh diff=bash
 *.bash diff=bash
-*.tex diff=tex
+*.zsh diff=bash
+*.f90 diff=fortran
+*.pas diff=pascal
+*.adb diff=ada
+*.ads diff=ada
+*.scm diff=scheme
 ";
 
 /// A loaded diff.
@@ -198,8 +209,7 @@ impl Repository {
     /// which win. A repository's `.gitattributes` still wins over both.
     /// `None` when it can't be written.
     fn function_attributes(&self) -> Option<std::path::PathBuf> {
-        use std::hash::{Hash as _, Hasher as _};
-        let configured = self
+        let output = self
             .git()
             .run_unchecked(
                 &self
@@ -207,44 +217,76 @@ impl Repository {
                     .command(["config", "--path", "--get", "core.attributesFile"])
                     .cwd(self.root()),
             )
-            .ok()
-            .map(|output| output.record.stdout.trim().to_owned())
-            .filter(|path| !path.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                let base = std::env::var_os("XDG_CONFIG_HOME")
-                    .filter(|dir| !dir.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .map(|home| std::path::PathBuf::from(home).join(".config"))
-                    })?;
-                Some(base.join("git").join("attributes"))
-            });
-        let own = configured
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .unwrap_or_default();
-        let text = format!("{FUNCTION_DRIVERS}\n{own}\n");
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut hasher);
-        let path = std::env::temp_dir().join(format!(
-            "bonsai-function-context-{:016x}.gitattributes",
-            hasher.finish()
-        ));
-        if !path.is_file() {
+            .ok()?;
+        let mut configured = output.stdout;
+        while configured
+            .last()
+            .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+        {
+            configured.pop();
+        }
+        let configured = if configured.is_empty() {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|dir| !dir.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(|home| std::path::PathBuf::from(home).join(".config"))
+                })?;
+            base.join("git").join("attributes")
+        } else {
+            // Git reads a relative path from the top of the work tree.
+            self.root().join(bytes_to_path(configured))
+        };
+        let mut own = match std::fs::read(&configured) {
+            Ok(own) => own,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            // Their attributes would be lost; show plain function context.
+            Err(_) => return None,
+        };
+        // Git skips a byte-order mark only at the very start of a file.
+        if own.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            own.drain(..3);
+        }
+        let mut text = FUNCTION_DRIVERS.as_bytes().to_vec();
+        text.push(b'\n');
+        text.extend_from_slice(&own);
+        text.push(b'\n');
+        // Kept in the repository's own git directory, which only its
+        // owner can write, and rewritten whenever it differs.
+        let path = self.git_dir().join("bonsai-function-context.gitattributes");
+        if std::fs::read(&path).ok().as_deref() != Some(text.as_slice()) {
             // Written aside and moved in place, so a reader never sees
             // half of it.
             static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let partial = path.with_extension(format!("{}-{write}.tmp", std::process::id()));
-            std::fs::write(&partial, &text).ok()?;
-            std::fs::rename(&partial, &path).ok()?;
+            if std::fs::write(&partial, &text).is_err() || std::fs::rename(&partial, &path).is_err()
+            {
+                let _ = std::fs::remove_file(&partial);
+                return None;
+            }
         }
         Some(path)
     }
 
-    /// Builds the patch for `target`.
+    /// Builds the patch for `target`. With `function_context`, a patch
+    /// too large to show falls back to the usual few lines of context.
     pub fn diff(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
+        let output = self.diff_once(target, options)?;
+        if options.function_context && matches!(output, DiffOutput::TooLarge { .. }) {
+            return self.diff_once(
+                target,
+                DiffOptions {
+                    function_context: false,
+                    ..options
+                },
+            );
+        }
+        Ok(output)
+    }
+
+    fn diff_once(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
         let mut args: Vec<OsString> = Vec::new();
         if options.function_context
             && let Some(attributes) = self.function_attributes()
@@ -433,6 +475,17 @@ impl Repository {
             unstaged: read(false)?,
         })
     }
+}
+
+#[cfg(unix)]
+fn bytes_to_path(bytes: Vec<u8>) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStringExt as _;
+    std::path::PathBuf::from(OsString::from_vec(bytes))
+}
+
+#[cfg(not(unix))]
+fn bytes_to_path(bytes: Vec<u8>) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
