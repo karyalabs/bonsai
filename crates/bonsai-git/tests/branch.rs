@@ -421,3 +421,41 @@ fn leaves_a_branch_in_use_elsewhere_alone() {
     assert_ne!(mine, before);
     run(root, &["rebase", "--abort"]);
 }
+
+#[test]
+fn finds_branches_whose_changes_were_squash_merged() {
+    use bonsai_git::{StaleBranch, StaleReason};
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-q", "-c", "squashed"]);
+    commit(root, "b.txt", "b\n", "first");
+    commit(root, "b.txt", "b\nmore\n", "second");
+    run(root, &["switch", "-q", "-c", "unmerged", "main"]);
+    commit(root, "c.txt", "c\n", "not landed");
+    run(root, &["switch", "-q", "main"]);
+    run(root, &["merge", "-q", "--squash", "squashed"]);
+    run(root, &["commit", "-q", "-m", "Squash of squashed"]);
+    // main moves on after the squash.
+    commit(root, "b.txt", "b\nmore\nlater\n", "later");
+    run(root, &["switch", "-q", "-c", "rebased", "main"]);
+    commit(root, "a.txt", "1\n2\n", "a two");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "d.txt", "d\n", "unrelated");
+    // Like a rebase merge on the remote: the same change, another commit.
+    run(root, &["cherry-pick", "rebased"]);
+    commit(root, "a.txt", "0\n1\n2\n", "edit the top of a");
+
+    assert_eq!(
+        repository.stale_branches("main").unwrap(),
+        [
+            StaleBranch {
+                name: "rebased".into(),
+                reason: StaleReason::ChangesInBase,
+            },
+            StaleBranch {
+                name: "squashed".into(),
+                reason: StaleReason::ChangesInBase,
+            },
+        ]
+    );
+}

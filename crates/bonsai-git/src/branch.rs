@@ -4,11 +4,17 @@ use std::{ffi::OsString, path::PathBuf};
 
 use crate::{Error, Repository, Result};
 
+/// The first Git whose `merge-tree` can merge without a work tree.
+const MERGE_TREE_SINCE: crate::GitVersion = crate::GitVersion::new(2, 38, 0);
+
 /// Why a branch looks ready to delete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaleReason {
     /// Every commit on it is in the base branch.
     Merged,
+    /// Its commits aren't in the base branch, but what they change is,
+    /// as after a squash merge or a rebase merge of its pull request.
+    ChangesInBase,
     /// Its upstream branch was deleted on the remote, usually after its pull
     /// request merged; its commits may not be in the base branch.
     UpstreamGone,
@@ -385,6 +391,20 @@ impl Repository {
         )?;
         let merged = merged.stdout_lossy();
         let merged: Vec<&str> = merged.lines().map(str::trim).collect();
+        // Squash merges usually land on the remote first, so look in the
+        // base branch's upstream too.
+        let upstream = self.git().run(
+            &self
+                .git()
+                .command([
+                    "for-each-ref",
+                    "--format=%(upstream)",
+                    &format!("refs/heads/{base}"),
+                ])
+                .cwd(self.root()),
+        )?;
+        let mut bases = vec![format!("refs/heads/{base}")];
+        bases.extend(Some(upstream.stdout_lossy().trim().to_owned()).filter(|u| !u.is_empty()));
         let mut stale = Vec::new();
         for line in output.stdout_lossy().lines() {
             let mut fields = line.split('\0');
@@ -398,6 +418,11 @@ impl Repository {
             }
             let reason = if merged.contains(&name) {
                 StaleReason::Merged
+            } else if bases
+                .iter()
+                .any(|base| self.changes_in(base, name).unwrap_or(false))
+            {
+                StaleReason::ChangesInBase
             } else if track == "[gone]" {
                 StaleReason::UpstreamGone
             } else {
@@ -409,6 +434,88 @@ impl Repository {
             });
         }
         Ok(stale)
+    }
+
+    /// Whether everything branch `name` changes since it left `base` is
+    /// already in `base`, as after a squash merge: merging it would
+    /// change nothing. With Git 2.38 or later this is first a trial merge
+    /// with `merge-tree`, which sees through later changes to other lines;
+    /// then the branch's whole change, as one patch, is looked for among
+    /// the commits on `base` (`git cherry`), which finds a squash commit
+    /// even when `base` changed the same lines since.
+    fn changes_in(&self, base: &str, name: &str) -> Result<bool> {
+        let git = self.git();
+        let branch = format!("refs/heads/{name}");
+        let base_commit = format!("{base}^{{commit}}");
+        if git.version() >= MERGE_TREE_SINCE {
+            let merge = git.run_unchecked(
+                &git.command([
+                    "merge-tree",
+                    "--write-tree",
+                    "--no-messages",
+                    &base_commit,
+                    &branch,
+                ])
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .cwd(self.root()),
+            )?;
+            if merge.status.code() == Some(0) {
+                let merged_tree = merge
+                    .stdout_lossy()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                let base_tree = git.run(
+                    &git.command(["rev-parse", &format!("{base}^{{tree}}")])
+                        .cwd(self.root()),
+                )?;
+                if !merged_tree.is_empty() && merged_tree == base_tree.stdout_lossy().trim() {
+                    return Ok(true);
+                }
+            }
+        }
+        // When `base` later changed the same lines, the trial merge
+        // conflicts, but the squash commit still has the branch's patch.
+        self.changes_in_by_patch(&base_commit, &branch)
+    }
+
+    /// Whether `base` has a commit with the same patch as all of `branch`
+    /// since they forked.
+    fn changes_in_by_patch(&self, base_commit: &str, branch: &str) -> Result<bool> {
+        let git = self.git();
+        let fork = git.run_unchecked(
+            &git.command(["merge-base", base_commit, branch])
+                .cwd(self.root()),
+        )?;
+        if !fork.status.success() {
+            return Ok(false);
+        }
+        let fork = fork.stdout_lossy().trim().to_owned();
+        // The branch's whole change as one commit on the fork point; Git
+        // marks it "-" when `base` has a commit with the same patch.
+        let squashed = git.run(
+            &git.command([
+                "commit-tree",
+                &format!("{branch}^{{tree}}"),
+                "-p",
+                &fork,
+                "-m",
+                "squashed",
+                "--no-gpg-sign",
+            ])
+            .env("GIT_AUTHOR_NAME", "Bonsai")
+            .env("GIT_AUTHOR_EMAIL", "bonsai@localhost")
+            .env("GIT_COMMITTER_NAME", "Bonsai")
+            .env("GIT_COMMITTER_EMAIL", "bonsai@localhost")
+            .cwd(self.root()),
+        )?;
+        let cherry = git.run(
+            &git.command(["cherry", base_commit, squashed.stdout_lossy().trim()])
+                .cwd(self.root()),
+        )?;
+        Ok(cherry.stdout_lossy().trim_start().starts_with('-'))
     }
 
     /// Switches to a local branch. Check [`Error::checkout_blocker`] when
@@ -492,6 +599,41 @@ pub(crate) fn short_ref(full: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_a_squash_merged_branch_by_its_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = crate::Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=a@example.com"];
+            full.extend(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        let write = |text: &str| std::fs::write(dir.path().join("a.txt"), text).unwrap();
+        write("1\n");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "base"]);
+        run(&["switch", "-qc", "topic"]);
+        write("1\n2\n");
+        run(&["commit", "-qam", "two"]);
+        write("1\n2\n3\n");
+        run(&["commit", "-qam", "three"]);
+        run(&["switch", "-qc", "other", "main"]);
+        write("1\nx\n");
+        run(&["commit", "-qam", "other"]);
+        run(&["switch", "-q", "main"]);
+        run(&["merge", "-q", "--squash", "topic"]);
+        run(&["commit", "-qm", "squash"]);
+
+        let by_patch = |name: &str| {
+            repository
+                .changes_in_by_patch("main^{commit}", &format!("refs/heads/{name}"))
+                .unwrap()
+        };
+        assert!(by_patch("topic"));
+        assert!(!by_patch("other"));
+    }
 
     #[test]
     fn ref_names_follow_git_rules() {

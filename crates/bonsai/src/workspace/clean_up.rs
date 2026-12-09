@@ -77,12 +77,12 @@ impl CleanUpDialog {
             let _ = this.update(cx, |this, cx| {
                 this.status = match result {
                     Ok(branches) => {
-                        // Merged branches are safe to delete; ones whose
-                        // upstream is gone may hold unmerged work, so
-                        // they start unticked.
+                        // Branches whose work is in the base are safe to
+                        // delete; ones whose upstream is gone may hold
+                        // unmerged work, so they start unticked.
                         this.selected = branches
                             .iter()
-                            .filter(|b| b.reason == StaleReason::Merged)
+                            .filter(|b| b.reason != StaleReason::UpstreamGone)
                             .map(|b| b.name.clone())
                             .collect();
                         Status::Ready(branches)
@@ -175,6 +175,9 @@ impl Render for CleanUpDialog {
                     let checked = self.selected.contains(&name);
                     let detail = match branch.reason {
                         StaleReason::Merged => format!("Merged into {base}"),
+                        StaleReason::ChangesInBase => {
+                            format!("Its changes are in {base}, as after a squash merge")
+                        }
                         StaleReason::UpstreamGone => {
                             "Deleted on the remote; may have unmerged commits".to_owned()
                         }
@@ -220,7 +223,7 @@ impl Render for CleanUpDialog {
             .gap(px(16.))
             .child(dialog_title("clean-up.title", cx).child("Clean Up Branches"))
             .child(dialog_description("clean-up.description", cx).child(format!(
-                "Local branches merged into {base}, or deleted on the remote. Deleting them here doesn't touch the remote, and ⌘Z brings them back."
+                "Local branches merged into {base}, including by squash or rebase, or deleted on the remote. Deleting them here doesn't touch the remote, and ⌘Z brings them back."
             )))
             .child(body)
             .child(
