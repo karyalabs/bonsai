@@ -168,7 +168,7 @@ impl Workspace {
             let state = state.downgrade();
             async move |_, cx| {
                 let Ok(recent) = recent.await else { return };
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     let Some(snapshot) = model.read(cx).snapshot().cloned() else {
                         return;
                     };
@@ -250,7 +250,7 @@ impl Workspace {
                 });
                 match previous {
                     Some(name) => {
-                        refs.update(cx, |refs, cx| refs.checkout(Checkout::Branch(name), cx))
+                        refs.update(cx, |refs, cx| refs.checkout(Checkout::Branch(name), cx));
                     }
                     None => this.toasts.update(cx, |toasts, cx| {
                         toasts.push(

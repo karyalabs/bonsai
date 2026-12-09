@@ -183,7 +183,10 @@ fn lists_recently_used_branches_newest_first() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let repository = Repository::init(&git(), root, Some("main")).unwrap();
-    assert!(repository.recent_branches().unwrap().is_empty());
+    assert!(
+        repository.recent_branches().unwrap().is_empty(),
+        "no moves yet"
+    );
     for args in [
         &["config", "user.name", "Ada Lovelace"][..],
         &["config", "user.email", "ada@example.com"],
