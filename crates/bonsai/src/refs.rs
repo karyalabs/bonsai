@@ -163,6 +163,12 @@ pub enum RefDialog {
     CheckTag {
         name: String,
     },
+    /// Make `earlier` the parent of `root`, a first commit, and write it
+    /// into the history built on it.
+    JoinHistories {
+        root: String,
+        earlier: String,
+    },
     /// Merge several branches into the current one in one merge commit.
     MergeSeveral {
         /// The branches to choose from, local ones first.
@@ -752,6 +758,8 @@ pub struct RefsPanel {
     subtrees: Option<Result<Vec<bonsai_git::Subtree>, String>>,
     /// Check Tag's findings, once read.
     tag_check: Option<Result<bonsai_git::TagCheck, String>>,
+    /// What Join Histories would change, once worked out.
+    join_plan: Option<Result<bonsai_git::JoinPlan, String>>,
     /// Where the remote's tag points, for an open Replace on Remote.
     remote_tag: Option<Result<bonsai_git::RemoteTag, String>>,
     /// The branches ticked in Merge Branches, in the order ticked.
@@ -927,6 +935,7 @@ impl RefsPanel {
             subtree: SubtreeChoice::default(),
             subtrees: None,
             tag_check: None,
+            join_plan: None,
             remote_tag: None,
             unrelated: Arc::default(),
             branch_merges: None,
@@ -986,6 +995,7 @@ impl RefsPanel {
         self.load_tag_sync(cx);
         self.load_subtrees(cx);
         self.load_tag_check(cx);
+        self.load_join_plan(cx);
         self.load_remote_tag(cx);
         cx.notify();
     }
@@ -1013,6 +1023,35 @@ impl RefsPanel {
                 if matches!(&this.dialog, Some(RefDialog::ReplaceRemoteTag { remote: r, name: n }) if *r == remote && *n == name)
                 {
                     this.remote_tag = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Works out what an open Join Histories would change.
+    fn load_join_plan(&mut self, cx: &mut Context<Self>) {
+        let Some(RefDialog::JoinHistories { root, earlier }) = self.dialog.clone() else {
+            return;
+        };
+        self.join_plan = None;
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn({
+                    let (root, earlier) = (root.clone(), earlier.clone());
+                    async move {
+                        repository
+                            .join_plan(&root, &earlier)
+                            .map_err(|error| error.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(&this.dialog, Some(RefDialog::JoinHistories { root: r, earlier: e }) if *r == root && *e == earlier)
+                {
+                    this.join_plan = Some(found);
                     cx.notify();
                 }
             });
@@ -2149,6 +2188,7 @@ impl RefsPanel {
             Some(RefDialog::CheckTag { .. }) => {
                 matches!(&self.tag_check, Some(Ok(check)) if check.commit.is_some())
             }
+            Some(RefDialog::JoinHistories { .. }) => matches!(self.join_plan, Some(Ok(_))),
             Some(RefDialog::ReplaceRemoteTag { .. }) => {
                 matches!(&self.remote_tag, Some(Ok(tag)) if tag.theirs.as_deref() != Some(tag.ours.as_str()))
             }
@@ -2486,6 +2526,14 @@ impl RefsPanel {
                 cx,
             ),
             RefDialog::ResetHard { target } => self.reset(target, ResetMode::Hard, cx),
+            RefDialog::JoinHistories { root, earlier } => self.run(
+                format!(
+                    "Join history to {}",
+                    crate::purge_sheet::short_ref(&earlier)
+                ),
+                move |repository| repository.join_histories(&root, &earlier).map(drop),
+                cx,
+            ),
             RefDialog::CheckTag { .. } => {
                 if let Some(Ok(check)) = &self.tag_check
                     && let Some(oid) = check.commit.clone()
@@ -4364,6 +4412,21 @@ impl RefsPanel {
                 "Remove",
                 true,
             ),
+            RefDialog::JoinHistories { earlier, .. } => (
+                format!(
+                    "Join this history to {}?",
+                    crate::purge_sheet::short_ref(earlier)
+                ),
+                match &self.join_plan {
+                    None => "Working out what changes…".to_owned(),
+                    Some(Err(error)) => error.clone(),
+                    Some(Ok(plan)) => {
+                        join_description(&crate::purge_sheet::short_ref(earlier), plan)
+                    }
+                },
+                "Join Histories",
+                true,
+            ),
             RefDialog::CheckTag { name } => (
                 format!("Tag {name}"),
                 match &self.tag_check {
@@ -4981,6 +5044,85 @@ impl RefsPanel {
             });
             true
         })
+    }
+}
+
+/// What Join Histories will do, from its plan: which branches move, what
+/// the first commit's change becomes, and what stays behind.
+fn join_description(earlier: &str, plan: &bonsai_git::JoinPlan) -> String {
+    use std::fmt::Write as _;
+    let mut moving: Vec<String> = plan.branches.clone();
+    if plan.detached_head {
+        moving.push("the detached HEAD".to_owned());
+    }
+    let mut text = if moving.is_empty() {
+        format!("This first commit gets {earlier} as its parent, so the two histories become one.")
+    } else {
+        format!(
+            "The first commit of {} gets {earlier} as its parent, so the two histories become one.",
+            join_names(&moving)
+        )
+    };
+    if plan.commits == 1 {
+        text.push_str(" It gets a new ID; its files, message and author stay the same.");
+    } else {
+        let _ = write!(
+            text,
+            " Its {} commits get new IDs; files, messages and authors stay the same.",
+            plan.commits
+        );
+    }
+    match plan.files_differ {
+        0 => {
+            let _ = write!(text, " Its files match {earlier}'s exactly.");
+        }
+        1 => {
+            let _ = write!(
+                text,
+                " 1 file differs from {earlier}, so the first commit shows that change."
+            );
+        }
+        n => {
+            let _ = write!(
+                text,
+                " {n} files differ from {earlier}, so the first commit shows those changes."
+            );
+        }
+    }
+    if plan.signed > 0 {
+        let _ = write!(
+            text,
+            " Signatures on {} are dropped.",
+            if plan.signed == 1 {
+                "1 commit".to_owned()
+            } else {
+                format!("{} commits", plan.signed)
+            }
+        );
+    }
+    if !plan.branches.is_empty() {
+        text.push_str(" Branches already pushed need a force push.");
+    }
+    if !plan.left_behind.is_empty() {
+        let _ = write!(
+            text,
+            " Left on the old commits: {}.",
+            join_names(&plan.left_behind)
+        );
+    }
+    text
+}
+
+fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [first, second, rest @ ..] if rest.len() > 1 => {
+            format!("{first}, {second} and {} more", rest.len())
+        }
+        [first, second, third] => format!("{first}, {second} and {third}"),
+        _ => names.join(", "),
     }
 }
 
@@ -7113,6 +7255,60 @@ mod tests {
                 check.signature.status,
                 bonsai_git::SignatureStatus::Unsigned
             );
+            assert!(panel.can_confirm(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn joins_a_first_commit_to_an_earlier_history(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let g = Git::locate(None).unwrap();
+        let repository = Repository::init(&g, &root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada Lovelace"),
+            ("user.email", "ada@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        git(&root, &["switch", "-q", "--orphan", "old"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "Old"]);
+        git(&root, &["switch", "-q", "--orphan", "main"]);
+        git(
+            &root,
+            &["commit", "-q", "--allow-empty", "-m", "Fresh start"],
+        );
+        let first = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| {
+            panel.show(
+                RefDialog::JoinHistories {
+                    root: first.clone(),
+                    earlier: "refs/heads/old".into(),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            let plan = panel.join_plan.clone().unwrap().unwrap();
+            assert_eq!(plan.branches, ["main"]);
+            assert!(join_description("old", &plan).contains("The first commit of main gets old"));
             assert!(panel.can_confirm(cx));
         });
     }

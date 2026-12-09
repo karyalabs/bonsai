@@ -2317,6 +2317,64 @@ impl HistoryView {
         });
     }
 
+    /// Join to Earlier History: for a first commit, a submenu of the other
+    /// branches, any of which can become its parent, such as an imported
+    /// old history.
+    fn join_item(&self, commit: &CommitInfo, cx: &mut Context<Self>) -> Option<MenuItem> {
+        let snapshot = self.model.read(cx).snapshot()?;
+        let mut targets: Vec<(String, bool)> = snapshot
+            .branches
+            .iter()
+            .filter(|b| !b.is_head && b.oid != commit.oid)
+            .map(|b| (format!("refs/heads/{}", b.name), false))
+            .collect();
+        targets.sort_unstable();
+        let mut remotes: Vec<(String, bool)> = snapshot
+            .remote_branches
+            .iter()
+            .filter(|r| r.oid != commit.oid && r.name != "HEAD")
+            .map(|r| (format!("refs/remotes/{}/{}", r.remote, r.name), true))
+            .collect();
+        remotes.sort_unstable();
+        targets.extend(remotes);
+        if targets.is_empty() {
+            return None;
+        }
+        let refs = self.refs.downgrade();
+        let items: Vec<MenuItem> = targets
+            .into_iter()
+            .map(|(name, remote)| {
+                let refs = refs.clone();
+                let root = commit.oid.as_str().to_owned();
+                MenuItem::new(
+                    SharedString::from(format!("history.join.{name}")),
+                    short_ref(&name).to_owned(),
+                )
+                .icon(if remote {
+                    LucideIcon::Cloud
+                } else {
+                    LucideIcon::GitBranch
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = refs.update(cx, |refs, cx| {
+                        refs.show(
+                            RefDialog::JoinHistories {
+                                root: root.clone(),
+                                earlier: name.clone(),
+                            },
+                            cx,
+                        );
+                    });
+                })
+            })
+            .collect();
+        Some(
+            MenuItem::submenu("history.join", "Join to Earlier History", items)
+                .icon(LucideIcon::Merge)
+                .description("Gives this first commit an older history as its parent"),
+        )
+    }
+
     /// Move Commits from Here onto: a submenu of the other local branches
     /// and the remote branches they track, for a commit on the current
     /// branch's own line with no merge after it.
@@ -2484,6 +2542,11 @@ impl HistoryView {
                         paused: false,
                     })),
             );
+        }
+        if base.is_none()
+            && let Some(item) = self.join_item(commit, cx)
+        {
+            items.push(item);
         }
         if let Some(item) = base
             .as_ref()
