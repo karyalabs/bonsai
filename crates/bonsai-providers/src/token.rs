@@ -152,6 +152,25 @@ pub(crate) fn either(items: &[String]) -> String {
     }
 }
 
+/// What a rate limit says: with how long until `at`, when the host said
+/// to ask again, as of `now` (both in seconds since the epoch).
+pub(crate) fn rate_limit_text(host: &str, at: Option<u64>, now: u64) -> String {
+    let wait = match at.map(|at| at.saturating_sub(now)) {
+        None => "later".to_owned(),
+        Some(0..=60) => "in a minute".to_owned(),
+        // Up to 59 minutes, counted up so the wait isn't said short.
+        Some(seconds @ 61..=3_540) => format!("in {} minutes", seconds.div_ceil(60)),
+        // To the nearest hour, up to about six; past that a time so far
+        // off says little.
+        Some(seconds) => match (seconds + 1_800) / 3_600 {
+            1 => "in about an hour".to_owned(),
+            hours @ 2..=6 => format!("in about {hours} hours"),
+            _ => "later".to_owned(),
+        },
+    };
+    format!("{host} is rate limiting requests. Try again {wait}.")
+}
+
 pub(crate) fn sso_text(host: &str, url: Option<&str>) -> String {
     match url {
         Some(url) => format!(
@@ -413,6 +432,33 @@ pub(crate) fn bitbucket_shortfalls(scopes: &[String], api_token: bool) -> Vec<Sh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rate_limit_says_the_wait_in_minutes_then_hours() {
+        let text = |seconds: u64| rate_limit_text("GitHub", Some(1_000 + seconds), 1_000);
+        let wait = |seconds: u64| {
+            text(seconds)
+                .strip_prefix("GitHub is rate limiting requests. Try again ")
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(wait(0), "in a minute.");
+        assert_eq!(wait(61), "in 2 minutes.");
+        assert_eq!(wait(3_540), "in 59 minutes.");
+        // An hour on, in hours, to the nearest.
+        assert_eq!(wait(3_541), "in about an hour.");
+        assert_eq!(wait(5_399), "in about an hour.");
+        assert_eq!(wait(5_400), "in about 2 hours.");
+        assert_eq!(wait(9_000), "in about 3 hours.");
+        assert_eq!(wait(23_399), "in about 6 hours.");
+        // Further off than that: later.
+        assert_eq!(wait(23_400), "later.");
+        assert_eq!(wait(86_400), "later.");
+        assert_eq!(
+            rate_limit_text("GitHub", None, 1_000),
+            "GitHub is rate limiting requests. Try again later."
+        );
+    }
 
     #[test]
     fn reads_dates_and_github_timestamps() {

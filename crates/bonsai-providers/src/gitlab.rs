@@ -257,9 +257,7 @@ impl<C: HttpClient> GitLab<C> {
             401 => Error::Unauthorized(self.host.clone()),
             429 => Error::RateLimited(
                 "GitLab".to_owned(),
-                response
-                    .header("ratelimit-reset")
-                    .and_then(|r| r.parse().ok()),
+                crate::http::retry_at(response, Some("ratelimit-reset"), crate::token::now()),
             ),
             404 => Error::NotFound,
             403 if insufficient_scope(&response.body).is_some() => Error::MissingScope {

@@ -161,11 +161,15 @@ impl<C: HttpClient> GitHub<C> {
         let remaining = response.header("x-ratelimit-remaining");
         match response.status {
             401 => Error::Unauthorized(self.host.clone()),
+            // `Retry-After` first: a 429 with requests left is a limit on
+            // bursts, over long before the hour's quota resets.
             403 | 429 if remaining == Some("0") || response.status == 429 => Error::RateLimited(
                 "GitHub".to_owned(),
-                response
-                    .header("x-ratelimit-reset")
-                    .and_then(|r| r.parse().ok()),
+                crate::http::retry_at(
+                    response,
+                    (remaining == Some("0")).then_some("x-ratelimit-reset"),
+                    token::now(),
+                ),
             ),
             // A secondary rate limit is a 403 with requests still left: it
             // says when to retry, or says so in words. Never a missing scope.
@@ -177,10 +181,7 @@ impl<C: HttpClient> GitHub<C> {
             {
                 Error::RateLimited(
                     "GitHub".to_owned(),
-                    response
-                        .header("retry-after")
-                        .and_then(|after| after.trim().parse::<u64>().ok())
-                        .map(|after| token::now() + after),
+                    crate::http::retry_at(response, None, token::now()),
                 )
             }
             403 if response.header("x-github-sso").is_some() => Error::SsoRequired {

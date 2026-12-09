@@ -67,6 +67,50 @@ fn backs_off_while_reads_fail() {
 }
 
 #[test]
+fn a_limited_inbox_is_not_read_before_the_host_says() {
+    let start = Instant::now();
+    let mut schedule = Schedule::default();
+    schedule.start();
+    schedule.fail(start);
+    // The host said forty minutes: not in two, as after any failed read.
+    let at = start + Duration::from_mins(40);
+    schedule.not_before(at);
+    assert_eq!(schedule.next(), Some(at));
+    assert!(!schedule.is_due(start + Duration::from_mins(39)));
+    assert!(schedule.is_due(at));
+    // A time sooner than the wait already set doesn't bring it forward.
+    schedule.fail(start);
+    schedule.not_before(start + Duration::from_secs(5));
+    assert_eq!(schedule.next(), Some(start + MIN_INTERVAL * 4));
+}
+
+#[test]
+fn a_limited_inbox_waits_even_when_asked_to_read_now() {
+    let start = Instant::now();
+    let mut schedule = Schedule::default();
+    schedule.start();
+    schedule.fail(start);
+    let at = start + Duration::from_mins(40);
+    schedule.not_before(at);
+    assert!(schedule.is_held(start));
+    // Coming back to the front reads failed inboxes now: not this one.
+    schedule.read_now();
+    assert!(!schedule.is_due(start + Duration::from_mins(1)));
+    assert!(schedule.is_due(at));
+    assert!(!schedule.is_held(at));
+    // Refresh, asked for by hand, reads it anyway.
+    schedule.not_before(at);
+    schedule.read_now_anyway();
+    assert!(schedule.is_due(start));
+    // A read that works forgets the wait.
+    schedule.not_before(at);
+    schedule.start();
+    schedule.succeed(start, &poll(None, None));
+    assert!(!schedule.is_held(start));
+    assert!(schedule.is_due(start + MIN_INTERVAL));
+}
+
+#[test]
 fn stops_reading_a_while_after_leaving_the_front() {
     let start = Instant::now();
     let mut activity = Activity::default();
@@ -390,6 +434,34 @@ fn backs_off_offline_and_retries_on_return(cx: &mut TestAppContext) {
     h.client.push("/notifications", ok("[]", &[]));
     h.inbox.update(cx, |inbox, cx| inbox.set_active(false, cx));
     h.inbox.update(cx, |inbox, cx| inbox.set_active(true, cx));
+    cx.run_until_parked();
+    assert_eq!(h.client.sent().len(), 2);
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.errors().len(), 0));
+}
+
+#[gpui_kit::test]
+fn coming_back_keeps_the_wait_a_rate_limit_asked_for(cx: &mut TestAppContext) {
+    let h = harness(cx, &[(ProviderKind::GitHub, "github.com")]);
+    h.client.push(
+        "/notifications",
+        Response {
+            status: 429,
+            headers: vec![("Retry-After".into(), "2400".into())],
+            body: Vec::new(),
+        },
+    );
+    tick(cx, &h);
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.errors().len(), 1));
+    // Leaving and coming back doesn't ask before the host said.
+    h.inbox.update(cx, |inbox, cx| inbox.set_active(false, cx));
+    h.inbox.update(cx, |inbox, cx| inbox.set_active(true, cx));
+    cx.run_until_parked();
+    assert_eq!(h.client.sent().len(), 1, "held for forty minutes");
+    // Refresh asks anyway.
+    h.client.push("/notifications", ok("[]", &[]));
+    h.inbox.update(cx, GlobalInbox::refresh);
     cx.run_until_parked();
     assert_eq!(h.client.sent().len(), 2);
     h.inbox

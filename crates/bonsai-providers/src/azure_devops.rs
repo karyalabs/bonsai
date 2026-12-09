@@ -833,7 +833,10 @@ fn error(response: &Response, host: &str) -> Error {
     match response.status {
         401 => Error::Unauthorized(host.to_owned()),
         404 => Error::NotFound,
-        429 => Error::RateLimited(host.to_owned(), None),
+        429 => Error::RateLimited(
+            host.to_owned(),
+            crate::http::retry_at(response, Some("x-ratelimit-reset"), crate::token::now()),
+        ),
         400 | 403 | 409 | 422 => match message {
             Some(message) => Error::Rejected(message),
             None => Error::Status {

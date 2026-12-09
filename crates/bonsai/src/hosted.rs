@@ -52,6 +52,7 @@ mod reviewers;
 pub(crate) mod rows;
 mod search;
 mod unsent;
+pub(crate) mod watch;
 
 pub use actions::LeftoverBranch;
 pub use checks::Checks;
@@ -456,6 +457,7 @@ impl From<Issue> for Item {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct HostedView {
     kind: HostedKind,
     env: HostedEnv,
@@ -505,8 +507,26 @@ pub struct HostedView {
     opening_commit: u64,
     /// Each pull request's CI checks, by number, loaded with its comments.
     checks: std::collections::HashMap<u64, Checks>,
+    /// Why the checks shown for a pull request couldn't be read again,
+    /// by number, when they couldn't: they stay, as last read.
+    checks_stale: std::collections::HashMap<u64, SharedString>,
+    /// The list's error is a sign-in that expired or was revoked.
+    sign_in_expired: bool,
+    /// When the list may be read again after the host limited requests:
+    /// not as soon as the view shows again.
+    list_watch: watch::Watch,
+    /// Reads the list once the host's wait is over, as it showed again
+    /// before.
+    list_retry: Option<Task<()>>,
     /// Reads the selected pull request's checks again while some run.
     checks_poll: Option<Task<()>>,
+    /// The pull request whose running checks are being read again: a read
+    /// or the wait for one is under way, or reading again can't help.
+    checks_watched: Option<u64>,
+    /// When they are read again.
+    checks_watch: watch::Watch,
+    /// Whether the view shows: its tab and section are the ones in front.
+    shown: bool,
     /// What each open pull request's host says stands between it and its
     /// merge, by number, asked each time it is selected.
     readiness: std::collections::HashMap<u64, merge_blockers::Readiness>,
@@ -838,9 +858,16 @@ impl HostedView {
             owners_wanted: None,
             opening_commit: 0,
             checks: std::collections::HashMap::new(),
+            checks_stale: std::collections::HashMap::new(),
             readiness: std::collections::HashMap::new(),
             readiness_refresh: None,
+            sign_in_expired: false,
+            list_watch: watch::Watch::default(),
+            list_retry: None,
             checks_poll: None,
+            checks_watched: None,
+            checks_watch: watch::Watch::default(),
+            shown: true,
             rerunning: None,
             files: std::collections::HashMap::new(),
             file_facts: std::collections::HashMap::new(),
@@ -1022,6 +1049,9 @@ impl HostedView {
     /// Shown again: rereads the accounts and remotes, and loads the list
     /// the first time or when the repository it reads has changed.
     pub fn activate(&mut self, cx: &mut Context<Self>) {
+        // Checks that couldn't be read, as when the sign-in expired, are
+        // read again as they next show: it may have been mended.
+        self.checks_watched = None;
         let accounts = self.accounts();
         let next = availability(self.model.read(cx).snapshot(), accounts.list());
         if next != self.availability || !self.started {
@@ -1056,12 +1086,28 @@ impl HostedView {
             self.milestone_menu_for = None;
             self.commits.clear();
             self.checks.clear();
+            self.checks_stale.clear();
             self.load_unsent(cx);
             self.restart_list(cx);
+        } else if self.error.is_some() && !self.loading {
+            // Shown again, or the accounts were looked at: a list that
+            // couldn't be read is read again, as after signing in again;
+            // once the host's wait is over, when it limited requests.
+            match self.list_watch.held(cx.background_executor().now()) {
+                Some(left) => self.retry_list(left, cx),
+                None => self.refresh(false, cx),
+            }
         } else if let Some(number) = self.selected {
             // Shown again: its merge may have moved on meanwhile.
             self.refresh_readiness(number, cx);
         }
+    }
+
+    /// Whether the list couldn't be read because the sign-in expired or
+    /// was revoked: the page offers to sign in again.
+    #[must_use]
+    pub fn sign_in_expired(&self) -> bool {
+        self.sign_in_expired
     }
 
     /// The signed-in account's username on the host.

@@ -312,6 +312,12 @@ pub struct Workspace {
     /// Saves the window's frame a moment after it stops moving.
     window_save: Option<Task<()>>,
     window_bounds: Option<Subscription>,
+    /// The tab and section whose hosted screen was last shown: see
+    /// [`Self::sync_hosted_shown`].
+    hosted_shown: Option<(u64, Section)>,
+    /// Whether the window is in front of others, for a hosted screen
+    /// built while it isn't: see [`Self::ensure_runs`].
+    in_front: bool,
     /// Reads the pull requests or issues shown again when the window comes
     /// back to the front after a while.
     _window_activation: Subscription,
@@ -430,12 +436,25 @@ impl Workspace {
             updater_events: Vec::new(),
             window_save: None,
             window_bounds: None,
+            hosted_shown: None,
+            in_front: window.is_window_active(),
             _window_activation: cx.observe_window_activation(
                 window,
                 |this: &mut Self, window, cx| {
-                    if window.is_window_active()
-                        && let Some(view) = this.hosted_view()
-                    {
+                    let active = window.is_window_active();
+                    this.in_front = active;
+                    // What's watched while it runs (a pull request's
+                    // checks, the CI runs) stops being read once the
+                    // window has long been behind others.
+                    for tab in &this.tabs {
+                        if let Some((runs, _)) = &tab.runs {
+                            runs.update(cx, |runs, cx| runs.set_in_front(active, cx));
+                        }
+                        for (view, _) in [&tab.pulls, &tab.issues].into_iter().flatten() {
+                            view.update(cx, |view, cx| view.set_in_front(active, cx));
+                        }
+                    }
+                    if active && let Some(view) = this.hosted_view() {
                         view.update(cx, HostedView::window_activated);
                     }
                 },
@@ -1567,8 +1586,11 @@ impl Workspace {
                     this.accounts_handle.close(window, cx);
                     this.accounts = None;
                     this.remote_browser = None;
-                    if let Some(view) = this.hosted_view() {
-                        view.update(cx, HostedView::activate);
+                    // Every screen that shows reads again, as after a
+                    // sign-in that expired: CI Runs, Releases, the Inbox,
+                    // pull requests and issues.
+                    if this.hosted_showing(cx).is_some() {
+                        this.show_hosted_section(cx);
                     }
                     // Accounts may have changed: the Inbox reads its list
                     // again as it next shows.
@@ -3575,6 +3597,29 @@ impl Workspace {
                 | Section::Tools => {}
             }
         }
+        self.show_hosted_section(cx);
+        self.hosted_shown = self.hosted_showing(cx);
+        self.hide_hosted(cx);
+        cx.notify();
+    }
+
+    /// The tab and section that show, by the tab's id: none on Welcome,
+    /// nor until the repository is read, when its remotes say which host
+    /// to ask.
+    fn hosted_showing(&self, cx: &gpui_kit::App) -> Option<(u64, Section)> {
+        if self.welcome {
+            return None;
+        }
+        self.tabs
+            .get(self.active)
+            .filter(|tab| tab.model.read(cx).snapshot().is_some())
+            .map(|tab| (tab.id, self.section))
+    }
+
+    /// Builds the hosted screen that shows on the active tab, if it's
+    /// one, and has it read what it shows.
+    fn show_hosted_section(&mut self, cx: &mut Context<Self>) {
+        let section = self.section;
         if section == Section::Runs
             && let Some(runs) = self.ensure_runs(cx)
         {
@@ -3593,7 +3638,47 @@ impl Workspace {
         if let Some(view) = self.ensure_hosted(cx) {
             view.update(cx, HostedView::activate);
         }
-        cx.notify();
+    }
+
+    /// Stops every hosted screen that doesn't show (another tab's,
+    /// another section's, all of them behind Welcome) reading what it
+    /// watches: the CI runs while one is going, a pull request's checks
+    /// while some run.
+    fn hide_hosted(&self, cx: &mut Context<Self>) {
+        let shown = self.hosted_showing(cx);
+        for tab in &self.tabs {
+            let in_front = |section| shown == Some((tab.id, section));
+            if let Some((runs, _)) = &tab.runs
+                && !in_front(Section::Runs)
+            {
+                runs.update(cx, |runs, _| runs.deactivate());
+            }
+            if let Some((view, _)) = &tab.pulls {
+                view.update(cx, |view, cx| {
+                    view.set_shown(in_front(Section::PullRequests), cx);
+                });
+            }
+            if let Some((view, _)) = &tab.issues {
+                view.update(cx, |view, cx| view.set_shown(in_front(Section::Issues), cx));
+            }
+        }
+    }
+
+    /// Another tab came to the front, or Welcome came or went: the hosted
+    /// screen that shows now is built and read as when its section is
+    /// chosen, and those that don't stop reading. Without this, CI Runs
+    /// and Releases on a tab that hadn't shown them were blank, and a
+    /// hidden tab's runs were read every 20 seconds.
+    fn sync_hosted_shown(&mut self, cx: &mut Context<Self>) {
+        let shown = self.hosted_showing(cx);
+        if shown == self.hosted_shown {
+            return;
+        }
+        self.hosted_shown = shown;
+        if shown.is_some() {
+            self.show_hosted_section(cx);
+        }
+        self.hide_hosted(cx);
     }
 
     /// Accounts and HTTP for pull requests and issues, from now on.
@@ -3711,7 +3796,13 @@ impl Workspace {
                 }
             }
         });
-        view.update(cx, HostedView::activate);
+        // Built behind other windows: its checks stop being read in a
+        // while, as an older view's do.
+        let in_front = self.in_front;
+        view.update(cx, |view, cx| {
+            view.set_in_front(in_front, cx);
+            view.activate(cx);
+        });
         let tab = &mut self.tabs[active];
         let slot = match kind {
             HostedKind::PullRequests => &mut tab.pulls,
@@ -3730,7 +3821,14 @@ impl Workspace {
         }
         let model = tab.model.clone();
         let env = self.hosted_env();
-        let runs = cx.new(|_| RunsView::new(model, env));
+        let in_front = self.in_front;
+        let runs = cx.new(|cx| {
+            let mut runs = RunsView::new(model, env);
+            // Built behind other windows: its runs stop being read in a
+            // while, as an older view's do.
+            runs.set_in_front(in_front, cx);
+            runs
+        });
         let events = cx.subscribe(&runs, |this, _, event: &RunsEvent, cx| match event {
             RunsEvent::OpenFile(path, line) => this.show_file_line(path, *line, cx),
         });
@@ -5572,6 +5670,7 @@ impl Render for Workspace {
             Some(SheetRequest::NewIssue) => self.show_new_issue(window, cx),
             None => {}
         }
+        self.sync_hosted_shown(cx);
         if !self.welcome {
             self.ensure_hosted(cx);
         }

@@ -81,7 +81,10 @@ impl<C: HttpClient> Gitea<C> {
         match response.status {
             401 => Error::Unauthorized(self.host.clone()),
             404 => Error::NotFound,
-            429 => Error::RateLimited(self.host.clone(), None),
+            429 => Error::RateLimited(
+                self.host.clone(),
+                crate::http::retry_at(response, None, crate::token::now()),
+            ),
             403 if message.as_deref().and_then(required_scopes).is_some() => Error::MissingScope {
                 host: self.host.clone(),
                 scopes: message

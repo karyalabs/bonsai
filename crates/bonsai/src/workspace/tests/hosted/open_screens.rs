@@ -15,7 +15,7 @@ fn run(id: u64, status: &str, conclusion: &str) -> String {
     )
 }
 
-fn runs_host() -> std::sync::Arc<Host> {
+pub(super) fn runs_host() -> std::sync::Arc<Host> {
     Host::new(vec![
         (
             "/actions/runs?",

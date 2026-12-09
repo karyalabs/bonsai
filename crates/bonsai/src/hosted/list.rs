@@ -2,7 +2,10 @@
 //! filtering it by state, words and who is involved, selecting an item,
 //! and drawing the list pane with its rows.
 
-use std::{fmt::Write as _, time::Instant};
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
 
 use bonsai_keychain::Secret;
 use bonsai_providers::{ItemQuery, ItemState, ProviderKind, StateFilter};
@@ -315,6 +318,7 @@ impl HostedView {
         self.generation += 1;
         let generation = self.generation;
         self.error = None;
+        self.sign_in_expired = false;
         let Availability::Ready(target) = self.availability.clone() else {
             self.loading = false;
             cx.notify();
@@ -337,6 +341,7 @@ impl HostedView {
             None => {
                 self.loading = false;
                 self.error = Some("This account has no token. Sign in again in Accounts.".into());
+                self.sign_in_expired = true;
                 cx.notify();
                 return;
             }
@@ -370,6 +375,20 @@ impl HostedView {
             });
         }));
         cx.notify();
+    }
+
+    /// Reads the list again in `after`, when the host's wait for it is
+    /// over, if it still shows and still couldn't be read.
+    pub(super) fn retry_list(&mut self, after: Duration, cx: &mut Context<Self>) {
+        self.list_retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |this, cx| {
+                this.list_retry = None;
+                if this.shown && this.error.is_some() && !this.loading {
+                    this.refresh(false, cx);
+                }
+            });
+        }));
     }
 
     /// The first page of the open pull requests as the branch badges read
@@ -418,6 +437,15 @@ impl HostedView {
         if first {
             self.listed(read_at);
         }
+        // The host said when to ask again. Anything else holds nothing
+        // up: an older rate limit's wait is over with it.
+        if let Err(error @ bonsai_providers::Error::RateLimited(..)) = &result {
+            let at = cx.background_executor().now();
+            self.list_watch
+                .failed(error, Duration::ZERO, super::watch::epoch_now(), at);
+        } else {
+            self.list_watch.succeeded();
+        }
         match result {
             Ok((items, next)) => {
                 // A later page, or a newer first one, holds the item kept
@@ -457,8 +485,16 @@ impl HostedView {
             Err(bonsai_providers::Error::NotFound) if self.kind == HostedKind::Issues => {
                 self.error = Some("This repository has no issue tracker.".into());
             }
-            Err(_) if quiet && !self.items.is_empty() => {}
-            Err(error) => self.error = Some(error.to_string().into()),
+            // A sign-in that expired is said even then: the rows would
+            // stay as they were, with nothing to say why or what to do.
+            Err(error)
+                if quiet
+                    && !self.items.is_empty()
+                    && !matches!(error, bonsai_providers::Error::Unauthorized(_)) => {}
+            Err(error) => {
+                self.sign_in_expired = matches!(error, bonsai_providers::Error::Unauthorized(_));
+                self.error = Some(error.to_string().into());
+            }
         }
         cx.notify();
     }
@@ -563,6 +599,7 @@ impl HostedView {
 
     fn render_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let noun = self.kind.noun();
+        let sign_in = self.sign_in_expired;
         let (icon, title, description, accounts): (_, SharedString, SharedString, bool) =
             match &self.availability {
                 Availability::NoRemote => (
@@ -586,7 +623,7 @@ impl HostedView {
                             LucideIcon::TriangleExclamationPoint,
                             format!("Bonsai could not load the {noun}").into(),
                             error.clone(),
-                            false,
+                            sign_in,
                         )
                     } else if self.items.is_empty() && !self.loading {
                         (
@@ -643,10 +680,14 @@ impl HostedView {
                             this.child(
                                 Button::new("hosted.accounts")
                                     .variant(ButtonVariant::Default)
-                                    .label(format!(
-                                        "Connect {}…",
-                                        host.unwrap_or_else(|| "an account".into())
-                                    ))
+                                    .label(if sign_in {
+                                        "Sign In Again…".to_owned()
+                                    } else {
+                                        format!(
+                                            "Connect {}…",
+                                            host.unwrap_or_else(|| "an account".into())
+                                        )
+                                    })
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.emit(HostedEvent::ManageAccounts);
                                     })),

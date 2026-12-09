@@ -701,7 +701,27 @@ impl HostedView {
                                         }),
                                 )
                             }),
-                    );
+                    )
+                    // The checks below are as they were last read.
+                    .when_some(this.checks_stale(item.number), |list, why| {
+                        list.child(
+                            div()
+                                .id("hosted.checks.stale")
+                                .flex()
+                                .items_start()
+                                .gap(px(6.))
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child(
+                                    div().pt(px(1.)).child(
+                                        lucide(LucideIcon::TriangleExclamationPoint)
+                                            .size(px(12.))
+                                            .text_color(c.warning),
+                                    ),
+                                )
+                                .child(div().min_w_0().child(format!("Not updated. {why}"))),
+                        )
+                    });
                 for (i, check) in checks.iter().enumerate() {
                     let url = check.url.clone();
                     list = list.child(
