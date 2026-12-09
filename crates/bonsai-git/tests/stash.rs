@@ -241,3 +241,32 @@ fn stashes_only_the_staged_changes() {
     let contents = repository.stash_contents(&stash.oid).unwrap();
     assert_eq!(contents.tracked, [PathBuf::from("c.txt")]);
 }
+
+#[test]
+fn a_failed_staged_only_stash_leaves_nothing_behind() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    commit(root, "c.txt", "one\ntwo\nthree\n", "add c");
+    std::fs::write(root.join("c.txt"), "one\nTWO\nthree\n").unwrap();
+    run(root, &["add", "c.txt"]);
+    // An unstaged edit on the very next line.
+    std::fs::write(root.join("c.txt"), "one\nTWO\nTHREE\n").unwrap();
+    let only_staged = bonsai_git::StashOptions {
+        only_staged: true,
+        ..bonsai_git::StashOptions::default()
+    };
+    let error = repository
+        .stash_with("", only_staged, &[])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Nothing was stashed"), "{error}");
+    assert_eq!(repository.snapshot().unwrap().stashes.len(), 0);
+    assert_eq!(status(root), "MM c.txt\n");
+
+    // Nor can it be limited to some files.
+    assert!(
+        repository
+            .stash_with("", only_staged, &[PathBuf::from("c.txt")])
+            .is_err()
+    );
+}

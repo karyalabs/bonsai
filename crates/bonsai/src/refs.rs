@@ -795,6 +795,8 @@ impl RefsPanel {
     /// Opens a dialog on the next render.
     pub fn show(&mut self, dialog: RefDialog, cx: &mut Context<Self>) {
         self.stash_paths.clear();
+        // A way to stash once, not a preference.
+        self.stash_options.only_staged = false;
         self.dialog = Some(dialog);
         self.open_requested = true;
         self.new_history = NewHistory::Continue;
@@ -1054,10 +1056,11 @@ impl RefsPanel {
     }
 
     /// Whether Stash Changes offers stashing only the staged changes:
-    /// something is staged, and Git is new enough.
+    /// for every file, with something staged, and a new enough Git.
     fn only_staged_offered(&self, cx: &gpui_kit::App) -> bool {
         let model = self.model.read(cx);
-        model.repository().git().version() >= bonsai_git::StashOptions::ONLY_STAGED_SINCE
+        self.stash_paths.is_empty()
+            && model.repository().git().version() >= bonsai_git::StashOptions::ONLY_STAGED_SINCE
             && model
                 .snapshot()
                 .is_some_and(|snapshot| snapshot.changes.iter().any(bonsai_git::Change::is_staged))
@@ -2023,8 +2026,21 @@ impl RefsPanel {
                     .inputs
                     .as_ref()
                     .map_or_default(|i| i.stash_message.read(cx).value().trim().to_owned());
-                let mut options = self.stash_options;
-                options.only_staged &= self.only_staged_offered(cx);
+                let options = self.stash_options;
+                if options.only_staged && !self.only_staged_offered(cx) {
+                    // What's staged changed under the dialog; a full stash
+                    // would take far more than was asked.
+                    self.run(
+                        "Stash staged changes".to_owned(),
+                        |_| {
+                            Err(bonsai_git::Error::Refused(
+                                "Nothing is staged now, so nothing was stashed.".to_owned(),
+                            ))
+                        },
+                        cx,
+                    );
+                    return;
+                }
                 let paths = std::mem::take(&mut self.stash_paths);
                 let name = match paths.as_slice() {
                     _ if options.only_staged => "Stash staged changes".to_owned(),
@@ -3354,7 +3370,7 @@ impl RefsPanel {
             RefDialog::StashChanges => (
                 "Stash Changes".to_owned(),
                 match self.stash_paths.as_slice() {
-                    _ if self.only_staged_offered(cx) && self.stash_options.only_staged => "Puts your staged changes aside; unstaged changes and untracked files stay. Apply the stash to bring them back."
+                    _ if self.only_staged_offered(cx) && self.stash_options.only_staged => "Puts your staged changes aside; unstaged changes and untracked files stay. Apply the stash to bring the staged changes back."
                         .to_owned(),
                     [] if self.stash_options.keep_staged => "Puts your uncommitted changes aside, then leaves the staged ones in place to try on their own. Apply the stash to bring the rest back."
                         .to_owned(),
@@ -3662,7 +3678,10 @@ impl RefsPanel {
                                     .text_sm()
                                     .child(
                                         Checkbox::new("refs.dialog.untracked")
-                                            .checked(self.stash_options.include_untracked)
+                                            .checked(
+                                                self.stash_options.include_untracked
+                                                    && !only_staged,
+                                            )
                                             .disabled(only_staged)
                                             .aria_label("Include untracked files")
                                             .on_change(cx.listener(
@@ -3682,7 +3701,7 @@ impl RefsPanel {
                                     .text_sm()
                                     .child(
                                         Checkbox::new("refs.dialog.keep-staged")
-                                            .checked(self.stash_options.keep_staged)
+                                            .checked(self.stash_options.keep_staged && !only_staged)
                                             .disabled(only_staged)
                                             .aria_label("Keep staged changes")
                                             .on_change(cx.listener(
@@ -5627,6 +5646,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "2");
         model.read_with(cx, |model, _| {
             assert_eq!(model.snapshot().unwrap().stashes.len(), 1);
+        });
+        // The next stash starts over, and a stash of chosen files never
+        // offers it.
+        panel.update(cx, |panel, cx| {
+            panel.show_stash_files(vec!["b.txt".into()], cx);
+            assert!(!panel.stash_options.only_staged);
+            assert!(!panel.only_staged_offered(cx));
         });
     }
 

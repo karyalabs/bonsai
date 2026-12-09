@@ -14,7 +14,8 @@ pub struct StashOptions {
     /// is about to be committed can be built and tested on its own.
     pub keep_staged: bool,
     /// Stash only the staged changes, leaving everything else as it is
-    /// (Git 2.35 or later). The other options don't apply then.
+    /// (Git 2.35 or later). The other options don't apply then, and it
+    /// can't be limited to some paths.
     pub only_staged: bool,
 }
 
@@ -125,6 +126,11 @@ impl Repository {
                     StashOptions::ONLY_STAGED_SINCE
                 )));
             }
+            if !paths.is_empty() {
+                return Err(crate::Error::Refused(
+                    "Stashing only staged changes can't be limited to some files.".to_owned(),
+                ));
+            }
             args.push("--staged");
         } else {
             if options.include_untracked {
@@ -142,8 +148,42 @@ impl Repository {
             args.push("--".into());
             args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
         }
-        self.git().run(&self.git().command(args).cwd(self.root()))?;
-        Ok(())
+        let top = || {
+            self.git()
+                .run(
+                    &self
+                        .git()
+                        .command(["rev-parse", "-q", "--verify", "refs/stash"])
+                        .cwd(self.root()),
+                )
+                .ok()
+                .map(|output| output.stdout_lossy().trim().to_owned())
+        };
+        let before = options.only_staged.then(top).flatten();
+        match self.git().run(&self.git().command(args).cwd(self.root())) {
+            Ok(_) => Ok(()),
+            Err(crate::Error::Failed { record }) if options.only_staged => {
+                // Git saves the stash before taking the staged changes out
+                // of the files, and keeps it when that fails: drop it, so
+                // nothing was stashed.
+                if top() != before {
+                    let _ = self
+                        .git()
+                        .run(&self.git().command(["stash", "drop", "-q"]).cwd(self.root()));
+                }
+                Err(crate::Error::Refused(
+                    if record.stdout.contains("No staged changes")
+                        || record.stderr.contains("No staged changes")
+                    {
+                        "Nothing is staged, so there's nothing to stash.".to_owned()
+                    } else {
+                        "Some files have unstaged changes next to their staged ones, so the staged changes can't be set aside on their own. Nothing was stashed."
+                            .to_owned()
+                    },
+                ))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Applies a stash to the work tree; `pop` also drops it when it applied
