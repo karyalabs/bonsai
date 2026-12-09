@@ -31,6 +31,9 @@ pub enum SyncFailure {
     RemoteRejected,
     /// The branches diverged and only a fast-forward was allowed.
     Diverged,
+    /// A force push stopped because the remote branch has commits this
+    /// branch never took in, though they were fetched.
+    NotIncluded,
     /// The current branch has no upstream to pull from.
     NoUpstream,
     /// A pull stopped on conflicting changes, which wait in Changes.
@@ -46,6 +49,9 @@ impl SyncFailure {
             }
             Self::StaleLease => {
                 "The remote branch changed since your last fetch, so the force push was stopped to keep someone else's work. Fetch and look at the new commits first."
+            }
+            Self::NotIncluded => {
+                "The remote branch has commits your branch never took in, so the force push was stopped to keep them. Pull them in first, or overwrite them on purpose."
             }
             Self::RemoteRejected => {
                 "The server refused the push, usually because of branch protection or a server hook. Its message is below."
@@ -65,7 +71,9 @@ impl SyncFailure {
     /// Recognizes Git's output; conflicts are reported on stdout, so pass
     /// both streams.
     pub(crate) fn classify(stderr: &str) -> Option<Self> {
-        if stderr.contains("(stale info)") {
+        if stderr.contains("(remote ref updated since checkout)") {
+            Some(Self::NotIncluded)
+        } else if stderr.contains("(stale info)") {
             Some(Self::StaleLease)
         } else if stderr.contains("[remote rejected]") || stderr.contains("hook declined") {
             Some(Self::RemoteRejected)
@@ -106,9 +114,13 @@ pub struct PushRequest {
     pub remote_branch: Option<String>,
     /// Make the remote branch the local branch's upstream (publishing it).
     pub set_upstream: bool,
-    /// Force with `--force-with-lease`, so commits Bonsai has not fetched are
-    /// never overwritten. Bonsai has no plain force push.
+    /// Force with `--force-with-lease` and `--force-if-includes`, so commits
+    /// this branch never took in are never overwritten, even ones a
+    /// background fetch brought in. Bonsai has no plain force push.
     pub force: bool,
+    /// Overwrite the remote branch only while it is at exactly this commit,
+    /// even if the branch never took it in: the user saw what gets lost.
+    pub overwrite: Option<String>,
 }
 
 impl PushRequest {
@@ -120,6 +132,7 @@ impl PushRequest {
             remote_branch: None,
             set_upstream: false,
             force: false,
+            overwrite: None,
         }
     }
 
@@ -139,6 +152,26 @@ impl PushRequest {
     pub fn force_with_lease(mut self) -> Self {
         self.force = true;
         self
+    }
+
+    /// Force push over the remote branch while it is at `oid`, dropping
+    /// its commits this branch doesn't have.
+    #[must_use]
+    pub fn overwriting(mut self, oid: impl Into<String>) -> Self {
+        self.force = true;
+        self.overwrite = Some(oid.into());
+        self
+    }
+
+    /// The lease arguments for a forced push to `target`.
+    fn lease(&self, target: &str) -> Vec<OsString> {
+        match &self.overwrite {
+            Some(oid) => vec![format!("--force-with-lease=refs/heads/{target}:{oid}").into()],
+            None => vec![
+                format!("--force-with-lease=refs/heads/{target}").into(),
+                "--force-if-includes".into(),
+            ],
+        }
     }
 }
 
@@ -413,7 +446,7 @@ impl Repository {
             args.push("--set-upstream".into());
         }
         if request.force {
-            args.push(format!("--force-with-lease=refs/heads/{target}").into());
+            args.extend(request.lease(target));
         }
         args.push("--".into());
         args.push(request.remote.clone().into());
@@ -443,7 +476,7 @@ impl Repository {
         for request in requests {
             if request.force {
                 let target = request.remote_branch.as_deref().unwrap_or(&request.branch);
-                args.push(format!("--force-with-lease=refs/heads/{target}").into());
+                args.extend(request.lease(target));
             }
         }
         args.push("--".into());

@@ -336,6 +336,48 @@ impl SyncBar {
         }
     }
 
+    /// Asks before a force push that drops the upstream's commits this
+    /// branch never took in, after a lease stopped one. It overwrites only
+    /// the upstream commit Bonsai shows now, so newer pushes still stop it.
+    pub fn confirm_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot(cx) else {
+            return;
+        };
+        let PushPlan::Upstream(request) = PushPlan::from_snapshot(snapshot) else {
+            return;
+        };
+        let target = format!(
+            "{}/{}",
+            request.remote,
+            request.remote_branch.as_deref().unwrap_or(&request.branch)
+        );
+        let Some(oid) = snapshot
+            .remote_branches
+            .iter()
+            .find(|b| format!("{}/{}", b.remote, b.name) == target)
+            .map(|b| b.oid.as_str().to_owned())
+        else {
+            return;
+        };
+        self.force_requests = vec![request.overwriting(oid)];
+        self.force.open(window, cx);
+    }
+
+    /// How many upstream commits the current branch doesn't have.
+    fn behind(&self, cx: &gpui_kit::App) -> u32 {
+        self.snapshot(cx)
+            .and_then(|snapshot| match &snapshot.head {
+                Head::Branch { name, .. } => snapshot
+                    .branches
+                    .iter()
+                    .find(|b| b.name == *name)
+                    .and_then(|b| b.upstream.as_ref())
+                    .map(|u| u.behind),
+                Head::Detached { .. } => None,
+            })
+            .unwrap_or(0)
+    }
+
     /// Asks before force pushing every branch of the current stack.
     pub fn confirm_stack_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.stack.is_empty() {
@@ -483,14 +525,31 @@ impl SyncBar {
         };
         let (title, body) = match self.force_requests.as_slice() {
             [] => (String::new(), String::new()),
+            [one] if one.overwrite.is_some() => {
+                let behind = self.behind(cx);
+                (
+                    format!("Overwrite {}?", target(one)),
+                    format!(
+                        "{} on {} {} not in your branch. Force pushing deletes {} from the remote. If anyone pushes again first, the push stops instead.",
+                        match behind {
+                            0 => "Some commits".to_owned(),
+                            1 => "1 commit".to_owned(),
+                            n => format!("{n} commits"),
+                        },
+                        target(one),
+                        if behind == 1 { "is" } else { "are" },
+                        if behind == 1 { "it" } else { "them" },
+                    ),
+                )
+            }
             [one] => (
                 format!("Force push to {}?", target(one)),
-                "This replaces the remote branch with yours. Bonsai uses a lease: if someone pushed commits you haven't fetched, the push stops instead of deleting their work.".to_owned(),
+                "This replaces the remote branch with yours. If the remote has commits your branch never took in, even ones already fetched, the push stops instead of deleting them.".to_owned(),
             ),
             many => (
                 format!("Force push {} stacked branches?", many.len()),
                 format!(
-                    "This replaces {} on the remote with your branches, all at once or not at all. Each has a lease: if someone pushed commits you haven't fetched, nothing is pushed.",
+                    "This replaces {} on the remote with your branches, all at once or not at all. If any remote branch has commits yours never took in, nothing is pushed.",
                     join(&many.iter().map(target).collect::<Vec<_>>())
                 ),
             ),
@@ -500,6 +559,8 @@ impl SyncBar {
                 "sync.force",
                 if self.force_requests.len() > 1 {
                     "Force Push All"
+                } else if self.force_requests.iter().any(|r| r.overwrite.is_some()) {
+                    "Overwrite"
                 } else {
                     "Force Push"
                 },

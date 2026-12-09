@@ -219,10 +219,32 @@ fn force_push_with_lease_refuses_unseen_commits() {
         .unwrap_err();
     assert_eq!(error.sync_failure(), Some(SyncFailure::StaleLease));
 
-    // After fetching, the lease matches and the force push goes through.
+    // A fetch alone (as background fetch does) isn't enough: a's branch
+    // never took b's commit in, so the push still stops.
     s.a.fetch(Some("origin"), false, None, None).unwrap();
+    let error =
+        s.a.push(
+            &PushRequest::new("origin", "main").force_with_lease(),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.sync_failure(), Some(SyncFailure::NotIncluded));
+
+    // Overwriting on purpose names the commit it replaces, and stops if the
+    // remote moved on from it.
+    let theirs = run(s.a.root(), &["rev-parse", "origin/main"]);
+    let stale = run(s.a.root(), &["rev-parse", "origin/main~1"]);
+    let error =
+        s.a.push(
+            &PushRequest::new("origin", "main").overwriting(stale.trim()),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.sync_failure(), Some(SyncFailure::StaleLease));
     s.a.push(
-        &PushRequest::new("origin", "main").force_with_lease(),
+        &PushRequest::new("origin", "main").overwriting(theirs.trim()),
         None,
         None,
     )
@@ -383,4 +405,26 @@ fn a_refused_tag_push_still_fetches_the_remote_tags() {
         "fetched despite the refused push"
     );
     assert_eq!(after.only_here, ["mine"]);
+}
+
+#[test]
+fn force_push_after_rebasing_onto_fetched_commits_goes_through() {
+    let s = setup();
+    commit(s.b.root(), "b.txt", "b");
+    s.b.push(&PushRequest::new("origin", "main"), None, None)
+        .unwrap();
+    commit(s.a.root(), "a.txt", "a");
+    s.a.fetch(Some("origin"), false, None, None).unwrap();
+    run(s.a.root(), &["rebase", "-q", "origin/main"]);
+    run(s.a.root(), &["commit", "-q", "--amend", "-m", "reworded"]);
+    s.a.push(
+        &PushRequest::new("origin", "main").force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&s.remote, &["log", "-2", "--format=%s", "main"]).trim(),
+        "reworded\nb.txt"
+    );
 }
