@@ -10,6 +10,7 @@ mod gitlab;
 mod http;
 mod mini_yaml;
 mod oauth;
+mod pull_inbox;
 mod readiness;
 mod remote_url;
 mod run_inputs;

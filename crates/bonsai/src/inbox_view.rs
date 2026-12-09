@@ -16,7 +16,8 @@ use gpui_kit::{
 use crate::{
     global_inbox::GlobalInbox,
     global_inbox_view::GlobalInboxView,
-    hosted::{HostedEnv, read_session},
+    hosted::{HostedEnv, read_account, read_session},
+    inbox_reads::InboxReads,
     releases_view::when,
     repository::{RepositoryEvent, RepositoryModel},
     ui::{
@@ -235,13 +236,20 @@ impl InboxView {
             self.status = Status::Loading;
         }
         self.read_at = Some(Instant::now());
+        // What's read is kept here when the host keeps no read state.
+        let local = self.local_reads(provider.as_ref(), cx);
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = provider.notifications(&api, &full_name).await;
             let _ = this.update(cx, |this, cx| {
                 this.task = None;
                 match result {
                     Ok(notifications) => {
-                        this.notifications = notifications;
+                        this.notifications = match &local {
+                            Some((account, path)) => {
+                                InboxReads::load(path).unread(account, notifications)
+                            }
+                            None => notifications,
+                        };
                         this.status = Status::Ready;
                         if this.selected().is_none() {
                             this.selected = this.notifications.first().map(|n| n.id.clone());
@@ -253,6 +261,21 @@ impl InboxView {
             });
         }));
         cx.notify();
+    }
+
+    /// The account and accounts file to keep what's read in, when the host
+    /// keeps no read state (Bitbucket and Azure DevOps).
+    fn local_reads(
+        &self,
+        provider: &dyn bonsai_providers::Provider,
+        cx: &App,
+    ) -> Option<(String, std::path::PathBuf)> {
+        if provider.keeps_read_state() {
+            return None;
+        }
+        let env = self.env.as_ref()?;
+        let account = read_account(self.model.read(cx).snapshot(), env)?;
+        Some((account, env.accounts_path.clone()))
     }
 
     /// Records why there's no inbox here, redrawing only if that's news:
@@ -290,6 +313,20 @@ impl InboxView {
         let Some((full_name, api, provider)) = session else {
             return;
         };
+        if let Some((account, path)) = self.local_reads(provider.as_ref(), cx) {
+            let read: Vec<&Notification> = self
+                .notifications
+                .iter()
+                .filter(|n| ids.contains(&n.id))
+                .collect();
+            InboxReads::load(&path).mark(&account, read);
+            if let Some(inbox) = crate::global_inbox::get(cx) {
+                inbox.update(cx, |inbox, cx| inbox.forget(&full_name, &ids, cx));
+            }
+            self.notice = None;
+            self.finish_marking(&ids, None, cx);
+            return;
+        }
         self.marking.extend(ids.iter().cloned());
         self.notice = None;
         cx.notify();

@@ -383,6 +383,17 @@ pub fn read_session(
     Some((target.full_name, api, provider))
 }
 
+/// The account [`read_session`] reads with, as the Inbox names it
+/// (`host/user`).
+#[must_use]
+pub fn read_account(snapshot: Option<&Snapshot>, env: &HostedEnv) -> Option<String> {
+    let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+    match availability(snapshot, accounts.list()) {
+        Availability::Ready(target) => Some(crate::global_inbox::feed_key(&target.connected)),
+        _ => None,
+    }
+}
+
 /// Whether the repository has a remote on a host Bonsai reads, with an
 /// account for it or not.
 #[must_use]

@@ -2987,6 +2987,94 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn keeps_what_was_read_in_a_bitbucket_inbox_here(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://bitbucket.org/analytical/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let mut accounts = Accounts::load(accounts_path(&root), store.clone());
+        accounts
+            .add(
+                Connected {
+                    account: Account {
+                        kind: ProviderKind::Bitbucket,
+                        host: "bitbucket.org".into(),
+                        api_url: "https://api.bitbucket.org/2.0".into(),
+                        username: "ada".into(),
+                        display_name: None,
+                        avatar_url: None,
+                    },
+                    method: SignInMethod::Token,
+                },
+                &Secret::new("t"),
+            )
+            .unwrap();
+        // Grace's pull request 7 asks Ada for a review.
+        let pulls = r#"{"values":[{"id":7,"title":"Tabs","state":"OPEN",
+  "author":{"uuid":"{g-2}","display_name":"Grace"},
+  "source":{"branch":{"name":"tabs"}},
+  "destination":{"branch":{"name":"main"},"repository":{"full_name":"analytical/engine"}},
+  "reviewers":[{"uuid":"{a-1}"}],"participants":[],
+  "created_on":"2026-12-01T09:00:00.000000+00:00","updated_on":"2026-12-01T09:00:00.000000+00:00",
+  "links":{"html":{"href":"https://bitbucket.org/analytical/engine/pull-requests/7"}}}]}"#;
+        let client = Arc::new(Canned(vec![
+            (
+                "api.bitbucket.org/2.0/user",
+                r#"{"username":"ada","uuid":"{a-1}"}"#.into(),
+            ),
+            ("/engine/pullrequests?state=OPEN&pagelen=50", pulls.into()),
+        ]));
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client,
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        let inbox = workspace.read_with(cx, |w, _| w.inbox_view()).unwrap();
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.unread(), 1);
+            let n = &inbox.notifications()[0];
+            assert_eq!((n.number, n.reason.as_str()), (Some(7), "Review requested"));
+        });
+        inbox.update(cx, |inbox, cx| {
+            inbox.mark_read(vec!["analytical/engine#7".to_owned()], cx);
+        });
+        cx.run_until_parked();
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.unread(), 0);
+            assert_eq!(inbox.notice(), None);
+        });
+        // Read again, Bitbucket lists it unchanged: it stays read.
+        inbox.update(cx, InboxView::load);
+        cx.run_until_parked();
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 0));
+        let kept = crate::inbox_reads::InboxReads::path(&accounts_path(&root));
+        assert!(
+            std::fs::read_to_string(kept)
+                .unwrap()
+                .contains("analytical/engine#7")
+        );
+    }
+
+    #[gpui_kit::test]
     fn opens_notifications_from_every_repository(cx: &mut TestAppContext) {
         use gpui_kit::AppContext as _;
 

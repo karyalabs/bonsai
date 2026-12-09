@@ -1,5 +1,7 @@
 //! Bitbucket Cloud: OAuth 2 or an Atlassian API token, and the 2.0 API.
 
+mod inbox;
+
 use std::collections::VecDeque;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -11,9 +13,9 @@ use crate::{
     Account, BITBUCKET_CUSTOM, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
     Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
     ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, MergeOptions,
-    NewIssue, NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind, PullCommit,
-    PullRequest, RemoteRepository, RepositoryQuery, Request, Response, Result, RunInputs,
-    StateFilter, Verdict, Workflow, form_encode,
+    NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page, Person,
+    Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request,
+    Response, Result, RunInputs, StateFilter, Verdict, Workflow, form_encode,
     oauth::Tokens,
     percent_encode,
     token::{Expiry, TokenInfo, TokenKind},
@@ -1643,6 +1645,48 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
+    fn can_list_notifications(&self) -> bool {
+        true
+    }
+
+    fn notifications<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Notification>>> {
+        Box::pin(self.repository_inbox(token, full_name))
+    }
+
+    fn can_list_all_notifications(&self) -> bool {
+        true
+    }
+
+    fn all_notifications<'a>(
+        &'a self,
+        token: &'a str,
+        _last_modified: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NotificationPoll>> {
+        Box::pin(self.whole_inbox(token))
+    }
+
+    fn keeps_read_state(&self) -> bool {
+        false
+    }
+
+    /// Bitbucket keeps no read state: the app keeps it.
+    fn mark_notification_read<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Bitbucket keeps no read state: the app keeps it.
+    fn mark_all_notifications_read<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn can_fork(&self) -> bool {
         true
     }
@@ -2066,6 +2110,9 @@ struct Pull {
     destination: Endpoint,
     #[serde(default)]
     reviewers: Vec<Participant>,
+    /// Only when asked for with `fields`.
+    #[serde(default)]
+    participants: Vec<inbox::PullParticipant>,
     comment_count: Option<u32>,
     created_on: String,
     updated_on: String,

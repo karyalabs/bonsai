@@ -427,7 +427,7 @@ impl GlobalInboxView {
             return Self::placeholder(
                 LucideIcon::Inbox,
                 "No inbox to read",
-                "Connect a GitHub, GitLab, Gitea or Forgejo account in Accounts to see your notifications from every repository here.",
+                "Connect an account in Accounts to see your notifications from every repository here: review requests and news on your pull requests.",
                 cx,
             );
         }

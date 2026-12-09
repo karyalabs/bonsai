@@ -182,11 +182,16 @@ fn gitea_lists_and_marks_notifications_read() {
     assert!(client.finished());
 }
 
+/// Bitbucket has no notifications: Bonsai makes them from pull requests
+/// (`tests/pull_inbox.rs`), and keeps what's read itself.
 #[test]
-fn bitbucket_has_no_notifications() {
+fn bitbucket_makes_its_notifications_and_keeps_no_read_state() {
     let bitbucket = Bitbucket::new(Offline);
-    assert!(!bitbucket.can_list_notifications());
+    assert!(bitbucket.can_list_notifications());
+    assert!(!bitbucket.keeps_read_state());
     assert!(block_on(bitbucket.notifications("t", "ada/engine")).is_err());
+    // Marking read asks nothing of the host, so works offline.
+    block_on(bitbucket.mark_notification_read("t", "ada/engine#7")).unwrap();
 }
 
 fn repositories(list: &[Notification]) -> Vec<(Option<&str>, Option<&str>)> {
@@ -496,9 +501,9 @@ fn gitea_reads_the_whole_inbox_and_marks_it_read() {
 }
 
 #[test]
-fn bitbucket_has_no_inbox() {
+fn bitbucket_reads_its_whole_inbox_from_the_host_but_marks_it_here() {
     let bitbucket = Bitbucket::new(Offline);
-    assert!(!bitbucket.can_list_all_notifications());
+    assert!(bitbucket.can_list_all_notifications());
     assert!(block_on(bitbucket.all_notifications("t", None)).is_err());
-    assert!(block_on(bitbucket.mark_all_notifications_read("t", None)).is_err());
+    block_on(bitbucket.mark_all_notifications_read("t", None)).unwrap();
 }

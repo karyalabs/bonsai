@@ -192,8 +192,9 @@ fn connect(root: &std::path::Path, store: &Arc<dyn TokenStore>, kind: ProviderKi
 struct Harness {
     inbox: Entity<GlobalInbox>,
     client: Arc<Script>,
+    store: Arc<dyn TokenStore>,
     now: Arc<Mutex<Instant>>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Harness {
@@ -213,7 +214,7 @@ fn harness(cx: &mut TestAppContext, kinds: &[(ProviderKind, &str)]) -> Harness {
     let clock = now.clone();
     let env = HostedEnv {
         accounts_path: accounts_path(dir.path()),
-        store,
+        store: store.clone(),
         client: client.clone(),
     };
     let inbox = cx.update(|cx| {
@@ -225,8 +226,9 @@ fn harness(cx: &mut TestAppContext, kinds: &[(ProviderKind, &str)]) -> Harness {
     Harness {
         inbox,
         client,
+        store,
         now,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -242,7 +244,6 @@ fn reads_every_account_and_groups_by_repository(cx: &mut TestAppContext) {
         &[
             (ProviderKind::GitHub, "github.com"),
             (ProviderKind::GitLab, "gitlab.example.com"),
-            (ProviderKind::Bitbucket, "bitbucket.org"),
         ],
     );
     h.client.push(
@@ -318,7 +319,6 @@ fn reads_every_account_and_groups_by_repository(cx: &mut TestAppContext) {
         );
         assert_eq!(inbox.groups()[1].host, "gitlab.example.com");
     });
-    // Bitbucket has no inbox to read: two requests, no more.
     assert_eq!(h.client.sent().len(), 2);
 }
 
@@ -608,11 +608,127 @@ fn explains_a_token_that_cant_read_the_inbox() {
         host: "github.com".into(),
         permissions: vec!["Notifications (read)".into()],
     };
-    assert!(super::explain(&fine_grained).contains("classic token"));
+    assert!(super::explain(&fine_grained, ProviderKind::GitHub).contains("classic token"));
     // A missing scope the host named says which.
     let scope = Error::MissingScope {
         host: "gitlab.com".into(),
         scopes: vec!["read_api".into()],
     };
-    assert!(super::explain(&scope).contains("the read_api scope"));
+    assert!(super::explain(&scope, ProviderKind::GitLab).contains("the read_api scope"));
+}
+
+/// One Bitbucket read: a workspace with no pull requests of Ada's own,
+/// and one repository where Grace's pull request 7 asks for her review,
+/// with Grace's newest comment at `at`.
+fn bitbucket_read(client: &Script, at: &str) {
+    client.push(
+        "2.0/user/workspaces",
+        ok(r#"{"values":[{"workspace":{"slug":"analytical"}}]}"#, &[]),
+    );
+    client.push(
+        "api.bitbucket.org/2.0/user",
+        ok(r#"{"username":"ada","uuid":"{a-1}"}"#, &[]),
+    );
+    client.push(
+        "/workspaces/analytical/pullrequests/",
+        ok(r#"{"values":[]}"#, &[]),
+    );
+    client.push(
+        "/repositories/analytical?role=member",
+        ok(r#"{"values":[{"full_name":"analytical/engine"}]}"#, &[]),
+    );
+    client.push(
+        "/repositories/analytical/engine/pullrequests?",
+        ok(
+            &format!(
+                r#"{{"values":[{{"id":7,"title":"Tabs","state":"OPEN",
+                  "author":{{"uuid":"{{g-2}}","display_name":"Grace"}},
+                  "source":{{"branch":{{"name":"tabs"}}}},
+                  "destination":{{"branch":{{"name":"main"}},"repository":{{"full_name":"analytical/engine"}}}},
+                  "reviewers":[{{"uuid":"{{a-1}}"}}],
+                  "participants":[{{"user":{{"uuid":"{{g-2}}"}},"role":"PARTICIPANT","approved":false,"state":null,"participated_on":"{at}"}}],
+                  "created_on":"2026-12-01T09:00:00.000000+00:00","updated_on":"{at}",
+                  "links":{{"html":{{"href":"https://bitbucket.org/analytical/engine/pull-requests/7"}}}}}}]}}"#
+            ),
+            &[],
+        ),
+    );
+}
+
+#[gpui_kit::test]
+fn keeps_what_was_read_on_bitbucket_here_until_theres_news(cx: &mut TestAppContext) {
+    let h = harness(cx, &[(ProviderKind::Bitbucket, "bitbucket.org")]);
+    bitbucket_read(&h.client, "2026-12-05T10:00:00.000000+00:00");
+    tick(cx, &h);
+    h.inbox.read_with(cx, |inbox, _| {
+        assert!(inbox.has_accounts());
+        assert_eq!(inbox.errors(), Vec::<gpui_kit::SharedString>::new());
+        let feed = inbox.feed("bitbucket.org/ada").unwrap();
+        assert_eq!(feed.schedule.interval(), Duration::from_secs(300));
+        let n = inbox
+            .find("bitbucket.org/ada", "analytical/engine#7")
+            .unwrap();
+        assert_eq!(n.reason, "Review requested");
+        assert_eq!(n.updated_at, "2026-12-05T10:00:00Z");
+    });
+    let asked = h.client.sent().len();
+
+    // Marking read asks nothing of Bitbucket, and is kept on this Mac.
+    let failure = Arc::new(Mutex::new(Some(Some("not called".to_owned()))));
+    let seen = failure.clone();
+    h.inbox.update(cx, |inbox, cx| {
+        inbox.mark_read(
+            "bitbucket.org/ada",
+            vec!["analytical/engine#7".into()],
+            cx,
+            move |error, _| *seen.lock().unwrap() = Some(error),
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(*failure.lock().unwrap(), Some(None));
+    assert_eq!(h.client.sent().len(), asked);
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 0));
+    let file = h.dir.path().join("inbox-read.json");
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("analytical/engine#7")
+    );
+
+    // Read again, unchanged: it stays read.
+    bitbucket_read(&h.client, "2026-12-05T10:00:00.000000+00:00");
+    h.inbox.update(cx, GlobalInbox::refresh);
+    cx.run_until_parked();
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 0));
+    // A fresh inbox reads the same file.
+    let env = HostedEnv {
+        accounts_path: accounts_path(h.dir.path()),
+        store: h.store.clone(),
+        client: h.client.clone(),
+    };
+    bitbucket_read(&h.client, "2026-12-05T10:00:00.000000+00:00");
+    let fresh = cx.new(|_| GlobalInbox::new(env, Arc::new(Instant::now)));
+    fresh.update(cx, GlobalInbox::tick);
+    cx.run_until_parked();
+    fresh.read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 0));
+
+    // Grace comments again: news, so it's unread again.
+    bitbucket_read(&h.client, "2026-12-06T10:00:00.000000+00:00");
+    h.inbox.update(cx, GlobalInbox::refresh);
+    cx.run_until_parked();
+    h.inbox.read_with(cx, |inbox, _| {
+        assert_eq!(inbox.unread(), 1);
+        assert_eq!(inbox.badge(), 1);
+    });
+
+    // Mark All Read too stays here, from the list as from anywhere.
+    let asked = h.client.sent().len();
+    let view = cx.new(|cx| crate::global_inbox_view::GlobalInboxView::new(h.inbox.clone(), cx));
+    view.update(cx, crate::global_inbox_view::GlobalInboxView::mark_all_read);
+    cx.run_until_parked();
+    assert_eq!(h.client.sent().len(), asked);
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 0));
 }
