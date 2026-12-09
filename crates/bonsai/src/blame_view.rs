@@ -21,6 +21,7 @@ use crate::{
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
+        switch::Switch,
         theme::{ThemeMode, UiTheme},
         toggle_group::{ToggleGroup, ToggleGroupItem},
         tooltip::text_tooltip,
@@ -82,6 +83,8 @@ pub struct BlameView {
     copied: Option<usize>,
     /// How far to look for where moved or copied lines came from.
     moves: BlameMoves,
+    /// Passes over commits that only changed a line's spacing (`-w`).
+    ignore_whitespace: bool,
     /// Reloads when the commits blame skips change.
     _skips: gpui_kit::Subscription,
     /// The line under the pointer, for its own actions.
@@ -126,6 +129,7 @@ impl BlameView {
             web: None,
             copied: None,
             moves: crate::settings::get(cx).blame_moves,
+            ignore_whitespace: crate::settings::get(cx).blame_ignore_whitespace,
             hovered_line: None,
             fate: None,
             fate_head: None,
@@ -164,9 +168,15 @@ impl BlameView {
         self.fate_task = None;
         let repository = self.model.read(cx).repository().clone();
         let (path, rev, moves) = (self.path.clone(), self.rev.clone(), self.moves);
+        let ignore_whitespace = self.ignore_whitespace;
         let task = cx.background_spawn(async move {
             repository
-                .blame_following(&path, rev.as_ref().map(Oid::as_str), moves)
+                .blame_with(
+                    &path,
+                    rev.as_ref().map(Oid::as_str),
+                    moves,
+                    ignore_whitespace,
+                )
                 .map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
@@ -262,9 +272,10 @@ impl BlameView {
         let generation = self.generation;
         let repository = self.model.read(cx).repository().clone();
         let path = self.path.clone();
+        let ignore_whitespace = self.ignore_whitespace;
         let task = cx.background_spawn(async move {
             repository
-                .line_fate(&path, rev.as_str(), line)
+                .line_fate_with(&path, rev.as_str(), line, ignore_whitespace)
                 .map_err(|e| e.to_string())
         });
         self.fate_task = Some(cx.spawn(async move |this, cx| {
@@ -405,6 +416,24 @@ impl BlameView {
         self.moves
     }
 
+    /// Passes over commits that only changed spacing, or stops passing
+    /// over them, remembering it for the next blame, and blames again.
+    pub fn set_ignore_whitespace(&mut self, ignore: bool, cx: &mut Context<Self>) {
+        if self.ignore_whitespace == ignore {
+            return;
+        }
+        self.ignore_whitespace = ignore;
+        let _ = crate::settings::update(cx, |settings| {
+            settings.blame_ignore_whitespace = ignore;
+        });
+        self.load(cx);
+    }
+
+    #[must_use]
+    pub fn ignores_whitespace(&self) -> bool {
+        self.ignore_whitespace
+    }
+
     /// Names the header button that closes Blame, "Show Diff" by default.
     #[must_use]
     pub fn close_label(mut self, label: &'static str) -> Self {
@@ -454,11 +483,15 @@ impl BlameView {
             names.dedup();
             names.len()
         };
+        // Wraps in a narrow pane, so its controls stay in view.
         div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(8.))
-            .h(px(40.))
+            .gap_x(px(8.))
+            .gap_y(px(6.))
+            .min_h(px(40.))
+            .py(px(6.))
             .px(px(12.))
             .border_b_1()
             .border_color(c.border)
@@ -470,6 +503,8 @@ impl BlameView {
             )
             .child(
                 div()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .child(format!("Blame · {name}")),
@@ -525,55 +560,108 @@ impl BlameView {
                         .child("· Point at a line to see where it went"),
                 )
             })
-            .child(div().flex_1())
+            // One group, pushed right, that wraps as a whole with each label
+            // beside its control.
             .child(
                 div()
-                    .id("blame.moves.label")
-                    .text_xs()
-                    .text_color(c.muted_foreground)
-                    .child("Moved lines")
-                    .tooltip(|_, cx| {
-                        text_tooltip(
-                            "When code was moved or copied, credit the commit that first wrote it rather than the one that moved it. Across Files also looks in the other files each commit changed, which takes longer.".into(),
-                            cx,
-                        )
-                    }),
-            )
-            .child(
-                ToggleGroup::new("blame.moves")
-                    .aria_label("Moved lines")
-                    .segmented(true)
-                    .value([self.moves.key()])
-                    .item(ToggleGroupItem::new("blame.moves.off", "off").child("Off"))
-                    .item(ToggleGroupItem::new("blame.moves.file", "file").child("In File"))
-                    .item(
-                        ToggleGroupItem::new("blame.moves.files", "files").child("Across Files"),
+                    .ml_auto()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_x(px(8.))
+                    .gap_y(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("blame.whitespace")
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .cursor_pointer()
+                                    .tooltip(|_, cx| {
+                                        text_tooltip(
+                                            "Credit the commit that wrote each line, not one that only changed its indentation or spacing. Where did this line go? follows the same rule.".into(),
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_ignore_whitespace(!this.ignore_whitespace, cx);
+                                    }))
+                                    .child("Ignore whitespace"),
+                            )
+                            .child(
+                                Switch::new("blame.ignore-whitespace")
+                                    .checked(self.ignore_whitespace)
+                                    .aria_label("Ignore whitespace")
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.set_ignore_whitespace(*checked, cx);
+                                    })),
+                            ),
                     )
-                    .on_change({
-                        let view = cx.entity().downgrade();
-                        move |values, _, cx| {
-                            if let Some(value) = values.first() {
-                                let moves = BlameMoves::from_key(value);
-                                let _ = view.update(cx, |view, cx| view.set_moves(moves, cx));
-                            }
-                        }
-                    }),
-            )
-            .when(!self.trail.is_empty(), |this| {
-                this.child(
-                    Button::new("blame.back")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Sm)
-                        .label("Back")
-                        .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
-                )
-            })
-            .child(
-                Button::new("blame.close")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Sm)
-                    .label(self.close_label)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BlameEvent::Close))),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("blame.moves.label")
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child("Moved lines")
+                                    .tooltip(|_, cx| {
+                                        text_tooltip(
+                                            "When code was moved or copied, credit the commit that first wrote it rather than the one that moved it. Across Files also looks in the other files each commit changed, which takes longer.".into(),
+                                            cx,
+                                        )
+                                    }),
+                            )
+                            .child(
+                                ToggleGroup::new("blame.moves")
+                                    .aria_label("Moved lines")
+                                    .segmented(true)
+                                    .value([self.moves.key()])
+                                    .item(ToggleGroupItem::new("blame.moves.off", "off").child("Off"))
+                                    .item(
+                                        ToggleGroupItem::new("blame.moves.file", "file")
+                                            .child("In File"),
+                                    )
+                                    .item(
+                                        ToggleGroupItem::new("blame.moves.files", "files")
+                                            .child("Across Files"),
+                                    )
+                                    .on_change({
+                                        let view = cx.entity().downgrade();
+                                        move |values, _, cx| {
+                                            if let Some(value) = values.first() {
+                                                let moves = BlameMoves::from_key(value);
+                                                let _ = view
+                                                    .update(cx, |view, cx| view.set_moves(moves, cx));
+                                            }
+                                        }
+                                    }),
+                            ),
+                    )
+                    .when(!self.trail.is_empty(), |this| {
+                        this.child(
+                            Button::new("blame.back")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Back")
+                                .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("blame.close")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .label(self.close_label)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BlameEvent::Close))),
+                    ),
             )
     }
 

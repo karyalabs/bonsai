@@ -284,8 +284,27 @@ impl Repository {
         rev: Option<&str>,
         moves: BlameMoves,
     ) -> Result<Blame> {
+        self.blame_with(path, rev, moves, false)
+    }
+
+    /// Blames `path` like [`Repository::blame_following`], and when
+    /// `ignore_whitespace`, past commits that only changed a line's spacing
+    /// (`-w`), so reindenting doesn't take the credit.
+    ///
+    /// # Errors
+    /// When Git fails, for example because `rev` has no such file.
+    pub fn blame_with(
+        &self,
+        path: &Path,
+        rev: Option<&str>,
+        moves: BlameMoves,
+        ignore_whitespace: bool,
+    ) -> Result<Blame> {
         let mut args = vec!["blame".to_owned(), "--porcelain".to_owned()];
         args.extend(moves.args().iter().map(|&arg| arg.to_owned()));
+        if ignore_whitespace {
+            args.push("-w".to_owned());
+        }
         // Git reads `blame.ignoreRevsFile` itself; the conventional file
         // GitHub and GitLab honour is used when that isn't set.
         let configured = self.configured_ignore_revs_files();
@@ -546,6 +565,21 @@ impl Repository {
     /// When Git fails, for example because `rev` isn't in the current
     /// commit's history or has no such line.
     pub fn line_fate(&self, path: &Path, rev: &str, line: u32) -> Result<LineFate> {
+        self.line_fate_with(path, rev, line, false)
+    }
+
+    /// [`Self::line_fate`], passing over commits that only changed the
+    /// line's spacing when `ignore_whitespace`, as Blame does with it on.
+    ///
+    /// # Errors
+    /// As [`Self::line_fate`].
+    pub fn line_fate_with(
+        &self,
+        path: &Path,
+        rev: &str,
+        line: u32,
+        ignore_whitespace: bool,
+    ) -> Result<LineFate> {
         if rev.starts_with('-') {
             return Err(crate::Error::Refused(format!("{rev} isn't a commit.")));
         }
@@ -573,7 +607,7 @@ impl Repository {
                 "This version isn't in the current commit's history, so Bonsai can't follow its lines forward.".into(),
             ));
         }
-        self.follow_line(path, &start, &head, line, MERGE_DEPTH)
+        self.follow_line(path, &start, &head, line, MERGE_DEPTH, ignore_whitespace)
     }
 
     /// [`Self::line_fate`] from `start` to `end`, an ancestor-or-self of
@@ -585,6 +619,7 @@ impl Repository {
         end: &str,
         line: u32,
         depth: usize,
+        ignore_whitespace: bool,
     ) -> Result<LineFate> {
         let git = self.git();
         let text = |args: &[&str]| -> Result<String> {
@@ -595,16 +630,14 @@ impl Repository {
                 .to_owned())
         };
         let range = format!("{line},{line}");
-        let output = text(&[
-            "blame",
-            "--porcelain",
-            "--reverse",
-            &format!("{start}..{end}"),
-            "-L",
-            &range,
-            "--",
-            &path.to_string_lossy(),
-        ])?;
+        let span = format!("{start}..{end}");
+        let named_path = path.to_string_lossy();
+        let mut blame = vec!["blame", "--porcelain", "--reverse"];
+        if ignore_whitespace {
+            blame.push("-w");
+        }
+        blame.extend([span.as_str(), "-L", &range, "--", &named_path]);
+        let output = text(&blame)?;
         let mut header = output.lines().next().unwrap_or_default().split(' ');
         let (Some(last), Some(at)) = (header.next(), header.next()) else {
             return Err(crate::Error::Parse(format!(
@@ -641,7 +674,10 @@ impl Repository {
         let named_arg = named.to_string_lossy().into_owned();
         let commit = children
             .iter()
-            .find(|ids| self.changes_line(last, ids[0], &named_arg, at))
+            .find(|ids| self.changes_line(last, ids[0], &named_arg, at, ignore_whitespace))
+            // Diff and blame can place a hunk a line apart where lines
+            // repeat, more so ignoring spacing; a lone child is the one.
+            .or_else(|| children.first().filter(|_| children.len() == 1))
             .ok_or_else(|| {
                 crate::Error::Refused(
                     "Bonsai couldn't find the commit that changed this line.".into(),
@@ -653,7 +689,7 @@ impl Repository {
             for parent in commit[1..].iter().filter(|parent| **parent != last) {
                 if self.is_ancestor(start, parent)
                     && let Ok(found @ LineFate::RemovedIn { .. }) =
-                        self.follow_line(path, start, parent, line, depth - 1)
+                        self.follow_line(path, start, parent, line, depth - 1, ignore_whitespace)
                 {
                     return Ok(found);
                 }
@@ -669,22 +705,29 @@ impl Repository {
 
     /// Whether `child` changed line `line` (from 1) of `path` as `parent`
     /// has it.
-    fn changes_line(&self, parent: &str, child: &str, path: &str, line: u32) -> bool {
+    fn changes_line(
+        &self,
+        parent: &str,
+        child: &str,
+        path: &str,
+        line: u32,
+        ignore_whitespace: bool,
+    ) -> bool {
         let git = self.git();
-        let Ok(diff) = git.run(
-            &git.command([
-                "--literal-pathspecs",
-                "diff",
-                "--no-ext-diff",
-                "--no-color",
-                "-U0",
-                parent,
-                child,
-                "--",
-                path,
-            ])
-            .cwd(self.root()),
-        ) else {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "-U0",
+            // Hunks as they are, whatever diff.interHunkContext joins.
+            "--inter-hunk-context=0",
+        ];
+        if ignore_whitespace {
+            args.push("-w");
+        }
+        args.extend([parent, child, "--", path]);
+        let Ok(diff) = git.run(&git.command(args).cwd(self.root())) else {
             return false;
         };
         diff.stdout_lossy().lines().any(|row| {
