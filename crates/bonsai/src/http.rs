@@ -10,7 +10,7 @@ use std::{
 };
 
 use bonsai_providers::{
-    BoxFuture, FileBody, HttpClient, Method, Request, Response, form_file_name,
+    BoxFuture, ConditionalClient, FileBody, HttpClient, Method, Request, Response, form_file_name,
 };
 use futures::channel::oneshot;
 
@@ -627,14 +627,21 @@ impl HttpClient for Replay {
     }
 }
 
-/// The client the app uses: the system's curl, or a replay in debug builds.
+/// The client the app uses: the system's curl, asking again about GETs it
+/// has answers for conditionally (one cache for the whole app, so every
+/// view's reads share it), or a replay in debug builds.
 #[must_use]
 pub fn default_client() -> std::sync::Arc<dyn HttpClient> {
-    #[cfg(debug_assertions)]
-    if let Some(replay) = Replay::from_env() {
-        return std::sync::Arc::new(replay);
-    }
-    std::sync::Arc::new(CurlClient::default())
+    static SHARED: std::sync::OnceLock<std::sync::Arc<dyn HttpClient>> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            #[cfg(debug_assertions)]
+            if let Some(replay) = Replay::from_env() {
+                return std::sync::Arc::new(replay);
+            }
+            std::sync::Arc::new(ConditionalClient::new(CurlClient::default()))
+        })
+        .clone()
 }
 
 /// Whether requests are replayed, so a missing token is not an error.
