@@ -799,6 +799,10 @@ impl<C: HttpClient> Provider for GitLab<C> {
         true
     }
 
+    fn can_comment_on_line_ranges(&self) -> bool {
+        true
+    }
+
     fn submit_review<'a>(
         &'a self,
         token: &'a str,
@@ -1018,8 +1022,22 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 .filter(|(_, note)| !note.system)
                 .filter_map(|(thread, note)| {
                     let position = note.position?;
+                    // A range's first line, when it isn't its last.
+                    let start = position
+                        .line_range
+                        .as_ref()
+                        .and_then(|range| range.start.as_ref())
+                        .filter(|start| {
+                            (start.old_line, start.new_line)
+                                != (position.old_line, position.new_line)
+                        });
+                    let start_line = start.and_then(|s| s.new_line);
+                    let old_start_line = start
+                        .filter(|s| s.new_line.is_none())
+                        .and_then(|s| s.old_line);
                     Some(LineComment {
-                        start_line: None,
+                        start_line,
+                        old_start_line,
                         path: position.new_path.or(position.old_path)?,
                         line: position.new_line,
                         old_line: position
@@ -1075,8 +1093,12 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     host: self.host.clone(),
                     message: "a discussion without notes".to_owned(),
                 })?;
+            let start = target.start;
             Ok(LineComment {
-                start_line: None,
+                start_line: start.and_then(|s| s.new_line),
+                old_start_line: start
+                    .filter(|s| s.new_line.is_none())
+                    .and_then(|s| s.old_line),
                 path: target.path.clone(),
                 line: target.new_line,
                 old_line: target
@@ -2584,6 +2606,20 @@ struct NotePosition {
     new_path: Option<String>,
     old_line: Option<u32>,
     new_line: Option<u32>,
+    /// The lines a comment on several lines covers.
+    #[serde(default)]
+    line_range: Option<LineRange>,
+}
+
+#[derive(Deserialize)]
+struct LineRange {
+    start: Option<RangeLine>,
+}
+
+#[derive(Deserialize)]
+struct RangeLine {
+    old_line: Option<u32>,
+    new_line: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -2784,7 +2820,44 @@ fn position(refs: &DiffRefs, target: &LineTarget) -> Value {
     if let Some(line) = target.old_line {
         position["old_line"] = json!(line);
     }
+    if let Some(start) = target.start {
+        let end = (target.old_line, target.new_line, start.end_position);
+        let start = (start.old_line, start.new_line, start.start_position);
+        position["line_range"] = json!({
+            "start": range_end(&target.path, start),
+            "end": range_end(&target.path, end),
+        });
+    }
     position
+}
+
+/// One end of a comment's range of lines: its line code, which names the
+/// file and where the line sits on both sides, whether it was added or
+/// removed, and its line numbers.
+fn range_end(
+    path: &str,
+    (old, new, (old_at, new_at)): (Option<u32>, Option<u32>, (u32, u32)),
+) -> Value {
+    let mut end = json!({ "line_code": line_code(path, old_at, new_at) });
+    match (old, new) {
+        (None, Some(_)) => end["type"] = json!("new"),
+        (Some(_), None) => end["type"] = json!("old"),
+        // Unchanged lines have no type.
+        _ => {}
+    }
+    // GitLab refuses a `null` line number, so the missing side is left out.
+    if let Some(line) = old {
+        end["old_line"] = json!(line);
+    }
+    if let Some(line) = new {
+        end["new_line"] = json!(line);
+    }
+    end
+}
+
+/// GitLab's name for a line of a file's diff: `<SHA-1 of the path>_<old>_<new>`.
+fn line_code(path: &str, old: u32, new: u32) -> String {
+    format!("{}_{old}_{new}", sha1_smol::Sha1::from(path).digest())
 }
 
 /// Why a request for changes isn't sent while other draft notes are

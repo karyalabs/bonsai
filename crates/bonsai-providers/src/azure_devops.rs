@@ -1119,17 +1119,29 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         Box::pin(async move {
             let position = |line: u32| json!({ "line": line, "offset": 1 });
             // A removed line is on the left side; anything else on the right.
+            // A range is all on its last line's side: a first line on the
+            // other side starts it at the line after.
             let context = match (target.new_line, target.old_line) {
-                (Some(line), _) => json!({
-                    "filePath": format!("/{}", target.path),
-                    "rightFileStart": position(line),
-                    "rightFileEnd": position(line),
-                }),
-                (None, Some(line)) => json!({
-                    "filePath": format!("/{}", target.old_path.as_ref().unwrap_or(&target.path)),
-                    "leftFileStart": position(line),
-                    "leftFileEnd": position(line),
-                }),
+                (Some(line), _) => {
+                    let start = target
+                        .start
+                        .map_or(line, |s| s.new_line.unwrap_or(s.start_position.1));
+                    json!({
+                        "filePath": format!("/{}", target.path),
+                        "rightFileStart": position(start.min(line)),
+                        "rightFileEnd": position(line),
+                    })
+                }
+                (None, Some(line)) => {
+                    let start = target
+                        .start
+                        .map_or(line, |s| s.old_line.unwrap_or(s.start_position.0));
+                    json!({
+                        "filePath": format!("/{}", target.old_path.as_ref().unwrap_or(&target.path)),
+                        "leftFileStart": position(start.min(line)),
+                        "leftFileEnd": position(line),
+                    })
+                }
                 (None, None) => {
                     return Err(Error::Rejected("Pick a line to comment on.".to_owned()));
                 }
@@ -1337,6 +1349,10 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         number: u64,
     ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
         Box::pin(self.readiness(token, full_name, number))
+    }
+
+    fn can_comment_on_line_ranges(&self) -> bool {
+        true
     }
 
     fn can_list_runs(&self) -> bool {
@@ -1789,6 +1805,7 @@ struct Position {
 struct ThreadContext {
     file_path: Option<String>,
     left_file_start: Option<Position>,
+    left_file_end: Option<Position>,
     right_file_start: Option<Position>,
     right_file_end: Option<Position>,
 }
@@ -1860,11 +1877,17 @@ impl Thread {
         let start = context.and_then(|c| c.right_file_start).map(|p| p.line);
         let end = context.and_then(|c| c.right_file_end).map(|p| p.line);
         let line = end.or(start);
-        let old_line = context
-            .and_then(|c| c.left_file_start)
-            .map(|p| p.line)
-            .filter(|_| line.is_none());
         let start_line = start.filter(|s| Some(*s) != line);
+        let (old_start, old_end) = if line.is_none() {
+            (
+                context.and_then(|c| c.left_file_start).map(|p| p.line),
+                context.and_then(|c| c.left_file_end).map(|p| p.line),
+            )
+        } else {
+            (None, None)
+        };
+        let old_line = old_end.or(old_start);
+        let old_start_line = old_start.filter(|s| Some(*s) != old_line);
         let resolved = matches!(
             self.status.as_deref(),
             Some("fixed" | "wontFix" | "closed" | "byDesign")
@@ -1878,6 +1901,7 @@ impl Thread {
                 line,
                 old_line,
                 start_line,
+                old_start_line,
                 comment: comment.into_comment(self.id),
                 thread: thread.clone(),
                 resolved,

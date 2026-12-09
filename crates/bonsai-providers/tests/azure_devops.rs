@@ -266,6 +266,7 @@ fn comments_reviews_and_resolves() {
         old_path: None,
         old_line: None,
         new_line: Some(7),
+        start: None,
     };
     let added =
         block_on(azure.add_line_comment("pat", FULL, 22, "abc", &target, "Rename this?")).unwrap();

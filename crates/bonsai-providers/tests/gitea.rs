@@ -329,6 +329,7 @@ fn reads_checks_files_and_line_comments() {
             old_path: None,
             old_line: Some(1),
             new_line: Some(1),
+            start: None,
         },
         "Nice",
     ))

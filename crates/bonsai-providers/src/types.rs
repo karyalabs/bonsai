@@ -516,8 +516,11 @@ pub struct LineComment {
     /// The line in the old file, for a removed line.
     pub old_line: Option<u32>,
     /// The first new-file line of a comment on several lines, which end at
-    /// `line`.
+    /// `line` (or `old_line`).
     pub start_line: Option<u32>,
+    /// The first old-file line of a comment on several lines that starts
+    /// on a removed line.
+    pub old_start_line: Option<u32>,
     pub comment: Comment,
     /// The thread it is in: its first comment's id (a discussion's on
     /// GitLab). Replies share it.
@@ -536,6 +539,26 @@ pub struct LineTarget {
     pub old_line: Option<u32>,
     /// The new file's line: set for added and unchanged lines.
     pub new_line: Option<u32>,
+    /// The first line of a comment on several lines, which run from it to
+    /// the line above. `None` for a comment on one line.
+    pub start: Option<RangeStart>,
+}
+
+/// The first line of a comment on several lines of a diff, all in one
+/// hunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RangeStart {
+    /// The old file's line: set for removed and unchanged lines.
+    pub old_line: Option<u32>,
+    /// The new file's line: set for added and unchanged lines.
+    pub new_line: Option<u32>,
+    /// Where the first line sits on both sides of the diff, as
+    /// `(old, new)`: an added line counts as the old line after it, and a
+    /// removed line as the new line after it. GitLab names a range's ends
+    /// this way.
+    pub start_position: (u32, u32),
+    /// Where the last line sits on both sides, the same way.
+    pub end_position: (u32, u32),
 }
 
 /// A line comment held back to be sent with a review.
@@ -1170,6 +1193,13 @@ pub trait Provider: Send + Sync {
     /// Whether [`Provider::review`] can ask for changes.
     fn can_request_changes(&self) -> bool {
         true
+    }
+
+    /// Whether one line comment can cover several lines
+    /// ([`LineTarget::start`]): GitHub, GitLab and Azure DevOps. Elsewhere
+    /// a comment is on one line, and a range's start is left out.
+    fn can_comment_on_line_ranges(&self) -> bool {
+        false
     }
 
     /// Sends a review of a pull request at `head_sha`, its head commit: the
