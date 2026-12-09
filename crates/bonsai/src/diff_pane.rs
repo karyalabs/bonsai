@@ -620,6 +620,11 @@ impl DiffPane {
         let repository = self.model.read(cx).repository().clone();
         self.algorithm = crate::settings::get(cx).diff_algorithm;
         self.function_context = crate::settings::get(cx).diff_function_context;
+        // The viewer folds unchanged lines past three of a change; whole
+        // functions show every line git sends.
+        let context = (!self.function_context).then_some(3);
+        self.state
+            .update(cx, |state, cx| state.set_context_lines(context, cx));
         let options = DiffOptions {
             whitespace: self.whitespace,
             algorithm: self.algorithm,
@@ -1006,9 +1011,7 @@ impl DiffPane {
         let whole = crate::settings::get(cx).diff_function_context;
         items.push(
             MenuItem::new("diff.more.function-context", "Show Whole Functions")
-                .description(
-                    "Shows each changed function in full instead of a few lines of context",
-                )
+                .description("Each change's whole function")
                 .checked(whole)
                 .on_click(move |_, _, cx| {
                     let _ = pane.update(cx, |pane, cx| pane.set_function_context(!whole, cx));
@@ -3233,6 +3236,7 @@ index 0000000..2222222
             let patch = pane.patch.as_deref().unwrap();
             assert_eq!(patch.matches("let v0 = 0;").count(), 1, "{patch}");
             assert!(crate::settings::get(cx).diff_function_context);
+            assert_eq!(pane.state.read(cx).context_lines(), None, "nothing folded");
         });
     }
 
