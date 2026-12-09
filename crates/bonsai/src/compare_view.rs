@@ -512,6 +512,7 @@ impl CompareView {
     fn render_commit(
         &self,
         commit: &CommitInfo,
+        in_base: Option<&str>,
         theme: &crate::ui::theme::UiTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -590,6 +591,42 @@ impl CompareView {
                             ),
                     ),
             )
+            .when_some(in_base, |this, base| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(
+                            lucide(LucideIcon::Check)
+                                .size(px(12.))
+                                .text_color(c.success),
+                        )
+                        .child(format!("Already on {base}")),
+                )
+            })
+    }
+
+    /// Cherry-picks `oids`, oldest first, onto the current branch.
+    pub fn cherry_pick_missing(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
+        let name = if oids.len() == 1 {
+            format!("Cherry-pick {}", short(&oids[0]))
+        } else {
+            format!("Cherry-pick {} commits", oids.len())
+        };
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    let oids: Vec<&str> = oids.iter().map(Oid::as_str).collect();
+                    repository.cherry_pick(&oids).map(drop)
+                },
+                cx,
+            );
+        });
     }
 }
 
@@ -598,7 +635,7 @@ fn group_header(
     title: String,
     detail: String,
     theme: &crate::ui::theme::UiTheme,
-) -> impl IntoElement + use<> {
+) -> gpui_kit::Div {
     let c = &theme.colors;
     div()
         .flex()
@@ -607,15 +644,30 @@ fn group_header(
         .px(px(14.))
         .pt(px(12.))
         .pb(px(4.))
-        .child(lucide(icon).size(px(13.)).text_color(c.muted_foreground))
+        .child(
+            lucide(icon)
+                .size(px(13.))
+                .flex_shrink_0()
+                .text_color(c.muted_foreground),
+        )
         .child(
             div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(c.foreground)
                 .child(title),
         )
-        .child(div().text_xs().text_color(c.muted_foreground).child(detail))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child(detail),
+        )
 }
 
 impl Render for CompareView {
@@ -853,14 +905,48 @@ impl CompareView {
             .pb(px(8.))
             .child(summary);
         if comparison.ahead_count > 0 {
-            list = list.child(group_header(
+            // Into the current branch, the commits it lacks in any form.
+            let missing = comparison
+                .missing_from_base()
+                .filter(|missing| !missing.is_empty())
+                .filter(|_| self.current_branch(cx).as_deref() == Some(base.as_str()));
+            let already = comparison.already_in_base.len();
+            // Until the pick finishes and Compare reloads, the list is old.
+            let busy = self.model.read(cx).running().is_some();
+            let detail = if already > 0 {
+                format!(
+                    "{}, {already} already on {base}",
+                    more(comparison.ahead_count, comparison.ahead.len())
+                )
+            } else {
+                more(comparison.ahead_count, comparison.ahead.len())
+            };
+            let header = group_header(
                 LucideIcon::ArrowUp,
                 format!("Only on {head}"),
-                more(comparison.ahead_count, comparison.ahead.len()),
+                detail,
                 theme,
-            ));
+            )
+            .when_some(missing, |this, missing| {
+                let label = format!("Cherry-pick {} Missing", missing.len());
+                this.child(div().flex_1()).child(
+                    Button::new("compare.pick-missing")
+                        .label(label)
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.cherry_pick_missing(missing.clone(), cx);
+                        })),
+                )
+            });
+            list = list.child(header);
             for commit in &comparison.ahead {
-                list = list.child(self.render_commit(commit, theme, cx));
+                let in_base = comparison
+                    .already_in_base
+                    .contains(&commit.oid)
+                    .then_some(base.as_str());
+                list = list.child(self.render_commit(commit, in_base, theme, cx));
             }
         }
         if comparison.behind_count > 0 {
@@ -871,7 +957,7 @@ impl CompareView {
                 theme,
             ));
             for commit in &comparison.behind {
-                list = list.child(self.render_commit(commit, theme, cx));
+                list = list.child(self.render_commit(commit, None, theme, cx));
             }
         }
         context_menu(&self.menu, "Commit actions", list)

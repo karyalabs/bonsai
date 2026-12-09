@@ -643,3 +643,26 @@ fn knows_when_a_rebase_stopped_at_a_merge() {
     assert!(repository.rebase_stopped_at_merge());
     run(root, &["rebase", "--abort"]);
 }
+
+#[test]
+fn cherry_pick_skips_commits_the_branch_already_has() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-qc", "topic"]);
+    commit(root, "x.txt", "x\n", "add x");
+    commit(root, "y.txt", "y\n", "add y");
+    let x = run(root, &["rev-parse", "HEAD~1"]).trim().to_owned();
+    let y = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    run(root, &["switch", "-q", "main"]);
+    // main has x's change in another form.
+    std::fs::write(root.join("x.txt"), "x\n").unwrap();
+    std::fs::write(root.join("q.txt"), "q\n").unwrap();
+    run(root, &["add", "--all"]);
+    run(root, &["commit", "-qm", "add x and q"]);
+    assert_eq!(
+        repository.cherry_pick(&[&x, &y]).unwrap(),
+        Integration::Completed
+    );
+    assert_eq!(repository.in_progress(), None);
+    assert_eq!(subjects(root)[0], "add y");
+}

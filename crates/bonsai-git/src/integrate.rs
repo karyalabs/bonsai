@@ -379,7 +379,9 @@ impl Repository {
         Ok(parent)
     }
 
-    /// Applies these commits, oldest first, on the current branch.
+    /// Applies these commits, oldest first, on the current branch. One
+    /// whose change the branch already has, so it would be empty, is
+    /// skipped rather than stopping the rest.
     pub fn cherry_pick(&self, commits: &[&str]) -> Result<Integration> {
         self.cherry_pick_with(commits, CherryPick::default())
     }
@@ -403,7 +405,25 @@ impl Repository {
             args
         };
         if !options.no_commit {
-            return self.integrate(args(commits));
+            let mut result = self.integrate(args(commits));
+            // Git before 2.45 has no --empty=drop: it stops on an empty pick
+            // with nothing unmerged and nothing staged.
+            while matches!(result, Err(Error::Failed { .. }))
+                && self.in_progress() == Some(InProgress::CherryPick)
+                && !self.has_conflicts()?
+                && self
+                    .git()
+                    .run(
+                        &self
+                            .git()
+                            .command(["diff", "--cached", "--quiet"])
+                            .cwd(self.root()),
+                    )
+                    .is_ok()
+            {
+                result = self.integrate(vec!["cherry-pick".into(), "--skip".into()]);
+            }
+            return result;
         }
         self.apply_without_committing(commits, args)
     }
