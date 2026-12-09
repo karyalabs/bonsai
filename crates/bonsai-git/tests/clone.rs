@@ -240,6 +240,49 @@ fn saves_a_bundle_that_clones_like_a_url() {
 }
 
 #[test]
+fn a_bundle_clones_the_branch_shown_as_its_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = source(dir.path());
+    // `main` (checked out) and `master` share a commit, so the bundle's
+    // HEAD could be either. Git alone would pick `master`.
+    run(&source_path, &["branch", "master"]);
+    let source = Repository::discover(&git(), &source_path).unwrap();
+    let bundle = dir.path().join("source.bundle");
+    source.save_bundle(&bundle).unwrap();
+    let url = bundle.to_string_lossy().into_owned();
+
+    let refs = RemoteRefs::list(&git(), &url, None).unwrap();
+    assert_eq!(refs.default_branch.as_deref(), Some("main"));
+    assert!(refs.default_guessed);
+
+    let head = |repository: &Repository| match repository.snapshot().unwrap().head {
+        bonsai_git::Head::Branch { name, .. } => name,
+        other @ bonsai_git::Head::Detached { .. } => panic!("{other:?}"),
+    };
+    let plain =
+        Repository::clone_from(&git(), &url, &dir.path().join("plain"), |_| {}, None).unwrap();
+    assert_eq!(head(&plain), "master", "Git's own guess differs");
+
+    for (folder, single_branch) in [("all", false), ("one", true)] {
+        let options = CloneOptions {
+            branch: refs.branch_to_clone(refs.default_branch.as_deref()),
+            single_branch,
+            ..CloneOptions::default()
+        };
+        let clone = Repository::clone_with(
+            &git(),
+            &url,
+            &dir.path().join(folder),
+            options,
+            |_| {},
+            None,
+        )
+        .unwrap();
+        assert_eq!(head(&clone), "main", "{folder}");
+    }
+}
+
+#[test]
 fn refuses_to_bundle_missing_history() {
     let dir = tempfile::tempdir().unwrap();
     let empty_path = dir.path().join("empty");

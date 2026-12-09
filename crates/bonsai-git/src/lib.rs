@@ -72,8 +72,8 @@ pub use compare::Comparison;
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};
 pub use deleted::{DeletedFile, parse_deleted};
 pub use diff::{
-    DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts, Whitespace,
-    parse_numstat,
+    DiffAlgorithm, DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts,
+    Whitespace, parse_numstat,
 };
 pub use dropped::DroppedStash;
 pub use error::{Error, Result};
@@ -88,7 +88,8 @@ pub use insights::{
     days_from_civil,
 };
 pub use integrate::{
-    BranchMerges, CherryPick, Integration, MergeMode, OperationAction, ResetMode, Side,
+    BranchMerges, CherryPick, Integration, MergeMode, OCTOPUS_CONFLICT, OperationAction, ResetMode,
+    Side, UNRELATED_HISTORIES, UNRELATED_IN_SEVERAL,
 };
 pub use lfs::{
     LfsLock, LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_locks, parse_lfs_patch,
@@ -107,7 +108,9 @@ pub use purge::{
 };
 pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
 pub use reach::CommitReach;
-pub use rebase::{RebaseAction, RebaseStep, autosquash, rebase_todo, rebase_todo_running};
+pub use rebase::{
+    RebaseAction, RebaseStep, autosquash, is_commit_date, rebase_todo, rebase_todo_running,
+};
 pub use reflog::{LastPull, ReflogAction, ReflogEntry};
 pub use release::ReleaseDraft;
 pub use remote::RemoteFailure;

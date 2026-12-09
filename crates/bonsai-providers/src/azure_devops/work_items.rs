@@ -489,19 +489,18 @@ impl WorkItem {
                 ItemState::Open
             },
             not_planned: states.removed.contains(&state),
-            // The type and state, as boards show them, then the tags.
-            labels: self
+            // The type and state, as boards show them. Only tags are labels.
+            kinds: self
                 .text("System.WorkItemType")
                 .into_iter()
                 .chain(Some(state).filter(|s| !s.is_empty()))
-                .chain(
-                    self.text("System.Tags")
-                        .unwrap_or_default()
-                        .split(';')
-                        .map(|t| t.trim().to_owned())
-                        .filter(|t| !t.is_empty())
-                        .collect::<Vec<_>>(),
-                )
+                .collect(),
+            labels: self
+                .text("System.Tags")
+                .unwrap_or_default()
+                .split(';')
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
                 .map(|name| Label { name, color: None })
                 .collect(),
             assignees: self

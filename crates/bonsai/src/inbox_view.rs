@@ -748,12 +748,9 @@ impl Render for InboxView {
             .when(count > 0, |this| {
                 this.child(
                     div()
-                        .px(px(6.))
-                        .rounded(px(999.))
-                        .bg(c.muted)
                         .text_xs()
                         .text_color(c.muted_foreground)
-                        .child(count.to_string()),
+                        .child(format!("· {count}")),
                 )
             })
             .child(div().flex_1())

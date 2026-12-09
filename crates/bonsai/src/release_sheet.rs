@@ -604,6 +604,12 @@ impl Render for ReleaseSheet {
                         .child(div().text_xs().text_color(c.muted_foreground).child(detail)),
                 )
         };
+        let field_label = |text: &'static str| {
+            div()
+                .text_sm()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .child(text)
+        };
         div()
             .flex()
             .flex_col()
@@ -621,26 +627,32 @@ impl Render for ReleaseSheet {
                     ),
                 }),
             )
+            .child(field_label("Title"))
             .child(Input::new(&self.title).aria_label("Release title"))
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_end()
                     .gap(px(8.))
+                    .pt(px(4.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
-                            .text_color(c.muted_foreground)
-                            .child(if self.host_notes() {
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(field_label("Release notes"))
+                            .child(div().text_xs().text_color(c.muted_foreground).child(
+                                if self.host_notes() {
                                 format!(
                                     "{host} writes notes from pull requests merged since the last release."
                                 )
                             } else {
                                 "Notes list the commits since the previous tag."
                                     .to_owned()
-                            }),
+                            },
+                            )),
                     )
                     .child(
                         Button::new("release.generate")

@@ -644,7 +644,8 @@ fn reads_work_items_as_issues() {
     assert_eq!(issue.assignees, ["ada@fabrikam.com"]);
     assert_eq!(issue.comments, Some(2));
     let labels: Vec<_> = issue.labels.iter().map(|l| l.name.as_str()).collect();
-    assert_eq!(labels, ["Issue", "Doing", "auth", "mobile"]);
+    assert_eq!(labels, ["auth", "mobile"]);
+    assert_eq!(issue.kinds, ["Issue", "Doing"]);
     assert_eq!(
         issue.web_url,
         "https://dev.azure.com/fabrikam/Fiber%20Cloud/_workitems/edit/1"

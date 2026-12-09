@@ -674,7 +674,10 @@ fn clone_checks_the_url_and_clones_the_chosen_branch_alone(cx: &mut TestAppConte
     };
     wait(cx, &|dialog| dialog.check_error().is_some());
     let error = dialog.read_with(cx, |dialog, _| dialog.check_error().cloned().unwrap());
-    assert!(error.contains("not found"), "{error}");
+    assert_eq!(error, "No repository at that path.");
+    // Nothing to clone there, so Clone waits.
+    dialog.update(cx, super::clone::CloneDialog::start);
+    assert!(!dialog.read_with(cx, |dialog, _| dialog.is_running()));
 
     let url = format!("file://{}", source.display());
     cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.set_url(&url, window, cx)));
@@ -1177,6 +1180,26 @@ fn errors_split_into_a_title_and_details() {
         "Fetched all remotes"
     );
     assert_eq!(super::past_tense("Pullover"), "Pullover");
+}
+
+#[test]
+fn finished_toasts_say_what_happened_on_one_line() {
+    let undo = "Undo with ⌘Z";
+    assert_eq!(
+        super::with_hint(
+            &super::past_tense("Move 2 commits from feature onto main"),
+            undo
+        ),
+        "Moved 2 commits from feature onto main · Undo with ⌘Z"
+    );
+    assert_eq!(
+        super::with_hint(&super::past_tense("Sign 1 commit on main"), undo),
+        "Signed 1 commit on main · Undo with ⌘Z"
+    );
+    assert_eq!(
+        super::with_hint(&super::past_tense("Apply the changes of a6d6620"), undo),
+        "Changes from a6d6620 are staged. Edit them, then commit."
+    );
 }
 
 mod hosted {
@@ -4604,7 +4627,7 @@ mod hosted {
         // Changes since the last review open in Compare.
         view.update(cx, |view, cx| {
             let (base, head) = view.since_last_review(7).unwrap();
-            view.compare_since_review(base, head, cx);
+            view.compare_since_review(7, base, head, cx);
         });
         cx.run_until_parked();
         let compare = workspace
@@ -4613,6 +4636,7 @@ mod hosted {
         compare.read_with(cx, |compare, _| {
             assert_eq!(compare.base(), Some(&reviewed[..12]));
             assert_eq!(compare.head(), Some(&head[..12]));
+            assert_eq!(compare.since_review().map(|r| r.number), Some(7));
         });
     }
 

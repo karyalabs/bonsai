@@ -55,6 +55,17 @@ pub enum Status {
     Failed(SharedString),
 }
 
+/// A comparison opened from a pull request: what changed since your last
+/// review of it. The pickers and titles speak of the review, not of
+/// commit hashes, and the way back leads to the pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SinceReview {
+    /// The pull request's number.
+    pub number: u64,
+    /// When you sent the review, when the host says.
+    pub reviewed_at: Option<SystemTime>,
+}
+
 /// Which side a picker chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
@@ -67,6 +78,7 @@ pub struct CompareView {
     refs: Entity<RefsPanel>,
     base: Option<String>,
     head: Option<String>,
+    since_review: Option<SinceReview>,
     status: Status,
     selected: Option<Selection>,
     active: bool,
@@ -100,6 +112,7 @@ impl CompareView {
             refs,
             base: None,
             head: None,
+            since_review: None,
             status: Status::Idle,
             selected: None,
             active: false,
@@ -159,8 +172,40 @@ impl CompareView {
         self.emit_selection(cx);
     }
 
+    /// Called when the view is hidden. A comparison since a review belongs
+    /// to its pull request, so the next visit from Tools starts afresh,
+    /// and its load still running is dropped rather than landing on that.
     pub fn deactivate(&mut self) {
         self.active = false;
+        if self.since_review.take().is_some() {
+            self.load = None;
+            self.base = None;
+            self.head = None;
+            self.selected = None;
+            self.status = Status::Idle;
+            self.stale = true;
+        }
+    }
+
+    /// The pull request this comparison shows the changes to since your
+    /// last review, when it does.
+    #[must_use]
+    pub fn since_review(&self) -> Option<&SinceReview> {
+        self.since_review.as_ref()
+    }
+
+    /// Compares `head` with `base`, the commit your last review of a pull
+    /// request was of.
+    pub fn set_since_review(
+        &mut self,
+        base: String,
+        head: String,
+        review: SinceReview,
+        cx: &mut Context<Self>,
+    ) {
+        self.set(Some(base), Some(head), cx);
+        self.since_review = Some(review);
+        self.emit_selection(cx);
     }
 
     /// The main branch (`main`, `master`, or the first one), and the
@@ -205,6 +250,7 @@ impl CompareView {
 
     /// Compares `head` against `base`.
     pub fn set(&mut self, base: Option<String>, head: Option<String>, cx: &mut Context<Self>) {
+        self.since_review = None;
         self.base = base;
         self.head = head;
         self.selected = None;
@@ -307,11 +353,15 @@ impl CompareView {
         let shown = match (&self.selected, self.comparison()) {
             (Some(Selection::AllChanges), Some(comparison)) => {
                 comparison.merge_base.clone().map(|from| {
-                    let title = format!(
-                        "{} since {}",
-                        self.head.clone().unwrap_or_default(),
-                        self.base.clone().unwrap_or_default()
-                    );
+                    let title = if self.since_review.is_some() {
+                        "Since your last review".to_owned()
+                    } else {
+                        format!(
+                            "{} since {}",
+                            self.head.clone().unwrap_or_default(),
+                            self.base.clone().unwrap_or_default()
+                        )
+                    };
                     (
                         DiffTarget::Range {
                             from,
@@ -674,14 +724,35 @@ impl Render for CompareView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let base_label: SharedString = self
-            .base
-            .clone()
-            .map_or_else(|| "Choose a base".into(), Into::into);
-        let head_label: SharedString = self
-            .head
-            .clone()
-            .map_or_else(|| "Choose a branch".into(), Into::into);
+        let reviewing = self.since_review.is_some();
+        let (base_label, head_label): (SharedString, SharedString) = if reviewing {
+            let short = |rev: &Option<String>| {
+                rev.as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(7)
+                    .collect::<String>()
+            };
+            (
+                format!("Your last review · {}", short(&self.base)).into(),
+                format!("Latest · {}", short(&self.head)).into(),
+            )
+        } else {
+            (
+                self.base
+                    .clone()
+                    .map_or_else(|| "Choose a base".into(), Into::into),
+                self.head
+                    .clone()
+                    .map_or_else(|| "Choose a branch".into(), Into::into),
+            )
+        };
+        // Commits, not branches, when comparing since a review.
+        let picker_icon = if reviewing {
+            LucideIcon::GitCommitHorizontal
+        } else {
+            LucideIcon::GitBranch
+        };
         let picker = |label: &'static str, value: SharedString, menu: &Entity<MenuState>| {
             let style = theme.clone();
             Menu::new(menu, label)
@@ -699,9 +770,9 @@ impl Render for CompareView {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .max_w(px(170.))
+                        .max_w(px(if reviewing { 220. } else { 170. }))
                         .child(
-                            lucide(LucideIcon::GitBranch)
+                            lucide(picker_icon)
                                 .size(px(13.))
                                 .flex_none()
                                 .text_color(c.muted_foreground),
@@ -889,11 +960,15 @@ impl CompareView {
                     .child("These histories share no commit."),
             })
             .when(comparison.ahead_count > 0, |this| {
+                let sentence = match &self.since_review {
+                    Some(review) => since_review_sentence(review.reviewed_at.map(ago)),
+                    None => format!("All changes on {head} since it left {base}"),
+                };
                 this.child(
                     div()
                         .text_xs()
                         .text_color(c.muted_foreground)
-                        .child(format!("All changes on {head} since it left {base}")),
+                        .child(sentence),
                 )
             });
         let mut list = div()
@@ -923,7 +998,11 @@ impl CompareView {
             };
             let header = group_header(
                 LucideIcon::ArrowUp,
-                format!("Only on {head}"),
+                if self.since_review.is_some() {
+                    "Pushed since your review".to_owned()
+                } else {
+                    format!("Only on {head}")
+                },
                 detail,
                 theme,
             )
@@ -963,6 +1042,15 @@ impl CompareView {
         context_menu(&self.menu, "Commit actions", list)
             .size_full()
             .into_any_element()
+    }
+}
+
+/// The line under a comparison since your last review: "Everything pushed
+/// since you reviewed, 2 min ago."
+fn since_review_sentence(ago: Option<String>) -> String {
+    match ago {
+        Some(ago) => format!("Everything pushed since you reviewed, {ago}."),
+        None => "Everything pushed since you reviewed.".to_owned(),
     }
 }
 
@@ -1034,4 +1122,21 @@ fn message(
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_when_you_reviewed() {
+        assert_eq!(
+            since_review_sentence(Some("2 min ago".into())),
+            "Everything pushed since you reviewed, 2 min ago."
+        );
+        assert_eq!(
+            since_review_sentence(None),
+            "Everything pushed since you reviewed."
+        );
+    }
 }

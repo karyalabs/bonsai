@@ -653,7 +653,8 @@ impl ChangesView {
             return;
         }
         let repository = model.repository().clone();
-        let task = cx.background_spawn(async move { repository.line_counts() });
+        let algorithm = crate::settings::get(cx).diff_algorithm;
+        let task = cx.background_spawn(async move { repository.line_counts(algorithm) });
         self.counts_task = Some(cx.spawn(async move |this, cx| {
             let Ok(counts) = task.await else { return };
             let _ = this.update(cx, |this, cx| {
@@ -1085,17 +1086,44 @@ impl ChangesView {
             {
                 continue;
             }
+            // Continue can't act with conflicts left: inactive, saying why.
+            let blocker = (action == OperationAction::Continue && conflicts > 0).then(|| {
+                SharedString::from(if conflicts == 1 {
+                    "Resolve 1 conflicted file first".to_owned()
+                } else {
+                    format!("Resolve {conflicts} conflicted files first")
+                })
+            });
+            let inactive = blocker.is_some();
+            let button_theme = theme.clone();
             buttons = buttons.child(
-                Button::new(id)
-                    .variant(if action == OperationAction::Continue {
-                        ButtonVariant::Default
-                    } else {
-                        ButtonVariant::Outline
+                div()
+                    .id(SharedString::from(format!("{id}.tip")))
+                    .when_some(blocker, |this, blocker| {
+                        this.tooltip(move |_, cx| text_tooltip(blocker.clone(), cx))
                     })
-                    .label(label)
-                    .disabled(action == OperationAction::Continue && conflicts > 0)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.resolve_operation(action, cx)),
+                    .child(
+                        Button::new(id)
+                            .variant(if action == OperationAction::Continue {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .when(inactive, |button| {
+                                button.style_with(move |button| {
+                                    crate::ui::inactive_primary(
+                                        button,
+                                        ButtonSize::Default,
+                                        &button_theme,
+                                    )
+                                })
+                            })
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !inactive {
+                                    this.resolve_operation(action, cx);
+                                }
+                            })),
                     ),
             );
         }
@@ -1370,7 +1398,7 @@ impl ChangesView {
             );
             let reveal = path.to_path_buf();
             items.push(
-                MenuItem::new("changes.reveal", "Reveal in Finder")
+                MenuItem::new("changes.reveal", "Show in Finder")
                     .icon(LucideIcon::FolderOpen)
                     .on_click({
                         let this = this.clone();

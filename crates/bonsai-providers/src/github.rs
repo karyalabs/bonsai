@@ -9,7 +9,7 @@ use crate::{
     Account, AnnotationLevel, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
     FileViews, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
+    ItemState, KeyUse, Label, LastReview, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject,
     Page, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release,
     ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
@@ -2658,13 +2658,13 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
-    fn last_review_commit<'a>(
+    fn last_review<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
         username: &'a str,
-    ) -> BoxFuture<'a, Result<Option<String>>> {
+    ) -> BoxFuture<'a, Result<Option<LastReview>>> {
         Box::pin(async move {
             let mut url = format!(
                 "{}/pulls/{number}/reviews?per_page=100",
@@ -2681,8 +2681,14 @@ impl<C: HttpClient> Provider for GitHub<C> {
                         .as_ref()
                         .is_some_and(|u| u.login.eq_ignore_ascii_case(username));
                     // A pending review hasn't been sent yet.
-                    if mine && review.state != "PENDING" && review.commit_id.is_some() {
-                        last = review.commit_id;
+                    if mine
+                        && review.state != "PENDING"
+                        && let Some(commit) = review.commit_id
+                    {
+                        last = Some(LastReview {
+                            commit,
+                            submitted_at: review.submitted_at,
+                        });
                     }
                 }
                 match response.header("link").and_then(next_link) {
@@ -2973,6 +2979,7 @@ struct ReviewSummary {
     #[serde(default)]
     state: String,
     commit_id: Option<String>,
+    submitted_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3246,6 +3253,7 @@ impl IssueBody {
             updated_at: self.updated_at,
             web_url: self.html_url,
             not_planned: self.state_reason.as_deref() == Some("not_planned"),
+            kinds: Vec::new(),
         }
     }
 }

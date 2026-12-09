@@ -237,6 +237,10 @@ pub struct Issue {
     pub web_url: String,
     /// Closed as not planned rather than done (GitHub).
     pub not_planned: bool,
+    /// What the host says it is and where it stands, when those aren't
+    /// labels: an Azure DevOps work item's type and state, such as
+    /// "Issue" and "Doing".
+    pub kinds: Vec<String>,
 }
 
 /// A milestone pull requests and issues can be grouped under.
@@ -569,6 +573,15 @@ pub struct ChangedFile {
     /// The unified diff's hunks, when the provider sends them (not for
     /// binary or very large files, nor on Bitbucket).
     pub patch: Option<String>,
+}
+
+/// The signed-in user's latest sent review of a pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastReview {
+    /// The head commit the review was of.
+    pub commit: String,
+    /// When it was sent (RFC 3339), when the host says.
+    pub submitted_at: Option<String>,
 }
 
 /// Which of a pull request's files the signed-in user has viewed, as the
@@ -1287,16 +1300,15 @@ pub trait Provider: Send + Sync {
         })
     }
 
-    /// The head commit of `username`'s latest review of a pull request,
-    /// when the host says which commit a review was of. `None` when they
-    /// haven't reviewed it.
-    fn last_review_commit<'a>(
+    /// `username`'s latest review of a pull request, when the host says
+    /// which commit a review was of. `None` when they haven't reviewed it.
+    fn last_review<'a>(
         &'a self,
         _token: &'a str,
         _full_name: &'a str,
         _number: u64,
         _username: &'a str,
-    ) -> BoxFuture<'a, Result<Option<String>>> {
+    ) -> BoxFuture<'a, Result<Option<LastReview>>> {
         Box::pin(async { Ok(None) })
     }
 

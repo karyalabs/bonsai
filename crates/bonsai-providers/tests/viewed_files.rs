@@ -4,7 +4,7 @@
 
 mod recorded;
 
-use bonsai_providers::{GitHub, GitLab, Method, Provider};
+use bonsai_providers::{GitHub, GitLab, LastReview, Method, Provider};
 use futures::executor::block_on;
 use recorded::{Recorded, json, with_header};
 
@@ -176,14 +176,15 @@ fn github_finds_the_commit_of_your_last_review() {
     ]);
     let github = GitHub::new(&client);
     assert_eq!(
-        block_on(github.last_review_commit("t", "ada/engine", 7, "ada"))
-            .unwrap()
-            .as_deref(),
-        Some("ccc3"),
+        block_on(github.last_review("t", "ada/engine", 7, "ada")).unwrap(),
+        Some(LastReview {
+            commit: "ccc3".into(),
+            submitted_at: Some("2026-11-12T09:00:00Z".into()),
+        }),
         "the newest sent review, not a pending one"
     );
     assert_eq!(
-        block_on(github.last_review_commit("t", "ada/engine", 8, "ada")).unwrap(),
+        block_on(github.last_review("t", "ada/engine", 8, "ada")).unwrap(),
         None
     );
 }
@@ -227,7 +228,7 @@ fn other_hosts_keep_viewed_files_in_bonsai() {
     assert!(block_on(gitlab.viewed_files("t", "team/engine", 4)).is_err());
     assert!(block_on(gitlab.set_file_viewed("t", "4", "a.rs", true)).is_err());
     assert_eq!(
-        block_on(gitlab.last_review_commit("t", "team/engine", 4, "ada")).unwrap(),
+        block_on(gitlab.last_review("t", "team/engine", 4, "ada")).unwrap(),
         None
     );
     assert_eq!(client.requests().len(), 0);

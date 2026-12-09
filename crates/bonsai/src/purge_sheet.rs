@@ -1058,9 +1058,17 @@ impl PurgeSheet {
                     div()
                         .flex()
                         .gap(px(8.))
-                        .child(stat(scan.commits.len(), "commits to rewrite", &theme))
-                        .child(stat(scan.refs.len(), "branches and tags", &theme))
-                        .child(stat(scan.stashes.len(), "stashes to drop", &theme)),
+                        .child(stat(
+                            scan.commits.len(),
+                            noun(scan.commits.len(), "commit to rewrite", "commits to rewrite"),
+                            &theme,
+                        ))
+                        .child(stat(scan.refs.len(), refs_noun(&scan.refs), &theme))
+                        .child(stat(
+                            scan.stashes.len(),
+                            noun(scan.stashes.len(), "stash to drop", "stashes to drop"),
+                            &theme,
+                        )),
                 )
                 .child(div().flex().flex_col().gap(px(6.)).child(label("Files")).child(pills(paths, 12)))
                 .child(
@@ -1360,6 +1368,25 @@ pub(crate) fn stat(value: usize, label: &str, theme: &UiTheme) -> gpui_kit::Div 
         )
 }
 
+/// A stat tile's label, singular for 1: "commit to change", "commits to
+/// change".
+pub(crate) fn noun<'a>(value: usize, one: &'a str, many: &'a str) -> &'a str {
+    if value == 1 { one } else { many }
+}
+
+/// The rewritten refs tile's label: branches (remote ones too), tags, or
+/// both, singular for one.
+pub(crate) fn refs_noun(refs: &[String]) -> &'static str {
+    let tags = refs.iter().filter(|r| r.starts_with("refs/tags/")).count();
+    match (refs.len() - tags, tags) {
+        (1, 0) => "branch rewritten",
+        (_, 0) => "branches rewritten",
+        (0, 1) => "tag rewritten",
+        (0, _) => "tags rewritten",
+        _ => "branches and tags rewritten",
+    }
+}
+
 /// A path or ref as a small monospace pill.
 pub(crate) fn pill(text: String, theme: &UiTheme) -> gpui_kit::Div {
     div()
@@ -1499,6 +1526,23 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     use super::*;
+
+    #[test]
+    fn stat_tiles_count_in_words_that_agree() {
+        let refs = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert_eq!(refs_noun(&refs(&["refs/heads/main"])), "branch rewritten");
+        assert_eq!(
+            refs_noun(&refs(&["refs/heads/main", "refs/remotes/origin/main"])),
+            "branches rewritten"
+        );
+        assert_eq!(refs_noun(&refs(&["refs/tags/v1"])), "tag rewritten");
+        assert_eq!(
+            refs_noun(&refs(&["refs/heads/main", "refs/tags/v1"])),
+            "branches and tags rewritten"
+        );
+        assert_eq!(noun(1, "commit", "commits"), "commit");
+        assert_eq!(noun(0, "commit", "commits"), "commits");
+    }
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let g = Git::locate(None).unwrap();

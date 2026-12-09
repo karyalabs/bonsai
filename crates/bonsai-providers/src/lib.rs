@@ -25,7 +25,7 @@ pub use http::{
     multipart_file, percent_encode,
 };
 pub use oauth::{Pkce, Tokens};
-pub use readiness::{ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
+pub use readiness::{Bypass, ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
 pub use remote_url::hosted_repository;
 pub use search::ItemSearch;
 /// Azure DevOps helpers for the app: its host, an account's organization
@@ -38,7 +38,7 @@ pub use types::{
     Account, AnnotationLevel, AssetUpload, Capabilities, ChangedFile, Check, CheckState,
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
     FileViews, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
-    Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
+    Label, LastReview, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
     NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person, Provider,
     ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit,
     RemoteRepository, RepositoryQuery, RepositoryScope, Result, StateFilter, TimelineEvent,
