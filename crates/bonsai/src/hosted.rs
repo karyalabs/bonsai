@@ -16,7 +16,8 @@ use bonsai_providers::{
     AttachTo, ChangedFile, Check, CheckState, Comment, DraftComment, EventKind, FileChange,
     HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
     MergeMethod, Milestone, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS,
-    Reaction, StateFilter, TimelineEvent, Verdict, hosted_repository, reaction_emoji,
+    Reaction, Reviewer, ReviewerStatus, StateFilter, TimelineEvent, Verdict, hosted_repository,
+    reaction_emoji,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -51,6 +52,7 @@ use crate::{
 mod fresh;
 mod merge_blockers;
 mod merge_options;
+mod reviewers;
 mod search;
 mod unsent;
 
@@ -464,8 +466,8 @@ pub struct PullInfo {
     pub base: String,
     /// Whether the host will merge it once its checks pass.
     pub auto_merge: bool,
-    /// Usernames asked to review it who haven't yet.
-    pub reviewers: Vec<String>,
+    /// People and teams asked to review it who haven't yet.
+    pub reviewers: Vec<Reviewer>,
 }
 
 /// A pull request or an issue, as the list and detail show it.
@@ -696,7 +698,7 @@ fn involves_me(item: &Item, me: Option<&str>, involves: Involves) -> bool {
         Involves::ReviewRequested => item
             .pull
             .as_ref()
-            .is_some_and(|pull| pull.reviewers.iter().any(|r| r.eq_ignore_ascii_case(me))),
+            .is_some_and(|pull| pull.reviewers.iter().any(|r| r.is_person(me))),
         Involves::Assigned => item.assignees.iter().any(|a| a.eq_ignore_ascii_case(me)),
     }
 }
@@ -1028,9 +1030,22 @@ pub struct HostedView {
     /// Asks someone to review the selected pull request.
     reviewers_menu: Entity<MenuState>,
     /// The pull request, and the reviewers, the menu was built for.
-    reviewers_menu_for: Option<(u64, Vec<String>, Vec<String>)>,
+    reviewers_menu_for: Option<(u64, Vec<Reviewer>, Vec<String>)>,
     /// The pull request a reviewer is being asked on.
     requesting_review: Option<u64>,
+    /// Where each pull request's reviews stand, by number, read when it is
+    /// first shown and after a change to its reviewers.
+    reviewer_states: std::collections::HashMap<u64, reviewers::ReviewerStates>,
+    /// The teams that can be asked to review, where the host asks teams.
+    teams: Option<reviewers::Teams>,
+    /// Each shown reviewer's menu: remove, ask again, dismiss.
+    reviewer_menus: Vec<(Reviewer, Entity<MenuState>)>,
+    /// The pull request, reviewers and actions the menus were built for.
+    reviewer_menus_for: Option<(u64, Vec<ReviewerStatus>, Vec<reviewers::ReviewerActions>)>,
+    /// The pull request whose reviewers are being changed.
+    changing_reviewers: Option<u64>,
+    /// The review being dismissed, with the message why.
+    dismissing: Option<reviewers::Dismissing>,
     /// Assigns the selected item to someone, or takes it off them.
     assignees_menu: Entity<MenuState>,
     /// The item, and its assignees, the menu was built for.
@@ -1716,6 +1731,12 @@ impl HostedView {
             candidates: None,
             reviewers_menu,
             reviewers_menu_for: None,
+            reviewer_states: std::collections::HashMap::new(),
+            teams: None,
+            reviewer_menus: Vec::new(),
+            reviewer_menus_for: None,
+            changing_reviewers: None,
+            dismissing: None,
             requesting_review: None,
             assignees_menu,
             assignees_menu_for: None,
@@ -2053,6 +2074,10 @@ impl HostedView {
     pub fn select(&mut self, number: u64, cx: &mut Context<Self>) {
         self.selected = Some(number);
         self.readiness.remove(&number);
+        self.reviewer_states.remove(&number);
+        if self.dismissing.as_ref().is_some_and(|d| d.number != number) {
+            self.dismissing = None;
+        }
         let listed = self.items.iter().any(|item| item.number == number);
         self.seeking = (!listed).then_some(number);
         if !listed && !self.loading {
@@ -2486,6 +2511,8 @@ impl HostedView {
         self.load_files(cx);
         self.load_commits(cx);
         self.load_candidates(cx);
+        self.load_teams(cx);
+        self.load_reviewer_states(cx);
         self.load_milestones(cx);
         self.load_events(cx);
         let Some(number) = self.selected else {
@@ -2662,25 +2689,18 @@ impl HostedView {
     }
 
     /// The people who can still be asked to review `item`: not its author
-    /// and not anyone already asked. Code owners of its changed files come
+    /// and not anyone already asked or who has reviewed it. Code owners of its changed files come
     /// first.
     #[must_use]
     pub fn reviewer_choices(&self, item: &Item) -> Vec<Person> {
         let Some(Candidates::Loaded(people)) = &self.candidates else {
             return Vec::new();
         };
-        let asked = item
-            .pull
-            .as_ref()
-            .map_or(&[][..], |p| p.reviewers.as_slice());
+        let asked = self.asked_reviewers(item);
         let mut choices = people
             .iter()
             .filter(|person| !person.username.eq_ignore_ascii_case(&item.author.username))
-            .filter(|person| {
-                !asked
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&person.username))
-            })
+            .filter(|person| !reviewers::is_asked(&asked, person))
             .cloned()
             .collect::<Vec<_>>();
         let owners = self.owners_of(item);
@@ -2698,7 +2718,7 @@ impl HostedView {
         let Some(item) = self.selected().filter(|item| item.pull.is_some()).cloned() else {
             return;
         };
-        let asked = item.pull.as_ref().map_or_default(|p| p.reviewers.clone());
+        let asked = self.asked_reviewers(&item);
         let owners = self.owners_of(&item);
         let key = (item.number, asked, owners.clone());
         if self.reviewers_menu_for.as_ref() == Some(&key) {
@@ -2708,7 +2728,8 @@ impl HostedView {
         let this = cx.entity().downgrade();
         let choices = self.reviewer_choices(&item);
         let heading = MenuItem::label("hosted.reviewers.heading", "Request Review");
-        let items: Vec<MenuItem> = if choices.is_empty() {
+        let teams = self.team_items(&item, &this);
+        let mut items: Vec<MenuItem> = if choices.is_empty() {
             let note = match &self.candidates {
                 Some(Candidates::Loading) => "Loading…",
                 Some(Candidates::Failed(_)) => "Couldn't load who can review.",
@@ -2735,12 +2756,13 @@ impl HostedView {
                     }
                     entry.on_click(move |_, _, cx| {
                         let _ = this.update(cx, |this, cx| {
-                            this.request_review(&username, cx);
+                            this.request_review(&Reviewer::Person(username.clone()), cx);
                         });
                     })
                 }))
                 .collect()
         };
+        items.extend(teams);
         self.reviewers_menu
             .update(cx, |menu, cx| menu.set_items(items, cx));
     }
@@ -3386,8 +3408,9 @@ impl HostedView {
         }));
     }
 
-    /// Asks `username` to review the selected pull request.
-    pub fn request_review(&mut self, username: &str, cx: &mut Context<Self>) {
+    /// Asks `reviewer`, a person or a team, to review the selected pull
+    /// request.
+    pub fn request_review(&mut self, reviewer: &Reviewer, cx: &mut Context<Self>) {
         let Some(item) = self.selected() else {
             return;
         };
@@ -3406,14 +3429,14 @@ impl HostedView {
         self.requesting_review = Some(number);
         self.action_error = None;
         cx.notify();
-        let username = username.to_owned();
+        let reviewer = reviewer.clone();
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider
                 .request_reviewers(
                     &api,
                     &target.full_name,
                     number,
-                    std::slice::from_ref(&username),
+                    std::slice::from_ref(&reviewer),
                 )
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -3423,14 +3446,15 @@ impl HostedView {
                         if let Some(pull) =
                             this.item_mut(number).and_then(|item| item.pull.as_mut())
                         {
-                            pull.reviewers.push(username);
+                            pull.reviewers.push(reviewer.clone());
                         }
+                        this.fetch_reviewer_states(number, cx);
                         this.refresh_readiness(number, cx);
                     }
                     Err(error) => {
                         this.action_error = Some((
                             number,
-                            format!("Couldn't ask {username} to review: {error}").into(),
+                            format!("Couldn't ask {} to review: {error}", reviewer.name()).into(),
                         ));
                     }
                 }
@@ -6053,7 +6077,7 @@ impl HostedView {
         let can_check_out = this.can_check_out(&item);
         let leftover = this.leftover_branch(&item, cx);
         let delete_branch = view.clone();
-        let reviewers_row = Self::render_reviewers(this, &item, cx);
+        let reviewers_row = Self::render_reviewers(view, this, &item, cx);
         let assignees_row = Self::render_assignees(this, &item, cx);
         let milestone_row = Self::render_milestone(this, &item, cx);
         let closes_row = Self::render_closes(view, this, &item, cx);
@@ -7622,66 +7646,6 @@ impl HostedView {
         Some(row.into_any_element())
     }
 
-    /// Who has been asked to review a pull request, and a menu to ask
-    /// someone else.
-    fn render_reviewers(this: &Self, item: &Item, cx: &App) -> Option<AnyElement> {
-        let pull = item.pull.as_ref()?;
-        let theme = UiTheme::read(cx).clone();
-        let c = &theme.colors;
-        let can_ask = item.state.is_open() && this.can_request_reviewers();
-        if pull.reviewers.is_empty() && !can_ask {
-            return None;
-        }
-        // Some hosts leave reviewers out of their lists of pull requests.
-        let unlisted = this
-            .session()
-            .ok()
-            .filter(|(_, _, provider)| !provider.lists_reviewers())
-            .map(|(_, _, provider)| provider.kind().name());
-        let requesting = this.requesting_review == Some(item.number);
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .text_xs()
-            .child(div().text_color(c.muted_foreground).child("Reviewers"));
-        if pull.reviewers.is_empty() {
-            row = row.child(div().italic().text_color(c.muted_foreground).child(
-                unlisted.map_or_else(
-                    || "No one asked yet".to_owned(),
-                    |host| format!("See them on {host}"),
-                ),
-            ));
-        }
-        for (i, name) in pull.reviewers.iter().enumerate() {
-            row = row.child(this.person_tag(("hosted.reviewer", i), name));
-        }
-        if requesting {
-            row = row.child(div().text_color(c.muted_foreground).child("Asking…"));
-        } else if can_ask {
-            let style = theme.clone();
-            row = row.child(
-                Menu::new(&this.reviewers_menu, "Request review")
-                    .trigger_style_with(move |button| {
-                        style_button(
-                            button,
-                            false,
-                            ButtonVariant::Ghost,
-                            ButtonSize::IconSm,
-                            &style,
-                        )
-                    })
-                    .trigger(
-                        lucide(LucideIcon::UserPlus)
-                            .size(px(14.))
-                            .text_color(c.muted_foreground),
-                    ),
-            );
-        }
-        Some(row.into_any_element())
-    }
-
     /// The title input, label chips and Save and Cancel, in place of the
     /// title while an item is edited.
     fn render_editor(
@@ -9227,6 +9191,7 @@ impl Render for HostedView {
         }
         self.load_conversation(cx);
         self.update_reviewers_menu(cx);
+        self.update_reviewer_menus(cx);
         self.update_assignees_menu(cx);
         self.update_milestone_menu(cx);
         self.update_base_menu(cx);

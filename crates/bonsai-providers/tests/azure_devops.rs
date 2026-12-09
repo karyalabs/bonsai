@@ -6,7 +6,7 @@ mod recorded;
 use bonsai_providers::{
     AzureDevOps, CheckState, Error, FileChange, Involvement, ItemEdit, ItemKind, ItemQuery,
     ItemState, LineTarget, MergeMethod, MergeOptions, Method, NewIssue, NewPullRequest, Provider,
-    ProviderKind, RepositoryQuery, RunInputs, StateFilter, Verdict,
+    ProviderKind, RepositoryQuery, Reviewer, RunInputs, StateFilter, Verdict,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json};
@@ -159,7 +159,7 @@ fn lists_pull_requests_by_state() {
         Some("ae875f124fe5c625664fae12af26cc294ed1575f")
     );
     assert_eq!(first.author.name(), "Normal Paulk");
-    assert_eq!(first.reviewers, ["mcleod@fabrikam.com"]);
+    assert_eq!(first.reviewers, [Reviewer::from("mcleod@fabrikam.com")]);
     assert_eq!(first.labels[0].name, "backend");
     assert_eq!(
         first.web_url,

@@ -1158,7 +1158,7 @@ fn asks_for_reviewers_on_github_gitea_and_gitlab() {
             .collect::<Vec<_>>(),
         ["grace", "linus"]
     );
-    block_on(github.request_reviewers("t", "ada/engine", 7, &["grace".to_owned()])).unwrap();
+    block_on(github.request_reviewers("t", "ada/engine", 7, &["grace".into()])).unwrap();
     let requests = github_client.requests();
     assert_eq!(
         String::from_utf8_lossy(&requests[1].body),
@@ -1184,7 +1184,7 @@ fn asks_for_reviewers_on_github_gitea_and_gitlab() {
     let gitea = Gitea::new(&gitea_client, "codeberg.org");
     let people = block_on(gitea.reviewer_candidates("t", "ada/engine")).unwrap();
     assert_eq!(people[0].display_name.as_deref(), Some("Grace Hopper"));
-    block_on(gitea.request_reviewers("t", "ada/engine", 7, &["grace".to_owned()])).unwrap();
+    block_on(gitea.request_reviewers("t", "ada/engine", 7, &["grace".into()])).unwrap();
     assert!(gitea_client.finished());
 
     let gitlab_client = Recorded::new(vec![
@@ -1211,7 +1211,7 @@ fn asks_for_reviewers_on_github_gitea_and_gitlab() {
         "t",
         "team/engine",
         7,
-        &["grace".to_owned()],
+        &["grace".into()],
     ))
     .unwrap();
     let requests = gitlab_client.requests();

@@ -2173,7 +2173,7 @@ mod hosted {
             view.read_with(cx, |view, _| view.owners_of(view.selected().unwrap())),
             ["linus"]
         );
-        view.update(cx, |view, cx| view.request_review("linus", cx));
+        view.update(cx, |view, cx| view.request_review(&"linus".into(), cx));
         cx.run_until_parked();
         let asked = view.read_with(cx, |view, _| {
             view.selected()
@@ -2184,8 +2184,197 @@ mod hosted {
                 .reviewers
                 .clone()
         });
-        assert_eq!(asked, ["linus"]);
+        assert_eq!(asked, [bonsai_providers::Reviewer::from("linus")]);
         assert_eq!(choices(cx), ["ada"]);
+    }
+
+    /// Answers a pull request's reviewers on GitHub and keeps what was
+    /// sent: who is asked, who reviewed how, and the repository's teams.
+    struct ReviewersHost {
+        pull: String,
+        sent: std::sync::Mutex<Vec<(bonsai_providers::Method, String, String)>>,
+        /// Whether Linus is still asked.
+        linus_asked: std::sync::atomic::AtomicBool,
+    }
+
+    impl HttpClient for ReviewersHost {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            use bonsai_providers::Method;
+            use std::sync::atomic::Ordering;
+            let url = request.url.clone();
+            // Merge readiness is read over GraphQL: not about reviewers.
+            if request.method != Method::Get && !url.ends_with("/graphql") {
+                self.sent.lock().unwrap().push((
+                    request.method,
+                    url.clone(),
+                    String::from_utf8_lossy(&request.body).into_owned(),
+                ));
+            }
+            let body = match request.method {
+                Method::Get if url.contains("/requested_reviewers") => {
+                    let linus = if self.linus_asked.load(Ordering::SeqCst) {
+                        r#"{"login":"linus"}"#
+                    } else {
+                        ""
+                    };
+                    format!(r#"{{"users":[{linus}],"teams":[{{"name":"Core","slug":"core"}}]}}"#)
+                }
+                Method::Get if url.contains("/pulls/1/reviews") => {
+                    r#"[{"id":82,"user":{"login":"margaret"},"state":"APPROVED"},
+                        {"id":83,"user":{"login":"grace"},"state":"COMMENTED"}]"#
+                        .to_owned()
+                }
+                Method::Get if url.contains("/teams") => {
+                    r#"[{"name":"Core","slug":"core"},{"name":"Docs","slug":"docs"}]"#.to_owned()
+                }
+                Method::Get if url.contains("/assignees") => {
+                    r#"[{"login":"linus"},{"login":"margaret"}]"#.to_owned()
+                }
+                Method::Get if url.contains("/repos/ada/engine/pulls?") => {
+                    format!("[{}]", self.pull)
+                }
+                Method::Get => "[]".to_owned(),
+                Method::Delete if url.ends_with("/requested_reviewers") => {
+                    self.linus_asked.store(false, Ordering::SeqCst);
+                    "{}".to_owned()
+                }
+                _ => "{}".to_owned(),
+            };
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.into_bytes(),
+                })
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn manages_a_pull_requests_reviewers(cx: &mut TestAppContext) {
+        use bonsai_providers::{Method, ReviewState, Reviewer};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let mut pull = pull(1, "feature", "ada/engine", false);
+        pull.insert_str(
+            pull.len() - 1,
+            r#","requested_reviewers":[{"login":"linus"}],"requested_teams":[{"name":"Core","slug":"core"}]"#,
+        );
+        let host = Arc::new(ReviewersHost {
+            pull,
+            sent: std::sync::Mutex::new(Vec::new()),
+            linus_asked: std::sync::atomic::AtomicBool::new(true),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: host.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(1, cx));
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.shown_reviewers(view.selected().unwrap())
+                    .into_iter()
+                    .map(|s| (s.reviewer.name().to_owned(), s.state))
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Grace opened it: her own comment isn't a review.
+        assert_eq!(
+            shown(cx),
+            [
+                ("margaret".to_owned(), ReviewState::Approved),
+                ("linus".to_owned(), ReviewState::Requested),
+                ("Core".to_owned(), ReviewState::Requested),
+            ]
+        );
+        // Core is asked already, so only Docs is offered.
+        let teams = view.read_with(cx, |view, _| view.team_choices(view.selected().unwrap()));
+        assert_eq!(
+            teams,
+            [Reviewer::Team {
+                slug: "docs".into(),
+                name: "Docs".into()
+            }]
+        );
+        view.update(cx, |view, cx| view.request_review(&teams[0], cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.remove_reviewer(&"linus".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            shown(cx),
+            [
+                ("margaret".to_owned(), ReviewState::Approved),
+                ("Core".to_owned(), ReviewState::Requested),
+            ]
+        );
+        view.update(cx, |view, cx| view.rerequest_review(&"margaret".into(), cx));
+        cx.run_until_parked();
+        // Dismissing needs a message.
+        view.update_in(cx, |view, window, cx| {
+            view.start_dismiss("82", "margaret", window, cx);
+            view.send_dismiss(cx);
+        });
+        cx.run_until_parked();
+        let message = view.read_with(cx, |view, _| view.dismissing().unwrap().message.clone());
+        message.update_in(cx, |input, window, cx| {
+            input.set_value("Outdated by the rewrite", window, cx);
+        });
+        view.update(cx, crate::hosted::HostedView::send_dismiss);
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.dismissing().is_none()));
+        let pulls = "https://api.github.com/repos/ada/engine/pulls/1";
+        assert_eq!(
+            host.sent.lock().unwrap().clone(),
+            [
+                (
+                    Method::Post,
+                    format!("{pulls}/requested_reviewers"),
+                    r#"{"reviewers":[],"team_reviewers":["docs"]}"#.to_owned()
+                ),
+                (
+                    Method::Delete,
+                    format!("{pulls}/requested_reviewers"),
+                    r#"{"reviewers":["linus"]}"#.to_owned()
+                ),
+                (
+                    Method::Post,
+                    format!("{pulls}/requested_reviewers/rerequest"),
+                    r#"{"reviewers":["margaret"]}"#.to_owned()
+                ),
+                (
+                    Method::Put,
+                    format!("{pulls}/reviews/82/dismissals"),
+                    r#"{"message":"Outdated by the rewrite","event":"DISMISS"}"#.to_owned()
+                ),
+            ]
+        );
     }
 
     #[gpui_kit::test]

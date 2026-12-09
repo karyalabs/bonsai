@@ -322,6 +322,18 @@ refuses and Bonsai reads the pull request again. Its base branch can be
 changed from the remote's branches in its header.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
 
+**Reviewer**:
+A person or a team asked to review a pull request, or someone who has
+reviewed it. A pull request's Reviewers row shows each with where their
+review stands: pending, approved, changes requested, commented, dismissed
+(or declined on Azure DevOps). Teams can be asked on GitHub (the teams
+with access to the repository) and Gitea and Forgejo (the organization's
+teams); Azure DevOps groups show but are asked on the web. A reviewer's
+menu takes back a request still pending (every host), asks someone who has reviewed to review again
+(GitHub, GitLab, Gitea and Forgejo) and dismisses an approval or a change
+request with a message (GitHub, Gitea and Forgejo).
+_Avoid_: Approver (one who approved), assignee
+
 **Run input**:
 A value a CI workflow or pipeline asks for when it's started by hand,
 declared in its file as the branch has it: `on.workflow_dispatch.inputs`

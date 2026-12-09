@@ -12,8 +12,9 @@ use crate::{
     LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
     NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs,
-    StateFilter, TimelineEvent, Verdict, Workflow, attachment_markdown, count_lines, draft_title,
+    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, ReviewState,
+    Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow,
+    attachment_markdown, count_lines, draft_title,
     github::next_link,
     path_on_host, percent_encode,
     types::{image_bytes, image_request},
@@ -1361,7 +1362,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        usernames: &'a [String],
+        reviewers: &'a [Reviewer],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.send_json(
@@ -1371,7 +1372,129 @@ impl<C: HttpClient> Provider for Gitea<C> {
                     "{}/pulls/{number}/requested_reviewers",
                     self.repo_url(full_name)?
                 ),
-                &json!({ "reviewers": usernames }),
+                &reviewers_body(reviewers),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_request_team_reviews(&self) -> bool {
+        true
+    }
+
+    /// The organization teams with access to the repository; a
+    /// repository a user owns has none.
+    fn reviewer_teams<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Reviewer>>> {
+        Box::pin(async move {
+            let teams: Option<Vec<TeamBody>> = match self
+                .get(token, format!("{}/teams", self.repo_url(full_name)?))
+                .await
+            {
+                Ok(teams) => teams,
+                Err(Error::NotFound) => None,
+                Err(error) => return Err(error),
+            };
+            Ok(teams
+                .unwrap_or_default()
+                .into_iter()
+                .map(|team| Reviewer::team(team.name))
+                .collect())
+        })
+    }
+
+    /// Each person's or team's latest review: Gitea keeps a review request
+    /// as a review too (`REQUEST_REVIEW`).
+    fn reviewer_states<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<ReviewerStatus>>>> {
+        Box::pin(async move {
+            let reviews: Vec<ReviewBody> = self
+                .newest_pages(
+                    token,
+                    format!(
+                        "{}/pulls/{number}/reviews?limit=50",
+                        self.repo_url(full_name)?
+                    ),
+                )
+                .await?;
+            Ok(Some(crate::types::fold_reviews(
+                reviews.into_iter().filter_map(ReviewBody::into_entry),
+            )))
+        })
+    }
+
+    fn can_remove_reviewers(&self) -> bool {
+        true
+    }
+
+    fn remove_reviewer<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send_json(
+                Request::delete_with,
+                token,
+                format!(
+                    "{}/pulls/{number}/requested_reviewers",
+                    self.repo_url(full_name)?
+                ),
+                &reviewers_body(std::slice::from_ref(reviewer)),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_rerequest_reviews(&self) -> bool {
+        true
+    }
+
+    /// Asking again is the same request: Gitea adds a new request for
+    /// anyone whose latest review isn't one.
+    fn rerequest_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.request_reviewers(token, full_name, number, std::slice::from_ref(reviewer))
+    }
+
+    fn can_dismiss_reviews(&self) -> bool {
+        true
+    }
+
+    fn dismiss_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        review_id: &'a str,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send_json(
+                Request::post,
+                token,
+                format!(
+                    "{}/pulls/{number}/reviews/{}/dismissals",
+                    self.repo_url(full_name)?,
+                    percent_encode(review_id)
+                ),
+                &json!({ "message": message }),
             )
             .await?;
             Ok(())
@@ -2489,6 +2612,68 @@ struct User {
     avatar_url: Option<String>,
 }
 
+/// An organization team, as review requests name it.
+#[derive(Deserialize)]
+struct TeamBody {
+    name: String,
+}
+
+/// One of a pull request's reviews, or a request for one.
+#[derive(Deserialize)]
+struct ReviewBody {
+    id: u64,
+    user: Option<User>,
+    team: Option<TeamBody>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    dismissed: bool,
+}
+
+impl ReviewBody {
+    fn into_entry(self) -> Option<crate::types::ReviewEntry> {
+        let state = match self.state.as_str() {
+            _ if self.dismissed => ReviewState::Dismissed,
+            "APPROVED" => ReviewState::Approved,
+            "REQUEST_CHANGES" => ReviewState::ChangesRequested,
+            "COMMENT" => ReviewState::Commented,
+            "REQUEST_REVIEW" => ReviewState::Requested,
+            // A review still being written, the account's own.
+            _ => return None,
+        };
+        let (reviewer, display_name, avatar_url) = match (self.team, self.user) {
+            (Some(team), _) => (Reviewer::team(team.name), None, None),
+            (None, Some(user)) => (
+                Reviewer::Person(user.login),
+                user.full_name.filter(|n| !n.is_empty()),
+                user.avatar_url,
+            ),
+            (None, None) => return None,
+        };
+        Some(crate::types::ReviewEntry {
+            reviewer,
+            display_name,
+            avatar_url,
+            state,
+            id: Some(self.id.to_string()),
+        })
+    }
+}
+
+/// The body that asks or stops asking `reviewers`: people by login,
+/// teams by name.
+fn reviewers_body(reviewers: &[Reviewer]) -> serde_json::Value {
+    let (teams, people): (Vec<&Reviewer>, Vec<&Reviewer>) =
+        reviewers.iter().partition(|r| r.is_team());
+    let mut body = json!({
+        "reviewers": people.iter().map(|r| r.key()).collect::<Vec<_>>(),
+    });
+    if !teams.is_empty() {
+        body["team_reviewers"] = json!(teams.iter().map(|r| r.key()).collect::<Vec<_>>());
+    }
+    body
+}
+
 #[derive(Deserialize)]
 struct Titled {
     title: String,
@@ -2782,6 +2967,9 @@ struct Pull {
     labels: Vec<LabelBody>,
     #[serde(default)]
     requested_reviewers: Option<Vec<User>>,
+    /// Since Gitea 1.23.
+    #[serde(default)]
+    requested_reviewers_teams: Option<Vec<TeamBody>>,
     #[serde(default)]
     assignees: Option<Vec<User>>,
     milestone: Option<MilestoneBody>,
@@ -2840,7 +3028,13 @@ impl Pull {
                 .requested_reviewers
                 .unwrap_or_default()
                 .into_iter()
-                .map(|r| r.login)
+                .map(|r| Reviewer::Person(r.login))
+                .chain(
+                    self.requested_reviewers_teams
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|team| Reviewer::team(team.name)),
+                )
                 .collect(),
             assignees: logins(self.assignees),
             milestone: self.milestone.map(MilestoneBody::into_milestone),

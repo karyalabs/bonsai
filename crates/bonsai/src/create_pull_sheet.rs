@@ -166,8 +166,14 @@ pub async fn apply_extras(
     for part in extras.parts() {
         let result = match part {
             Extra::Reviewers => {
+                let reviewers: Vec<bonsai_providers::Reviewer> = extras
+                    .reviewers
+                    .iter()
+                    .cloned()
+                    .map(bonsai_providers::Reviewer::Person)
+                    .collect();
                 provider
-                    .request_reviewers(api, full_name, number, &extras.reviewers)
+                    .request_reviewers(api, full_name, number, &reviewers)
                     .await
             }
             Extra::Assignees => {

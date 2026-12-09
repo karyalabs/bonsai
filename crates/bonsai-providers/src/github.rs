@@ -13,8 +13,9 @@ use crate::{
     Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll,
     NotificationSubject, Page, PendingApproval, Person, Provider, ProviderKind, PullCommit,
     PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
-    RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs, StateFilter,
-    TimelineEvent, Verdict, Workflow, form_encode, path_on_host, percent_encode,
+    RepositoryQuery, RepositoryScope, Request, Response, Result, ReviewState, Reviewer,
+    ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow, form_encode,
+    path_on_host, percent_encode,
     token::{self, Expiry, TokenInfo, TokenKind},
     types::{image_bytes, image_request},
     url_on_host,
@@ -2291,7 +2292,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        usernames: &'a [String],
+        reviewers: &'a [Reviewer],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.send(
@@ -2300,7 +2301,195 @@ impl<C: HttpClient> Provider for GitHub<C> {
                         "{}/pulls/{number}/requested_reviewers",
                         self.repo_url(full_name)?
                     ),
-                    json!({ "reviewers": usernames }).to_string(),
+                    reviewers_body(reviewers).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_request_team_reviews(&self) -> bool {
+        true
+    }
+
+    /// The teams with access to the repository that the account can see.
+    /// A repository a user owns has none.
+    fn reviewer_teams<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Reviewer>>> {
+        Box::pin(async move {
+            let url = format!("{}/teams?per_page=100", self.repo_url(full_name)?);
+            let teams: Vec<TeamBody> = match self.send(Request::get(url), Some(token)).await {
+                Ok(response) => self.parse(&response.body)?,
+                Err(Error::NotFound) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+            Ok(teams.into_iter().map(TeamBody::into_reviewer).collect())
+        })
+    }
+
+    /// Who is asked now (users and teams), and each reviewer's latest
+    /// review, oldest reviewer first.
+    fn reviewer_states<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<ReviewerStatus>>>> {
+        Box::pin(async move {
+            let pull = format!("{}/pulls/{number}", self.repo_url(full_name)?);
+            let response = self
+                .send(
+                    Request::get(format!("{pull}/requested_reviewers")),
+                    Some(token),
+                )
+                .await?;
+            let requested: RequestedReviewers = self.parse(&response.body)?;
+            let mut reviews = Vec::new();
+            for page in self
+                .pages(token, format!("{pull}/reviews?per_page=100"))
+                .await?
+            {
+                reviews.extend(self.parse::<Vec<ReviewBody>>(&page.body)?);
+            }
+            let mut standing =
+                crate::types::fold_reviews(reviews.into_iter().filter_map(|review| {
+                    let user = review.user?;
+                    let state = match review.state.as_str() {
+                        "APPROVED" => ReviewState::Approved,
+                        "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
+                        "COMMENTED" => ReviewState::Commented,
+                        "DISMISSED" => ReviewState::Dismissed,
+                        // A review still being written, the account's own.
+                        _ => return None,
+                    };
+                    Some(crate::types::ReviewEntry {
+                        reviewer: Reviewer::Person(user.login),
+                        display_name: None,
+                        avatar_url: user.avatar_url,
+                        state,
+                        id: Some(review.id.to_string()),
+                    })
+                }));
+            let asked = requested
+                .users
+                .into_iter()
+                .map(|user| (Reviewer::Person(user.login), user.avatar_url))
+                .chain(
+                    requested
+                        .teams
+                        .into_iter()
+                        .map(|team| (team.into_reviewer(), None)),
+                );
+            for (reviewer, avatar_url) in asked {
+                match standing.iter_mut().find(|s| s.reviewer.same_as(&reviewer)) {
+                    Some(found) => found.state = ReviewState::Requested,
+                    None => standing.push(ReviewerStatus {
+                        avatar_url,
+                        ..ReviewerStatus::requested(reviewer)
+                    }),
+                }
+            }
+            Ok(Some(standing))
+        })
+    }
+
+    fn can_remove_reviewers(&self) -> bool {
+        true
+    }
+
+    fn remove_reviewer<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // `reviewers` is required, even when only a team goes.
+            self.send(
+                Request::delete_with(
+                    format!(
+                        "{}/pulls/{number}/requested_reviewers",
+                        self.repo_url(full_name)?
+                    ),
+                    reviewers_body(std::slice::from_ref(reviewer)).to_string(),
+                )
+                .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn can_rerequest_reviews(&self) -> bool {
+        true
+    }
+
+    /// Re-requests the review (`requested_reviewers/rerequest`); a server
+    /// without that endpoint takes the plain request, which asks again.
+    fn rerequest_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/pulls/{number}/requested_reviewers",
+                self.repo_url(full_name)?
+            );
+            let body = reviewers_body(std::slice::from_ref(reviewer)).to_string();
+            let again = self
+                .send(
+                    Request::post(format!("{url}/rerequest"), body.clone())
+                        .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await;
+            match again {
+                Ok(_) => Ok(()),
+                Err(Error::NotFound) => {
+                    self.send(
+                        Request::post(url, body).header("Content-Type", "application/json"),
+                        Some(token),
+                    )
+                    .await?;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn can_dismiss_reviews(&self) -> bool {
+        true
+    }
+
+    fn dismiss_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        review_id: &'a str,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.send(
+                Request::put(
+                    format!(
+                        "{}/pulls/{number}/reviews/{}/dismissals",
+                        self.repo_url(full_name)?,
+                        percent_encode(review_id)
+                    ),
+                    json!({ "message": message, "event": "DISMISS" }).to_string(),
                 )
                 .header("Content-Type", "application/json"),
                 Some(token),
@@ -3269,6 +3458,59 @@ impl Author {
     }
 }
 
+/// A team, as review requests and a repository's teams name it.
+#[derive(Deserialize)]
+struct TeamBody {
+    name: String,
+    slug: String,
+}
+
+impl TeamBody {
+    fn into_reviewer(self) -> Reviewer {
+        Reviewer::Team {
+            slug: self.slug,
+            name: self.name,
+        }
+    }
+}
+
+/// Who a pull request's review is asked of now.
+#[derive(Deserialize)]
+struct RequestedReviewers {
+    #[serde(default)]
+    users: Vec<Author>,
+    #[serde(default)]
+    teams: Vec<TeamBody>,
+}
+
+/// One of a pull request's reviews.
+#[derive(Deserialize)]
+struct ReviewBody {
+    id: u64,
+    user: Option<Author>,
+    state: String,
+}
+
+/// The body that asks or stops asking `reviewers`: people by login,
+/// teams by slug.
+fn reviewers_body(reviewers: &[Reviewer]) -> serde_json::Value {
+    let people: Vec<&str> = reviewers
+        .iter()
+        .filter(|r| !r.is_team())
+        .map(Reviewer::key)
+        .collect();
+    let teams: Vec<&str> = reviewers
+        .iter()
+        .filter(|r| r.is_team())
+        .map(Reviewer::key)
+        .collect();
+    let mut body = json!({ "reviewers": people });
+    if !teams.is_empty() {
+        body["team_reviewers"] = json!(teams);
+    }
+    body
+}
+
 #[derive(Deserialize)]
 struct LabelBody {
     name: String,
@@ -3724,6 +3966,8 @@ struct Pull {
     #[serde(default)]
     requested_reviewers: Vec<Author>,
     #[serde(default)]
+    requested_teams: Vec<TeamBody>,
+    #[serde(default)]
     assignees: Vec<Author>,
     milestone: Option<MilestoneBody>,
     comments: Option<u32>,
@@ -3777,7 +4021,12 @@ impl Pull {
             reviewers: self
                 .requested_reviewers
                 .into_iter()
-                .map(|r| r.login)
+                .map(|r| Reviewer::Person(r.login))
+                .chain(
+                    self.requested_teams
+                        .into_iter()
+                        .map(TeamBody::into_reviewer),
+                )
                 .collect(),
             assignees: self.assignees.into_iter().map(|a| a.login).collect(),
             milestone: self.milestone.map(MilestoneBody::into_milestone),

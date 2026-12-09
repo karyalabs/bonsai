@@ -108,6 +108,15 @@ impl Request {
         }
     }
 
+    /// A DELETE that carries a body, such as the reviewers it takes off.
+    #[must_use]
+    pub fn delete_with(url: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            body: body.into(),
+            ..Self::delete(url)
+        }
+    }
+
     pub fn post(url: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
         Self {
             method: Method::Post,
