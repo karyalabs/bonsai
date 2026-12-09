@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use bonsai_git::{Git, Repository};
 use bonsai_keychain::{MemoryStore, TokenStore};
-use bonsai_providers::{BoxFuture, ConditionalClient, HttpClient, Method, Request, Response};
+use bonsai_providers::{
+    BoxFuture, ConditionalClient, HttpClient, Method, Person, Request, Response,
+};
 
 use gpui_kit::TestAppContext;
 
@@ -14,7 +16,7 @@ use super::{ada, ada_on_gitlab, git, pull, setup};
 use crate::{
     accounts::accounts_path,
     commands,
-    hosted::{HostedEnv, HostedView},
+    hosted::{Candidates, HostedEnv, HostedView},
     session::Session,
 };
 
@@ -31,6 +33,8 @@ struct Seen {
 /// `ETag` of the body, and 304 when the request names that `ETag`.
 struct Host {
     routes: Vec<(&'static str, String)>,
+    /// Paths answered 500 the next time they're asked for.
+    failing: Mutex<Vec<&'static str>>,
     seen: Mutex<Vec<Seen>>,
 }
 
@@ -38,8 +42,14 @@ impl Host {
     fn new(routes: Vec<(&'static str, String)>) -> Arc<Self> {
         Arc::new(Self {
             routes,
+            failing: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Answers the next request whose path ends with `path` with an error.
+    fn fail_once(&self, path: &'static str) {
+        self.failing.lock().unwrap().push(path);
     }
 
     fn take(&self) -> Vec<Seen> {
@@ -78,21 +88,35 @@ impl HttpClient for Host {
             body.hash(&mut hasher);
             hasher.finish()
         });
-        let not_modified = request.method == Method::Get
+        let failed = {
+            let mut failing = self.failing.lock().unwrap();
+            let found = failing.iter().position(|key| path.ends_with(key));
+            found.map(|i| failing.remove(i)).is_some()
+        };
+        let not_modified = !failed
+            && request.method == Method::Get
             && request.header_value("If-None-Match") == Some(etag.as_str());
         self.seen.lock().unwrap().push(Seen {
             method: request.method,
             url: request.url.clone(),
             not_modified,
         });
-        let response = Response {
-            status: if not_modified { 304 } else { 200 },
-            headers: vec![("ETag".to_owned(), etag)],
-            body: if not_modified {
-                Vec::new()
-            } else {
-                body.into_bytes()
-            },
+        let response = if failed {
+            Response {
+                status: 500,
+                headers: Vec::new(),
+                body: br#"{"message":"Server Error"}"#.to_vec(),
+            }
+        } else {
+            Response {
+                status: if not_modified { 304 } else { 200 },
+                headers: vec![("ETag".to_owned(), etag)],
+                body: if not_modified {
+                    Vec::new()
+                } else {
+                    body.into_bytes()
+                },
+            }
         };
         // Each answer takes a turn to come, as over a network, so what's
         // asked at once is in flight at once.
@@ -339,12 +363,11 @@ fn opening_a_github_pull_request(cx: &mut TestAppContext) {
         ["linus"]
     );
     // Opened again, it has them; so has the assignees menu.
-    cx.update(|window, cx| {
-        menu.update(cx, |menu, cx| {
-            menu.close(false, window, cx);
-            menu.open(window, cx);
-        });
-    });
+    cx.update(|window, cx| menu.update(cx, |menu, cx| menu.close(false, window, cx)));
+    settle(cx);
+    cx.update(|window, cx| menu.update(cx, |menu, cx| menu.open(window, cx)));
+    settle(cx);
+    assert!(cx.update(|_, cx| menu.read(cx).is_open()));
     view.update(cx, HostedView::load_assignee_choices);
     settle(cx);
     assert_eq!(asked(&host.take(), api), Vec::<String>::new());
@@ -451,6 +474,113 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
     view.update(cx, HostedView::load_reviewer_choices);
     settle(cx);
     assert_eq!(asked(&host.take(), api), Vec::<String>::new());
+}
+
+/// A pull request on GitHub whose people are `linus`, the list holding
+/// #1 alone.
+fn one_github_pull() -> Arc<Host> {
+    Host::new(vec![
+        (
+            "/repos/ada/engine/pulls?",
+            format!("[{}]", pull(1, "feature", "ada/engine", false)),
+        ),
+        ("/pulls/1", pull(1, "feature", "ada/engine", false)),
+        ("/assignees", r#"[{"login":"linus"}]"#.to_owned()),
+        (
+            "/repos/ada/engine",
+            r#"{"delete_branch_on_merge":false}"#.to_owned(),
+        ),
+        ("/graphql", r#"{"data":{}}"#.to_owned()),
+    ])
+}
+
+/// How many times `seen` asks who can be assigned.
+fn assignee_reads(seen: &[Seen]) -> usize {
+    seen.iter()
+        .filter(|s| {
+            s.url
+                .split('?')
+                .next()
+                .unwrap_or_default()
+                .ends_with("/assignees")
+        })
+        .count()
+}
+
+#[gpui_kit::test]
+fn a_menu_whose_people_failed_reads_them_again_as_it_reopens(cx: &mut TestAppContext) {
+    let host = one_github_pull();
+    let (view, cx, _dir, _) = open_list(cx, "https://github.com/ada/engine.git", false, &host);
+    host.fail_once("/assignees");
+    let menu = view.read_with(cx, |view, _| view.reviewers_menu().clone());
+    cx.update(|window, cx| menu.update(cx, |menu, cx| menu.open(window, cx)));
+    settle(cx);
+    assert_eq!(assignee_reads(&host.take()), 1);
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.candidates().cloned()),
+        Some(Candidates::Failed(_))
+    ));
+    // Not while it stays open.
+    view.update(cx, |_, cx| cx.notify());
+    settle(cx);
+    assert_eq!(assignee_reads(&host.take()), 0);
+    // Closed and opened again, it tries again.
+    cx.update(|window, cx| menu.update(cx, |menu, cx| menu.close(false, window, cx)));
+    settle(cx);
+    assert_eq!(assignee_reads(&host.take()), 0);
+    cx.update(|window, cx| menu.update(cx, |menu, cx| menu.open(window, cx)));
+    settle(cx);
+    assert_eq!(assignee_reads(&host.take()), 1);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.candidates().cloned()),
+        Some(Candidates::Loaded(vec![Person {
+            username: "linus".into(),
+            display_name: None,
+            avatar_url: None,
+        }]))
+    );
+}
+
+#[gpui_kit::test]
+fn an_at_in_a_comment_offers_the_people_once_read(cx: &mut TestAppContext) {
+    let host = one_github_pull();
+    let (view, cx, _dir, _) = open_list(cx, "https://github.com/ada/engine.git", false, &host);
+    let comment_box = view
+        .read_with(cx, |view, _| view.comment_box().cloned())
+        .expect("the comment box is drawn");
+    let type_text = |text: &'static str, cx: &mut gpui_kit::VisualTestContext| {
+        cx.update(|window, cx| {
+            comment_box.update(cx, |state, cx| state.set_value(text, window, cx));
+        });
+    };
+    let offered = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.update(|_, cx| {
+            comment_box
+                .read(cx)
+                .highlighted_suggestion()
+                .map(|suggestion| suggestion.value.to_string())
+        })
+    };
+    // The first read fails.
+    host.fail_once("/assignees");
+    type_text("@", cx);
+    settle(cx);
+    assert_eq!(assignee_reads(&host.take()), 1);
+    // Typing on after the `@` doesn't ask again.
+    type_text("@l", cx);
+    settle(cx);
+    type_text("@li", cx);
+    settle(cx);
+    assert_eq!(assignee_reads(&host.take()), 0);
+    // Another `@` does; typed on while they're read, it offers them as
+    // they come.
+    type_text("", cx);
+    type_text("@", cx);
+    type_text("@lin", cx);
+    assert_eq!(offered(cx), None);
+    settle(cx);
+    assert_eq!(assignee_reads(&host.take()), 1);
+    assert_eq!(offered(cx).as_deref(), Some("@linus"));
 }
 
 /// How many requests for the open issues `seen` holds.

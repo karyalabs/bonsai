@@ -284,9 +284,14 @@ impl<T> OpenPage<T> {
     /// `full_name` under a minute ago.
     #[must_use]
     pub fn get(&self, full_name: &str, account: &str) -> Option<(&Page<T>, Instant)> {
+        self.get_at(full_name, account, Instant::now())
+    }
+
+    /// [`Self::get`], as of `now`.
+    fn get_at(&self, full_name: &str, account: &str, now: Instant) -> Option<(&Page<T>, Instant)> {
         (self.full_name == full_name
             && self.account == account
-            && self.read_at.elapsed() < Self::FRESH)
+            && now.saturating_duration_since(self.read_at) < Self::FRESH)
             .then_some((&self.page, self.read_at))
     }
 }
@@ -567,6 +572,8 @@ pub struct HostedView {
     composer: Option<Entity<TextareaState>>,
     /// The box around it that offers people for `@` and items for `#`.
     comment_box: Option<Entity<ComposerState>>,
+    /// What follows the `@` the comment's caret is in, while it is.
+    mention_query: Option<SharedString>,
     /// The item whose comment the composer holds, and the unsent comments
     /// of the others, so a draft stays with the item it was written for.
     composer_for: Option<u64>,
@@ -845,6 +852,7 @@ impl HostedView {
             action_error: None,
             composer: None,
             comment_box: None,
+            mention_query: None,
             composer_for: None,
             unsent: std::collections::HashMap::new(),
             attaching: std::collections::HashMap::new(),
@@ -1011,8 +1019,16 @@ impl HostedView {
             self.files_head.clear();
             self.line_comments.clear();
             self.file_facts.clear();
-            // Another repository has its own.
+            // Another repository has its own, and another account may
+            // see others; a read still out for the old one is dropped.
             self.forget_code_owners();
+            self.candidates = None;
+            self.teams = None;
+            self.milestones = None;
+            self.owners_wanted = None;
+            self.reviewers_menu_for = None;
+            self.assignees_menu_for = None;
+            self.milestone_menu_for = None;
             self.commits.clear();
             self.checks.clear();
             self.load_unsent(cx);
@@ -1229,5 +1245,38 @@ mod tests {
         };
         assert_eq!(target.connected, cloud);
         assert_eq!(target.full_name, "fabrikam/Fiber/app");
+    }
+
+    #[test]
+    fn a_kept_open_page_is_for_its_repository_and_account_for_a_minute() {
+        let read_at = Instant::now();
+        let kept = OpenPage::new(
+            "ada/engine".into(),
+            "github.com/ada".into(),
+            read_at,
+            Page {
+                items: vec![1_u64, 2],
+                next: None,
+            },
+        );
+        let (page, at) = kept
+            .get_at("ada/engine", "github.com/ada", read_at)
+            .expect("just read");
+        assert_eq!(page.items, [1, 2]);
+        assert_eq!(at, read_at);
+        let later = read_at + Duration::from_secs(59);
+        assert!(kept.get_at("ada/engine", "github.com/ada", later).is_some());
+        // Another repository, or another account.
+        assert!(
+            kept.get_at("ada/other", "github.com/ada", read_at)
+                .is_none()
+        );
+        assert!(
+            kept.get_at("ada/engine", "github.com/grace", read_at)
+                .is_none()
+        );
+        // Over a minute old.
+        let old = read_at + Duration::from_secs(61);
+        assert!(kept.get_at("ada/engine", "github.com/ada", old).is_none());
     }
 }

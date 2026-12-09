@@ -108,6 +108,12 @@ impl HostedView {
         self.composer.as_ref()
     }
 
+    /// The new comment's box, with its suggestions.
+    #[cfg(test)]
+    pub(crate) fn comment_box(&self) -> Option<&Entity<ComposerState>> {
+        self.comment_box.as_ref()
+    }
+
     pub(super) fn ensure_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.composer.is_none() {
             let comment_box = cx.new(|cx| {
@@ -120,11 +126,23 @@ impl HostedView {
             cx.subscribe(&comment_box, |this, comment_box, event, cx| match event {
                 ComposerEvent::Autocomplete { trigger, query } => {
                     if *trigger == '@' {
-                        // Offers who can be assigned too, once read.
-                        this.load_assignee_choices(cx);
+                        this.mention_query = Some(query.clone());
+                        // Offers who can be assigned too, once read: a
+                        // read that failed is tried again as an `@` starts,
+                        // not with every key after it.
+                        if query.is_empty()
+                            || !matches!(this.candidates, Some(Candidates::Failed(_)))
+                        {
+                            this.load_assignee_choices(cx);
+                        }
+                    } else {
+                        this.mention_query = None;
                     }
                     let suggestions = this.suggestions(*trigger, query);
                     comment_box.update(cx, |state, cx| state.set_suggestions(suggestions, cx));
+                }
+                ComposerEvent::AutocompleteClosed | ComposerEvent::Accept { .. } => {
+                    this.mention_query = None;
                 }
                 ComposerEvent::Change => cx.notify(),
                 _ => {}
@@ -167,6 +185,18 @@ impl HostedView {
             cx.observe(&composer, |_, _, cx| cx.notify()).detach();
             self.line_composer = Some(composer);
         }
+    }
+
+    /// Offers the people again for the `@` the comment's caret is in,
+    /// after they were read.
+    pub(super) fn refresh_mentions(&mut self, cx: &mut Context<Self>) {
+        let (Some(query), Some(comment_box)) =
+            (self.mention_query.clone(), self.comment_box.clone())
+        else {
+            return;
+        };
+        let suggestions = self.suggestions('@', &query);
+        comment_box.update(cx, |state, cx| state.set_suggestions(suggestions, cx));
     }
 
     /// What the comment box offers after `@` (people) or `#` (pull

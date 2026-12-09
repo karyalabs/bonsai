@@ -196,6 +196,9 @@ impl HostedView {
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.reviewer_teams(&api, &target.full_name).await;
             let _ = this.update(cx, |this, cx| {
+                if this.target() != Some(&target) {
+                    return;
+                }
                 this.teams = Some(match result {
                     Ok(teams) => Teams::Loaded(teams),
                     Err(error) => Teams::Failed(error.to_string().into()),

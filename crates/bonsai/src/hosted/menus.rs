@@ -119,12 +119,18 @@ impl HostedView {
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.reviewer_candidates(&api, &target.full_name).await;
             let _ = this.update(cx, |this, cx| {
+                // Read for a remote or account no longer shown.
+                if this.target() != Some(&target) {
+                    return;
+                }
                 this.candidates = Some(match result {
                     Ok(people) => Candidates::Loaded(people),
                     Err(error) => Candidates::Failed(error.to_string().into()),
                 });
                 this.reviewers_menu_for = None;
                 this.assignees_menu_for = None;
+                // An `@` typed while they were read offers them now.
+                this.refresh_mentions(cx);
                 cx.notify();
             });
         }));
@@ -381,6 +387,9 @@ impl HostedView {
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.milestones(&api, &target.full_name).await;
             let _ = this.update(cx, |this, cx| {
+                if this.target() != Some(&target) {
+                    return;
+                }
                 this.milestones = Some(match result {
                     Ok(milestones) => Milestones::Loaded(milestones),
                     Err(error) => Milestones::Failed(error.to_string().into()),
