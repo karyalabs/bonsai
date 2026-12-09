@@ -462,7 +462,7 @@ impl AccountsSheet {
 
     fn check(&mut self, connected: Connected, cx: &mut Context<Self>) {
         let key = connected.key();
-        let Some(token) = self.accounts.token(&connected) else {
+        let Some(token) = self.replay_token(&connected) else {
             self.statuses.insert(key, Status::Missing);
             return;
         };
@@ -487,9 +487,17 @@ impl AccountsSheet {
         }));
     }
 
+    /// The account's token, or an empty one while requests are replayed
+    /// (debug builds, for screenshots).
+    fn replay_token(&self, connected: &Connected) -> Option<Secret> {
+        self.accounts
+            .token(connected)
+            .or_else(|| crate::http::replaying().then(|| Secret::new("")))
+    }
+
     /// Asks the account's host what its token may do and until when.
     fn read_token_info(&mut self, connected: &Connected, cx: &mut Context<Self>) {
-        let Some(token) = self.accounts.token(connected) else {
+        let Some(token) = self.replay_token(connected) else {
             return;
         };
         let key = connected.key();
