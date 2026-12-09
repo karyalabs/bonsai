@@ -3,7 +3,7 @@
 //! off) or passed (off unless Settings turns it on).
 //!
 //! Bonsai's own pushes are recorded here ([`record_push`]) with the
-//! branch's head and when; only those heads are watched, and only for
+//! branch's head as it was pushed and when; only those heads are watched, and only for
 //! [`WATCH_FOR`] after the push. [`CiWatch`] turns each reading of a
 //! head's CI into at most one notification per head and outcome, and none
 //! for a run it first sees already finished, unless the run started after
@@ -67,33 +67,51 @@ impl PushLog {
 
 static PUSHES: Mutex<PushLog> = Mutex::new(PushLog { pushes: Vec::new() });
 
-/// Records that `request`'s branch was pushed from `repository`, at the
-/// commit it is at now. Called on the operation's thread right after the
-/// push succeeds.
-pub fn record_push(repository: &Repository, request: &PushRequest) {
+/// A branch about to be pushed, at the commit it is at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pushing {
+    root: PathBuf,
+    branch: String,
+    sha: String,
+}
+
+/// The commit `request`'s branch is at in `repository`. Called on the
+/// operation's thread right before the push, since a commit made while
+/// the push runs moves the branch past what went to the remote.
+#[must_use]
+pub fn pushing(repository: &Repository, request: &PushRequest) -> Option<Pushing> {
     let git = repository.git();
-    let Ok(output) = git.run(
-        &git.command([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{}^{{commit}}", request.branch),
-        ])
-        .cwd(repository.root()),
-    ) else {
+    let output = git
+        .run(
+            &git.command([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{}^{{commit}}", request.branch),
+            ])
+            .cwd(repository.root()),
+        )
+        .ok()?;
+    let sha = output.stdout_lossy().trim().to_owned();
+    (!sha.is_empty()).then(|| Pushing {
+        root: repository.root().to_path_buf(),
+        branch: request.branch.clone(),
+        sha,
+    })
+}
+
+/// Records that the push of `pushing` succeeded, to watch its CI.
+pub fn record_push(pushing: Option<Pushing>) {
+    let Some(pushing) = pushing else {
         return;
     };
-    let sha = output.stdout_lossy().trim().to_owned();
-    if sha.is_empty() {
-        return;
-    }
     PUSHES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .record(Push {
-            root: repository.root().to_path_buf(),
-            branch: request.branch.clone(),
-            sha,
+            root: pushing.root,
+            branch: pushing.branch,
+            sha: pushing.sha,
             at: Instant::now(),
             wall: SystemTime::now(),
         });
@@ -167,6 +185,17 @@ impl CiWatch {
         };
         (was_running && wanted && self.told.insert((reading.sha.clone(), outcome)))
             .then_some(outcome)
+    }
+
+    /// Whether the CI on `sha` was last read finished, so it needn't be
+    /// read every minute any more. A run started again shows at the next
+    /// ordinary read.
+    #[must_use]
+    pub fn finished(&self, sha: &str) -> bool {
+        matches!(
+            self.seen.get(sha),
+            Some(CheckState::Failure | CheckState::Success)
+        )
     }
 }
 

@@ -2,8 +2,8 @@
 //! going, for the title bar. Read from the hosted remote's account when the
 //! branch changes, after a push, pull or fetch, and at most once a minute
 //! otherwise; every minute while the branch's head was pushed from Bonsai
-//! in the last six hours, to say when its CI finishes (see
-//! [`crate::ci_notify`]).
+//! in the last six hours and its CI hasn't finished, to say when it does
+//! (see [`crate::ci_notify`]).
 
 use std::{
     collections::HashMap,
@@ -156,8 +156,9 @@ impl BranchPull {
             failed: settings.notify_ci_failed,
             passed: settings.notify_ci_passed,
         };
-        let watching = push.is_some() && (wants.failed || wants.passed);
-        let push = push.filter(|_| watching);
+        let push = push.filter(|_| wants.failed || wants.passed);
+        // Every minute only until the pushed head's CI finishes.
+        let watching = push.as_ref().is_some_and(|p| !self.ci.finished(&p.sha));
         self.watch_task = watching.then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -165,7 +166,9 @@ impl BranchPull {
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.watch_task = None;
-                    this.refresh(false, cx);
+                    // Forced: a read still unanswered after a minute
+                    // would otherwise end the watch.
+                    this.refresh(true, cx);
                 });
             })
         });

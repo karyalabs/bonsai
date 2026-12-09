@@ -42,6 +42,24 @@ fn tells_when_a_running_head_fails() {
 }
 
 #[test]
+fn a_head_is_finished_once_its_ci_failed_or_passed() {
+    let mut watch = CiWatch::default();
+    let push = push("abc");
+    assert!(!watch.finished("abc"));
+    watch.observe(&push, &reading("abc", CheckState::Pending), BOTH);
+    assert!(!watch.finished("abc"));
+    // Only runs waiting for approval: one may still start.
+    watch.observe(&push, &reading("abc", CheckState::Skipped), BOTH);
+    assert!(!watch.finished("abc"));
+    watch.observe(&push, &reading("abc", CheckState::Failure), BOTH);
+    assert!(watch.finished("abc"));
+    // Started again.
+    watch.observe(&push, &reading("abc", CheckState::Pending), BOTH);
+    assert!(!watch.finished("abc"));
+    assert!(!watch.finished("def"));
+}
+
+#[test]
 fn says_nothing_for_a_run_first_seen_finished() {
     let mut watch = CiWatch::default();
     let push = push("abc");

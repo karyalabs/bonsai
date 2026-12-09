@@ -2727,10 +2727,18 @@ impl Workspace {
                     this.show_ci_run(&target, cx);
                 }
             }),
-            cx.observe_window_activation(window, move |_, window, cx| {
+            cx.observe_window_activation(window, move |this, window, cx| {
                 let active = window.is_window_active();
                 if let Some(inbox) = crate::global_inbox::get(cx) {
                     inbox.update(cx, |inbox, cx| inbox.set_active(active, cx));
+                }
+                // A CI notification clicked while Bonsai was behind
+                // waits for the window it brings to the front.
+                if active {
+                    let opens = crate::ci_notify::opens(cx);
+                    if let Some(target) = opens.update(cx, |opens, _| opens.take_pending_open()) {
+                        this.show_ci_run(&target, cx);
+                    }
                 }
             }),
         ];

@@ -429,8 +429,9 @@ impl SyncBar {
             model.run_network(
                 name,
                 move |repository, progress, cancel| {
+                    let pushing = crate::ci_notify::pushing(repository, &request);
                     repository.push(&request, Some(progress), Some(cancel))?;
-                    crate::ci_notify::record_push(repository, &request);
+                    crate::ci_notify::record_push(pushing);
                     Ok(())
                 },
                 cx,
@@ -595,6 +596,7 @@ impl SyncBar {
                     let mut failed = Vec::new();
                     let mut pushed = 0;
                     for request in &requests {
+                        let pushing = crate::ci_notify::pushing(repository, request);
                         let result = if cancel.is_cancelled() {
                             Err(bonsai_git::Error::Cancelled)
                         } else {
@@ -602,7 +604,7 @@ impl SyncBar {
                         };
                         match result {
                             Ok(()) => {
-                                crate::ci_notify::record_push(repository, request);
+                                crate::ci_notify::record_push(pushing);
                                 pushed += 1;
                             }
                             Err(bonsai_git::Error::Cancelled) if pushed == 0 => {
@@ -647,10 +649,12 @@ impl SyncBar {
             model.run_network(
                 name,
                 move |repository, progress, cancel| {
+                    let pushing: Vec<_> = requests
+                        .iter()
+                        .map(|request| crate::ci_notify::pushing(repository, request))
+                        .collect();
                     repository.push_branches(&requests, Some(progress), Some(cancel))?;
-                    for request in &requests {
-                        crate::ci_notify::record_push(repository, request);
-                    }
+                    pushing.into_iter().for_each(crate::ci_notify::record_push);
                     Ok(())
                 },
                 cx,
