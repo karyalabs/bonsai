@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use bonsai_git::{Git, Repository};
+use bonsai_git::{Git, GrepQuery, Repository};
 
 fn git() -> Git {
     Git::locate(None).expect("git is installed")
@@ -134,4 +134,79 @@ fn searches_file_contents_in_the_work_tree_and_at_a_revision() {
     assert_eq!(exact.hits[0].text, "// Grind slowly");
     assert_eq!(repository.grep("grind", None, 100).unwrap().hits.len(), 0);
     assert_eq!(repository.grep("mill", None, 100).unwrap().hits.len(), 1);
+}
+
+#[test]
+fn searches_with_regular_expressions_and_whole_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = git();
+    let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+    std::fs::write(
+        dir.path().join("notes.txt"),
+        "TODO: grind\ntodo later\nmastodon\nFIXME now\ncount = 42\nxtodo todo\n",
+    )
+    .unwrap();
+    git.run(&git.command(["add", "."]).cwd(dir.path())).unwrap();
+
+    // Perl's syntax where Git has PCRE, else POSIX with Perl's classes.
+    for perl in [true, false] {
+        let lines = |query: GrepQuery| -> Vec<usize> {
+            repository
+                .grep_with(&query, perl, None, 100)
+                .unwrap()
+                .hits
+                .iter()
+                .map(|hit| hit.line)
+                .collect()
+        };
+        let regex = |text: &str| GrepQuery {
+            text: text.into(),
+            regex: true,
+            ..GrepQuery::default()
+        };
+        assert_eq!(lines(regex("todo|fixme")), [1, 2, 3, 4, 6], "{perl}");
+        assert_eq!(lines(regex("TODO|FIXME")), [1, 4], "capitals match case");
+        assert_eq!(lines(regex("[0-9]+$")), [5]);
+        assert_eq!(lines(regex(r"\d+")), [5], "{perl}");
+        // `\W` is no capital letter, so case is still ignored.
+        assert_eq!(lines(regex(r"todo\W")), [1, 2, 6], "{perl}");
+        assert_eq!(
+            lines(GrepQuery {
+                whole_word: true,
+                ..regex("to+do")
+            }),
+            [1, 2, 6],
+            "not mastodon, and xtodo's line for its second todo"
+        );
+        let error = repository
+            .grep_with(&regex("(grind"), perl, None, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("This isn't a valid regular expression: "),
+            "{error}"
+        );
+        assert!(!error.contains("-e option"), "{error}");
+    }
+    assert_eq!(
+        repository
+            .grep_for(
+                &GrepQuery {
+                    whole_word: true,
+                    ..GrepQuery::text("todo")
+                },
+                None,
+                100
+            )
+            .unwrap()
+            .hits
+            .len(),
+        3,
+        "not mastodon"
+    );
+    // Plain text keeps regex characters literal.
+    let literal = repository
+        .grep_for(&GrepQuery::text("todo|fixme"), None, 100)
+        .unwrap();
+    assert_eq!(literal.hits.len(), 0);
 }
