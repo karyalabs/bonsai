@@ -537,6 +537,8 @@ fn pushes_up_to_a_commit_keeping_later_ones_local() {
         two
     );
     assert_eq!(upstream(&s.a, "main"), Some(("origin/main".into(), 1, 0)));
+    let again = s.a.push_up_to("main", &two, None, None).unwrap_err();
+    assert!(again.to_string().contains("already has"), "{again}");
 
     // A commit not on the branch, and an upstream that moved on.
     run(s.a.root(), &["switch", "-qc", "side", "HEAD~2"]);
