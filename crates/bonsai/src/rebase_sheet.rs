@@ -16,7 +16,7 @@ use crate::{
     repository::RepositoryModel,
     ui::{
         dialog::{dialog_description, dialog_title},
-        input::InputEvent,
+        input::{Input, InputEvent, InputState},
         sortable::{Sortable, SortableGroup, SortableRow},
         textarea::{Textarea, TextareaState},
         theme::UiTheme,
@@ -54,6 +54,8 @@ pub struct RebaseSheet {
     /// The step whose message is open in the editor.
     editing: Option<usize>,
     message: Entity<TextareaState>,
+    /// The reworded commit's author, as `Name <email>`.
+    author: Entity<InputState>,
     /// Applied to commits once the steps load, from a History shortcut.
     preset: Vec<(Oid, RebaseAction)>,
     /// How many `fixup!` and `squash!` commits were lined up under their
@@ -109,6 +111,14 @@ impl RebaseSheet {
         })
         .detach();
         let message = cx.new(|cx| TextareaState::new(window, cx).rows(4));
+        let author = cx.new(|cx| InputState::new(window, cx).placeholder("Name <email>"));
+        cx.subscribe(&author, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.sync_message(cx);
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&message, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.sync_message(cx);
@@ -124,6 +134,7 @@ impl RebaseSheet {
             original: Vec::new(),
             editing: None,
             message,
+            author,
             preset,
             lined_up: 0,
         }
@@ -149,6 +160,7 @@ impl RebaseSheet {
             self.edit_message(index, window, cx);
         } else {
             step.new_message = None;
+            step.new_author = None;
             if self.editing == Some(index) {
                 self.editing = None;
             }
@@ -161,6 +173,10 @@ impl RebaseSheet {
         if let Some(step) = self.editing.and_then(|i| self.steps.get_mut(i)) {
             let text = self.message.read(cx).value().to_string();
             step.new_message = (text.trim() != step.message.trim()).then_some(text);
+            let author = self.author.read(cx).value().trim().to_owned();
+            // An empty field keeps the original author.
+            step.new_author =
+                (!author.is_empty() && author != step.author.trim()).then_some(author);
         }
     }
 
@@ -173,7 +189,13 @@ impl RebaseSheet {
             .new_message
             .clone()
             .unwrap_or_else(|| step.message.clone());
+        let author = step
+            .new_author
+            .clone()
+            .unwrap_or_else(|| step.author.clone());
         self.editing = Some(index);
+        self.author
+            .update(cx, |input, cx| input.set_value(author, window, cx));
         self.message.update(cx, |input, cx| {
             input.set_value(text, window, cx);
             input.focus(window, cx);
@@ -216,12 +238,21 @@ impl RebaseSheet {
                         .is_some_and(|m| m.trim().is_empty())
             })
             .map(|_| "A reworded commit needs a message.".to_owned())
+            .or_else(|| {
+                self.steps
+                    .iter()
+                    .filter_map(|s| s.new_author.as_deref())
+                    .find(|a| !is_identity(a))
+                    .map(|_| "An author looks like Name <name@example.com>.".to_owned())
+            })
     }
 
     fn changed(&self) -> bool {
         self.steps.iter().any(|s| {
             s.action != RebaseAction::Pick
-                && !(s.action == RebaseAction::Reword && s.new_message.is_none())
+                && !(s.action == RebaseAction::Reword
+                    && s.new_message.is_none()
+                    && s.new_author.is_none())
         }) || self.steps.iter().map(|s| &s.oid).ne(self.original.iter())
     }
 
@@ -446,9 +477,16 @@ impl Render for RebaseSheet {
                                 div()
                                     .text_xs()
                                     .text_color(c.muted_foreground)
-                                    .child(format!("New message for {short}")),
+                                    .child(format!("Message for {short}")),
                             )
-                            .child(Textarea::new(&self.message).aria_label("Commit message")),
+                            .child(Textarea::new(&self.message).aria_label("Commit message"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child("Author"),
+                            )
+                            .child(Input::new(&self.author).aria_label("Commit author")),
                     );
                 }
                 let kept = self
@@ -530,6 +568,22 @@ impl Render for RebaseSheet {
             .footer(cx),
         )
     }
+}
+
+/// Whether `text` reads as `Name <email>`: a name, then an email with an
+/// @ inside angle brackets, as Git's --author takes it.
+fn is_identity(text: &str) -> bool {
+    let Some((name, rest)) = text.split_once('<') else {
+        return false;
+    };
+    let Some(email) = rest.strip_suffix('>') else {
+        return false;
+    };
+    !name.trim().is_empty()
+        && email.contains('@')
+        && !email.contains(['<', '>'])
+        && !name.contains('>')
+        && !text.chars().any(char::is_control)
 }
 
 #[cfg(test)]
@@ -689,5 +743,15 @@ mod tests {
             ["Add logout", "Add login", "base"]
         );
         assert!(root.join("login-fix").exists());
+    }
+
+    #[test]
+    fn reads_name_and_email() {
+        assert!(is_identity("Ada Lovelace <ada@example.com>"));
+        assert!(!is_identity("Ada Lovelace"));
+        assert!(!is_identity("<ada@example.com>"));
+        assert!(!is_identity("Ada <ada>"));
+        assert!(!is_identity("Ada <ada@example.com> x"));
+        assert!(!is_identity("Ada\n <ada@example.com>"));
     }
 }

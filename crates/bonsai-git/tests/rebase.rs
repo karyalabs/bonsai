@@ -253,3 +253,62 @@ fn splits_a_commit_into_parts_and_continues() {
         ["base", "one", "two, part one", "three", "four", "five"]
     );
 }
+
+#[test]
+fn changes_a_commits_author_and_keeps_the_rest() {
+    let f = Fixture::new();
+    let base = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    let mut steps = f.repository.rebase_steps(Some(&base)).unwrap();
+    assert_eq!(steps[0].author, "Ada Lovelace <ada@example.com>");
+    // three gets a new author and keeps its message, even with four folded
+    // into it.
+    steps[0].action = RebaseAction::Reword;
+    steps[0].new_author = Some("Grace Hopper <grace@example.com>".into());
+    steps[1].action = RebaseAction::Fixup;
+
+    let result = f
+        .repository
+        .rebase_interactive(Some(&base), &steps)
+        .unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    let authors = f.run(&["log", "--format=%s|%an <%ae>|%cn", "-3"]);
+    assert_eq!(
+        authors.lines().collect::<Vec<_>>(),
+        [
+            "five|Ada Lovelace <ada@example.com>|Ada Lovelace",
+            "three|Grace Hopper <grace@example.com>|Ada Lovelace",
+            "two|Ada Lovelace <ada@example.com>|Ada Lovelace",
+        ]
+    );
+}
+
+#[test]
+fn a_skipped_commit_leaves_the_one_before_it_alone() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("one.txt"), "changed").unwrap();
+    f.run(&["commit", "-qam", "six"]);
+    std::fs::write(f.root.join("one.txt"), "changed again").unwrap();
+    f.run(&["commit", "-qam", "seven"]);
+    let base = f.run(&["rev-parse", "HEAD~2"]).trim().to_owned();
+    let mut steps = f.repository.rebase_steps(Some(&base)).unwrap();
+    // seven goes first, conflicts, and is skipped; its author and message
+    // must not land on five.
+    steps.swap(0, 1);
+    steps[0].action = RebaseAction::Reword;
+    steps[0].new_author = Some("Grace Hopper <grace@example.com>".into());
+    steps[0].new_message = Some("seven, reworded".into());
+    let result = f
+        .repository
+        .rebase_interactive(Some(&base), &steps)
+        .unwrap();
+    assert_eq!(result, Integration::Conflicts);
+    f.run(&["rebase", "--skip"]);
+
+    assert_eq!(f.repository.in_progress(), None);
+    let log = f.run(&["log", "--format=%s|%an", "-2"]);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["six|Ada Lovelace", "five|Ada Lovelace"]
+    );
+}
