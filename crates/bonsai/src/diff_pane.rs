@@ -281,6 +281,10 @@ pub struct DiffPane {
     moved_generation: u64,
     /// The shown image's two sides, instead of a binary patch.
     preview: Option<ImagePreview>,
+    /// A single file's change of mode, such as "Made executable", and
+    /// whether that is all that changed. The pane hides a single file's
+    /// header, where a mode change is named otherwise.
+    mode_change: Option<(SharedString, bool)>,
     /// The commits a submodule moved across, instead of its one-line patch.
     submodule: Option<SubmoduleMove>,
     /// A Git LFS file's pointers, instead of their text.
@@ -447,6 +451,7 @@ impl DiffPane {
             moved: Arc::default(),
             moved_generation: 0,
             preview: None,
+            mode_change: None,
             submodule: None,
             lfs: None,
             wrap: false,
@@ -839,6 +844,7 @@ impl DiffPane {
                 this.preview = None;
                 this.submodule = None;
                 this.lfs = None;
+                this.mode_change = None;
                 this.status = match result {
                     Ok(Ok((files, _, _))) if files.is_empty() => {
                         this.state
@@ -852,6 +858,13 @@ impl DiffPane {
                         this.preview = preview;
                         this.submodule = submodule;
                         this.lfs = lfs;
+                        this.mode_change = match files.as_slice() {
+                            [file] if this.target.as_ref().and_then(single_path).is_some() => {
+                                crate::ui::diff::mode_label(file.extended_headers())
+                                    .map(|label| (label, mode_only(file)))
+                            }
+                            _ => None,
+                        };
                         this.state
                             .update(cx, |state, cx| state.set_files(files, cx));
                         PaneStatus::Ready
@@ -3428,6 +3441,16 @@ impl Render for DiffPane {
                 Self::render_lfs(self.lfs.as_ref().expect("checked above"), &theme)
                     .into_any_element()
             }
+            PaneStatus::Ready if self.mode_change.as_ref().is_some_and(|(_, only)| *only) => {
+                let (label, _) = self.mode_change.clone().expect("checked above");
+                Self::render_message(
+                    LucideIcon::SquareTerminal,
+                    &label,
+                    Some("Only its permissions changed. The contents are the same.".to_owned()),
+                    &theme,
+                )
+                .into_any_element()
+            }
             PaneStatus::Ready if self.preview.is_some() => {
                 Self::render_preview(self.preview.as_ref().expect("checked above"), &theme)
                     .into_any_element()
@@ -3494,6 +3517,29 @@ impl Render for DiffPane {
                         .child(error),
                 )
             })
+            .when_some(
+                self.mode_change
+                    .clone()
+                    .filter(|(_, only)| !only && matches!(self.status, PaneStatus::Ready)),
+                |this, (label, _)| {
+                    this.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_sm()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::SquareTerminal)
+                                    .size(px(14.))
+                                    .text_color(c.muted_foreground),
+                            )
+                            .child(label),
+                    )
+                },
+            )
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(
                     div()
@@ -3515,6 +3561,20 @@ impl Render for DiffPane {
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_discard(window, cx))
     }
+}
+
+/// Whether a file's change is its mode alone. Git names the blobs on an
+/// `index` line only when the contents differ, which also holds when hidden
+/// whitespace leaves no lines to show.
+fn mode_only(file: &DiffFile) -> bool {
+    !file
+        .extended_headers()
+        .iter()
+        .any(|line| line.starts_with("index "))
+        && file.additions() == 0
+        && file.deletions() == 0
+        && !file.is_binary()
+        && file.status() == gpui_kit::component::diff::DiffFileStatus::Modified
 }
 
 /// A link to lines of `oid`'s diff on the repository's site: added and

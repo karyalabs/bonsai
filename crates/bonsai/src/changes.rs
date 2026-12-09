@@ -893,6 +893,119 @@ impl ChangesView {
         });
     }
 
+    /// Sets or clears the executable bit of files: `staged` ones in the
+    /// index too, so the staged version matches, `rest` on disk only.
+    fn set_executable(
+        &mut self,
+        staged: Vec<PathBuf>,
+        rest: Vec<PathBuf>,
+        executable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let all = [staged.as_slice(), rest.as_slice()].concat();
+        let name = describe(
+            if executable {
+                "Make executable:"
+            } else {
+                "Make not executable:"
+            },
+            &all,
+        );
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    if !staged.is_empty() {
+                        repository.set_executable(&staged, executable, true)?;
+                    }
+                    if !rest.is_empty() {
+                        repository.set_executable(&rest, executable, false)?;
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+        });
+    }
+
+    /// The selected regular files whose executable bit would change: whether
+    /// the item removes the bit (every file has it) or adds it (to those
+    /// without), then the staged files and the others. A staged file goes by
+    /// its index mode, an unstaged one by its mode as Git sees it, an
+    /// untracked one by its mode on disk. `None` when none fits, or the
+    /// selection is too large to check on each menu.
+    fn mode_targets(
+        &self,
+        targets: &Targets,
+        cx: &gpui_kit::App,
+    ) -> Option<(bool, Vec<PathBuf>, Vec<PathBuf>)> {
+        const MOST: usize = 100;
+        let candidates = targets.staged.len() + targets.unstaged.len() + targets.untracked.len();
+        if candidates == 0 || candidates > MOST {
+            return None;
+        }
+        let model = self.model.read(cx);
+        let snapshot = model.snapshot()?;
+        let root = model.repository().root();
+        let file_modes: HashMap<&Path, bonsai_git::FileModes> = snapshot
+            .changes
+            .iter()
+            .filter(|change| !change.submodule)
+            .filter_map(|change| Some((change.path.as_path(), change.modes?)))
+            .collect();
+        let executable = |mode: u32| match mode {
+            bonsai_git::FileModes::EXECUTABLE => Some(true),
+            bonsai_git::FileModes::REGULAR => Some(false),
+            _ => None,
+        };
+        let mut staged = Vec::new();
+        let mut rest = Vec::new();
+        // Each file with whether it has the bit now.
+        let mut found: Vec<(bool, bool, &PathBuf)> = Vec::new();
+        for path in &targets.staged {
+            if let Some(now) = file_modes
+                .get(path.as_path())
+                .and_then(|m| executable(m.index))
+            {
+                found.push((true, now, path));
+            }
+        }
+        for path in &targets.unstaged {
+            if targets.staged.contains(path) {
+                continue;
+            }
+            if let Some(now) = file_modes
+                .get(path.as_path())
+                .and_then(|m| executable(m.work_tree))
+            {
+                found.push((false, now, path));
+            }
+        }
+        // Without Unix permissions there is no bit on disk to read or set.
+        if cfg!(unix) {
+            for path in &targets.untracked {
+                if let Some(now) = bonsai_git::file_is_executable(&root.join(path)) {
+                    found.push((false, now, path));
+                }
+            }
+        }
+        if found.is_empty() {
+            return None;
+        }
+        let remove = found.iter().all(|(_, now, _)| *now);
+        for (in_index, now, path) in found {
+            if now != remove {
+                continue;
+            }
+            if in_index {
+                staged.push(path.clone());
+            } else {
+                rest.push(path.clone());
+            }
+        }
+        Some((remove, staged, rest))
+    }
+
     /// The selected files Git can skip: tracked, edited only in the work
     /// tree, and not submodules.
     fn skippable(&self, targets: &Targets, cx: &gpui_kit::App) -> Vec<PathBuf> {
@@ -1390,6 +1503,35 @@ impl ChangesView {
             ]);
             items.push(
                 MenuItem::submenu("changes.ignore", "Ignore", ignore).icon(LucideIcon::EyeOff),
+            );
+        }
+        if let Some((remove, staged, rest)) = self.mode_targets(&targets, cx) {
+            let count = staged.len() + rest.len();
+            let label = match (remove, count) {
+                (true, 1) => "Make Not Executable".to_owned(),
+                (false, 1) => "Make Executable".to_owned(),
+                (true, count) => format!("Make {count} Files Not Executable"),
+                (false, count) => format!("Make {count} Files Executable"),
+            };
+            let description = match (remove, count) {
+                (true, 1) => "Stops it running as a program",
+                (true, _) => "Stops them running as programs",
+                (false, 1) => "Lets it run as a program, such as a script",
+                (false, _) => "Lets them run as programs, such as scripts",
+            };
+            items.push(
+                MenuItem::new("changes.executable", label)
+                    .icon(LucideIcon::SquareTerminal)
+                    .description(description)
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            let (staged, rest) = (staged.clone(), rest.clone());
+                            let _ = this.update(cx, |view, cx| {
+                                view.set_executable(staged, rest, !remove, cx);
+                            });
+                        }
+                    }),
             );
         }
         let skippable = self.skippable(&targets, cx);
@@ -2470,6 +2612,7 @@ mod tests {
             original_path: None,
             kind,
             submodule: false,
+            modes: None,
         }
     }
 

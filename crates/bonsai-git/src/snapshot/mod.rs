@@ -96,6 +96,24 @@ pub struct Change {
     pub original_path: Option<PathBuf>,
     pub kind: ChangeKind,
     pub submodule: bool,
+    /// The file's mode in the index and in the work tree as Git sees it,
+    /// such as `0o100755`, for a tracked change that isn't conflicted; 0
+    /// where the file is gone.
+    pub modes: Option<FileModes>,
+}
+
+/// A tracked file's modes, from `git status` (`mI` and `mW`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileModes {
+    pub index: u32,
+    pub work_tree: u32,
+}
+
+impl FileModes {
+    /// A regular file that isn't executable.
+    pub const REGULAR: u32 = 0o100_644;
+    /// A regular file that is.
+    pub const EXECUTABLE: u32 = 0o100_755;
 }
 
 impl Change {

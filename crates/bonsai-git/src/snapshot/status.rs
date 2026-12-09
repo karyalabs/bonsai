@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::{Change, ChangeKind, ConflictKind, EntryStatus, Oid};
+use super::{Change, ChangeKind, ConflictKind, EntryStatus, FileModes, Oid};
 use crate::{Error, Result, path::path_from_bytes};
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -78,6 +78,10 @@ fn parse_ordinary(entry: &[u8], original_path: Option<PathBuf>) -> Result<Change
         original_path,
         kind: ChangeKind::Tracked { index, work_tree },
         submodule: fields[2].first() == Some(&b'S'),
+        modes: Some(FileModes {
+            index: octal(fields[4]),
+            work_tree: octal(fields[5]),
+        }),
     })
 }
 
@@ -102,7 +106,16 @@ fn parse_unmerged(entry: &[u8]) -> Result<Change> {
         original_path: None,
         kind: ChangeKind::Conflicted(conflict),
         submodule: fields[2].first() == Some(&b'S'),
+        modes: None,
     })
+}
+
+/// A mode field such as `100755`; 0 when it isn't one.
+fn octal(field: &[u8]) -> u32 {
+    std::str::from_utf8(field)
+        .ok()
+        .and_then(|text| u32::from_str_radix(text, 8).ok())
+        .unwrap_or(0)
 }
 
 fn simple(entry: &[u8], kind: ChangeKind) -> Result<Change> {
@@ -114,6 +127,7 @@ fn simple(entry: &[u8], kind: ChangeKind) -> Result<Change> {
         original_path: None,
         kind,
         submodule: false,
+        modes: None,
     })
 }
 
