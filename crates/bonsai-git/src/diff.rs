@@ -98,6 +98,11 @@ pub struct DiffOptions {
     /// Shows the whole function around each change (`--function-context`),
     /// finding functions with Git's own patterns for common languages.
     pub function_context: bool,
+    /// For a merge commit: how its resolution differs from what Git's
+    /// own merge made (`--remerge-diff`), so the patch shows how conflicts
+    /// were settled and anything else changed by hand. Clean merges show
+    /// nothing. Other targets ignore it.
+    pub remerge: bool,
     /// Patches larger than this are not returned; `None` loads any size.
     pub max_bytes: Option<usize>,
 }
@@ -109,6 +114,7 @@ impl Default for DiffOptions {
             algorithm: DiffAlgorithm::Default,
             context: 3,
             function_context: false,
+            remerge: false,
             max_bytes: Some(4 * 1024 * 1024),
         }
     }
@@ -272,7 +278,16 @@ impl Repository {
 
     /// Builds the patch for `target`. With `function_context`, a patch
     /// too large to show falls back to the usual few lines of context.
-    pub fn diff(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
+    pub fn diff(&self, target: &DiffTarget, mut options: DiffOptions) -> Result<DiffOutput> {
+        // Only a merge of two parents has resolutions to show: Git skips
+        // octopus merges, and needs a temporary object folder even for
+        // other commits, which a read-only repository can't make.
+        if options.remerge {
+            options.remerge = match target {
+                DiffTarget::Commit(oid) => self.parent_count(oid) == Some(2),
+                _ => false,
+            };
+        }
         let output = self.diff_once(target, options)?;
         if options.function_context && matches!(output, DiffOutput::TooLarge { .. }) {
             return self.diff_once(
@@ -284,6 +299,33 @@ impl Repository {
             );
         }
         Ok(output)
+    }
+
+    /// How many parents `oid` has, if Git can tell.
+    fn parent_count(&self, oid: &Oid) -> Option<usize> {
+        let output = self
+            .git()
+            .run(
+                &self
+                    .git()
+                    .command([
+                        "rev-list",
+                        "--parents",
+                        "-n",
+                        "1",
+                        "--end-of-options",
+                        oid.as_str(),
+                    ])
+                    .cwd(self.root()),
+            )
+            .ok()?;
+        Some(
+            output
+                .stdout_lossy()
+                .split_whitespace()
+                .count()
+                .saturating_sub(1),
+        )
     }
 
     fn diff_once(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
@@ -355,10 +397,12 @@ impl Repository {
                 differ_exit_ok = true;
             }
             DiffTarget::Commit(oid) => {
-                push(
-                    &mut args,
-                    &["show", "--format=", "--diff-merges=first-parent"],
-                );
+                let merges = if options.remerge && self.git().version() >= REMERGE_DIFF_SINCE {
+                    "--remerge-diff"
+                } else {
+                    "--diff-merges=first-parent"
+                };
+                push(&mut args, &["show", "--format=", merges]);
                 common(&mut args);
                 args.push(oid.as_str().into());
             }
@@ -391,9 +435,25 @@ impl Repository {
                 bytes: output.stdout.len(),
             });
         }
-        let patch = String::from_utf8_lossy(&output.stdout).into_owned();
+        let mut patch = String::from_utf8_lossy(&output.stdout).into_owned();
+        if patch.contains("\nremerge ") || patch.starts_with("remerge ") {
+            patch = without_remerge_headers(&patch);
+        }
         Ok(DiffOutput::Patch(patch))
     }
+}
+
+/// The first Git with `--remerge-diff`.
+pub const REMERGE_DIFF_SINCE: crate::GitVersion = crate::GitVersion::new(2, 36, 0);
+
+/// `patch` without the `remerge CONFLICT …` lines `--remerge-diff` adds to
+/// file headers, which patch readers don't know. A line of a hunk starts
+/// with a space, `+`, `-` or `\`, so none is mistaken for one.
+fn without_remerge_headers(patch: &str) -> String {
+    patch
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("remerge "))
+        .collect()
 }
 
 /// Lines added and removed in one file; `None` for a binary file.

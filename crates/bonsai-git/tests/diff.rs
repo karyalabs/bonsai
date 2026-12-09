@@ -336,3 +336,72 @@ fn whole_functions_too_large_to_show_fall_back_to_a_few_lines() {
     assert!(patch.contains("+    END"), "{patch}");
     assert!(!patch.contains("line 10\n"), "{patch}");
 }
+
+#[test]
+fn shows_how_a_merge_settled_its_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
+    std::fs::write(root.join("g.txt"), "x\n").unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "base"]);
+    run(&root, &["switch", "-qc", "topic"]);
+    std::fs::write(root.join("f.txt"), "a\nT\nc\n").unwrap();
+    run(&root, &["commit", "-qam", "topic"]);
+    run(&root, &["switch", "-q", "main"]);
+    std::fs::write(root.join("f.txt"), "a\nM\nc\n").unwrap();
+    std::fs::write(root.join("g.txt"), "y\n").unwrap();
+    run(&root, &["commit", "-qam", "main"]);
+    git()
+        .run_unchecked(
+            &git()
+                .command([
+                    "-c",
+                    "user.name=B",
+                    "-c",
+                    "user.email=b@e",
+                    "merge",
+                    "-q",
+                    "topic",
+                ])
+                .cwd(&root),
+        )
+        .unwrap();
+    std::fs::write(root.join("f.txt"), "a\nM+T\nc\n").unwrap();
+    run(&root, &["commit", "-qam", "merged"]);
+    let merge = Oid::new(run(&root, &["rev-parse", "HEAD"]).trim());
+
+    let first_parent = patch(&repository, &DiffTarget::Commit(merge.clone()));
+    assert!(first_parent.contains("+M+T"), "{first_parent}");
+    assert!(!first_parent.contains("<<<<<<<"), "{first_parent}");
+
+    if git().version() < bonsai_git::REMERGE_DIFF_SINCE {
+        return;
+    }
+    let options = DiffOptions {
+        remerge: true,
+        ..DiffOptions::default()
+    };
+    let DiffOutput::Patch(resolved) = repository
+        .diff(&DiffTarget::Commit(merge), options)
+        .unwrap()
+    else {
+        panic!("too large");
+    };
+    assert!(resolved.contains("-<<<<<<< "), "{resolved}");
+    assert!(resolved.contains("+M+T"), "{resolved}");
+    assert!(!resolved.contains("remerge CONFLICT"), "{resolved}");
+    // g.txt merged cleanly, so it isn't in the resolution.
+    assert!(!resolved.contains("g.txt"), "{resolved}");
+
+    // A commit that isn't a merge shows its own changes, as ever.
+    let parent = Oid::new(run(&root, &["rev-parse", "HEAD^1"]).trim());
+    let DiffOutput::Patch(plain) = repository
+        .diff(&DiffTarget::Commit(parent), options)
+        .unwrap()
+    else {
+        panic!("too large");
+    };
+    assert!(plain.contains("+M"), "{plain}");
+}
