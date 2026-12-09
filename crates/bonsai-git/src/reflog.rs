@@ -343,8 +343,9 @@ fn recent_from_subjects<'a>(subjects: impl Iterator<Item = &'a str>) -> Vec<Stri
         let Some(moves) = subject.strip_prefix("checkout: moving from ") else {
             continue;
         };
-        // Branch names can't contain spaces, so " to " splits them.
-        let Some((from, to)) = moves.rsplit_once(" to ") else {
+        // The "from" side is a branch name or a commit, never with a
+        // space, so the first " to " ends it.
+        let Some((from, to)) = moves.split_once(" to ") else {
             continue;
         };
         for name in [to, from] {

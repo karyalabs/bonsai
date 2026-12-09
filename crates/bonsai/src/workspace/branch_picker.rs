@@ -32,7 +32,7 @@ const RECENT: usize = 5;
 
 /// The local branches in `recent` (newest first, as
 /// `Repository::recent_branches` gives them) that still exist, leaving out
-/// the current one.
+/// the current one and any checked out in another worktree.
 #[must_use]
 pub fn recent_local<'a>(snapshot: &'a Snapshot, recent: &[String]) -> Vec<&'a str> {
     recent
@@ -42,6 +42,12 @@ pub fn recent_local<'a>(snapshot: &'a Snapshot, recent: &[String]) -> Vec<&'a st
                 .branches
                 .iter()
                 .find(|b| &b.name == name && !b.is_head)
+                .filter(|b| {
+                    !snapshot
+                        .worktrees
+                        .iter()
+                        .any(|w| !w.main && w.branch.as_deref() == Some(b.name.as_str()))
+                })
                 .map(|b| b.name.as_str())
         })
         .collect()
@@ -102,7 +108,8 @@ pub fn branch_items(snapshot: &Snapshot, recent: &[String]) -> Vec<CommandItem> 
                 LucideIcon::GitBranch
             })
             .group(if used.is_some() { "Recent" } else { "Branches" })
-            .description(description.join(" · "));
+            .description(description.join(" · "))
+            .disabled(branch.is_head);
         if used == Some(0) {
             item = item.shortcut("secondary-alt-b");
         }
@@ -225,14 +232,18 @@ impl Workspace {
         self.show_branch_picker(window, cx);
     }
 
-    /// Switches back to the branch used before this one, like
-    /// `git switch -`, skipping branches deleted since.
+    /// Switches to the most recently used other local branch that still
+    /// exists, much like `git switch -` but skipping detached visits,
+    /// deleted branches and ones checked out in another worktree.
     pub(super) fn on_switch_to_previous_branch(
         &mut self,
         _: &commands::SwitchToPreviousBranch,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.branch_picker.take().is_some() {
+            self.branch_handle.close(window, cx);
+        }
         let Some(tab) = self.tabs.get(self.active).filter(|_| !self.welcome) else {
             return;
         };
@@ -255,7 +266,7 @@ impl Workspace {
                     None => this.toasts.update(cx, |toasts, cx| {
                         toasts.push(
                             "workspace.no-previous-branch",
-                            Notice::new("No earlier branch to switch back to"),
+                            Notice::new("No previous branch to switch to"),
                             cx,
                         );
                     }),
@@ -371,6 +382,7 @@ mod tests {
         assert_eq!(values[1], "local:feature");
         assert_eq!(items[1].group.as_deref(), Some("Recent"));
         assert_eq!(values[2], "local:main");
+        assert!(items[2].disabled, "the current branch can't be picked");
         assert_eq!(recent_local(&snapshot, &recent), ["feature"]);
 
         let items = branch_items(&snapshot, &[]);
