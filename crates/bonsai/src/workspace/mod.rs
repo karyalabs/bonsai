@@ -5582,6 +5582,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_fork))
             .on_action(cx.listener(Self::on_switch_branch))
+            .on_action(cx.listener(Self::on_switch_to_previous_branch))
             .on_action(cx.listener(Self::on_go_to_file))
             .on_action(cx.listener(Self::on_new_branch))
             .on_action(cx.listener(Self::on_about))
