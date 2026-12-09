@@ -655,3 +655,41 @@ fn removing_lines_runs_no_hooks_and_leaves_no_worktree_behind() {
         1
     );
 }
+
+#[test]
+fn rearranges_the_rest_of_a_paused_rebase() {
+    let f = Fixture::new();
+    let two = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    assert!(f.repository.rebase_plan().is_err(), "nothing paused");
+    f.repository.split_commit(&two).unwrap();
+
+    let plan = f.repository.rebase_plan().unwrap();
+    let subjects: Vec<&str> = plan
+        .steps
+        .iter()
+        .map(bonsai_git::RebaseStep::summary)
+        .collect();
+    assert_eq!(subjects, ["three", "four", "five"]);
+    let mut steps = plan.steps.clone();
+    steps.swap(0, 2); // five, four, three
+    steps[1].action = RebaseAction::Drop;
+    f.repository.set_rebase_plan(&plan, &steps).unwrap();
+    // A plan read before the change is stale now.
+    let stale = plan.clone();
+    let mut fold = f.repository.rebase_plan().unwrap().steps;
+    fold[2].action = RebaseAction::Fixup;
+    f.repository
+        .set_rebase_plan(&f.repository.rebase_plan().unwrap(), &fold)
+        .unwrap();
+    assert!(f.repository.set_rebase_plan(&stale, &steps).is_err());
+
+    f.run(&["add", "two.txt"]);
+    f.run(&["commit", "-qm", "two"]);
+    f.repository
+        .resolve_operation(OperationAction::Continue)
+        .unwrap();
+    assert_eq!(f.repository.in_progress(), None);
+    assert_eq!(f.subjects(), ["base", "one", "two", "five"]);
+    assert_eq!(f.run(&["show", "HEAD:three.txt"]), "three");
+    assert_eq!(f.run(&["ls-files", "four.txt"]), "");
+}

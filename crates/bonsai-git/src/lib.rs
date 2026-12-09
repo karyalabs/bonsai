@@ -38,6 +38,7 @@ mod purge;
 mod range_diff;
 mod reach;
 mod rebase;
+mod rebase_plan;
 mod redact;
 mod reflog;
 mod release;
@@ -116,6 +117,7 @@ pub use reach::{CommitReach, MergedIn};
 pub use rebase::{
     RebaseAction, RebaseStep, autosquash, is_commit_date, rebase_todo, rebase_todo_running,
 };
+pub use rebase_plan::RebasePlan;
 pub use reflog::{LastPull, ReflogAction, ReflogEntry};
 pub use release::ReleaseDraft;
 pub use remote::RemoteFailure;

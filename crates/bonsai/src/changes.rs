@@ -348,6 +348,8 @@ pub enum ChangesEvent {
     Stash(Vec<PathBuf>),
     /// The active row is this conflicted file: show the resolver.
     Conflict(PathBuf, bonsai_git::ConflictKind),
+    /// Steps… was chosen on a paused rebase: change what it does next.
+    EditRemainingSteps(Entity<RepositoryModel>),
 }
 
 impl ChangeRow {
@@ -363,6 +365,10 @@ impl ChangeRow {
     }
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about a paused operation"
+)]
 pub struct ChangesView {
     model: Entity<RepositoryModel>,
     /// Shared with each frame's row builder, which would otherwise copy
@@ -396,6 +402,8 @@ pub struct ChangesView {
     /// Whether a rebase stopped at an `edit` step, checked once per
     /// snapshot rather than on every frame.
     stopped_to_edit: bool,
+    /// A paused rebase has commits left whose steps can be changed.
+    has_plan: bool,
     /// A rebase stopped because the command it runs after each commit
     /// failed, and whether it set uncommitted changes aside to do so.
     stopped_on_command: Option<bool>,
@@ -549,6 +557,7 @@ impl ChangesView {
             filter: None,
             filter_text: String::new(),
             stopped_to_edit: false,
+            has_plan: false,
             stopped_on_command: None,
             stopped_at_merge: false,
             _events: events,
@@ -576,6 +585,7 @@ impl ChangesView {
                 .exists()
         });
         self.stopped_at_merge = rebasing && repository.rebase_stopped_at_merge();
+        self.has_plan = rebasing && repository.rebase_has_plan();
     }
 
     /// Commits with the composer's message, as Cmd+Enter does.
@@ -1083,6 +1093,17 @@ impl ChangesView {
             format!("{name} in progress. Every conflict is resolved.")
         };
         let mut buttons = div().flex().gap(px(4.));
+        if operation == InProgress::Rebase && self.has_plan {
+            let model = self.model.clone();
+            buttons = buttons.child(
+                Button::new("changes.op.steps")
+                    .variant(ButtonVariant::Ghost)
+                    .label("Steps…")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ChangesEvent::EditRemainingSteps(model.clone()));
+                    })),
+            );
+        }
         for (action, label, id) in [
             (OperationAction::Abort, "Abort", "changes.op.abort"),
             (OperationAction::Skip, "Skip", "changes.op.skip"),
