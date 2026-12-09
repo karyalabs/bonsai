@@ -360,8 +360,7 @@ impl Repository {
                         .command(["rev-list", "--left-right", "--count", range.as_str()])
                         .cwd(self.root()),
                 )
-                .map(|output| output.stdout_lossy())
-                .unwrap_or_default();
+                .map_or_default(|output| output.stdout_lossy());
             let mut counts = counts.split_whitespace().map(str::parse::<u32>);
             match (counts.next(), counts.next()) {
                 (Some(Ok(ahead)), Some(Ok(behind))) => (ahead, behind),
@@ -569,7 +568,7 @@ fn parse_push_default(bytes: &[u8]) -> Option<String> {
             let (key, value) = entry.split_once('\n')?;
             (key == "remote.pushdefault").then(|| value.trim().to_owned())
         })
-        .last()
+        .next_back()
         .filter(|value| !value.is_empty())
 }
 
