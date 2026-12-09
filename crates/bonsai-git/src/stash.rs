@@ -13,6 +13,14 @@ pub struct StashOptions {
     /// Leave the staged changes in place as well as in the stash, so what
     /// is about to be committed can be built and tested on its own.
     pub keep_staged: bool,
+    /// Stash only the staged changes, leaving everything else as it is
+    /// (Git 2.35 or later). The other options don't apply then.
+    pub only_staged: bool,
+}
+
+impl StashOptions {
+    /// The oldest Git that stashes only staged changes.
+    pub const ONLY_STAGED_SINCE: crate::GitVersion = crate::GitVersion::new(2, 35, 0);
 }
 
 /// The files a stash holds.
@@ -96,7 +104,7 @@ impl Repository {
             message,
             StashOptions {
                 include_untracked,
-                keep_staged: false,
+                ..StashOptions::default()
             },
             paths,
         )
@@ -110,11 +118,21 @@ impl Repository {
         paths: &[PathBuf],
     ) -> Result<()> {
         let mut args = vec!["stash", "push"];
-        if options.include_untracked {
-            args.push("--include-untracked");
-        }
-        if options.keep_staged {
-            args.push("--keep-index");
+        if options.only_staged {
+            if self.git().version() < StashOptions::ONLY_STAGED_SINCE {
+                return Err(crate::Error::Refused(format!(
+                    "Stashing only staged changes needs Git {} or later.",
+                    StashOptions::ONLY_STAGED_SINCE
+                )));
+            }
+            args.push("--staged");
+        } else {
+            if options.include_untracked {
+                args.push("--include-untracked");
+            }
+            if options.keep_staged {
+                args.push("--keep-index");
+            }
         }
         if !message.trim().is_empty() {
             args.extend(["-m", message.trim()]);

@@ -161,8 +161,8 @@ fn keeps_staged_changes_in_place_when_asked() {
         .stash_with(
             "try the staged part",
             bonsai_git::StashOptions {
-                include_untracked: false,
                 keep_staged: true,
+                ..bonsai_git::StashOptions::default()
             },
             &[],
         )
@@ -207,4 +207,37 @@ fn renaming_a_stash_keeps_its_changes_and_branch_prefix() {
             .stash_rename(1, &one.oid, &one.message, "again")
             .is_err()
     );
+}
+
+#[test]
+fn stashes_only_the_staged_changes() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    commit(root, "c.txt", "base\n", "add c");
+    commit(root, "d.txt", "base\n", "add d");
+    std::fs::write(root.join("c.txt"), "staged\n").unwrap();
+    run(root, &["add", "c.txt"]);
+    std::fs::write(root.join("d.txt"), "unstaged\n").unwrap();
+    std::fs::write(root.join("new.txt"), "untracked\n").unwrap();
+    repository
+        .stash_with(
+            "just the staged part",
+            bonsai_git::StashOptions {
+                only_staged: true,
+                // Ignored alongside only_staged.
+                include_untracked: true,
+                keep_staged: true,
+            },
+            &[],
+        )
+        .unwrap();
+    // The unstaged change and the untracked file stay; the staged one went.
+    assert_eq!(status(root), " M d.txt\n?? new.txt\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("c.txt")).unwrap(),
+        "base\n"
+    );
+    let stash = &repository.snapshot().unwrap().stashes[0];
+    let contents = repository.stash_contents(&stash.oid).unwrap();
+    assert_eq!(contents.tracked, [PathBuf::from("c.txt")]);
 }

@@ -761,7 +761,7 @@ impl RefsPanel {
             counting_merges: None,
             stash_options: bonsai_git::StashOptions {
                 include_untracked: true,
-                keep_staged: false,
+                ..bonsai_git::StashOptions::default()
             },
             stash_paths: Vec::new(),
             collapsed_remotes: BTreeSet::new(),
@@ -1051,6 +1051,16 @@ impl RefsPanel {
         self.integrate_mode = mode;
         self.load_branch_merges(cx);
         cx.notify();
+    }
+
+    /// Whether Stash Changes offers stashing only the staged changes:
+    /// something is staged, and Git is new enough.
+    fn only_staged_offered(&self, cx: &gpui_kit::App) -> bool {
+        let model = self.model.read(cx);
+        model.repository().git().version() >= bonsai_git::StashOptions::ONLY_STAGED_SINCE
+            && model
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.changes.iter().any(bonsai_git::Change::is_staged))
     }
 
     /// Asks for a message, then stashes only `paths`.
@@ -2013,9 +2023,11 @@ impl RefsPanel {
                     .inputs
                     .as_ref()
                     .map_or_default(|i| i.stash_message.read(cx).value().trim().to_owned());
-                let options = self.stash_options;
+                let mut options = self.stash_options;
+                options.only_staged &= self.only_staged_offered(cx);
                 let paths = std::mem::take(&mut self.stash_paths);
                 let name = match paths.as_slice() {
+                    _ if options.only_staged => "Stash staged changes".to_owned(),
                     [] => "Stash changes".to_owned(),
                     [path] => format!("Stash {}", path.display()),
                     _ => format!("Stash {} files", paths.len()),
@@ -3342,6 +3354,8 @@ impl RefsPanel {
             RefDialog::StashChanges => (
                 "Stash Changes".to_owned(),
                 match self.stash_paths.as_slice() {
+                    _ if self.only_staged_offered(cx) && self.stash_options.only_staged => "Puts your staged changes aside; unstaged changes and untracked files stay. Apply the stash to bring them back."
+                        .to_owned(),
                     [] if self.stash_options.keep_staged => "Puts your uncommitted changes aside, then leaves the staged ones in place to try on their own. Apply the stash to bring the rest back."
                         .to_owned(),
                     [] => "Puts your uncommitted changes aside and cleans the working tree. Apply the stash to bring them back."
@@ -3514,6 +3528,8 @@ impl RefsPanel {
             .map(|i| i.url.clone())
             .filter(|_| with_url);
         let stashing = matches!(open, RefDialog::StashChanges);
+        let offer_only_staged = stashing && self.only_staged_offered(cx);
+        let only_staged = offer_only_staged && self.stash_options.only_staged;
         let stash_input = self
             .inputs
             .as_ref()
@@ -3647,6 +3663,7 @@ impl RefsPanel {
                                     .child(
                                         Checkbox::new("refs.dialog.untracked")
                                             .checked(self.stash_options.include_untracked)
+                                            .disabled(only_staged)
                                             .aria_label("Include untracked files")
                                             .on_change(cx.listener(
                                                 |this, checked: &bool, _, cx| {
@@ -3666,6 +3683,7 @@ impl RefsPanel {
                                     .child(
                                         Checkbox::new("refs.dialog.keep-staged")
                                             .checked(self.stash_options.keep_staged)
+                                            .disabled(only_staged)
                                             .aria_label("Keep staged changes")
                                             .on_change(cx.listener(
                                                 |this, checked: &bool, _, cx| {
@@ -3682,6 +3700,35 @@ impl RefsPanel {
                                             .child("to try them on their own"),
                                     ),
                             )
+                            .when(offer_only_staged, |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .text_sm()
+                                        .child(
+                                            Checkbox::new("refs.dialog.only-staged")
+                                                .checked(only_staged)
+                                                .aria_label("Only staged changes")
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        this.stash_options.only_staged = *checked;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child("Only staged changes")
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(
+                                                    UiTheme::read(cx).colors.muted_foreground,
+                                                )
+                                                .child("leave the rest as it is"),
+                                        ),
+                                )
+                            })
                         }),
                 )
             })
@@ -5528,6 +5575,50 @@ mod tests {
         panel.update(cx, |panel, cx| {
             panel.show_stash_files(vec![PathBuf::from("a.txt")], cx);
             assert_eq!(panel.stash_paths(), [PathBuf::from("a.txt")]);
+        });
+        cx.run_until_parked();
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "2");
+        model.read_with(cx, |model, _| {
+            assert_eq!(model.snapshot().unwrap().stashes.len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stashes_only_staged_changes(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1").unwrap();
+        std::fs::write(root.join("b.txt"), "1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        std::fs::write(root.join("b.txt"), "2").unwrap();
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+        // Nothing staged: not offered.
+        panel.read_with(cx, |panel, cx| assert!(!panel.only_staged_offered(cx)));
+
+        std::fs::write(root.join("a.txt"), "2").unwrap();
+        git(root, &["add", "a.txt"]);
+        model.update(cx, RepositoryModel::refresh);
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| assert!(panel.only_staged_offered(cx)));
+        panel.update(cx, |panel, cx| {
+            panel.show(RefDialog::StashChanges, cx);
+            panel.stash_options.only_staged = true;
         });
         cx.run_until_parked();
         panel.update_in(cx, RefsPanel::confirm);
