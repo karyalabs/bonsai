@@ -253,6 +253,8 @@ pub struct DiffPane {
     hide_pattern: Option<String>,
     /// The field for the pattern to hide lines by, while it's open.
     pattern_editor: Option<(Entity<InputState>, Subscription)>,
+    /// Why Git refused the pattern in the field.
+    pattern_error: Option<SharedString>,
     /// Whether the patch on screen was asked for as resolutions.
     loaded_remerge: bool,
     state: Entity<DiffState>,
@@ -428,6 +430,7 @@ impl DiffPane {
             hide_blank: false,
             hide_pattern: None,
             pattern_editor: None,
+            pattern_error: None,
             loaded_remerge: false,
             model,
             state,
@@ -722,6 +725,8 @@ impl DiffPane {
         }
         self.blame = None;
         self.notice = None;
+        self.pattern_editor = None;
+        self.pattern_error = None;
         // The old stash's time would show under the new one until it loads.
         self.stash_time = None;
         self.target = target;
@@ -1199,7 +1204,7 @@ impl DiffPane {
         let pane = cx.entity().downgrade();
         items.push(
             MenuItem::new("diff.more.hide-blank", "Hide Blank Line Changes")
-                .description("Changes that are only empty lines")
+                .description("When every changed line is empty")
                 .checked(hide_blank)
                 .on_click(move |_, _, cx| {
                     let _ = pane.update(cx, |pane, cx| pane.set_hide_blank(!hide_blank, cx));
@@ -1216,7 +1221,7 @@ impl DiffPane {
                 let _ = pane.update(cx, |pane, cx| pane.set_hide_pattern(None, cx));
             }),
             None => MenuItem::new("diff.more.hide-matching", "Hide Lines Matching…")
-                .description("Like version bumps or imports")
+                .description("When every changed line matches")
                 .on_click(move |_, window, cx| {
                     let _ = pane.update(cx, |pane, cx| pane.edit_hide_pattern(window, cx));
                 }),
@@ -1233,25 +1238,26 @@ impl DiffPane {
 
     /// What is left out of the diff, such as "Whitespace changes".
     fn hidden_summary(&self) -> Option<String> {
-        let mut parts = Vec::new();
+        let mut sentences = Vec::new();
         if self.whitespace != Whitespace::Show {
-            parts.push("whitespace changes".to_owned());
+            sentences.push("Whitespace changes are hidden.".to_owned());
         }
-        if self.hide_blank {
-            parts.push("blank lines".to_owned());
+        if let Some(only) = self.hidden_lines() {
+            sentences.push(format!("Changes made only of {only} are hidden."));
         }
-        if let Some(pattern) = &self.hide_pattern {
-            parts.push(format!("lines matching {pattern}"));
+        (!sentences.is_empty()).then(|| sentences.join(" "))
+    }
+
+    /// The lines whose changes are hidden, such as "blank lines or lines
+    /// matching ^import": Git leaves out a change only when every line of
+    /// it is one of them.
+    fn hidden_lines(&self) -> Option<String> {
+        match (self.hide_blank, &self.hide_pattern) {
+            (false, None) => None,
+            (true, None) => Some("blank lines".to_owned()),
+            (false, Some(pattern)) => Some(format!("lines matching {pattern}")),
+            (true, Some(pattern)) => Some(format!("blank lines or lines matching {pattern}")),
         }
-        let mut text = match parts.as_slice() {
-            [] => return None,
-            [one] => one.clone(),
-            [first @ .., last] => format!("{} and {last}", first.join(", ")),
-        };
-        if let Some(first) = text.get(..1) {
-            text.replace_range(..1, &first.to_uppercase());
-        }
-        Some(text)
     }
 
     /// Leaves out changes that only add or remove blank lines, or stops.
@@ -1272,6 +1278,7 @@ impl DiffPane {
             let _ = crate::settings::update(cx, |settings| settings.diff_hide_pattern = remembered);
         }
         self.pattern_editor = None;
+        self.pattern_error = None;
         if self.hide_pattern != pattern {
             self.hide_pattern = pattern;
             self.load(false, cx);
@@ -1280,20 +1287,41 @@ impl DiffPane {
         cx.notify();
     }
 
+    /// Hides by the pattern in the field once Git accepts it, or says
+    /// why it doesn't there.
+    fn apply_hide_pattern(&mut self, pattern: String, cx: &mut Context<Self>) {
+        if pattern.trim().is_empty() {
+            self.set_hide_pattern(None, cx);
+            return;
+        }
+        let checked = self
+            .model
+            .read(cx)
+            .repository()
+            .check_ignore_pattern(&pattern);
+        match checked {
+            Ok(()) => self.set_hide_pattern(Some(pattern), cx),
+            Err(error) => {
+                self.pattern_error = Some(error.to_string().into());
+                cx.notify();
+            }
+        }
+    }
+
     /// Opens the field for a pattern to hide lines by, with the last one
     /// used in it.
     pub fn edit_hide_pattern(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let last = crate::settings::get(cx).diff_hide_pattern.clone();
         let input = cx.new(|cx| {
-            let mut state =
-                InputState::new(window, cx).placeholder("A regular expression, such as ^import ");
+            let mut state = InputState::new(window, cx)
+                .placeholder("An extended regular expression, such as ^import ");
             state.set_value(last, window, cx);
             state
         });
         let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let pattern = input.read(cx).value().to_string();
-                this.set_hide_pattern(Some(pattern), cx);
+                this.apply_hide_pattern(pattern, cx);
             }
         });
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -1316,10 +1344,13 @@ impl DiffPane {
                 .border_b_1()
                 .border_color(c.border)
         };
+        self.target.as_ref()?;
         if let Some((input, _)) = &self.pattern_editor {
             let input = input.clone();
+            let error = self.pattern_error.clone();
             return Some(
                 strip()
+                    .flex_wrap()
                     .child(
                         div()
                             .flex_none()
@@ -1339,7 +1370,7 @@ impl DiffPane {
                             .label("Hide")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let pattern = input.read(cx).value().to_string();
-                                this.set_hide_pattern(Some(pattern), cx);
+                                this.apply_hide_pattern(pattern, cx);
                             })),
                     )
                     .child(
@@ -1349,15 +1380,23 @@ impl DiffPane {
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pattern_editor = None;
+                                this.pattern_error = None;
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .when_some(error, |this, error| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_color(c.destructive)
+                                .child(error),
+                        )
+                    }),
             );
         }
-        if !self.hide_blank && self.hide_pattern.is_none() {
-            return None;
-        }
-        let summary = self.hidden_summary()?;
+        let summary = format!("Hiding changes made only of {}", self.hidden_lines()?);
+        let tip = summary.clone();
         Some(
             strip()
                 .child(
@@ -1367,12 +1406,14 @@ impl DiffPane {
                 )
                 .child(
                     div()
+                        .id("diff.hide.summary")
                         .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_xs()
                         .text_color(c.muted_foreground)
-                        .child(format!("{summary} are hidden")),
+                        .tooltip(move |_, cx| text_tooltip(tip.clone().into(), cx))
+                        .child(summary),
                 )
                 .child(
                     Button::new("diff.hide.show-all")
@@ -1382,7 +1423,6 @@ impl DiffPane {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.hide_blank = false;
                             this.hide_pattern = None;
-                            this.whitespace = Whitespace::Show;
                             this.load(false, cx);
                             this.rebuild_more(cx);
                         })),
@@ -3353,8 +3393,7 @@ impl Render for DiffPane {
             PaneStatus::Empty => Self::render_message(
                 LucideIcon::Equal,
                 "No differences",
-                self.hidden_summary()
-                    .map(|hidden| format!("{hidden} are hidden.")),
+                self.hidden_summary(),
                 &theme,
             )
             .into_any_element(),

@@ -307,17 +307,63 @@ impl Repository {
                 _ => false,
             };
         }
-        let output = self.diff_once(target, &options)?;
+        let mut output = self.diff_once(target, &options)?;
         if options.function_context && matches!(output, DiffOutput::TooLarge { .. }) {
-            return self.diff_once(
+            output = self.diff_once(
                 target,
                 &DiffOptions {
                     function_context: false,
-                    ..options
+                    ..options.clone()
                 },
-            );
+            )?;
+        }
+        // Git still names a new, deleted or re-moded file whose every
+        // change it left out; with nothing else to show, leave it out too.
+        if (options.ignore_blank_lines || options.ignore_matching.is_some())
+            && let DiffOutput::Patch(patch) = &mut output
+        {
+            *patch = without_empty_sections(patch);
         }
         Ok(output)
+    }
+
+    /// Checks `pattern` is a regular expression Git's `-I` takes (POSIX
+    /// extended), so a mistake can be shown where it was typed.
+    ///
+    /// # Errors
+    /// When Git refuses the pattern, with its message.
+    pub fn check_ignore_pattern(&self, pattern: &str) -> Result<()> {
+        let output = self.git().run_unchecked(
+            &self
+                .git()
+                .command([
+                    "diff",
+                    "--no-index",
+                    "--quiet",
+                    &format!("--ignore-matching-lines={pattern}"),
+                    "--",
+                    "/dev/null",
+                    "/dev/null",
+                ])
+                .cwd(self.root()),
+        )?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let message = String::from_utf8_lossy(&output.stderr);
+        if message.contains("invalid regex") {
+            return Err(crate::Error::Refused(
+                "Git can't read this pattern. Check its brackets and parentheses: it's a POSIX extended regular expression, so \\d and (?i) don't work.".into(),
+            ));
+        }
+        let message = message
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("Git can't read this pattern.")
+            .trim_start_matches("error: ")
+            .trim()
+            .to_owned();
+        Err(crate::Error::Refused(message))
     }
 
     /// How many parents `oid` has, if Git can tell.
@@ -571,6 +617,32 @@ fn bytes_to_path(bytes: Vec<u8>) -> std::path::PathBuf {
 #[cfg(not(unix))]
 fn bytes_to_path(bytes: Vec<u8>) -> std::path::PathBuf {
     std::path::PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// `patch` without the sections for files that have no hunks, no binary
+/// change and no rename or copy: what's left when every change was ignored.
+fn without_empty_sections(patch: &str) -> String {
+    let mut out = String::with_capacity(patch.len());
+    let mut start = 0;
+    let mut keep = |section: &str, out: &mut String| {
+        let shows_something = section.lines().any(|line| {
+            line.starts_with("@@")
+                || line.starts_with("Binary files")
+                || line.starts_with("GIT binary patch")
+                || line.starts_with("rename from")
+                || line.starts_with("copy from")
+                || line.starts_with("Submodule ")
+        });
+        if shows_something {
+            out.push_str(section);
+        }
+    };
+    for (index, _) in patch.match_indices("\ndiff --git ") {
+        keep(&patch[start..=index], &mut out);
+        start = index + 1;
+    }
+    keep(&patch[start..], &mut out);
+    out
 }
 
 #[cfg(test)]

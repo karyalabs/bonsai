@@ -443,3 +443,27 @@ fn hides_blank_line_changes_and_lines_matching_a_pattern() {
     assert!(!patch.contains("version"), "{patch}");
     assert!(patch.contains("+four"), "{patch}");
 }
+
+#[test]
+fn leaves_out_new_files_whose_every_change_is_hidden() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(root.join("blank.txt"), "\n\n").unwrap();
+    run(&root, &["add", "-N", "blank.txt"]);
+    let output = repository
+        .diff(
+            &DiffTarget::Unstaged(Vec::new()),
+            DiffOptions {
+                ignore_blank_lines: true,
+                ..DiffOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(output, DiffOutput::Patch(String::new()));
+
+    assert!(repository.check_ignore_pattern("^version").is_ok());
+    let error = repository.check_ignore_pattern("foo(").unwrap_err();
+    assert!(
+        error.to_string().starts_with("Git can't read this pattern"),
+        "{error}"
+    );
+}
