@@ -1726,6 +1726,11 @@ impl HostedView {
             self.relist();
             self.started = true;
             self.selected = None;
+            // These go by number, which another repository's pull
+            // requests share.
+            self.merge_message = None;
+            self.merged_here = None;
+            self.base_menu_for = None;
             self.reload(cx);
         } else if let Some(number) = self.selected {
             // Shown again: its merge may have moved on meanwhile.
@@ -4904,6 +4909,10 @@ impl HostedView {
             .selected()
             .filter(|_| on)
             .map(|item| self.merge_options(item, cx));
+        // No options would turn it off.
+        if on && options.is_none() {
+            return;
+        }
         self.setting_auto_merge = Some(number);
         self.action_error = None;
         cx.notify();
@@ -6002,7 +6011,10 @@ impl HostedView {
             merge_blockers::offers_auto_merge(readiness.as_ref(), checks_pending);
         let is_queue = queue_label.is_some();
         let blockers_box = merge_blockers::render(view, &item, cx);
-        let merge_options = mergeable.then(|| merge_options::render(view, &item, cx));
+        // A merge queue takes neither a commit message nor a branch to
+        // delete: it merges as the repository says.
+        let merge_options =
+            (mergeable && !is_queue).then(|| merge_options::render(view, &item, cx));
         let merged_here = merge_options::render_merged_here(view, &item, cx);
         let updating_branch = this.updating_branch == Some(item.number);
         let can_update_branch = this.can_update_branch();

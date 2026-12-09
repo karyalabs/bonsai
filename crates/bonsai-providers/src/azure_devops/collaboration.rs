@@ -165,7 +165,8 @@ impl<C: HttpClient> AzureDevOps<C> {
         let me = self.me(token, org).await?;
         let pull = self.pull(token, full_name, number).await?;
         let method = options.method;
-        let mut options = completion_options(pull.completion_options, options);
+        let mut options =
+            completion_options(pull.completion_options, options, pull.fork_source.is_some());
         // Options left from an attempt to complete it over its policies
         // must not make auto-complete do that.
         if let Some(kept) = options.as_object_mut() {
@@ -426,13 +427,14 @@ impl<C: HttpClient> AzureDevOps<C> {
     }
 }
 
-/// Azure's name for a merge method.
 /// A pull request's completion options with what `options` chooses laid
-/// over them: the strategy, the commit message and deleting the branch.
-/// The rest, such as completing its work items, stays.
+/// over them: the strategy, the commit message and deleting the branch
+/// (never a fork's: `fork` says the source branch is in one). The rest,
+/// such as completing its work items, stays.
 pub(super) fn completion_options(
     current: Option<serde_json::Value>,
     options: &MergeOptions,
+    fork: bool,
 ) -> serde_json::Value {
     let mut completion = current
         .filter(serde_json::Value::is_object)
@@ -443,12 +445,13 @@ pub(super) fn completion_options(
     {
         completion["mergeCommitMessage"] = json!(message);
     }
-    if options.delete_branch {
+    if options.delete_branch && !fork {
         completion["deleteSourceBranch"] = json!(true);
     }
     completion
 }
 
+/// Azure's name for a merge method.
 pub(super) fn merge_strategy(method: MergeMethod) -> &'static str {
     match method {
         MergeMethod::Merge => "noFastForward",

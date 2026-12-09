@@ -45,6 +45,24 @@ fn github_merges_with_a_message_for_the_head_shown_then_deletes_the_branch() {
             json(200, r#"{"merged":true}"#),
         ),
         (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/git/ref/heads/fast/path",
+            json(
+                200,
+                r#"{"ref":"refs/heads/fast/path","object":{"sha":"abc123"}}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/pulls?state=open&base=fast%2Fpath&per_page=1",
+            json(200, "[]"),
+        ),
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/pulls?state=open&head=ada%3Afast%2Fpath&per_page=1",
+            json(200, "[]"),
+        ),
+        (
             Method::Delete,
             "https://api.github.com/repos/ada/engine/git/refs/heads/fast/path",
             json(204, ""),
@@ -60,6 +78,65 @@ fn github_merges_with_a_message_for_the_head_shown_then_deletes_the_branch() {
     assert_eq!(sent["commit_title"], "Speed up (#7)");
     assert_eq!(sent["commit_message"], "* Cache\n* Inline");
     assert_eq!(sent["sha"], "abc123");
+    assert!(client.finished());
+}
+
+#[test]
+fn github_keeps_a_branch_that_moved_on_or_that_other_pull_requests_use() {
+    let merge = || {
+        vec![
+            (
+                Method::Get,
+                "https://api.github.com/repos/ada/engine/pulls/7",
+                json(200, &github_pull("ada/engine")),
+            ),
+            (
+                Method::Put,
+                "https://api.github.com/repos/ada/engine/pulls/7/merge",
+                json(200, r#"{"merged":true}"#),
+            ),
+        ]
+    };
+    // Pushed to since the merge (or another branch of the same name, when
+    // the fork it came from is gone).
+    let mut moved = merge();
+    moved.push((
+        Method::Get,
+        "https://api.github.com/repos/ada/engine/git/ref/heads/fast/path",
+        json(200, r#"{"object":{"sha":"fff999"}}"#),
+    ));
+    let client = Recorded::new(moved);
+    let note = block_on(GitHub::new(&client).merge_pull_request(
+        "t",
+        "ada/engine",
+        7,
+        &options(MergeMethod::Squash),
+    ))
+    .unwrap();
+    assert!(note.unwrap().contains("wasn't deleted"));
+    assert!(client.finished());
+
+    // Another open pull request merges into it: deleting would close it.
+    let mut stacked = merge();
+    stacked.push((
+        Method::Get,
+        "https://api.github.com/repos/ada/engine/git/ref/heads/fast/path",
+        json(200, r#"{"object":{"sha":"abc123"}}"#),
+    ));
+    stacked.push((
+        Method::Get,
+        "https://api.github.com/repos/ada/engine/pulls?state=open&base=fast%2Fpath&per_page=1",
+        json(200, r#"[{"number":8}]"#),
+    ));
+    let client = Recorded::new(stacked);
+    let note = block_on(GitHub::new(&client).merge_pull_request(
+        "t",
+        "ada/engine",
+        7,
+        &options(MergeMethod::Squash),
+    ))
+    .unwrap();
+    assert!(note.unwrap().contains("other open pull requests"));
     assert!(client.finished());
 }
 

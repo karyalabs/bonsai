@@ -4432,6 +4432,15 @@ mod hosted {
         let one = pull(7, "feature/sync", "ada/engine", false);
         let client = Arc::new(Routes {
             routes: vec![
+                // No other open pull request uses the branch, and it is
+                // still at the commit that merged.
+                (Method::Get, "/pulls?state=open&base=", "[]".into()),
+                (Method::Get, "/pulls?state=open&head=", "[]".into()),
+                (
+                    Method::Get,
+                    "/git/ref/heads/feature/sync",
+                    r#"{"object":{"sha":"abc7"}}"#.into(),
+                ),
                 (Method::Get, "/pulls?", format!("[{one}]")),
                 (Method::Get, "/issues/7/comments", "[]".into()),
                 (Method::Get, "/repos/ada/engine/pulls/7", one.clone()),

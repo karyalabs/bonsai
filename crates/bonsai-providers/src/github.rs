@@ -716,25 +716,67 @@ impl<C: HttpClient> GitHub<C> {
         let Some(pull) = head.filter(|p| p.head_fork.is_none() && !p.head.is_empty()) else {
             return Ok(None);
         };
+        let kept = |why: &str| Some(format!("Merged, but {} wasn't deleted: {why}", pull.head));
+        let branch = pull
+            .head
+            .split('/')
+            .map(percent_encode)
+            .collect::<Vec<_>>()
+            .join("/");
+        // The branch here must still be the one that merged: not one that
+        // was pushed to since, nor this repository's branch of the same
+        // name when the pull request came from a fork that is gone.
+        let tip = match self
+            .send(
+                Request::get(format!("{repo}/git/ref/heads/{branch}")),
+                Some(token),
+            )
+            .await
+        {
+            Ok(response) => self
+                .parse::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|r| r.pointer("/object/sha")?.as_str().map(str::to_owned)),
+            // Already gone, as when the repository deletes merged
+            // branches itself.
+            Err(Error::NotFound) => return Ok(None),
+            Err(error) => return Ok(kept(&error.to_string())),
+        };
+        let merged_head = options.expected_head.as_ref().or(pull.head_sha.as_ref());
+        match (tip, merged_head) {
+            (Some(tip), Some(head)) if tip.eq_ignore_ascii_case(head) => {}
+            _ => return Ok(kept("it has commits that aren't in the merge.")),
+        }
+        // Deleting a branch through the API closes the open pull requests
+        // that merge into it or from it, so it stays while there are any.
+        let owner = full_name.split('/').next().unwrap_or_default();
+        for filter in [
+            format!("base={}", percent_encode(&pull.head)),
+            format!("head={}", percent_encode(&format!("{owner}:{}", pull.head))),
+        ] {
+            let others = self
+                .send(
+                    Request::get(format!("{repo}/pulls?state=open&{filter}&per_page=1")),
+                    Some(token),
+                )
+                .await
+                .and_then(|response| self.parse::<Vec<serde_json::Value>>(&response.body));
+            match others {
+                Ok(others) if others.is_empty() => {}
+                Ok(_) => return Ok(kept("other open pull requests use it.")),
+                Err(error) => return Ok(kept(&error.to_string())),
+            }
+        }
         let deleted = self
             .send(
-                Request::delete(format!(
-                    "{repo}/git/refs/heads/{}",
-                    pull.head
-                        .split('/')
-                        .map(percent_encode)
-                        .collect::<Vec<_>>()
-                        .join("/")
-                )),
+                Request::delete(format!("{repo}/git/refs/heads/{branch}")),
                 Some(token),
             )
             .await;
         Ok(match deleted {
-            // Already gone, as when the repository deletes merged branches
-            // itself.
             Ok(_) | Err(Error::NotFound) => None,
             Err(Error::Rejected(why)) if why.contains("Reference does not exist") => None,
-            Err(error) => Some(format!("Merged, but {} wasn't deleted: {error}", pull.head)),
+            Err(error) => kept(&error.to_string()),
         })
     }
 

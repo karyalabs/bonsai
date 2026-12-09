@@ -1030,8 +1030,11 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             // The pull request's own completion options (such as its work
             // items' transitions) stay as they are, but for those chosen
             // here.
-            let mut completion =
-                collaboration::completion_options(pull.completion_options, options);
+            let mut completion = collaboration::completion_options(
+                pull.completion_options,
+                options,
+                pull.fork_source.is_some(),
+            );
             if let Some(kept) = completion.as_object_mut() {
                 kept.remove("bypassPolicy");
                 kept.remove("bypassReason");
@@ -1988,6 +1991,9 @@ struct Pull {
     merge_failure_message: Option<String>,
     completion_options: Option<serde_json::Value>,
     repository: Option<PullRepository>,
+    /// The fork a pull request's source branch is in, when it isn't this
+    /// repository's.
+    fork_source: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]

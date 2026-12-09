@@ -343,8 +343,6 @@ impl<C: HttpClient> GitLab<C> {
     }
 }
 
-/// GitLab's `message` is a string, or an object of field errors such as
-/// `{"name": ["has already been taken"]}`.
 /// What the merge endpoint is sent: the project decides merge commit or
 /// fast-forward, so a request can only ask to squash.
 fn merge_body(options: &MergeOptions) -> Value {
@@ -377,6 +375,8 @@ fn head_moved(error: Error) -> Error {
     }
 }
 
+/// GitLab's `message` is a string, or an object of field errors such as
+/// `{"name": ["has already been taken"]}`.
 fn describe(body: &Value) -> Option<String> {
     let message = body
         .get("message")

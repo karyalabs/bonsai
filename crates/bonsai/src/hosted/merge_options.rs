@@ -68,21 +68,37 @@ pub fn default_title(
         _ => format!("#{}", item.number),
     };
     match (method, kind) {
+        // Azure DevOps and Bitbucket write the same title however it
+        // merges.
+        (_, ProviderKind::AzureDevOps) => {
+            format!("Merged PR {}: {}", item.number, item.title.trim())
+        }
+        (_, ProviderKind::Bitbucket) => {
+            format!("Merged in {} (pull request {reference})", pull.head)
+        }
         (MergeMethod::Squash, _) => format!("{} ({reference})", item.title.trim()),
         (_, ProviderKind::GitHub) => format!(
             "Merge pull request {reference} from {head_owner}/{}",
             pull.head
         ),
-        (_, ProviderKind::AzureDevOps) => {
-            format!("Merged PR {}: {}", item.number, item.title.trim())
+        (_, ProviderKind::Gitea) => {
+            let head = match &pull.head_fork {
+                Some(fork) => format!("{fork}:{}", pull.head),
+                None => pull.head.clone(),
+            };
+            format!(
+                "Merge pull request '{}' ({reference}) from {head} into {}",
+                item.title.trim(),
+                pull.base
+            )
         }
         _ => format!("Merge branch '{}' into '{}'", pull.head, pull.base),
     }
 }
 
 /// The rest of the message: for a squash, the commits it folds together
-/// (or the description, before they're loaded); for a merge commit, the
-/// pull request's title, as GitHub writes it.
+/// (or the description, before they're loaded); for a merge commit, what
+/// the host writes under its title, which is mostly the pull request's.
 #[must_use]
 pub fn default_body(
     kind: ProviderKind,
@@ -90,17 +106,33 @@ pub fn default_body(
     item: &Item,
     commits: Option<&Commits>,
 ) -> String {
-    match method {
-        MergeMethod::Squash => match commits {
-            Some(Commits::Loaded(commits)) if commits.len() > 1 => commits
+    let folded = match commits {
+        Some(Commits::Loaded(commits)) if commits.len() > 1 => Some(
+            commits
                 .iter()
                 .map(|c| format!("* {}", c.title))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            _ => item.body.trim().to_owned(),
+        ),
+        _ => None,
+    };
+    let title = item.title.trim().to_owned();
+    match (method, kind) {
+        (MergeMethod::Rebase, _) => String::new(),
+        // Under "Merged PR 12: Title" goes the description.
+        (_, ProviderKind::AzureDevOps) => item.body.trim().to_owned(),
+        // Under "Merged in branch (pull request #12)" goes the title,
+        // and for a squash the commits.
+        (MergeMethod::Squash, ProviderKind::Bitbucket) => match folded {
+            Some(folded) => format!("{title}\n\n{folded}"),
+            None => title,
         },
-        MergeMethod::Merge if kind != ProviderKind::AzureDevOps => item.title.trim().to_owned(),
-        _ => String::new(),
+        (MergeMethod::Squash, _) => folded.unwrap_or_else(|| item.body.trim().to_owned()),
+        (MergeMethod::Merge, ProviderKind::Gitea) if !item.web_url.is_empty() => {
+            format!("Reviewed-on: {}", item.web_url)
+        }
+        (MergeMethod::Merge, ProviderKind::Gitea) => String::new(),
+        (MergeMethod::Merge, _) => title,
     }
 }
 
@@ -377,7 +409,13 @@ impl HostedView {
             .iter()
             .map(|b| (b.remote.clone(), b.name.clone()))
             .collect();
-        let mut choices = base_choices(&branches, &target.remote, &pull.head);
+        // A fork's head isn't one of this remote's branches.
+        let head = if pull.head_fork.is_some() {
+            ""
+        } else {
+            pull.head.as_str()
+        };
+        let mut choices = base_choices(&branches, &target.remote, head);
         if !choices.contains(&pull.base) {
             choices.insert(0, pull.base.clone());
         }
@@ -667,13 +705,35 @@ mod tests {
             "Merge pull request #12 from ada/fast"
         );
         assert_eq!(
-            default_title(ProviderKind::Gitea, MergeMethod::Merge, &item, "ada"),
+            default_title(ProviderKind::GitLab, MergeMethod::Merge, &item, "ada"),
             "Merge branch 'fast' into 'main'"
         );
         assert_eq!(
-            default_title(ProviderKind::AzureDevOps, MergeMethod::Merge, &item, "ada"),
-            "Merged PR 12: Faster engine"
+            default_title(ProviderKind::Gitea, MergeMethod::Merge, &item, "ada"),
+            "Merge pull request 'Faster engine' (#12) from fast into main"
         );
+        assert_eq!(
+            default_title(ProviderKind::Gitea, MergeMethod::Squash, &item, "ada"),
+            "Faster engine (#12)"
+        );
+        for method in [MergeMethod::Merge, MergeMethod::Squash] {
+            assert_eq!(
+                default_title(ProviderKind::Bitbucket, method, &item, "ada"),
+                "Merged in fast (pull request #12)"
+            );
+            assert_eq!(
+                default_title(ProviderKind::AzureDevOps, method, &item, "ada"),
+                "Merged PR 12: Faster engine"
+            );
+            assert_eq!(
+                default_body(ProviderKind::AzureDevOps, method, &item, None),
+                "It's faster."
+            );
+            assert_eq!(
+                default_body(ProviderKind::Bitbucket, method, &item, None),
+                "Faster engine"
+            );
+        }
         assert_eq!(
             default_body(ProviderKind::GitHub, MergeMethod::Merge, &item, None),
             "Faster engine"
