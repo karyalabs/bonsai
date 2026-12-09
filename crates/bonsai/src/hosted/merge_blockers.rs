@@ -247,12 +247,16 @@ impl HostedView {
                 return;
             }
         };
+        let expected_head = self
+            .selected()
+            .and_then(|item| item.pull.as_ref())
+            .and_then(|pull| pull.head_sha.clone());
         self.merging = Some(number);
         self.action_error = None;
         cx.notify();
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider
-                .enqueue_pull_request(&api, &target.full_name, number)
+                .enqueue_pull_request(&api, &target.full_name, number, expected_head.as_deref())
                 .await;
             if result.is_ok() {
                 cx.background_executor().timer(RERUN_SETTLE).await;
@@ -261,7 +265,12 @@ impl HostedView {
                 this.merging = None;
                 match result {
                     Ok(()) => this.fetch_readiness(number, cx),
-                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                    Err(error) => {
+                        if matches!(error, bonsai_providers::Error::HeadMoved) {
+                            this.refresh_pull(number, cx);
+                        }
+                        this.action_error = Some((number, error.to_string().into()));
+                    }
                 }
                 cx.notify();
             });

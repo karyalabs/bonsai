@@ -4,7 +4,9 @@
 
 mod recorded;
 
-use bonsai_providers::{Bitbucket, GitHub, GitLab, Gitea, MergeMethod, Method, Provider};
+use bonsai_providers::{
+    Bitbucket, GitHub, GitLab, Gitea, MergeMethod, MergeOptions, Method, Provider,
+};
 use futures::executor::block_on;
 use recorded::{Offline, Recorded, json};
 
@@ -65,7 +67,13 @@ fn turns_auto_merge_on_and_off() {
     ]);
     let github = GitHub::new(&github_client);
     assert!(github.can_auto_merge());
-    block_on(github.set_auto_merge("t", "ada/engine", 7, Some(MergeMethod::Squash))).unwrap();
+    block_on(github.set_auto_merge(
+        "t",
+        "ada/engine",
+        7,
+        Some(&MergeOptions::new(MergeMethod::Squash)),
+    ))
+    .unwrap();
     let sent: serde_json::Value =
         serde_json::from_slice(&github_client.requests()[1].body).unwrap();
     assert!(
@@ -100,13 +108,25 @@ fn turns_auto_merge_on_and_off() {
         ),
     ]);
     let gitlab = GitLab::new(&client);
-    block_on(gitlab.set_auto_merge("t", "team/engine", 4, Some(MergeMethod::Merge))).unwrap();
+    block_on(gitlab.set_auto_merge(
+        "t",
+        "team/engine",
+        4,
+        Some(&MergeOptions::new(MergeMethod::Merge)),
+    ))
+    .unwrap();
     let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
     assert_eq!(sent["merge_when_pipeline_succeeds"], true);
     assert_eq!(sent["squash"], false);
     block_on(gitlab.set_auto_merge("t", "team/engine", 4, None)).unwrap();
     let gitea = Gitea::new(&client, "codeberg.org");
-    block_on(gitea.set_auto_merge("t", "ada/engine", 7, Some(MergeMethod::Rebase))).unwrap();
+    block_on(gitea.set_auto_merge(
+        "t",
+        "ada/engine",
+        7,
+        Some(&MergeOptions::new(MergeMethod::Rebase)),
+    ))
+    .unwrap();
     let sent: serde_json::Value = serde_json::from_slice(&client.requests()[2].body).unwrap();
     assert_eq!(sent["Do"], "rebase");
     assert_eq!(sent["merge_when_checks_succeed"], true);

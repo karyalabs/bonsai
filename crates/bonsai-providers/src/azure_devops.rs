@@ -22,7 +22,7 @@ use serde_json::json;
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest,
+    ItemState, Label, LineComment, LineTarget, MergeOptions, NewIssue, NewPullRequest,
     NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository,
     RepositoryQuery, Request, Response, Result, StateFilter, Verdict, Workflow, commit_title,
     percent_encode, remote_url,
@@ -1009,8 +1009,8 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>> {
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
             // Completing names the head commit the merge is for.
             let pull = self.pull(token, full_name, number).await?;
@@ -1020,11 +1020,26 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                         .to_owned(),
                 ));
             };
-            let strategy = collaboration::merge_strategy(method);
+            if options
+                .expected_head
+                .as_ref()
+                .is_some_and(|expected| !expected.eq_ignore_ascii_case(&head))
+            {
+                return Err(Error::HeadMoved);
+            }
+            // The pull request's own completion options (such as its work
+            // items' transitions) stay as they are, but for those chosen
+            // here.
+            let mut completion =
+                collaboration::completion_options(pull.completion_options, options);
+            if let Some(kept) = completion.as_object_mut() {
+                kept.remove("bypassPolicy");
+                kept.remove("bypassReason");
+            }
             let body = json!({
                 "status": "completed",
                 "lastMergeSourceCommit": { "commitId": head },
-                "completionOptions": { "mergeStrategy": strategy },
+                "completionOptions": completion,
             });
             let pull = self.update_pull(token, full_name, number, &body).await?;
             match pull.merge_status.as_deref() {
@@ -1035,7 +1050,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                         || "Azure DevOps could not complete the pull request.".to_owned(),
                     )))
                 }
-                _ => Ok(()),
+                _ => Ok(None),
             }
         })
     }
@@ -1645,9 +1660,9 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: Option<MergeMethod>,
+        options: Option<&'a MergeOptions>,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.set_auto_complete(token, full_name, number, method))
+        Box::pin(self.set_auto_complete(token, full_name, number, options))
     }
 
     fn can_edit_comments(&self) -> bool {
@@ -1792,6 +1807,10 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             }
             if let Some(description) = &edit.body {
                 body.insert("description".into(), json!(description));
+            }
+            // Retargeting, where the organization has it turned on.
+            if let Some(base) = &edit.base {
+                body.insert("targetRefName".into(), json!(format!("refs/heads/{base}")));
             }
             if body.is_empty() {
                 return Ok(());

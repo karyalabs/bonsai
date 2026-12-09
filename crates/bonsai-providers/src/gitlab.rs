@@ -11,11 +11,11 @@ use crate::{
     Account, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiArtifact,
     CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull,
     Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
-    LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository,
-    Notification, NotificationPoll, NotificationSubject, Page, Person, Provider, ProviderKind,
-    PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
-    RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
-    draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease,
+    NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person, Provider,
+    ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
+    RepositoryQuery, RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent,
+    Verdict, Workflow, draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
 };
 
 mod readiness;
@@ -227,6 +227,25 @@ impl<C: HttpClient> GitLab<C> {
         Ok(pages)
     }
 
+    /// An oldest-first list from `first`, read a page at a time: see
+    /// [`crate::http::newest_pages`].
+    async fn newest_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        first: String,
+    ) -> Result<Vec<T>> {
+        let prefix = format!("{}/", self.api);
+        let pages = crate::http::newest_pages(first, &prefix, MAX_PAGES, |url| {
+            self.send(Request::get(url), Some(token))
+        })
+        .await?;
+        let mut items = Vec::new();
+        for page in pages {
+            items.extend(self.parse::<Vec<T>>(&page.body)?);
+        }
+        Ok(items)
+    }
+
     fn error(&self, response: &Response) -> Error {
         match response.status {
             401 => Error::Unauthorized(self.host.clone()),
@@ -326,6 +345,38 @@ impl<C: HttpClient> GitLab<C> {
 
 /// GitLab's `message` is a string, or an object of field errors such as
 /// `{"name": ["has already been taken"]}`.
+/// What the merge endpoint is sent: the project decides merge commit or
+/// fast-forward, so a request can only ask to squash.
+fn merge_body(options: &MergeOptions) -> Value {
+    let squash = options.method == MergeMethod::Squash;
+    let mut body = json!({ "squash": squash });
+    if options.writes_commit()
+        && let Some(message) = options.full_message()
+    {
+        let field = if squash {
+            "squash_commit_message"
+        } else {
+            "merge_commit_message"
+        };
+        body[field] = json!(message);
+    }
+    if options.delete_branch {
+        body["should_remove_source_branch"] = json!(true);
+    }
+    if let Some(sha) = &options.expected_head {
+        body["sha"] = json!(sha);
+    }
+    body
+}
+
+/// GitLab's 409 for a `sha` that is no longer the source branch's head.
+fn head_moved(error: Error) -> Error {
+    match error {
+        Error::Rejected(message) if message.contains("SHA does not match") => Error::HeadMoved,
+        other => other,
+    }
+}
+
 fn describe(body: &Value) -> Option<String> {
     let message = body
         .get("message")
@@ -591,15 +642,20 @@ impl<C: HttpClient> Provider for GitLab<C> {
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<Comment>>> {
         Box::pin(async move {
+            // Newest first, so a long conversation that runs past the
+            // pages read keeps its latest; turned around below.
             let url = format!(
-                "{}/{}/{number}/notes?sort=asc&order_by=created_at&per_page=100",
+                "{}/{}/{number}/notes?sort=desc&order_by=created_at&per_page=100",
                 self.project_url(full_name),
                 item_path(kind)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let notes: Vec<Note> = self.parse(&response.body)?;
+            let mut notes = Vec::new();
+            for page in self.pages(token, url).await? {
+                notes.extend(self.parse::<Vec<Note>>(&page.body)?);
+            }
             let comments: Vec<Comment> = notes
                 .into_iter()
+                .rev()
                 // System notes are GitLab's own ("added 1 commit").
                 // Line comments show in Files.
                 .filter(|note| !note.system && note.position.is_none())
@@ -632,12 +688,10 @@ impl<C: HttpClient> Provider for GitLab<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>> {
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
-            // The project decides merge commit or fast-forward; a request
-            // can only ask to squash.
-            let body = json!({ "squash": method == MergeMethod::Squash });
+            let body = merge_body(options);
             self.send(
                 Request::put(
                     format!(
@@ -649,8 +703,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 .header("Content-Type", "application/json"),
                 Some(token),
             )
-            .await?;
-            Ok(())
+            .await
+            .map_err(head_moved)?;
+            Ok(None)
         })
     }
 
@@ -1011,8 +1066,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 "{}/merge_requests/{number}/discussions?per_page=100",
                 self.project_url(full_name)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let discussions: Vec<Discussion> = self.parse(&response.body)?;
+            let discussions: Vec<Discussion> = self.newest_pages(token, url).await?;
             Ok(discussions
                 .into_iter()
                 .flat_map(|d| {
@@ -1224,13 +1278,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 item_path(kind)
             );
             let mut events = Vec::new();
-            let response = self
-                .send(
-                    Request::get(format!("{base}/resource_label_events?per_page=100")),
-                    Some(token),
-                )
+            let labels: Vec<LabelEvent> = self
+                .newest_pages(token, format!("{base}/resource_label_events?per_page=100"))
                 .await?;
-            let labels: Vec<LabelEvent> = self.parse(&response.body)?;
             events.extend(labels.into_iter().filter_map(|e| {
                 let label = e.label?.name;
                 Some(TimelineEvent {
@@ -1243,13 +1293,12 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     },
                 })
             }));
-            let response = self
-                .send(
-                    Request::get(format!("{base}/resource_milestone_events?per_page=100")),
-                    Some(token),
+            let milestones: Vec<MilestoneEvent> = self
+                .newest_pages(
+                    token,
+                    format!("{base}/resource_milestone_events?per_page=100"),
                 )
                 .await?;
-            let milestones: Vec<MilestoneEvent> = self.parse(&response.body)?;
             events.extend(milestones.into_iter().filter_map(|e| {
                 let title = e.milestone?.title;
                 Some(TimelineEvent {
@@ -1262,13 +1311,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     },
                 })
             }));
-            let response = self
-                .send(
-                    Request::get(format!("{base}/resource_state_events?per_page=100")),
-                    Some(token),
-                )
+            let states: Vec<StateEvent> = self
+                .newest_pages(token, format!("{base}/resource_state_events?per_page=100"))
                 .await?;
-            let states: Vec<StateEvent> = self.parse(&response.body)?;
             events.extend(states.into_iter().filter_map(|e| {
                 let kind = match e.state.as_str() {
                     "closed" => EventKind::Closed,
@@ -1298,9 +1343,12 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 "{}/merge_requests/{number}/commits?per_page=100",
                 self.project_url(full_name)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let commits: Vec<MergeRequestCommit> = self.parse(&response.body)?;
-            // GitLab lists the newest first.
+            // GitLab lists the newest first, so the pages read from the
+            // start are the newest.
+            let mut commits: Vec<MergeRequestCommit> = Vec::new();
+            for page in self.pages(token, url).await? {
+                commits.extend(self.parse::<Vec<MergeRequestCommit>>(&page.body)?);
+            }
             Ok(commits
                 .into_iter()
                 .rev()
@@ -1482,6 +1530,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
             }
             if let Some(labels) = &edit.labels {
                 body.insert("labels".to_owned(), json!(labels.join(",")));
+            }
+            if let Some(base) = &edit.base {
+                body.insert("target_branch".to_owned(), json!(base));
             }
             if body.is_empty() {
                 return Ok(());
@@ -1848,23 +1899,23 @@ impl<C: HttpClient> Provider for GitLab<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: Option<MergeMethod>,
+        options: Option<&'a MergeOptions>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
-            let request = match method {
-                Some(method) => Request::put(
-                    format!("{url}/merge"),
-                    json!({
-                        "merge_when_pipeline_succeeds": true,
-                        "squash": method == MergeMethod::Squash,
-                    })
-                    .to_string(),
-                )
-                .header("Content-Type", "application/json"),
+            let request = match options {
+                Some(options) => {
+                    let mut body = merge_body(options);
+                    // `auto_merge` since GitLab 17.11; older servers know
+                    // only the name it replaced.
+                    body["auto_merge"] = json!(true);
+                    body["merge_when_pipeline_succeeds"] = json!(true);
+                    Request::put(format!("{url}/merge"), body.to_string())
+                        .header("Content-Type", "application/json")
+                }
                 None => Request::post(format!("{url}/cancel_merge_when_pipeline_succeeds"), ""),
             };
-            self.send(request, Some(token)).await?;
+            self.send(request, Some(token)).await.map_err(head_moved)?;
             Ok(())
         })
     }

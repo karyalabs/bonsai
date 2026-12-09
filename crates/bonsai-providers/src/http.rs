@@ -238,6 +238,97 @@ impl<T: HttpClient + ?Sized> HttpClient for std::sync::Arc<T> {
     }
 }
 
+/// The URL a `Link` header gives for `rel` (`next`, `last`…).
+pub(crate) fn link_rel(link: &str, rel: &str) -> Option<String> {
+    let wanted = format!("rel=\"{rel}\"");
+    link.split(',').find_map(|part| {
+        let (url, params) = part.split_once(';')?;
+        params.split(';').any(|p| p.trim() == wanted).then(|| {
+            url.trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_owned()
+        })
+    })
+}
+
+/// The `page` a list URL asks for.
+fn page_number(url: &str) -> Option<usize> {
+    let (_, query) = url.split_once('?')?;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("page="))
+        .and_then(|n| n.parse().ok())
+}
+
+/// `url` asking for `page` instead.
+fn with_page(url: &str, page: usize) -> String {
+    let Some((path, query)) = url.split_once('?') else {
+        return format!("{url}?page={page}");
+    };
+    let query: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if pair.starts_with("page=") {
+                format!("page={page}")
+            } else {
+                pair.to_owned()
+            }
+        })
+        .collect();
+    format!("{path}?{}", query.join("&"))
+}
+
+/// Up to `max` pages of an oldest-first list from `first`, following `Link`
+/// headers only while they stay under `prefix` (so the token never goes to
+/// another host). When the list runs past `max` pages and its
+/// `rel="last"` link numbers them, the first page is kept and the others
+/// are the newest, so a long thread never loses its latest.
+pub(crate) async fn newest_pages<F, Fut, E>(
+    first: String,
+    prefix: &str,
+    max: usize,
+    mut get: F,
+) -> Result<Vec<Response>, E>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<Response, E>>,
+{
+    let on_host = |url: &String| url.starts_with(prefix);
+    let response = get(first).await?;
+    let link = response.header("link").map(str::to_owned);
+    let mut pages = vec![response];
+    let last = link
+        .as_deref()
+        .and_then(|l| link_rel(l, "last"))
+        .filter(on_host);
+    if let Some(last) = last
+        && let Some(count) = page_number(&last)
+        && count > max
+    {
+        for page in (count + 2 - max.max(2))..=count {
+            pages.push(get(with_page(&last, page)).await?);
+        }
+        return Ok(pages);
+    }
+    let mut next = link
+        .as_deref()
+        .and_then(|l| link_rel(l, "next"))
+        .filter(on_host);
+    while let Some(url) = next.take() {
+        if pages.len() >= max {
+            break;
+        }
+        let response = get(url).await?;
+        next = response
+            .header("link")
+            .and_then(|l| link_rel(l, "next"))
+            .filter(on_host);
+        pages.push(response);
+    }
+    Ok(pages)
+}
+
 /// Percent-encodes a URL query value or path segment.
 #[must_use]
 pub fn percent_encode(text: &str) -> String {
@@ -345,6 +436,57 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let gone = Request::post("https://h/a", Vec::new()).file(FileBody::Raw(path));
         assert!(gone.read_file().is_err());
+    }
+
+    #[test]
+    fn reads_a_long_lists_first_and_newest_pages() {
+        use super::{Response, newest_pages};
+        let page = |n: usize, last: Option<usize>| {
+            let mut headers = Vec::new();
+            if let Some(last) = last {
+                headers.push((
+                    "Link".to_owned(),
+                    format!(
+                        "<https://api.test/x?per_page=2&page={}>; rel=\"next\", <https://api.test/x?per_page=2&page={last}>; rel=\"last\"",
+                        n + 1
+                    ),
+                ));
+            }
+            Response {
+                status: 200,
+                headers,
+                body: n.to_string().into_bytes(),
+            }
+        };
+        let read = |last: usize| {
+            let mut asked = Vec::new();
+            let pages = futures::executor::block_on(newest_pages(
+                "https://api.test/x?per_page=2".to_owned(),
+                "https://api.test/",
+                4,
+                |url: String| {
+                    asked.push(url.clone());
+                    let n = url
+                        .rsplit_once("page=")
+                        .and_then(|(_, n)| n.parse().ok())
+                        .filter(|_| url.contains("&page="))
+                        .unwrap_or(1);
+                    let more = (n < last).then_some(last);
+                    std::future::ready(Ok::<_, ()>(page(n, more)))
+                },
+            ))
+            .unwrap();
+            let bodies: Vec<String> = pages
+                .iter()
+                .map(|p| String::from_utf8(p.body.clone()).unwrap())
+                .collect();
+            (bodies, asked)
+        };
+        assert_eq!(read(3).0, ["1", "2", "3"]);
+        assert_eq!(read(4).0, ["1", "2", "3", "4"]);
+        let (bodies, asked) = read(9);
+        assert_eq!(bodies, ["1", "7", "8", "9"]);
+        assert_eq!(asked[1], "https://api.test/x?per_page=2&page=7");
     }
 
     #[test]

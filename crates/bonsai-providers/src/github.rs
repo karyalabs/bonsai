@@ -9,8 +9,8 @@ use crate::{
     Account, AnnotationLevel, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
     FileViews, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LastReview, LineComment, LineTarget, MergeMethod, Milestone,
-    NewIssue, NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll,
+    ItemState, KeyUse, Label, LastReview, LineComment, LineTarget, MergeMethod, MergeOptions,
+    Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll,
     NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS,
     Reaction, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
     RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
@@ -128,6 +128,25 @@ impl<C: HttpClient> GitHub<C> {
             }
         }
         Ok(pages)
+    }
+
+    /// An oldest-first list from `first`, read a page at a time: see
+    /// [`crate::http::newest_pages`].
+    async fn newest_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        first: String,
+    ) -> Result<Vec<T>> {
+        let prefix = format!("{}/", self.api);
+        let pages = crate::http::newest_pages(first, &prefix, MAX_PAGES, |url| {
+            self.send(Request::get(url), Some(token))
+        })
+        .await?;
+        let mut items = Vec::new();
+        for page in pages {
+            items.extend(self.parse::<Vec<T>>(&page.body)?);
+        }
+        Ok(items)
     }
 
     fn error(&self, response: &Response) -> Error {
@@ -594,8 +613,7 @@ impl<C: HttpClient> GitHub<C> {
             "{}/issues/{number}/comments?per_page=100",
             self.repo_url(full_name)?
         );
-        let response = self.send(Request::get(url), Some(token)).await?;
-        let comments: Vec<CommentBody> = self.parse(&response.body)?;
+        let comments: Vec<CommentBody> = self.newest_pages(token, url).await?;
         Ok(comments
             .into_iter()
             .filter(|c| {
@@ -652,23 +670,72 @@ impl<C: HttpClient> GitHub<C> {
         token: &str,
         full_name: &str,
         number: u64,
-        method: MergeMethod,
-    ) -> Result<()> {
-        let method = match method {
+        options: &MergeOptions,
+    ) -> Result<Option<String>> {
+        let method = match options.method {
             MergeMethod::Merge => "merge",
             MergeMethod::Squash => "squash",
             MergeMethod::Rebase => "rebase",
         };
-        self.send(
-            Request::put(
-                format!("{}/pulls/{number}/merge", self.repo_url(full_name)?),
-                json!({ "merge_method": method }).to_string(),
+        let mut body = json!({ "merge_method": method });
+        if options.writes_commit() {
+            if let Some(title) = options.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                body["commit_title"] = json!(title.trim());
+            }
+            if let Some(message) = &options.message {
+                body["commit_message"] = json!(message.trim());
+            }
+        }
+        if let Some(sha) = &options.expected_head {
+            body["sha"] = json!(sha);
+        }
+        // The branch to delete, read first: once merged, it is still the
+        // pull request's head.
+        let head = if options.delete_branch {
+            Some(self.pull(token, full_name, number).await?)
+        } else {
+            None
+        };
+        let repo = self.repo_url(full_name)?;
+        let merged = self
+            .send(
+                Request::put(format!("{repo}/pulls/{number}/merge"), body.to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
             )
-            .header("Content-Type", "application/json"),
-            Some(token),
-        )
-        .await?;
-        Ok(())
+            .await;
+        match merged {
+            // Only a head that moved answers 409 when `sha` is sent.
+            Err(Error::Status { status: 409, .. }) if options.expected_head.is_some() => {
+                return Err(Error::HeadMoved);
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        // A fork's branch isn't this repository's to delete.
+        let Some(pull) = head.filter(|p| p.head_fork.is_none() && !p.head.is_empty()) else {
+            return Ok(None);
+        };
+        let deleted = self
+            .send(
+                Request::delete(format!(
+                    "{repo}/git/refs/heads/{}",
+                    pull.head
+                        .split('/')
+                        .map(percent_encode)
+                        .collect::<Vec<_>>()
+                        .join("/")
+                )),
+                Some(token),
+            )
+            .await;
+        Ok(match deleted {
+            // Already gone, as when the repository deletes merged branches
+            // itself.
+            Ok(_) | Err(Error::NotFound) => None,
+            Err(Error::Rejected(why)) if why.contains("Reference does not exist") => None,
+            Err(error) => Some(format!("Merged, but {} wasn't deleted: {error}", pull.head)),
+        })
     }
 
     async fn open_issue(&self, token: &str, full_name: &str, new: &NewIssue) -> Result<Issue> {
@@ -996,9 +1063,9 @@ impl<C: HttpClient> Provider for GitHub<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.merge(token, full_name, number, method))
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(self.merge(token, full_name, number, options))
     }
 
     fn create_issue<'a>(
@@ -1243,8 +1310,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 "{}/pulls/{number}/comments?per_page=100",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let comments: Vec<ReviewComment> = self.parse(&response.body)?;
+            let comments: Vec<ReviewComment> = self.newest_pages(token, url).await?;
             // Only GraphQL says which threads are resolved; without it they
             // show as open.
             let resolved: std::collections::HashSet<u64> = if comments.is_empty() {
@@ -1413,8 +1479,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 "{}/issues/{number}/events?per_page=100",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let events: Vec<IssueEvent> = self.parse(&response.body)?;
+            let events: Vec<IssueEvent> = self.newest_pages(token, url).await?;
             Ok(events
                 .into_iter()
                 .filter_map(IssueEvent::into_event)
@@ -1433,8 +1498,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 "{}/pulls/{number}/commits?per_page=100",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let commits: Vec<HostCommit> = self.parse(&response.body)?;
+            let commits: Vec<HostCommit> = self.newest_pages(token, url).await?;
             Ok(commits.into_iter().map(HostCommit::into_commit).collect())
         })
     }
@@ -1499,7 +1563,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
             );
             let response = self.send(Request::get(url), Some(token)).await?;
             let runs: CheckRuns = self.parse(&response.body)?;
-            Ok(runs
+            let mut checks: Vec<Check> = runs
                 .check_runs
                 .into_iter()
                 .map(|run| Check {
@@ -1508,7 +1572,33 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     name: run.name,
                     url: run.html_url,
                 })
-                .collect())
+                .collect();
+            // Commit statuses, the older API that many CI services still
+            // use, are checks too: the combined status keeps each
+            // context's newest. One a check run already names isn't
+            // listed twice. They're extra, so a failure to read them
+            // leaves the check runs.
+            let url = format!(
+                "{}/commits/{}/status?per_page=100",
+                self.repo_url(full_name)?,
+                percent_encode(sha)
+            );
+            if let Ok(response) = self.send(Request::get(url), Some(token)).await
+                && let Ok(combined) = self.parse::<CombinedStatus>(&response.body)
+            {
+                for status in combined.statuses {
+                    if checks.iter().any(|c| c.name == status.context) {
+                        continue;
+                    }
+                    checks.push(Check {
+                        job: None,
+                        state: status_state(&status.state),
+                        name: status.context,
+                        url: status.target_url.filter(|u| !u.is_empty()),
+                    });
+                }
+            }
+            Ok(checks)
         })
     }
 
@@ -1978,7 +2068,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: Option<MergeMethod>,
+        options: Option<&'a MergeOptions>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // Only GraphQL turns auto-merge on or off.
@@ -1994,16 +2084,29 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 .as_str()
                 .ok_or(Error::NotFound)?
                 .to_owned();
-            let (query, variables) = match method {
-                Some(method) => (
-                    "mutation($id: ID!, $method: PullRequestMergeMethod!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method}) { clientMutationId } }",
+            let (query, variables) = match options {
+                // Deleting the branch is the repository's own setting
+                // here: there is no per-pull-request one.
+                Some(options) => (
+                    "mutation($id: ID!, $method: PullRequestMergeMethod!, $headline: String, $body: String, $head: GitObjectID) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, commitHeadline: $headline, commitBody: $body, expectedHeadOid: $head}) { clientMutationId } }",
                     json!({
                         "id": id,
-                        "method": match method {
+                        "method": match options.method {
                             MergeMethod::Merge => "MERGE",
                             MergeMethod::Squash => "SQUASH",
                             MergeMethod::Rebase => "REBASE",
                         },
+                        "headline": options
+                            .title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| options.writes_commit() && !t.is_empty()),
+                        "body": options
+                            .message
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|_| options.writes_commit()),
+                        "head": options.expected_head,
                     }),
                 ),
                 None => (
@@ -2054,8 +2157,9 @@ impl<C: HttpClient> Provider for GitHub<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
+        expected_head: Option<&'a str>,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.enqueue(token, full_name, number))
+        Box::pin(self.enqueue(token, full_name, number, expected_head))
     }
 
     fn can_set_draft(&self) -> bool {
@@ -2523,6 +2627,18 @@ impl<C: HttpClient> Provider for GitHub<C> {
             if let Some(labels) = &edit.labels {
                 body.insert("labels".to_owned(), json!(labels));
             }
+            // Only the pulls endpoint changes the base.
+            if let Some(base) = &edit.base {
+                self.send(
+                    Request::patch(
+                        format!("{}/pulls/{number}", self.repo_url(full_name)?),
+                        json!({ "base": base }).to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            }
             if body.is_empty() {
                 return Ok(());
             }
@@ -2704,18 +2820,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
 
 /// The URL marked `rel="next"` in a `Link` header.
 pub(crate) fn next_link(link: &str) -> Option<String> {
-    link.split(',').find_map(|part| {
-        let (url, params) = part.split_once(';')?;
-        params
-            .split(';')
-            .any(|p| p.trim() == "rel=\"next\"")
-            .then(|| {
-                url.trim()
-                    .trim_start_matches('<')
-                    .trim_end_matches('>')
-                    .to_owned()
-            })
-    })
+    crate::http::link_rel(link, "next")
 }
 
 /// What the device flow shows the user.
@@ -3056,6 +3161,29 @@ struct PullFile {
     #[serde(default)]
     deletions: u32,
     patch: Option<String>,
+}
+
+/// A commit's combined status: each context's newest status.
+#[derive(Deserialize)]
+struct CombinedStatus {
+    #[serde(default)]
+    statuses: Vec<CommitStatus>,
+}
+
+#[derive(Deserialize)]
+struct CommitStatus {
+    context: String,
+    /// `error`, `failure`, `pending` or `success`.
+    state: String,
+    target_url: Option<String>,
+}
+
+fn status_state(state: &str) -> CheckState {
+    match state {
+        "success" => CheckState::Success,
+        "failure" | "error" => CheckState::Failure,
+        _ => CheckState::Pending,
+    }
 }
 
 #[derive(Deserialize)]

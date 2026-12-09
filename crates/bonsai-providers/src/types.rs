@@ -180,6 +180,8 @@ pub struct ItemEdit {
     pub body: Option<String>,
     /// The whole new set of label names.
     pub labels: Option<Vec<String>>,
+    /// The branch a pull request merges into, for retargeting it.
+    pub base: Option<String>,
 }
 
 /// A pull request (a merge request on GitLab).
@@ -825,6 +827,53 @@ pub enum MergeMethod {
     Rebase,
 }
 
+/// How to merge a pull request, and what to do around it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeOptions {
+    pub method: MergeMethod,
+    /// The merge or squash commit's first line; `None` lets the host write
+    /// it.
+    pub title: Option<String>,
+    /// The rest of that commit's message; `None` lets the host write it.
+    pub message: Option<String>,
+    /// Deletes the pull request's branch once it merges (never a fork's).
+    pub delete_branch: bool,
+    /// The head commit the merge is for: the host refuses, with
+    /// [`Error::HeadMoved`], when the branch has moved on since.
+    pub expected_head: Option<String>,
+}
+
+impl MergeOptions {
+    #[must_use]
+    pub fn new(method: MergeMethod) -> Self {
+        Self {
+            method,
+            ..Self::default()
+        }
+    }
+
+    /// The whole commit message, title and body, for hosts that take one
+    /// field; `None` when neither is set.
+    #[must_use]
+    pub fn full_message(&self) -> Option<String> {
+        let title = self.title.as_deref().map_or_default(str::trim);
+        let body = self.message.as_deref().map_or_default(str::trim);
+        match (title.is_empty(), body.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some(title.to_owned()),
+            (true, false) => Some(body.to_owned()),
+            (false, false) => Some(format!("{title}\n\n{body}")),
+        }
+    }
+
+    /// Whether the merge makes a commit whose message can be chosen: a
+    /// rebase replays the branch's own.
+    #[must_use]
+    pub fn writes_commit(&self) -> bool {
+        self.method != MergeMethod::Rebase
+    }
+}
+
 /// An issue to open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewIssue {
@@ -959,6 +1008,11 @@ pub enum Error {
     Status { host: String, status: u16 },
     #[error("Unexpected response from {host}: {message}")]
     Parse { host: String, message: String },
+    /// A merge for a head commit the branch has since moved on from.
+    #[error(
+        "The branch has moved since you looked: it has new commits. Review them, then merge again."
+    )]
+    HeadMoved,
 }
 
 impl Error {
@@ -1048,8 +1102,9 @@ pub trait Provider: Send + Sync {
         new: &'a NewPullRequest,
     ) -> BoxFuture<'a, Result<PullRequest>>;
 
-    /// The conversation on a pull request or issue, oldest first: the first
-    /// 100 comments, leaving out ones the provider wrote itself.
+    /// The conversation on a pull request or issue, oldest first, leaving
+    /// out ones the provider wrote itself. A long one is read a page at a
+    /// time up to a limit, keeping the first page and the newest.
     fn comments<'a>(
         &'a self,
         token: &'a str,
@@ -1058,13 +1113,16 @@ pub trait Provider: Send + Sync {
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<Comment>>>;
 
+    /// Merges a pull request as `options` say. Returns a note when the
+    /// merge went through but something around it didn't, such as a branch
+    /// that couldn't be deleted.
     fn merge_pull_request<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>>;
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>>;
 
     fn create_issue<'a>(
         &'a self,
@@ -1240,8 +1298,8 @@ pub trait Provider: Send + Sync {
         })
     }
 
-    /// Review comments on lines of a pull request's diff, oldest first: the
-    /// first 100.
+    /// Review comments on lines of a pull request's diff, oldest first; a
+    /// long list keeps its first page and the newest.
     fn line_comments<'a>(
         &'a self,
         token: &'a str,
@@ -1355,7 +1413,8 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// A pull request's commits, oldest first, the first 100.
+    /// A pull request's commits, oldest first; a long list keeps its first
+    /// page and the newest.
     fn pull_commits<'a>(
         &'a self,
         token: &'a str,
@@ -1987,14 +2046,15 @@ pub trait Provider: Send + Sync {
         false
     }
 
-    /// Has the host merge a pull request with `method` once its checks
-    /// pass, or, with `None`, stop waiting to.
+    /// Has the host merge a pull request as `options` say once its checks
+    /// pass, or, with `None`, stop waiting to. Hosts use what they can of
+    /// the options.
     fn set_auto_merge<'a>(
         &'a self,
         _token: &'a str,
         _full_name: &'a str,
         _number: u64,
-        _method: Option<MergeMethod>,
+        _options: Option<&'a MergeOptions>,
     ) -> BoxFuture<'a, Result<()>> {
         let name = self.kind().name();
         Box::pin(async move {
@@ -2037,12 +2097,14 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    /// Adds pull request `number` to its base branch's merge queue.
+    /// Adds pull request `number` to its base branch's merge queue, for
+    /// `expected_head` when it's given.
     fn enqueue_pull_request<'a>(
         &'a self,
         _token: &'a str,
         _full_name: &'a str,
         _number: u64,
+        _expected_head: Option<&'a str>,
     ) -> BoxFuture<'a, Result<()>> {
         let name = self.kind().name();
         Box::pin(async move {
@@ -2093,7 +2155,8 @@ pub trait Provider: Send + Sync {
         open: bool,
     ) -> BoxFuture<'a, Result<()>>;
 
-    /// Changes a pull request's or issue's title, labels, or both.
+    /// Changes a pull request's or issue's title, description, labels or a
+    /// pull request's base branch.
     fn edit_item<'a>(
         &'a self,
         token: &'a str,

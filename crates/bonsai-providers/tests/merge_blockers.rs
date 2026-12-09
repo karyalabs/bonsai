@@ -265,7 +265,7 @@ fn github_adds_a_pull_request_to_the_merge_queue() {
             ),
         ),
     ]);
-    block_on(GitHub::new(&client).enqueue_pull_request("t", "ada/engine", 7)).unwrap();
+    block_on(GitHub::new(&client).enqueue_pull_request("t", "ada/engine", 7, None)).unwrap();
     let sent: serde_json::Value = serde_json::from_slice(&client.requests()[1].body).unwrap();
     assert!(
         sent["query"]
@@ -708,6 +708,6 @@ fn hosts_bonsai_doesnt_ask_report_nothing() {
         block_on(bitbucket.merge_readiness("t", "ada/engine", 7)).unwrap(),
         None
     );
-    let error = block_on(bitbucket.enqueue_pull_request("t", "ada/engine", 7)).unwrap_err();
+    let error = block_on(bitbucket.enqueue_pull_request("t", "ada/engine", 7, None)).unwrap_err();
     assert!(error.to_string().contains("merge queue"), "{error}");
 }

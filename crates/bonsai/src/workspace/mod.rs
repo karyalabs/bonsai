@@ -116,6 +116,7 @@ pub enum Section {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SheetRequest {
     Accounts,
+    CleanUp,
     CreatePull,
     NewIssue,
 }
@@ -3512,6 +3513,10 @@ impl Workspace {
                 this.sheet_request = Some(SheetRequest::CreatePull);
                 cx.notify();
             }
+            HostedEvent::CleanUpBranches => {
+                this.sheet_request = Some(SheetRequest::CleanUp);
+                cx.notify();
+            }
             HostedEvent::OpenRepository(path) => {
                 if let Err(error) = this.open_path(path, true, cx) {
                     this.message = Some(error);
@@ -5355,6 +5360,7 @@ impl Render for Workspace {
         }
         match self.sheet_request.take() {
             Some(SheetRequest::Accounts) => self.show_accounts(window, cx),
+            Some(SheetRequest::CleanUp) => self.show_clean_up(window, cx),
             Some(SheetRequest::CreatePull) => self.show_create_pull(window, cx),
             Some(SheetRequest::NewIssue) => self.show_new_issue(window, cx),
             None => {}

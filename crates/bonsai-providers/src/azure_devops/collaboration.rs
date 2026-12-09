@@ -11,8 +11,8 @@ use super::{
     work_items::{COMMENTS_VERSION, escape_html},
 };
 use crate::{
-    Error, HttpClient, InvolvedPull, Involvement, MergeMethod, Person, Request, Result, Workflow,
-    percent_encode,
+    Error, HttpClient, InvolvedPull, Involvement, MergeMethod, MergeOptions, Person, Request,
+    Result, Workflow, percent_encode,
 };
 
 /// The most teams of a project whose members are offered as reviewers.
@@ -149,9 +149,9 @@ impl<C: HttpClient> AzureDevOps<C> {
         token: &str,
         full_name: &str,
         number: u64,
-        method: Option<MergeMethod>,
+        options: Option<&MergeOptions>,
     ) -> Result<()> {
-        let Some(method) = method else {
+        let Some(options) = options else {
             self.update_pull(
                 token,
                 full_name,
@@ -164,17 +164,14 @@ impl<C: HttpClient> AzureDevOps<C> {
         let (org, _, _) = parts(full_name)?;
         let me = self.me(token, org).await?;
         let pull = self.pull(token, full_name, number).await?;
-        let mut options = pull
-            .completion_options
-            .filter(serde_json::Value::is_object)
-            .unwrap_or_else(|| json!({}));
+        let method = options.method;
+        let mut options = completion_options(pull.completion_options, options);
         // Options left from an attempt to complete it over its policies
         // must not make auto-complete do that.
         if let Some(kept) = options.as_object_mut() {
             kept.remove("bypassPolicy");
             kept.remove("bypassReason");
         }
-        options["mergeStrategy"] = json!(merge_strategy(method));
         // Before REST 5.1 (Server 2019) a squash was a flag, and there was
         // no rebase.
         if self.cap().is_some_and(|cap| cap < (5, 1)) {
@@ -430,6 +427,28 @@ impl<C: HttpClient> AzureDevOps<C> {
 }
 
 /// Azure's name for a merge method.
+/// A pull request's completion options with what `options` chooses laid
+/// over them: the strategy, the commit message and deleting the branch.
+/// The rest, such as completing its work items, stays.
+pub(super) fn completion_options(
+    current: Option<serde_json::Value>,
+    options: &MergeOptions,
+) -> serde_json::Value {
+    let mut completion = current
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    completion["mergeStrategy"] = json!(merge_strategy(options.method));
+    if options.writes_commit()
+        && let Some(message) = options.full_message()
+    {
+        completion["mergeCommitMessage"] = json!(message);
+    }
+    if options.delete_branch {
+        completion["deleteSourceBranch"] = json!(true);
+    }
+    completion
+}
+
 pub(super) fn merge_strategy(method: MergeMethod) -> &'static str {
     match method {
         MergeMethod::Merge => "noFastForward",
