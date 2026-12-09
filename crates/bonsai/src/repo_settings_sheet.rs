@@ -14,7 +14,7 @@ use crate::{
     repository::RepositoryModel,
     settings_sheet::SettingsSheet,
     ui::{
-        button::{Button, ButtonVariant},
+        button::{Button, ButtonSize, ButtonVariant},
         dialog::{dialog_footer, dialog_title},
         input::{Input, InputState},
         switch::Switch,
@@ -46,6 +46,8 @@ pub struct RepoSettingsSheet {
     signing: SigningChoice,
     prune: Option<bool>,
     rerere: Option<bool>,
+    /// How many conflict resolutions Git remembers here.
+    remembered: usize,
     update_refs: Option<bool>,
     fsmonitor: Option<bool>,
     /// The installed Git LFS version, if any.
@@ -81,6 +83,7 @@ struct Loaded {
     lfs_patterns: Vec<String>,
     sparse: SparseCheckout,
     sparse_choices: Vec<String>,
+    remembered: usize,
 }
 
 impl Loaded {
@@ -98,6 +101,7 @@ impl Loaded {
             lfs_patterns: repository.lfs_tracked().unwrap_or_default(),
             sparse,
             sparse_choices,
+            remembered: repository.remembered_resolution_count().unwrap_or(0),
         }
     }
 }
@@ -127,6 +131,7 @@ impl RepoSettingsSheet {
             signing: SigningChoice::Inherit,
             prune: None,
             rerere: None,
+            remembered: 0,
             update_refs: None,
             fsmonitor: None,
             lfs_version: None,
@@ -142,6 +147,7 @@ impl RepoSettingsSheet {
 
     /// Shows what was read from the repository.
     fn fill(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        self.remembered = loaded.remembered;
         let (settings, error) = match loaded.settings {
             Ok(settings) => (settings, None),
             Err(error) => (RepoSettings::default(), Some(error.into())),
@@ -393,6 +399,19 @@ impl RepoSettingsSheet {
 
     pub fn set_prune(&mut self, prune: Option<bool>, cx: &mut Context<Self>) {
         self.prune = prune;
+        cx.notify();
+    }
+
+    /// Forgets every conflict resolution Git remembers here.
+    pub fn forget_remembered(&mut self, cx: &mut Context<Self>) {
+        self.remembered = 0;
+        self.model.update(cx, |model, cx| {
+            model.run_read_only(
+                "Forget remembered conflict resolutions",
+                bonsai_git::Repository::forget_all_resolutions,
+                cx,
+            );
+        });
         cx.notify();
     }
 
@@ -937,6 +956,26 @@ impl Render for RepoSettingsSheet {
                         rerere,
                         &theme,
                     ),
+                ]
+                .into_iter()
+                .chain((self.remembered > 0).then(|| {
+                    SettingsSheet::row(
+                        "Remembered resolutions",
+                        format!(
+                            "Git remembers {} resolved conflict{}. Forget them if one was resolved wrongly; a conflict in progress keeps its own.",
+                            self.remembered,
+                            if self.remembered == 1 { "" } else { "s" }
+                        ),
+                        None,
+                        Button::new("repo-settings.forget-resolutions")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label("Forget All")
+                            .on_click(cx.listener(|this, _, _, cx| this.forget_remembered(cx))),
+                        &theme,
+                    )
+                }))
+                .chain([
                     SettingsSheet::row(
                         "Move stacked branches",
                         update_refs_caption,
@@ -944,7 +983,8 @@ impl Render for RepoSettingsSheet {
                         update_refs,
                         &theme,
                     ),
-                ],
+                ])
+                .collect(),
                 &theme,
             ))
             .child(SettingsSheet::section(

@@ -43,6 +43,7 @@ mod release;
 mod remote;
 mod repo_settings;
 mod repository;
+mod rerere;
 mod runner;
 mod scaffold;
 mod skipped;
