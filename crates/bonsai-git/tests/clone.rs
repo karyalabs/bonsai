@@ -199,3 +199,68 @@ fn a_partial_clone_downloads_file_contents_as_needed() {
     .unwrap();
     assert!(!full.is_partial().unwrap());
 }
+
+#[test]
+fn saves_a_bundle_that_clones_like_a_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = source(dir.path());
+    run(&source_path, &["branch", "topic", "HEAD~3"]);
+    run(&source_path, &["tag", "v1", "HEAD~5"]);
+    let source = Repository::discover(&git(), &source_path).unwrap();
+    let bundle = dir.path().join("source.bundle");
+
+    source.save_bundle(&bundle).unwrap();
+
+    assert_eq!(
+        bonsai_git::clone_name(&bundle.to_string_lossy()).as_deref(),
+        Some("source")
+    );
+    let destination = dir.path().join("copy");
+    Repository::clone_from(
+        &git(),
+        &bundle.to_string_lossy(),
+        &destination,
+        |_| {},
+        None,
+    )
+    .unwrap();
+    assert!(destination.join("file19.txt").exists());
+    let refs = git()
+        .run(
+            &git()
+                .command(["for-each-ref", "--format=%(refname)"])
+                .cwd(&destination),
+        )
+        .unwrap()
+        .stdout_lossy();
+    assert!(refs.contains("refs/remotes/origin/topic"), "{refs}");
+    assert!(refs.contains("refs/tags/v1"), "{refs}");
+}
+
+#[test]
+fn refuses_to_bundle_missing_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_path = dir.path().join("empty");
+    let empty = Repository::init(&git(), &empty_path, Some("main")).unwrap();
+    let bundle = dir.path().join("x.bundle");
+    assert!(matches!(empty.save_bundle(&bundle), Err(Error::Refused(_))));
+
+    let source = source(dir.path());
+    let shallow = Repository::clone_with(
+        &git(),
+        &format!("file://{}", source.display()),
+        &dir.path().join("shallow"),
+        CloneOptions {
+            shallow: true,
+            ..CloneOptions::default()
+        },
+        |_| {},
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        shallow.save_bundle(&bundle),
+        Err(Error::Refused(_))
+    ));
+    assert!(!bundle.exists());
+}

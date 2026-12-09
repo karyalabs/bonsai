@@ -1801,6 +1801,40 @@ impl Workspace {
         self.repo_settings.as_ref().map(|(sheet, _)| sheet)
     }
 
+    fn on_save_bundle(&mut self, _: &commands::SaveBundle, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let root = model.read(cx).repository().root().to_path_buf();
+        let name = root.file_name().map_or_else(
+            || "repository".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let directory = root
+            .parent()
+            .map_or_else(|| root.clone(), Path::to_path_buf);
+        let path = cx.prompt_for_new_path(&directory, Some(&format!("{name}.bundle")));
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(path))) = path.await else {
+                return;
+            };
+            model.update(cx, |model, cx| {
+                model.run(
+                    format!(
+                        "Save {name} as {}",
+                        path.file_name().map_or_else(
+                            || "a bundle".to_owned(),
+                            |file| file.to_string_lossy().into_owned()
+                        )
+                    ),
+                    move |repository| repository.save_bundle(&path),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     fn on_apply_patch(&mut self, _: &commands::ApplyPatch, _: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
             return;
@@ -4520,8 +4554,9 @@ fn commit_notice(
 /// small, frequent ones (staging) show nothing.
 #[must_use]
 pub fn success_title(operation: &str) -> Option<String> {
-    const CONFIRMED: [&str; 13] = [
+    const CONFIRMED: [&str; 14] = [
         "Export",
+        "Save",
         "Fetch",
         "Pull",
         "Push",
@@ -4547,6 +4582,7 @@ pub fn success_title(operation: &str) -> Option<String> {
 pub fn past_tense(operation: &str) -> String {
     const VERBS: &[(&str, &str)] = &[
         ("Export", "Exported"),
+        ("Save", "Saved"),
         ("Create", "Created"),
         ("Delete", "Deleted"),
         ("Rename", "Renamed"),
@@ -4778,6 +4814,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_optimize))
             .on_action(cx.listener(Self::on_git_flow))
             .on_action(cx.listener(Self::on_apply_patch))
+            .on_action(cx.listener(Self::on_save_bundle))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_commit_and_push))
