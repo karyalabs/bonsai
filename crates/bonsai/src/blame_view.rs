@@ -6,7 +6,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use bonsai_git::{Blame, BlameCommit, BlameMoves, LineRange, Oid};
+use bonsai_git::{Blame, BlameCommit, BlameMoves, LineFate, LineRange, Oid};
 use bonsai_providers::WebRepository;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -84,6 +84,18 @@ pub struct BlameView {
     moves: BlameMoves,
     /// Reloads when the commits blame skips change.
     _skips: gpui_kit::Subscription,
+    /// The line under the pointer, for its own actions.
+    hovered_line: Option<usize>,
+    /// What became of a line of this older version, once asked.
+    fate: Option<(usize, FateState)>,
+}
+
+/// Where following a line forward has got to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FateState {
+    Looking,
+    Found(LineFate),
+    Failed(SharedString),
 }
 
 impl EventEmitter<BlameEvent> for BlameView {}
@@ -109,6 +121,8 @@ impl BlameView {
             web: None,
             copied: None,
             moves: crate::settings::get(cx).blame_moves,
+            hovered_line: None,
+            fate: None,
             _skips: cx.subscribe(model, |this, _, event, cx| {
                 if let RepositoryEvent::OperationFinished {
                     name, error: None, ..
@@ -129,6 +143,8 @@ impl BlameView {
         let generation = self.generation;
         self.status = BlameStatus::Loading;
         self.hovered = None;
+        self.hovered_line = None;
+        self.fate = None;
         let repository = self.model.read(cx).repository().clone();
         let (path, rev, moves) = (self.path.clone(), self.rev.clone(), self.moves);
         let task = cx.background_spawn(async move {
@@ -213,6 +229,122 @@ impl BlameView {
         );
         self.trail.push(here);
         self.load(cx);
+    }
+
+    /// Follows line `index` of this older version forward to the current
+    /// commit, to find the commit that removed or rewrote it.
+    pub fn find_removal(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(rev) = self.rev.clone() else {
+            return;
+        };
+        let Ok(line) = u32::try_from(index + 1) else {
+            return;
+        };
+        self.fate = Some((index, FateState::Looking));
+        let generation = self.generation;
+        let repository = self.model.read(cx).repository().clone();
+        let path = self.path.clone();
+        let task = cx.background_spawn(async move {
+            repository
+                .line_fate(&path, rev.as_str(), line)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation
+                    || this.fate.as_ref().is_none_or(|(at, _)| *at != index)
+                {
+                    return;
+                }
+                let state = match result {
+                    Ok(fate) => FateState::Found(fate),
+                    Err(error) => FateState::Failed(error.into()),
+                };
+                this.fate = Some((index, state));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The end of row `index`: the button that finds when the line was
+    /// removed, on an older version, or what it found.
+    fn render_fate(&self, index: usize, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        self.rev.as_ref()?;
+        let c = UiTheme::read(cx).colors;
+        let found = self
+            .fate
+            .as_ref()
+            .filter(|(at, _)| *at == index)
+            .map(|(_, state)| state.clone());
+        let chip = || {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .ml(px(12.))
+                .mr(px(6.))
+                .max_w(px(360.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .h(px(16.))
+                .rounded(px(4.))
+                .text_xs()
+        };
+        Some(match found {
+            Some(FateState::Looking) => chip()
+                .text_color(c.muted_foreground)
+                .child("Following the line…")
+                .into_any_element(),
+            Some(FateState::Failed(error)) => chip()
+                .id(("blame.fate.failed", index))
+                .text_color(c.destructive)
+                .child("Couldn't follow it")
+                .tooltip(move |_, cx| text_tooltip(error.clone(), cx))
+                .into_any_element(),
+            Some(FateState::Found(LineFate::StillThere { line })) => chip()
+                .bg(c.muted)
+                .text_color(c.muted_foreground)
+                .child(format!("Still there, at line {line}"))
+                .into_any_element(),
+            Some(FateState::Found(LineFate::RemovedIn { commit, summary, .. })) => {
+                let tip = format!("{summary}\nClick to show the commit in History");
+                let oid = commit.clone();
+                chip()
+                    .id(("blame.fate.removed", index))
+                    .cursor_pointer()
+                    .bg(c.primary.opacity(0.12))
+                    .text_color(c.primary)
+                    .hover(|style| style.bg(c.primary.opacity(0.2)))
+                    .child(lucide(LucideIcon::SearchX).size(px(12.)).text_color(c.primary))
+                    .child(format!("Removed in {}: {summary}", commit.short()))
+                    .tooltip(move |_, cx| text_tooltip(tip.clone().into(), cx))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(BlameEvent::ShowCommit(oid.clone()));
+                    }))
+                    .into_any_element()
+            }
+            None if self.hovered_line == Some(index) => chip()
+                .id(("blame.fate.find", index))
+                .cursor_pointer()
+                .text_color(c.muted_foreground)
+                .hover(|style| style.bg(c.muted))
+                .child(lucide(LucideIcon::SearchX).size(px(12.)).text_color(c.muted_foreground))
+                .child("When was this removed?")
+                .tooltip(|_, cx| {
+                    text_tooltip(
+                        "Follow this line forward to the current commit and find the commit that removed or rewrote it".into(),
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.find_removal(index, cx)))
+                .into_any_element(),
+            None => return None,
+        })
     }
 
     /// Returns to the blame before the last step back.
@@ -449,6 +581,11 @@ impl BlameView {
                     .items_center()
                     .when(hovered, |this| this.bg(c.muted.opacity(0.6)))
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if *over {
+                            this.hovered_line = Some(index);
+                        } else if this.hovered_line == Some(index) {
+                            this.hovered_line = None;
+                        }
                         let next = over.then_some(commit_index);
                         if *over || this.hovered == Some(commit_index) {
                             if this.hovered != next {
@@ -515,6 +652,7 @@ impl BlameView {
                             .font_family(theme.fonts.mono.clone())
                             .child(line.text.replace('\t', "    ")),
                     )
+                    .children(self.render_fate(index, cx))
                     .into_any_element()
             })
             .collect()

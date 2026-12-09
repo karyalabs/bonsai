@@ -348,3 +348,50 @@ fn skips_when_a_remote_was_added_but_never_fetched() {
         )
     );
 }
+
+#[test]
+fn finds_the_commit_that_removed_a_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    let rev = |what: &str| {
+        let g = git();
+        g.run(&g.command(["rev-parse", what]).cwd(&root))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    std::fs::write(root.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    let start = rev("HEAD");
+    std::fs::write(root.join("other.txt"), "x\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Unrelated");
+    std::fs::write(root.join("notes.txt"), "zero\none\nthree\n").unwrap();
+    commit(&root, "Grace", "grace@example.com", "Drop two");
+    let dropped = rev("HEAD");
+    std::fs::write(root.join("other.txt"), "y\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Later");
+
+    let path = Path::new("notes.txt");
+    match repository.line_fate(path, &start, 2).unwrap() {
+        bonsai_git::LineFate::RemovedIn {
+            commit, summary, ..
+        } => {
+            assert_eq!(commit.as_str(), dropped);
+            assert_eq!(summary, "Drop two");
+        }
+        other @ bonsai_git::LineFate::StillThere { .. } => {
+            panic!("expected a removal, got {other:?}")
+        }
+    }
+    // "three" is still there, one line further down.
+    assert_eq!(
+        repository.line_fate(path, &start, 3).unwrap(),
+        bonsai_git::LineFate::StillThere { line: 3 }
+    );
+    assert_eq!(
+        repository.line_fate(path, &start, 1).unwrap(),
+        bonsai_git::LineFate::StillThere { line: 2 }
+    );
+}

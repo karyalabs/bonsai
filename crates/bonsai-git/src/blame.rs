@@ -509,3 +509,110 @@ impl Repository {
         Ok(true)
     }
 }
+
+/// What became of a line of an older version of a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LineFate {
+    /// The current commit still has it, at this line (from 1).
+    StillThere { line: u32 },
+    /// This commit removed or rewrote it; `last` is the last commit that
+    /// had it.
+    RemovedIn {
+        commit: Oid,
+        summary: String,
+        last: Oid,
+    },
+}
+
+impl Repository {
+    /// Follows line `line` (from 1) of `path` as `rev` has it forward to
+    /// the current commit with `git blame --reverse`, to find the commit
+    /// that removed or rewrote it.
+    ///
+    /// # Errors
+    /// When Git fails, for example because `rev` isn't an ancestor of the
+    /// current commit or has no such line.
+    pub fn line_fate(&self, path: &Path, rev: &str, line: u32) -> Result<LineFate> {
+        if rev.starts_with('-') {
+            return Err(crate::Error::Refused(format!("{rev} isn't a commit.")));
+        }
+        let git = self.git();
+        let run = |args: &[&str]| git.run(&git.command(args).cwd(self.root()));
+        let text =
+            |args: &[&str]| -> Result<String> { Ok(run(args)?.stdout_lossy().trim().to_owned()) };
+        let head = text(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let start = text(&["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?;
+        let ancestor = git.run_unchecked(
+            &git.command(["merge-base", "--is-ancestor", &start, &head])
+                .cwd(self.root()),
+        )?;
+        if !ancestor.status.success() {
+            return Err(crate::Error::Refused(
+                "This version isn't in the current branch's history, so Bonsai can't follow its lines forward.".into(),
+            ));
+        }
+        let range = format!("{line},{line}");
+        let output = run(&[
+            "blame",
+            "--porcelain",
+            "--reverse",
+            &format!("{start}..{head}"),
+            "-L",
+            &range,
+            "--",
+            &path.to_string_lossy(),
+        ])?
+        .stdout_lossy();
+        let mut header = output.lines().next().unwrap_or_default().split(' ');
+        let (Some(last), Some(at)) = (header.next(), header.next()) else {
+            return Err(crate::Error::Parse(format!(
+                "unexpected blame output: {output}"
+            )));
+        };
+        if last == head {
+            return Ok(LineFate::StillThere {
+                line: at.parse().unwrap_or(line),
+            });
+        }
+        // The commit after the last one with the line: a child of it on
+        // the way to the current commit, the one that changed the file.
+        let listed = text(&[
+            "rev-list",
+            "--parents",
+            "--ancestry-path",
+            "--reverse",
+            &format!("{last}..{head}"),
+        ])?;
+        let children: Vec<&str> = listed
+            .lines()
+            .filter_map(|row| {
+                let mut ids = row.split(' ');
+                let child = ids.next()?;
+                ids.any(|parent| parent == last).then_some(child)
+            })
+            .collect();
+        let path_arg = path.to_string_lossy();
+        let commit = children
+            .iter()
+            .find(|child| {
+                git.run_unchecked(
+                    &git.command(["diff", "--quiet", last, child, "--", &path_arg])
+                        .cwd(self.root()),
+                )
+                .is_ok_and(|diff| diff.status.code() == Some(1))
+            })
+            .or(children.first())
+            .ok_or_else(|| {
+                crate::Error::Refused(
+                    "Bonsai couldn't find the commit after the line's last one.".into(),
+                )
+            })?
+            .to_string();
+        let summary = text(&["log", "-1", "--format=%s", &commit])?;
+        Ok(LineFate::RemovedIn {
+            commit: Oid::new(&commit),
+            summary,
+            last: Oid::new(last),
+        })
+    }
+}
