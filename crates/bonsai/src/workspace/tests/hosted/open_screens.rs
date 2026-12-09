@@ -238,3 +238,91 @@ fn showing_the_github_inbox(cx: &mut TestAppContext) {
     assert_eq!(asked(&host.take(), API), ["GET /notifications"]);
     inbox.read_with(cx, |inbox, _| assert_eq!(inbox.notifications().len(), 1));
 }
+
+#[gpui_kit::test]
+fn the_inbox_reads_again_for_another_account(cx: &mut TestAppContext) {
+    use crate::accounts::Accounts;
+
+    let host = Host::new(vec![(
+        "/notifications?",
+        r#"[{"id":"11","reason":"review_requested","updated_at":"2026-12-02T09:00:00Z",
+   "subject":{"title":"Add the sync bar","url":"https://api.github.com/repos/ada/engine/pulls/42","type":"PullRequest"}}]"#
+            .to_owned(),
+    )]);
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowInbox);
+    settle(cx);
+    host.take();
+    let inbox = workspace.read_with(cx, |w, _| w.inbox_view()).unwrap();
+    let env = workspace
+        .read_with(cx, |w, _| w.hosted_env.clone())
+        .unwrap();
+    // Grace signs in in ada's place, outside the Accounts sheet: the list
+    // ada read moments ago isn't hers, so showing the Inbox reads it again.
+    let mut accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+    let ada = accounts.list()[0].clone();
+    accounts.remove(&ada.key()).unwrap();
+    let mut grace = ada.clone();
+    grace.account.username = "grace".into();
+    accounts
+        .add(grace, &bonsai_keychain::Secret::new("t"))
+        .unwrap();
+    cx.dispatch_action(commands::ShowHistory);
+    settle(cx);
+    host.take();
+    cx.dispatch_action(commands::ShowInbox);
+    settle(cx);
+    assert_eq!(asked(&host.take(), API), ["GET /notifications"]);
+    inbox.read_with(cx, |inbox, _| assert_eq!(inbox.notifications().len(), 1));
+    // Read for grace, it's fresh again.
+    cx.dispatch_action(commands::ShowHistory);
+    settle(cx);
+    host.take();
+    cx.dispatch_action(commands::ShowInbox);
+    settle(cx);
+    assert_eq!(inbox_reads(&asked(&host.take(), API)), 0);
+    // Closing the Accounts sheet takes the read as stale, as accounts may
+    // have changed in it.
+    workspace.update_in(cx, |workspace, window, cx| {
+        let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+        workspace.show_accounts_with(accounts, env.client.clone(), window, cx);
+    });
+    settle(cx);
+    let sheet = workspace.read_with(cx, |w, _| w.accounts_sheet().cloned().unwrap());
+    sheet.update(cx, |_, cx| {
+        cx.emit(crate::accounts_sheet::AccountsEvent::Dismissed);
+    });
+    settle(cx);
+    cx.dispatch_action(commands::ShowHistory);
+    settle(cx);
+    assert_eq!(inbox_reads(&asked(&host.take(), API)), 0);
+    cx.dispatch_action(commands::ShowInbox);
+    settle(cx);
+    assert_eq!(inbox_reads(&asked(&host.take(), API)), 1);
+}
+
+#[gpui_kit::test]
+fn a_closed_job_log_stays_closed_as_runs_are_polled(cx: &mut TestAppContext) {
+    let host = runs_host();
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+    // The failed run's failed job's log opens on its own; closed, it
+    // stays closed as the runs are read again while one is going.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.open_log().map(|(job, _)| job.to_owned())),
+        Some("22".to_owned())
+    );
+    view.update(cx, |view, cx| view.toggle_log("22".into(), cx));
+    host.take();
+    for _ in 0..2 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(21));
+        settle(cx);
+        assert!(view.read_with(cx, |view, _| view.open_log().is_none()));
+    }
+    let polled = asked(&host.take(), API);
+    assert!(polled.contains(&"GET /actions/runs/10/jobs 304".to_owned()));
+    assert!(!polled.iter().any(|asked| asked.contains("/logs")));
+}

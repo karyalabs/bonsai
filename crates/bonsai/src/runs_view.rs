@@ -82,6 +82,17 @@ enum DetailRow {
     Artifact(usize),
 }
 
+/// The detail pane's row for the job at `index` of the run's jobs: the
+/// job it is, by its id where there is one, so a row keeps its height as
+/// jobs come and go above it.
+fn job_row(index: usize, job: &Check) -> Row<DetailRow> {
+    Row::new(
+        DetailRow::Job(index),
+        ("job", job.job.as_deref().ok_or(index)),
+    )
+    .stamped((&job.name, job.state == CheckState::Manual))
+}
+
 impl DetailRow {
     /// The space between this row and the one `above` it.
     fn gap_above(self, above: Option<Self>) -> f32 {
@@ -149,6 +160,10 @@ pub struct RunsView {
     /// The job whose log is open, by run id and job id, and its lines once
     /// read.
     log: Option<(u64, String, Option<LogResult>)>,
+    /// The run whose first failed job's log was opened on its own, or
+    /// looked for, as its jobs were first read: not again as a poll reads
+    /// them, so a log that was closed stays closed.
+    auto_log: Option<u64>,
     log_task: Option<Task<()>>,
     /// The run's height above an open log.
     log_split: f32,
@@ -215,6 +230,7 @@ impl RunsView {
             action_task: None,
             poll: None,
             log: None,
+            auto_log: None,
             log_task: None,
             log_split: 440.,
             workflows: None,
@@ -687,8 +703,14 @@ impl RunsView {
             let _ = this.update(cx, |this, cx| {
                 this.jobs_task = None;
                 this.jobs = Some((id, result.map_err(|e| e.to_string().into())));
-                // Open the first failed job's log, unless one is open.
-                if this.log.as_ref().is_none_or(|(run, ..)| *run != id)
+                // Open the first failed job's log as the run's jobs are
+                // first read, unless one is open.
+                let first = this.jobs().is_some() && this.auto_log != Some(id);
+                if first {
+                    this.auto_log = Some(id);
+                }
+                if first
+                    && this.log.as_ref().is_none_or(|(run, ..)| *run != id)
                     && let Some(job) = this.jobs().and_then(|jobs| {
                         jobs.iter()
                             .find(|job| job.state == CheckState::Failure)
@@ -1256,10 +1278,7 @@ impl RunsView {
                 notes.entry(annotation.job.as_str()).or_default().push(at);
             }
             for (index, job) in jobs.iter().enumerate() {
-                rows.push(
-                    Row::new(DetailRow::Job(index), ("job", index))
-                        .stamped((job.name.len(), job.state == CheckState::Manual)),
-                );
+                rows.push(job_row(index, job));
                 let of_job = job.job.as_deref().and_then(|id| notes.get(id));
                 for &at in of_job.into_iter().flatten() {
                     let annotation = &annotations[at];
@@ -2361,9 +2380,34 @@ impl Render for RunsView {
 
 #[cfg(test)]
 mod tests {
-    use bonsai_providers::{CheckState, CiRun, PendingApproval};
+    use bonsai_providers::{Check, CheckState, CiRun, PendingApproval};
 
-    use super::{run_label, trigger};
+    use super::{job_row, run_label, trigger};
+
+    #[test]
+    fn a_job_row_is_the_job_wherever_it_is() {
+        let job = |id: Option<&str>, name: &str| Check {
+            name: name.into(),
+            state: CheckState::Success,
+            url: None,
+            job: id.map(Into::into),
+        };
+        let macos = job(Some("22"), "macos");
+        // A job listed above it doesn't make it another row.
+        assert_eq!(job_row(1, &macos).id(), job_row(0, &macos).id());
+        assert_ne!(
+            job_row(0, &macos).id(),
+            job_row(0, &job(Some("21"), "macos")).id()
+        );
+        // A job with no id is the one at its place.
+        let status = job(None, "lint");
+        assert_ne!(job_row(0, &status).id(), job_row(1, &status).id());
+        // A new name of the same length is measured again.
+        assert_ne!(
+            job_row(0, &macos).stamp(),
+            job_row(0, &job(Some("22"), "linux")).stamp()
+        );
+    }
 
     #[test]
     fn says_which_environments_a_run_waits_for() {

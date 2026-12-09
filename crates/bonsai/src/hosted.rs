@@ -255,6 +255,20 @@ pub fn read_account(snapshot: Option<&Snapshot>, env: &HostedEnv) -> Option<Stri
     }
 }
 
+/// The account [`read_session`] reads with and the repository it reads
+/// (`host/user` and `owner/name`), without its credential.
+#[must_use]
+pub fn read_target(snapshot: Option<&Snapshot>, env: &HostedEnv) -> Option<(String, String)> {
+    let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+    match availability(snapshot, accounts.list()) {
+        Availability::Ready(target) => Some((
+            crate::global_inbox::feed_key(&target.connected),
+            target.full_name,
+        )),
+        _ => None,
+    }
+}
+
 /// The first page of a repository's open pull requests or issues, as an
 /// account last read it: a view opening within a minute shows it rather
 /// than ask for it again.

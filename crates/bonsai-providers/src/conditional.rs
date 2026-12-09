@@ -60,6 +60,17 @@ impl Lot {
             Self::Answers
         }
     }
+
+    /// The largest answer this lot keeps, when it holds `capacity` bytes:
+    /// a quarter of the room for answers, so one doesn't push out most of
+    /// the others; half of it for images, so an 8 MB screenshot is still
+    /// asked about conditionally in the 16 MB lot.
+    fn largest(self, capacity: usize) -> usize {
+        match self {
+            Self::Answers => capacity / 4,
+            Self::Images => capacity / 2,
+        }
+    }
 }
 
 /// What an answer is kept under: a hash of the URL and the headers sent,
@@ -163,7 +174,7 @@ impl State {
                 .sum::<usize>()
             + 64;
         // One answer may not push out most of the others.
-        if size > capacity / 4 {
+        if size > lot.largest(capacity) {
             return;
         }
         while self.kept(lot).bytes + size > capacity {
@@ -851,6 +862,35 @@ mod tests {
         send(get("https://h/e", "a"));
         assert!(client.kept_bytes() <= 1900);
         assert_eq!(client.kept_image_bytes(), kept_images);
+    }
+
+    #[test]
+    fn keeps_an_image_up_to_half_its_room() {
+        let host = Arc::new(Host::default());
+        host.set("https://h/img/shot", &"p".repeat(5 * 1024 * 1024));
+        host.set("https://h/img/huge", &"q".repeat(9 * 1024 * 1024));
+        let client = ConditionalClient::new(host.clone());
+        let send =
+            |url: &str| block_on(client.send(get(url, "a").at_most(10 * 1024 * 1024))).unwrap();
+        // A 5 MB screenshot, more than a quarter of the 16 MB of images,
+        // is kept and asked about conditionally.
+        for _ in 0..2 {
+            assert_eq!(send("https://h/img/shot").body.len(), 5 * 1024 * 1024);
+        }
+        assert!(client.kept_image_bytes() > 5 * 1024 * 1024);
+        assert!(host.seen()[1].header_value("If-None-Match").is_some());
+        // One over half the room isn't.
+        for _ in 0..2 {
+            send("https://h/img/huge");
+        }
+        assert_eq!(host.seen()[1].header_value("If-None-Match"), None);
+        // A list as large is no image: over a quarter of its room, it
+        // isn't kept.
+        let client = ConditionalClient::with_capacities(host.clone(), 16 * 1024 * 1024, 0);
+        for _ in 0..2 {
+            block_on(client.send(get("https://h/img/shot", "a"))).unwrap();
+        }
+        assert_eq!(client.kept_bytes(), 0);
     }
 
     #[test]

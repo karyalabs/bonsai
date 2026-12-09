@@ -47,6 +47,13 @@ enum DetailRow {
     Notes,
 }
 
+/// The detail pane's row for the file at `index` of the release's files:
+/// the file it is, by its name, so a row keeps its height as files come
+/// and go above it.
+fn asset_row(index: usize, asset: &bonsai_providers::ReleaseAsset) -> Row<DetailRow> {
+    Row::new(DetailRow::Asset(index), ("asset", &asset.name)).stamped(&asset.name)
+}
+
 impl DetailRow {
     /// The space between this row and the one above.
     fn gap_above(self) -> f32 {
@@ -444,9 +451,7 @@ impl ReleasesView {
         // release, so it's measured again whenever it's near the screen.
         let mut rows = vec![Row::new(DetailRow::Top, "top").restless()];
         for (index, asset) in release.assets.iter().enumerate() {
-            rows.push(
-                Row::new(DetailRow::Asset(index), ("asset", index)).stamped(asset.name.len()),
-            );
+            rows.push(asset_row(index, asset));
         }
         rows.push(Row::new(DetailRow::Notes, "notes").stamped(release.body.len()));
         rows
@@ -1022,7 +1027,32 @@ impl Render for ReleasesView {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_asset, content_type, file_size};
+    use bonsai_providers::ReleaseAsset;
+
+    use super::{asset_row, check_asset, content_type, file_size};
+
+    #[test]
+    fn a_file_row_is_the_file_wherever_it_is() {
+        let asset = |name: &str| ReleaseAsset {
+            name: name.into(),
+            url: format!("https://h/{name}"),
+            size: Some(5),
+            downloads: None,
+        };
+        let zip = asset("engine.zip");
+        // A file listed above it doesn't make it another row.
+        assert_eq!(asset_row(1, &zip).id(), asset_row(0, &zip).id());
+        assert_ne!(
+            asset_row(0, &zip).id(),
+            asset_row(0, &asset("engine.tgz")).id()
+        );
+        // Names of the same length stamp apart, so a renamed file is
+        // measured again.
+        assert_ne!(
+            asset_row(0, &asset("a.zip")).stamp(),
+            asset_row(0, &asset("b.zip")).stamp()
+        );
+    }
 
     #[test]
     fn checks_a_file_can_be_attached_without_reading_it() {

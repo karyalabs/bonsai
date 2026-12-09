@@ -73,6 +73,18 @@ impl<R> Row<R> {
         self
     }
 
+    /// The number that stands for which thing the row is.
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u64 {
+        self.mark.id
+    }
+
+    /// The number that stands for what the row's height follows from.
+    #[cfg(test)]
+    pub(crate) fn stamp(&self) -> u64 {
+        self.mark.stamp
+    }
+
     /// The row with the input it holds. While that input has the
     /// keyboard the row is built even when scrolled out of view, so
     /// what's typed still reaches it.
