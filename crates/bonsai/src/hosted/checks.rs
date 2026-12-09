@@ -14,6 +14,13 @@ use super::{HostedView, fresh, watch::epoch_now};
 /// How often running checks are read again.
 const CHECKS_POLL: Duration = Duration::from_secs(20);
 
+/// How often a pull request's merge is asked about while its checks run
+/// and none of them has changed: a review or a moved base can change it
+/// too. On GitHub each ask is a GraphQL query, which is never answered
+/// "not modified" and costs a point of the hour's 5,000, so it isn't
+/// asked with every read of the checks.
+pub(super) const READINESS_EVERY: Duration = Duration::from_mins(5);
+
 /// How long after starting checks again they are read, so the host has
 /// queued them by then.
 pub(super) const RERUN_SETTLE: Duration = Duration::from_secs(3);
@@ -182,6 +189,12 @@ impl HostedView {
                             )
                     }
                 };
+                // Checks that came out otherwise than they were shown may
+                // have changed what the host says about the merge.
+                let changed = matches!(
+                    (&result, this.checks.get(&number)),
+                    (Ok(now), Some(Checks::Loaded(were))) if now != were
+                );
                 // Checks already shown stay when reading them again fails,
                 // and say they weren't updated.
                 let shown = matches!(this.checks.get(&number), Some(Checks::Loaded(_)));
@@ -205,6 +218,20 @@ impl HostedView {
                 if !watched {
                     cx.notify();
                     return;
+                }
+                // The merge is asked about with the checks only when they
+                // changed, or it hasn't been for a while.
+                if this.shown
+                    && this.selected == Some(number)
+                    && this.readiness.contains_key(&number)
+                    && (changed
+                        || this.readiness_asked.is_none_or(|(asked, at)| {
+                            asked != number
+                                || cx.background_executor().now().saturating_duration_since(at)
+                                    >= READINESS_EVERY
+                        }))
+                {
+                    this.fetch_readiness(number, cx);
                 }
                 if again
                     && this.shown
@@ -235,9 +262,6 @@ impl HostedView {
                     return;
                 }
                 this.fetch_checks(number, sha, cx);
-                if this.readiness.contains_key(&number) {
-                    this.fetch_readiness(number, cx);
-                }
             });
         }));
     }

@@ -530,6 +530,9 @@ pub struct HostedView {
     /// What each open pull request's host says stands between it and its
     /// merge, by number, asked each time it is selected.
     readiness: std::collections::HashMap<u64, merge_blockers::Readiness>,
+    /// The pull request whose merge the host was last asked about, and
+    /// when: with its checks, only once that's a while ago.
+    readiness_asked: Option<(u64, Instant)>,
     /// Asks again about the selected pull request's merge after something
     /// here may have changed it; replaced, so a burst asks once.
     readiness_refresh: Option<Task<()>>,
@@ -867,6 +870,7 @@ impl HostedView {
             checks_poll: None,
             checks_watched: None,
             checks_watch: watch::Watch::default(),
+            readiness_asked: None,
             shown: true,
             rerunning: None,
             files: std::collections::HashMap::new(),

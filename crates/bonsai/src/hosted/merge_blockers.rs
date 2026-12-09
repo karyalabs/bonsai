@@ -92,6 +92,7 @@ impl HostedView {
             self.readiness.insert(number, Readiness::Loaded(None));
             return;
         };
+        self.readiness_asked = Some((number, cx.background_executor().now()));
         let gitea = target.connected.account.kind == ProviderKind::Gitea;
         self.tasks.push(cx.spawn(async move |this, cx| {
             // A host that can't say leaves the merge box as it was.

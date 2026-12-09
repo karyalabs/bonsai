@@ -290,10 +290,12 @@ fn checks_are_read_only_while_their_pull_request_shows(cx: &mut TestAppContext) 
             .flatten()
             .unwrap()
     });
+    // Two requests the host answers 304. Three before: its merge was
+    // asked about with them every time (see
+    // `a_pull_requests_merge_is_asked_about_when_its_checks_change`).
     let poll = [
         "GET /commits/abc1/check-runs 304",
         "GET /commits/abc1/status 304",
-        "POST https://api.github.com/graphql",
     ];
     assert_eq!(after(cx, &host, 21), poll);
     // On another screen its checks aren't read: 45 requests in five
@@ -920,4 +922,46 @@ fn a_commits_checks_that_could_not_be_read_are_read_again(cx: &mut TestAppContex
         Some(Checks::Loaded(_))
     )));
     assert_eq!(commit_polls(cx, &host, 3, 21), 3);
+}
+
+/// How many of `seen` ask GitHub's GraphQL about a pull request's merge.
+fn merge_asks(seen: &[String]) -> usize {
+    seen.iter()
+        .filter(|asked| *asked == "POST https://api.github.com/graphql")
+        .count()
+}
+
+#[gpui_kit::test]
+fn a_pull_requests_merge_is_asked_about_when_its_checks_change(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (view, cx, _dir, _) = open_list(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    after(cx, &host, 5);
+    // An hour of a running check: 180 reads of it, every 20 seconds.
+    // Before, each came with a GraphQL query about the merge, which
+    // GitHub never answers "not modified" and counts a point each: 180.
+    // Now it's asked every five minutes while nothing changes: 12.
+    let mut reads = 0;
+    let mut asks = 0;
+    for _ in 0..180 {
+        let seen = after(cx, &host, 20);
+        reads += check_reads(&seen);
+        asks += merge_asks(&seen);
+    }
+    assert_eq!((reads, asks), (180, 12));
+    // The check passes: the merge is asked about with that read, since
+    // it may be free to go ahead now.
+    host.set(
+        "/check-runs",
+        r#"{"total_count":1,"check_runs":[{"name":"build","status":"completed","conclusion":"success","html_url":null}]}"#
+            .to_owned(),
+    );
+    let seen = after(cx, &host, 21);
+    assert_eq!((check_reads(&seen), merge_asks(&seen)), (1, 1), "{seen:?}");
+    assert!(view.read_with(
+        cx,
+        |view, _| matches!(view.checks(1), Some(Checks::Loaded(checks)) if checks[0].state == bonsai_providers::CheckState::Success)
+    ));
+    // Nothing runs: nothing more is read.
+    assert_eq!(requests(cx, &host, 15), 0);
 }
