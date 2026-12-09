@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::{
     Account, AnnotationLevel, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
-    CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
+    CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
     FileViews, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
     ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
@@ -16,11 +16,15 @@ use crate::{
     StateFilter, TimelineEvent, Verdict, Workflow, form_encode, percent_encode,
 };
 
+mod readiness;
+
 const PER_PAGE: u32 = 50;
 /// The most failed jobs of one run whose annotations are read.
 const MAX_ANNOTATED_JOBS: usize = 20;
 /// How many starred pages of 100 one search reads before showing none.
 const STARRED_PAGES: u32 = 10;
+/// The most pages of one long list that are read, at 100 a page.
+const MAX_PAGES: usize = 10;
 /// The scopes Bonsai asks for: private repositories and organization lists.
 pub const SCOPES: &str = "repo read:org";
 
@@ -84,19 +88,42 @@ impl<C: HttpClient> GitHub<C> {
     }
 
     async fn send(&self, request: Request, token: Option<&str>) -> Result<Response> {
-        let response = self
-            .client
-            .send(Self::authorize(request, token))
-            .await
-            .map_err(|message| Error::Network {
-                host: self.host.clone(),
-                message,
-            })?;
+        let request = Self::authorize(request, token);
+        // A file body, such as a release asset, streams from disk.
+        let sent = if request.file.is_some() {
+            self.client.upload(request)
+        } else {
+            self.client.send(request)
+        };
+        let response = sent.await.map_err(|message| Error::Network {
+            host: self.host.clone(),
+            message,
+        })?;
         if response.is_success() {
             Ok(response)
         } else {
             Err(self.error(&response))
         }
+    }
+
+    /// Every page of a list from `first`, following `Link: rel="next"` for
+    /// up to [`MAX_PAGES`] pages, and only while it stays on this account's
+    /// API, so the token never goes to another host.
+    async fn pages(&self, token: &str, first: String) -> Result<Vec<Response>> {
+        let mut pages = Vec::new();
+        let mut url = Some(first);
+        while let Some(next) = url.take() {
+            let response = self.send(Request::get(next), Some(token)).await?;
+            url = response
+                .header("link")
+                .and_then(next_link)
+                .filter(|next| next.starts_with(&format!("{}/", self.api)));
+            pages.push(response);
+            if pages.len() == MAX_PAGES {
+                break;
+            }
+        }
+        Ok(pages)
     }
 
     fn error(&self, response: &Response) -> Error {
@@ -1044,7 +1071,9 @@ impl<C: HttpClient> Provider for GitHub<C> {
             );
             let response = self
                 .send(
-                    Request::post(url, file.bytes).header("Content-Type", file.content_type),
+                    Request::post(url, Vec::new())
+                        .file(FileBody::Raw(file.path))
+                        .header("Content-Type", file.content_type),
                     Some(token),
                 )
                 .await?;
@@ -1703,10 +1732,11 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 "{}/actions/runs/{run}/artifacts?per_page=100",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let list: ArtifactList = self.parse(&response.body)?;
+            let mut list = Vec::new();
+            for page in self.pages(token, url).await? {
+                list.extend(self.parse::<ArtifactList>(&page.body)?.artifacts);
+            }
             let mut artifacts: Vec<CiArtifact> = list
-                .artifacts
                 .into_iter()
                 .map(|artifact| CiArtifact {
                     id: artifact.id.to_string(),
@@ -1782,8 +1812,10 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     .and_then(|id| id.parse::<u64>().ok())
                     .unwrap_or(id);
                 let url = format!("{repo}/check-runs/{check_run}/annotations?per_page=100");
-                let response = self.send(Request::get(url), Some(token)).await?;
-                let list: Vec<AnnotationBody> = self.parse(&response.body)?;
+                let mut list = Vec::new();
+                for page in self.pages(token, url).await? {
+                    list.extend(self.parse::<Vec<AnnotationBody>>(&page.body)?);
+                }
                 annotations.extend(list.into_iter().map(|a| CiAnnotation {
                     job: id.to_string(),
                     path: a.path,
@@ -1925,6 +1957,24 @@ impl<C: HttpClient> Provider for GitHub<C> {
             .await?;
             Ok(())
         })
+    }
+
+    fn merge_readiness<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
+        Box::pin(self.readiness(token, full_name, number))
+    }
+
+    fn enqueue_pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.enqueue(token, full_name, number))
     }
 
     fn can_set_draft(&self) -> bool {

@@ -6,14 +6,16 @@ use serde_json::json;
 
 use crate::{
     Account, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment,
-    DraftComment, Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue,
-    ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod,
-    Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification,
+    DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull, Involvement,
+    Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget,
+    MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification,
     NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
     ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
     Response, Result, StateFilter, TimelineEvent, Verdict, Workflow, count_lines, draft_title,
-    github::next_link, multipart_file, percent_encode,
+    github::next_link, percent_encode,
 };
+
+mod readiness;
 
 const PER_PAGE: u32 = 50;
 
@@ -42,14 +44,16 @@ impl<C: HttpClient> Gitea<C> {
         if let Some(token) = token {
             request = request.header("Authorization", format!("token {token}"));
         }
-        let response = self
-            .client
-            .send(request)
-            .await
-            .map_err(|message| Error::Network {
-                host: self.host.clone(),
-                message,
-            })?;
+        // A file body, such as a release asset, streams from disk.
+        let sent = if request.file.is_some() {
+            self.client.upload(request)
+        } else {
+            self.client.send(request)
+        };
+        let response = sent.await.map_err(|message| Error::Network {
+            host: self.host.clone(),
+            message,
+        })?;
         if response.is_success() {
             Ok(response)
         } else {
@@ -709,13 +713,14 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 self.repo_url(full_name)?,
                 percent_encode(&file.name)
             );
-            let (content_type, body) =
-                multipart_file("attachment", &file.name, &file.content_type, &file.bytes);
+            let body = FileBody::Multipart {
+                field: "attachment".to_owned(),
+                file_name: file.name,
+                content_type: file.content_type,
+                path: file.path,
+            };
             let response = self
-                .send(
-                    Request::post(url, body).header("Content-Type", content_type),
-                    Some(token),
-                )
+                .send(Request::post(url, Vec::new()).file(body), Some(token))
                 .await?;
             Ok(self.parse::<ReleaseAssetBody>(&response.body)?.into())
         })
@@ -1178,6 +1183,15 @@ impl<C: HttpClient> Provider for Gitea<C> {
             }
             Ok(())
         })
+    }
+
+    fn merge_readiness<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
+        Box::pin(self.readiness(token, full_name, number))
     }
 
     fn can_update_branch(&self) -> bool {
