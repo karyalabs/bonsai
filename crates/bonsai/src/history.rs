@@ -168,7 +168,8 @@ pub struct Search {
 /// rest of the text, `changed:` those whose changed lines match the rest
 /// as a regular expression, and `lines:path:10-20` (or `lines:path:10-20@revision`)
 /// follows those lines. Otherwise these narrow the search and combine:
-/// `author:`, `path:`, `since:` (or `after:`) and `until:` (or `before:`),
+/// `author:`, `committer:`, `path:`, `since:` (or `after:`) and `until:`
+/// (or `before:`),
 /// taking a word or a "quoted phrase", and dates such as `2w` or
 /// `2026-01-31`. A hexadecimal word of 7 or more characters jumps to that
 /// commit, and any other words search commit messages.
@@ -196,12 +197,12 @@ pub fn parse_search(text: &str) -> Search {
         return search;
     }
     let mut words = Vec::new();
-    let mut tokens = search_tokens(text).into_iter();
+    let mut tokens = search_tokens(text).into_iter().peekable();
     while let Some(token) = tokens.next() {
         let Some((key, value)) = token.split_once(':').filter(|(key, _)| {
             matches!(
                 *key,
-                "author" | "path" | "since" | "after" | "until" | "before"
+                "author" | "committer" | "path" | "since" | "after" | "until" | "before"
             )
         }) else {
             words.push(token);
@@ -218,9 +219,26 @@ pub fn parse_search(text: &str) -> Search {
         }
         match key {
             "author" => search.filter.author = Some(value),
+            "committer" => search.filter.committer = Some(value),
             "path" => search.filter.path = Some(PathBuf::from(value)),
-            "since" | "after" => search.filter.since = Some(git_date(&value)),
-            _ => search.filter.until = Some(git_date(&value)),
+            "since" | "after" | "until" | "before" => {
+                // `since:2 weeks` reads the unit after the number.
+                let value = match tokens.peek() {
+                    Some(unit)
+                        if value.chars().all(|c| c.is_ascii_digit()) && is_date_unit(unit) =>
+                    {
+                        let unit = tokens.next().unwrap_or_default();
+                        format!("{value} {unit} ago")
+                    }
+                    _ => git_date(&value),
+                };
+                if matches!(key, "since" | "after") {
+                    search.filter.since = Some(value);
+                } else {
+                    search.filter.until = Some(value);
+                }
+            }
+            _ => {}
         }
     }
     if !words.is_empty() {
@@ -231,10 +249,12 @@ pub fn parse_search(text: &str) -> Search {
 
 /// The filters the search field understands, with what each narrows to,
 /// as the search filters popover lists them.
-pub const SEARCH_FILTERS: [(&str, &str); 5] = [
+pub const SEARCH_FILTERS: [(&str, &str); 7] = [
     ("author:", "Who wrote it"),
+    ("committer:", "Who committed it"),
     ("path:", "A file or folder it touched"),
     ("since:", "Newer than, such as 2 weeks"),
+    ("until:", "Older than, such as 3 months"),
     ("code:", "Text it added or removed"),
     ("changed:", "Lines matching a pattern"),
 ];
@@ -302,7 +322,7 @@ fn is_bare_filter(word: &str) -> bool {
     word.strip_suffix(':').is_some_and(|key| {
         matches!(
             key,
-            "author" | "path" | "since" | "after" | "until" | "before"
+            "author" | "committer" | "path" | "since" | "after" | "until" | "before"
         )
     })
 }
@@ -343,6 +363,13 @@ fn search_tokens(text: &str) -> Vec<String> {
 
 /// `3d`, `2w`, `6m` or `1y` as Git reads it (`3 days ago`); anything else
 /// as written, for Git to read.
+/// Whether `word` is a unit of time Git reads in dates, such as `weeks`.
+fn is_date_unit(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    let word = word.strip_suffix('s').unwrap_or(&word);
+    matches!(word, "minute" | "hour" | "day" | "week" | "month" | "year")
+}
+
 fn git_date(text: &str) -> String {
     let unit = match text.chars().last() {
         Some('h') => "hours",
@@ -642,6 +669,7 @@ enum Paging {
     End,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct HistoryView {
     model: Entity<RepositoryModel>,
     refs: Entity<RefsPanel>,
@@ -679,6 +707,8 @@ pub struct HistoryView {
     scope: HistoryScope,
     /// Follow only each merge's first parent.
     first_parent: bool,
+    /// Leave out merge commits.
+    no_merges: bool,
     scope_menu: Entity<MenuState>,
     tasks: Vec<Task<()>>,
     subscriptions: Vec<Subscription>,
@@ -876,6 +906,7 @@ impl HistoryView {
             menu,
             scope: HistoryScope::All,
             first_parent: false,
+            no_merges: false,
             scope_menu,
             tasks: Vec::new(),
             subscriptions,
@@ -1046,6 +1077,7 @@ impl HistoryView {
         let repository = self.model.read(cx).repository().clone();
         let mut filter = self.search.filter.clone();
         filter.first_parent = self.first_parent;
+        filter.no_merges = self.no_merges;
         let scope = self.scope.log_scope(snapshot);
         // A new read for the first page; otherwise the next page of the
         // current one.
@@ -1105,7 +1137,11 @@ impl HistoryView {
                 id: c.oid.clone(),
                 // A merged branch's commits aren't listed, so its line
                 // would never end.
-                parents: if self.first_parent {
+                // Git doesn't rewrite parents past the merges it leaves
+                // out, so lines through them would never end: no lines.
+                parents: if self.no_merges {
+                    Vec::new()
+                } else if self.first_parent {
                     c.parents.iter().take(1).cloned().collect()
                 } else {
                     c.parents.clone()
@@ -1203,10 +1239,13 @@ impl HistoryView {
         self.started = true;
         self.search_field_text = Some(String::new());
         // A commit outside the chosen branch would never page in.
-        let had_filter =
-            !self.search.filter.is_empty() || self.scope != HistoryScope::All || self.first_parent;
+        let had_filter = !self.search.filter.is_empty()
+            || self.scope != HistoryScope::All
+            || self.first_parent
+            || self.no_merges;
         self.scope = HistoryScope::All;
         self.first_parent = false;
+        self.no_merges = false;
         self.search = Search {
             filter: LogFilter::default(),
             hash: Some(oid.as_str().to_owned()),
@@ -1237,6 +1276,19 @@ impl HistoryView {
             return;
         }
         self.first_parent = on;
+        self.started = true;
+        self.paging = Paging::More;
+        self.rebuild_scope_menu(cx);
+        self.load(0, PAGE, cx);
+        cx.notify();
+    }
+
+    /// Leaves out merge commits, or shows them again.
+    pub fn set_no_merges(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on == self.no_merges {
+            return;
+        }
+        self.no_merges = on;
         self.started = true;
         self.paging = Paging::More;
         self.rebuild_scope_menu(cx);
@@ -1337,6 +1389,15 @@ impl HistoryView {
                         let _ =
                             this.update(cx, |view, cx| view.set_first_parent(!first_parent, cx));
                     }
+                }),
+        );
+        let no_merges = self.no_merges;
+        items.push(
+            MenuItem::new("history.no-merges", "Hide Merges")
+                .icon(LucideIcon::GitMerge)
+                .checked(no_merges)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |view, cx| view.set_no_merges(!no_merges, cx));
                 }),
         );
         self.scope_menu
@@ -2785,7 +2846,7 @@ impl Render for HistoryView {
         let len = commits.len();
         let empty = if self.paging == Paging::Loading {
             "Reading the history…"
-        } else if self.search.filter.is_empty() {
+        } else if self.search.filter.is_empty() && !self.no_merges {
             "No commits yet."
         } else {
             "No commits match."
@@ -2848,7 +2909,11 @@ impl Render for HistoryView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .max_w(px(if self.first_parent { 240. } else { 180. }))
+                                    .max_w(px(if self.first_parent || self.no_merges {
+                                        260.
+                                    } else {
+                                        180.
+                                    }))
                                     .child(
                                         gpui_icons::lucide(if self.scope == HistoryScope::All {
                                             LucideIcon::GitFork
@@ -2859,10 +2924,15 @@ impl Render for HistoryView {
                                         .flex_none()
                                         .text_color(c.foreground),
                                     )
-                                    .child(div().min_w_0().truncate().child(if self.first_parent {
-                                        format!("{}, first parent", self.scope.label())
-                                    } else {
-                                        self.scope.label()
+                                    .child(div().min_w_0().truncate().child({
+                                        let mut label = self.scope.label();
+                                        if self.first_parent {
+                                            label.push_str(", first parent");
+                                        }
+                                        if self.no_merges {
+                                            label.push_str(", no merges");
+                                        }
+                                        label
                                     }))
                                     .child(
                                         gpui_icons::lucide(LucideIcon::ChevronDown)
@@ -3343,6 +3413,21 @@ mod tests {
         assert_eq!(
             parse_search("author: Grace").filter.author.as_deref(),
             Some("Grace")
+        );
+        assert_eq!(
+            parse_search("until:3 months crash").filter,
+            LogFilter {
+                until: Some("3 months ago".into()),
+                message: Some("crash".into()),
+                ..LogFilter::default()
+            }
+        );
+        assert_eq!(
+            parse_search("committer:lin until:2026-01-31")
+                .filter
+                .committer
+                .as_deref(),
+            Some("lin")
         );
         assert_eq!(
             parse_search("path:src/ui").filter.path,
