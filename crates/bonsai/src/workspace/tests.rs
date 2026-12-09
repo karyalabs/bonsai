@@ -3476,6 +3476,228 @@ mod hosted {
             .unwrap();
     }
 
+    /// GitHub's answers for New Pull Request's pickers and what follows
+    /// creating one; asking for reviewers fails until `reviews_work`.
+    struct Picks {
+        sent: std::sync::Mutex<Vec<(bonsai_providers::Method, String, serde_json::Value)>>,
+        reviews_work: std::sync::atomic::AtomicBool,
+    }
+
+    impl HttpClient for Picks {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            use bonsai_providers::Method;
+            let url = request.url.clone();
+            if !request.body.is_empty() {
+                self.sent.lock().unwrap().push((
+                    request.method,
+                    url.clone(),
+                    serde_json::from_slice(&request.body).unwrap(),
+                ));
+            }
+            let (status, body) = match request.method {
+                Method::Get if url.contains("/assignees") => (
+                    200,
+                    r#"[{"login":"ada"},{"login":"linus"},{"login":"grace","name":"Grace Hopper"}]"#
+                        .to_owned(),
+                ),
+                Method::Get if url.contains("/labels") => (
+                    200,
+                    r#"[{"name":"bug","color":"d73a4a"},{"name":"ui","color":"1d76db"}]"#
+                        .to_owned(),
+                ),
+                Method::Get if url.contains("/milestones") => (
+                    200,
+                    r#"[{"number":3,"title":"1.0","due_on":"2026-12-20T08:00:00Z"}]"#.to_owned(),
+                ),
+                Method::Get => (200, "[]".to_owned()),
+                Method::Post if url.contains("/requested_reviewers") => {
+                    if self.reviews_work.load(std::sync::atomic::Ordering::SeqCst) {
+                        (201, "{}".to_owned())
+                    } else {
+                        (
+                            422,
+                            r#"{"message":"Reviews may only be requested from collaborators."}"#
+                                .to_owned(),
+                        )
+                    }
+                }
+                Method::Post if url.ends_with("/pulls") => (
+                    201,
+                    r#"{"number":8,"title":"Calendar","body":"","user":{"login":"ada"},"state":"open","draft":false,"merged_at":null,"head":{"ref":"calendar","repo":{"full_name":"ada/engine"}},"base":{"ref":"main","repo":{"full_name":"ada/engine"}},"created_at":"2026-11-16T09:00:00Z","updated_at":"2026-11-16T09:00:00Z","html_url":"https://github.com/ada/engine/pull/8"}"#
+                        .to_owned(),
+                ),
+                Method::Patch if url.contains("/issues/8") => (200, "{}".to_owned()),
+                _ => return Box::pin(async move { Err(format!("unexpected request: {url}")) }),
+            };
+            Box::pin(async move {
+                Ok(Response {
+                    status,
+                    headers: Vec::new(),
+                    body: body.into_bytes(),
+                })
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn sets_reviewers_assignees_labels_and_a_milestone_on_a_new_pull_request(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::create_pull_sheet::{CreatePullSheet, Extra};
+        use bonsai_providers::{Method, Milestone};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let upstream = root.join("upstream.git");
+        std::fs::create_dir(&upstream).unwrap();
+        git(&upstream, &["init", "-q", "--bare", "-b", "main"]);
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        std::fs::create_dir_all(local.join(".github")).unwrap();
+        std::fs::write(
+            local.join(".github/CODEOWNERS"),
+            "* @linus\n/src/ @grace @ada @org/backend\n",
+        )
+        .unwrap();
+        git(&local, &["add", "."]);
+        git(&local, &["commit", "-q", "-m", "Start"]);
+        let hosted = "https://github.com/ada/engine.git";
+        git(&local, &["remote", "add", "origin", hosted]);
+        git(
+            &local,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", upstream.display()),
+                hosted,
+            ],
+        );
+        git(&local, &["push", "-q", "-u", "origin", "main"]);
+        git(&local, &["switch", "-q", "-c", "calendar"]);
+        std::fs::create_dir_all(local.join("src")).unwrap();
+        std::fs::write(local.join("src/calendar.rs"), "fn main() {}\n").unwrap();
+        git(&local, &["add", "."]);
+        git(&local, &["commit", "-q", "-m", "Add a calendar"]);
+
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Arc::new(Picks {
+            sent: std::sync::Mutex::new(Vec::new()),
+            reviews_work: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::CreatePullRequest);
+        cx.run_until_parked();
+        let sheet = workspace
+            .read_with(cx, |w, _| w.create_pull_sheet().cloned())
+            .expect("the sheet opens");
+        sheet.read_with(cx, |sheet, _| {
+            let pickers = sheet.pickers();
+            assert!(pickers.reviewers && pickers.assignees && pickers.labels && pickers.milestone);
+            // The code owner of src/, not the account itself or a team.
+            assert_eq!(sheet.code_owners(), ["grace"]);
+        });
+        // Picking from the menu leaves it open for the next pick.
+        let menu = sheet.read_with(cx, |sheet, _| sheet.reviewers_menu().clone());
+        menu.update_in(cx, crate::ui::menu::MenuState::open);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(menu.read_with(cx, |menu, _| menu.is_open()));
+        sheet.update(cx, |sheet, cx| {
+            assert_eq!(sheet.extras().reviewers, ["grace"]);
+            sheet.toggle_reviewer("linus", cx);
+            sheet.toggle_reviewer("linus", cx);
+            sheet.toggle_assignee("ada", cx);
+            sheet.toggle_label("bug", cx);
+            sheet.set_milestone(
+                Some(Milestone {
+                    id: 3,
+                    title: "1.0".into(),
+                    due_on: Some("2026-12-20".into()),
+                }),
+                cx,
+            );
+            sheet.submit(cx);
+        });
+        cx.run_until_parked();
+        let sent = client.sent.lock().unwrap().clone();
+        let after: Vec<(Method, String, serde_json::Value)> = sent
+            .into_iter()
+            .skip_while(|(_, url, _)| !url.ends_with("/pulls"))
+            .map(|(method, url, body)| {
+                let path = url.split("/repos/ada/engine").nth(1).unwrap().to_owned();
+                (method, path, body)
+            })
+            .collect();
+        assert_eq!(
+            after,
+            [
+                (
+                    Method::Post,
+                    "/pulls".to_owned(),
+                    serde_json::json!({"title": "Calendar", "body": "", "head": "calendar", "base": "main", "draft": false})
+                ),
+                (
+                    Method::Post,
+                    "/pulls/8/requested_reviewers".to_owned(),
+                    serde_json::json!({"reviewers": ["grace"]})
+                ),
+                (
+                    Method::Patch,
+                    "/issues/8".to_owned(),
+                    serde_json::json!({"assignees": ["ada"]})
+                ),
+                (
+                    Method::Patch,
+                    "/issues/8".to_owned(),
+                    serde_json::json!({"labels": ["bug"]})
+                ),
+                (
+                    Method::Patch,
+                    "/issues/8".to_owned(),
+                    serde_json::json!({"milestone": 3})
+                ),
+            ]
+        );
+        // It opened; the reviewers that didn't apply are said, and retried.
+        sheet.read_with(cx, |sheet, _| {
+            assert!(matches!(sheet.phase(), CreatePhase::Done(pull) if pull.number == 8));
+            let unapplied: Vec<Extra> = sheet.unapplied().iter().map(|(part, _)| *part).collect();
+            assert_eq!(unapplied, [Extra::Reviewers]);
+        });
+        client
+            .reviews_work
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        client.sent.lock().unwrap().clear();
+        sheet.update(cx, CreatePullSheet::retry_extras);
+        cx.run_until_parked();
+        sheet.read_with(cx, |sheet, _| assert_eq!(sheet.unapplied(), []));
+        let retried: Vec<String> = client
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, url, body)| format!("{url} {body}"))
+            .collect();
+        assert_eq!(
+            retried,
+            [
+                "https://api.github.com/repos/ada/engine/pulls/8/requested_reviewers {\"reviewers\":[\"grace\"]}"
+            ]
+        );
+    }
+
     #[gpui_kit::test]
     fn previews_a_pull_requests_merge_and_updates_its_branch(cx: &mut TestAppContext) {
         use bonsai_providers::Method;

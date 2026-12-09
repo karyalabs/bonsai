@@ -1,7 +1,7 @@
 //! How two revisions differ: the commits each has that the other lacks,
 //! where they split, and the size of the change since then.
 
-use crate::{CommitInfo, LogFilter, LogScope, Oid, Repository, Result};
+use crate::{CommitInfo, Error, LogFilter, LogScope, Oid, Repository, Result};
 
 /// `head` against `base`, as a pull request from `head` into `base` sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,5 +106,41 @@ impl Repository {
             insertions,
             deletions,
         })
+    }
+
+    /// The paths `head` changed since it left `base`, as a pull request
+    /// from `head` into `base` lists them. Renames aren't looked for, which
+    /// is slow on a large diff: a moved file is listed at both its paths.
+    ///
+    /// # Errors
+    /// When either revision doesn't exist or they share no history.
+    pub fn changed_paths(&self, base: &str, head: &str) -> Result<Vec<String>> {
+        // One revision each: nothing that reads as an option or a range.
+        let plain = |rev: &str| !rev.is_empty() && !rev.starts_with('-') && !rev.contains("..");
+        if !plain(base) || !plain(head) {
+            return Err(Error::Refused(format!(
+                "{base} and {head} aren't two revisions to compare."
+            )));
+        }
+        let output = self.git().run(
+            &self
+                .git()
+                .command([
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    "--end-of-options",
+                    &format!("{base}...{head}"),
+                    "--",
+                ])
+                .cwd(self.root()),
+        )?;
+        Ok(output
+            .stdout_lossy()
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect())
     }
 }
