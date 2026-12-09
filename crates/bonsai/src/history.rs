@@ -87,6 +87,8 @@ pub struct EditCommits {
     /// Opens with the command to run after each commit in focus, to test
     /// them.
     pub test: bool,
+    /// Edits the steps a paused rebase has still to apply instead.
+    pub paused: bool,
 }
 
 /// Which commits History shows.
@@ -814,6 +816,7 @@ fn squash_request(commits: &[&CommitInfo]) -> Option<EditCommits> {
             .map(|c| (c.oid.clone(), RebaseAction::Squash))
             .collect(),
         test: false,
+        paused: false,
     })
 }
 
@@ -2106,6 +2109,7 @@ impl HistoryView {
             base: base.clone(),
             preset: vec![(commit.oid.clone(), action)],
             test: false,
+            paused: false,
         };
         // Squashing into the parent edits from the grandparent, if the
         // parent is loaded and isn't a merge.
@@ -2122,6 +2126,7 @@ impl HistoryView {
                     base: base.clone(),
                     preset: Vec::new(),
                     test: false,
+                    paused: false,
                 })),
             MenuItem::new("history.reword", "Reword…")
                 .icon(LucideIcon::PencilLine)
@@ -2162,6 +2167,7 @@ impl HistoryView {
                         base: grandparent,
                         preset: vec![(commit.oid.clone(), RebaseAction::Squash)],
                         test: false,
+                        paused: false,
                     })),
             );
         }
@@ -2190,6 +2196,7 @@ impl HistoryView {
                     base: base.clone(),
                     preset: Vec::new(),
                     test: true,
+                    paused: false,
                 })),
             MenuItem::separator(),
             MenuItem::new("history.drop", "Drop…")

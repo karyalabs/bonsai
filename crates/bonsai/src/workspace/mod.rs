@@ -624,6 +624,18 @@ impl Workspace {
                         this.purge_requested = Some(path.clone());
                         cx.notify();
                     }
+                    ChangesEvent::EditRemainingSteps(model) => {
+                        this.rebase_request = Some((
+                            model.clone(),
+                            crate::history::EditCommits {
+                                base: None,
+                                preset: Vec::new(),
+                                test: false,
+                                paused: true,
+                            },
+                        ));
+                        cx.notify();
+                    }
                     ChangesEvent::Stash(paths) => {
                         let _ = stash_target.update(cx, |refs, cx| {
                             refs.show_stash_files(paths.clone(), cx);
@@ -1264,7 +1276,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sheet = cx.new(|cx| RebaseSheet::new(model, request.base, request.preset, window, cx));
+        let sheet = cx.new(|cx| {
+            if request.paused {
+                RebaseSheet::paused(model, window, cx)
+            } else {
+                RebaseSheet::new(model, request.base, request.preset, window, cx)
+            }
+        });
         if request.test {
             sheet.update(cx, |sheet, _| sheet.focus_run());
         }
@@ -5277,6 +5295,7 @@ pub fn past_tense(operation: &str) -> String {
         ("Apply", "Applied"),
         ("Restore", "Restored"),
         ("Remove", "Removed"),
+        ("Change", "Changed"),
         ("Test", "Tested"),
         ("Drop", "Dropped"),
         ("Move", "Moved"),

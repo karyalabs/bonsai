@@ -348,6 +348,8 @@ pub enum ChangesEvent {
     Stash(Vec<PathBuf>),
     /// The active row is this conflicted file: show the resolver.
     Conflict(PathBuf, bonsai_git::ConflictKind),
+    /// Steps… was chosen on a paused rebase: change what it does next.
+    EditRemainingSteps(Entity<RepositoryModel>),
 }
 
 impl ChangeRow {
@@ -1083,6 +1085,17 @@ impl ChangesView {
             format!("{name} in progress. Every conflict is resolved.")
         };
         let mut buttons = div().flex().gap(px(4.));
+        if operation == InProgress::Rebase && !self.stopped_at_merge {
+            let model = self.model.clone();
+            buttons = buttons.child(
+                Button::new("changes.op.steps")
+                    .variant(ButtonVariant::Ghost)
+                    .label("Steps…")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ChangesEvent::EditRemainingSteps(model.clone()));
+                    })),
+            );
+        }
         for (action, label, id) in [
             (OperationAction::Abort, "Abort", "changes.op.abort"),
             (OperationAction::Skip, "Skip", "changes.op.skip"),
