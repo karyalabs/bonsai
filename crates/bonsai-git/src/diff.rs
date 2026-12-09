@@ -88,7 +88,7 @@ impl DiffAlgorithm {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffOptions {
     pub whitespace: Whitespace,
     /// How Git lines the two sides up.
@@ -103,8 +103,25 @@ pub struct DiffOptions {
     /// were settled and anything else changed by hand. Clean merges show
     /// nothing. Other targets ignore it.
     pub remerge: bool,
+    /// Leaves out changes that only add or remove blank lines
+    /// (`--ignore-blank-lines`).
+    pub ignore_blank_lines: bool,
+    /// Leaves out changes whose every line matches this extended regular
+    /// expression (`-I`), such as version bumps or import lines.
+    pub ignore_matching: Option<String>,
     /// Patches larger than this are not returned; `None` loads any size.
     pub max_bytes: Option<usize>,
+}
+
+impl DiffOptions {
+    /// Whether some changes are left out, so the patch can't be applied
+    /// back to the files line by line.
+    #[must_use]
+    pub fn hides_changes(&self) -> bool {
+        self.whitespace != Whitespace::Show
+            || self.ignore_blank_lines
+            || self.ignore_matching.is_some()
+    }
 }
 
 impl Default for DiffOptions {
@@ -115,6 +132,8 @@ impl Default for DiffOptions {
             context: 3,
             function_context: false,
             remerge: false,
+            ignore_blank_lines: false,
+            ignore_matching: None,
             max_bytes: Some(4 * 1024 * 1024),
         }
     }
@@ -288,11 +307,11 @@ impl Repository {
                 _ => false,
             };
         }
-        let output = self.diff_once(target, options)?;
+        let output = self.diff_once(target, &options)?;
         if options.function_context && matches!(output, DiffOutput::TooLarge { .. }) {
             return self.diff_once(
                 target,
-                DiffOptions {
+                &DiffOptions {
                     function_context: false,
                     ..options
                 },
@@ -328,7 +347,7 @@ impl Repository {
         )
     }
 
-    fn diff_once(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
+    fn diff_once(&self, target: &DiffTarget, options: &DiffOptions) -> Result<DiffOutput> {
         let mut args: Vec<OsString> = Vec::new();
         if options.function_context
             && let Some(attributes) = self.function_attributes()
@@ -369,6 +388,12 @@ impl Repository {
                 Whitespace::Show => {}
                 Whitespace::IgnoreChanges => push(args, &["--ignore-space-change"]),
                 Whitespace::IgnoreAll => push(args, &["--ignore-all-space"]),
+            }
+            if options.ignore_blank_lines {
+                push(args, &["--ignore-blank-lines"]);
+            }
+            if let Some(pattern) = &options.ignore_matching {
+                args.push(format!("--ignore-matching-lines={pattern}").into());
             }
         };
         let paths = |args: &mut Vec<OsString>, paths: &[PathBuf]| {

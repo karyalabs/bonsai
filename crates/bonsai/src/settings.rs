@@ -79,6 +79,8 @@ pub struct Settings {
     pub diff_function_context: bool,
     /// Diffs mark code that moved without changing.
     pub diff_mark_moved: bool,
+    /// The last pattern Hide Lines Matching… used, offered next time.
+    pub diff_hide_pattern: String,
 }
 
 impl Default for Settings {
@@ -99,6 +101,7 @@ impl Default for Settings {
             diff_algorithm: bonsai_git::DiffAlgorithm::Default,
             diff_function_context: false,
             diff_mark_moved: true,
+            diff_hide_pattern: String::new(),
         }
     }
 }

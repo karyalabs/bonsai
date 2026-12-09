@@ -36,6 +36,7 @@ use crate::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         dialog::{DialogHandle, dialog},
         diff::{DiffAction, DiffHunkSeparator, DiffHunks, DiffIntent, DiffView},
+        input::{Input, InputEvent, InputState},
         menu::{Menu, MenuItem, MenuState},
         textarea::{Textarea, TextareaState},
         theme::UiTheme,
@@ -246,6 +247,12 @@ pub struct DiffPane {
     /// For a merge commit: show how its conflicts were resolved (what
     /// changed against Git's own merge) instead of what it brought in.
     remerge: bool,
+    /// Leaves out changes that only add or remove blank lines.
+    hide_blank: bool,
+    /// Leaves out changes whose every line matches this regular expression.
+    hide_pattern: Option<String>,
+    /// The field for the pattern to hide lines by, while it's open.
+    pattern_editor: Option<(Entity<InputState>, Subscription)>,
     /// Whether the patch on screen was asked for as resolutions.
     loaded_remerge: bool,
     state: Entity<DiffState>,
@@ -418,6 +425,9 @@ impl DiffPane {
             algorithm: crate::settings::get(cx).diff_algorithm,
             function_context: crate::settings::get(cx).diff_function_context,
             remerge: false,
+            hide_blank: false,
+            hide_pattern: None,
+            pattern_editor: None,
             loaded_remerge: false,
             model,
             state,
@@ -751,6 +761,8 @@ impl DiffPane {
             algorithm: self.algorithm,
             function_context: self.function_context,
             remerge: self.remerge,
+            ignore_blank_lines: self.hide_blank,
+            ignore_matching: self.hide_pattern.clone(),
             max_bytes: if any_size {
                 None
             } else {
@@ -1182,7 +1194,200 @@ impl DiffPane {
                     let _ = pane.update(cx, |pane, cx| pane.set_mark_moved(!mark_moved, cx));
                 }),
         );
+        items.push(MenuItem::separator());
+        let hide_blank = self.hide_blank;
+        let pane = cx.entity().downgrade();
+        items.push(
+            MenuItem::new("diff.more.hide-blank", "Hide Blank Line Changes")
+                .description("Changes that are only empty lines")
+                .checked(hide_blank)
+                .on_click(move |_, _, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.set_hide_blank(!hide_blank, cx));
+                }),
+        );
+        let pane = cx.entity().downgrade();
+        let item = match &self.hide_pattern {
+            Some(pattern) => MenuItem::new(
+                "diff.more.hide-matching",
+                format!("Hide Lines Matching {pattern}"),
+            )
+            .checked(true)
+            .on_click(move |_, _, cx| {
+                let _ = pane.update(cx, |pane, cx| pane.set_hide_pattern(None, cx));
+            }),
+            None => MenuItem::new("diff.more.hide-matching", "Hide Lines Matching…")
+                .description("Like version bumps or imports")
+                .on_click(move |_, window, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.edit_hide_pattern(window, cx));
+                }),
+        };
+        items.push(item);
         self.more.update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Whether some changes are left out, so the patch on screen can't be
+    /// applied back line by line.
+    fn hides_changes(&self) -> bool {
+        self.whitespace != Whitespace::Show || self.hide_blank || self.hide_pattern.is_some()
+    }
+
+    /// What is left out of the diff, such as "Whitespace changes".
+    fn hidden_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.whitespace != Whitespace::Show {
+            parts.push("whitespace changes".to_owned());
+        }
+        if self.hide_blank {
+            parts.push("blank lines".to_owned());
+        }
+        if let Some(pattern) = &self.hide_pattern {
+            parts.push(format!("lines matching {pattern}"));
+        }
+        let mut text = match parts.as_slice() {
+            [] => return None,
+            [one] => one.clone(),
+            [first @ .., last] => format!("{} and {last}", first.join(", ")),
+        };
+        if let Some(first) = text.get(..1) {
+            text.replace_range(..1, &first.to_uppercase());
+        }
+        Some(text)
+    }
+
+    /// Leaves out changes that only add or remove blank lines, or stops.
+    pub fn set_hide_blank(&mut self, hide: bool, cx: &mut Context<Self>) {
+        if self.hide_blank != hide {
+            self.hide_blank = hide;
+            self.load(false, cx);
+        }
+        self.rebuild_more(cx);
+        cx.notify();
+    }
+
+    /// Leaves out changes whose every line matches `pattern`, or stops.
+    pub fn set_hide_pattern(&mut self, pattern: Option<String>, cx: &mut Context<Self>) {
+        let pattern = pattern.filter(|pattern| !pattern.trim().is_empty());
+        if let Some(pattern) = &pattern {
+            let remembered = pattern.clone();
+            let _ = crate::settings::update(cx, |settings| settings.diff_hide_pattern = remembered);
+        }
+        self.pattern_editor = None;
+        if self.hide_pattern != pattern {
+            self.hide_pattern = pattern;
+            self.load(false, cx);
+        }
+        self.rebuild_more(cx);
+        cx.notify();
+    }
+
+    /// Opens the field for a pattern to hide lines by, with the last one
+    /// used in it.
+    pub fn edit_hide_pattern(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let last = crate::settings::get(cx).diff_hide_pattern.clone();
+        let input = cx.new(|cx| {
+            let mut state =
+                InputState::new(window, cx).placeholder("A regular expression, such as ^import ");
+            state.set_value(last, window, cx);
+            state
+        });
+        let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let pattern = input.read(cx).value().to_string();
+                this.set_hide_pattern(Some(pattern), cx);
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.pattern_editor = Some((input, subscription));
+        cx.notify();
+    }
+
+    /// The strip under the toolbar while lines are hidden, or while the
+    /// pattern to hide them by is being written.
+    fn render_hide_strip(&self, theme: &UiTheme, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let c = &theme.colors;
+        let strip = || {
+            div()
+                .min_h(px(40.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(4.))
+                .border_b_1()
+                .border_color(c.border)
+        };
+        if let Some((input, _)) = &self.pattern_editor {
+            let input = input.clone();
+            return Some(
+                strip()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child("Hide lines matching"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&input).aria_label("Pattern to hide lines by")),
+                    )
+                    .child(
+                        Button::new("diff.hide-pattern.apply")
+                            .size(ButtonSize::Sm)
+                            .label("Hide")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let pattern = input.read(cx).value().to_string();
+                                this.set_hide_pattern(Some(pattern), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("diff.hide-pattern.cancel")
+                            .size(ButtonSize::Sm)
+                            .variant(ButtonVariant::Ghost)
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pattern_editor = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if !self.hide_blank && self.hide_pattern.is_none() {
+            return None;
+        }
+        let summary = self.hidden_summary()?;
+        Some(
+            strip()
+                .child(
+                    lucide(LucideIcon::EyeOff)
+                        .size(px(14.))
+                        .text_color(c.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(format!("{summary} are hidden")),
+                )
+                .child(
+                    Button::new("diff.hide.show-all")
+                        .size(ButtonSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .label("Show All")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.hide_blank = false;
+                            this.hide_pattern = None;
+                            this.whitespace = Whitespace::Show;
+                            this.load(false, cx);
+                            this.rebuild_more(cx);
+                        })),
+                ),
+        )
     }
 
     /// The moved lines, in the theme's info color over the red or green
@@ -1245,7 +1450,7 @@ impl DiffPane {
     /// The line actions the shown diff offers: none for untracked
     /// files, or while whitespace is hidden (the patch would not apply).
     fn line_actions(&self) -> Vec<DiffAction> {
-        if self.whitespace != Whitespace::Show {
+        if self.hides_changes() {
             return Vec::new();
         }
         let mut actions = match self.target {
@@ -1311,7 +1516,7 @@ impl DiffPane {
     /// Unstage for staged ones, Revert for a commit's, Apply for a stash or
     /// comparison.
     fn hunk_action(&self) -> Option<DiffAction> {
-        if self.whitespace != Whitespace::Show {
+        if self.hides_changes() {
             return None;
         }
         match self.target {
@@ -3135,7 +3340,7 @@ impl Render for DiffPane {
                 .text_color(c.muted_foreground)
                 .child("Loading the diff…")
                 .into_any_element(),
-            PaneStatus::Empty if self.showing_resolutions() && self.whitespace == Whitespace::Show => Self::render_message(
+            PaneStatus::Empty if self.showing_resolutions() && !self.hides_changes() => Self::render_message(
                 LucideIcon::GitMerge,
                 "Merged cleanly",
                 Some(
@@ -3148,8 +3353,8 @@ impl Render for DiffPane {
             PaneStatus::Empty => Self::render_message(
                 LucideIcon::Equal,
                 "No differences",
-                (self.whitespace != Whitespace::Show)
-                    .then(|| "Whitespace changes are hidden.".to_owned()),
+                self.hidden_summary()
+                    .map(|hidden| format!("{hidden} are hidden.")),
                 &theme,
             )
             .into_any_element(),
@@ -3229,6 +3434,9 @@ impl Render for DiffPane {
             .flex_col()
             .when(self.target.is_some(), |this| this.child(toolbar))
             .when_some(self.render_stash_strip(&theme, cx), |this, strip| {
+                this.child(strip)
+            })
+            .when_some(self.render_hide_strip(&theme, cx), |this, strip| {
                 this.child(strip)
             })
             .when_some(
