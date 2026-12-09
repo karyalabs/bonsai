@@ -12,9 +12,9 @@ use std::rc::Rc;
 
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    App, ElementId, Entity, IntoElement, ParentElement as _, Refineable as _, RenderOnce,
-    SharedString, StatefulInteractiveElement as _, Styled, Window, div,
-    prelude::FluentBuilder as _,
+    App, ElementId, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Refineable as _, RenderOnce, SharedString, StatefulInteractiveElement as _,
+    Styled, Window, div, prelude::FluentBuilder as _,
 };
 
 pub use gpui_kit::component::diff::{
@@ -25,6 +25,8 @@ pub use gpui_kit::component::diff::{
 
 use super::button::{Button, ButtonSize, ButtonVariant};
 use super::theme::UiTheme;
+use super::tooltip::text_tooltip;
+use crate::file_icon::file_icon;
 
 /// An action offered on a selection of lines or on a whole file, such as
 /// "Stage lines" or "Discard file".
@@ -198,6 +200,101 @@ pub fn selection_anchor(
     Some((range, end))
 }
 
+/// A file header's name and folder: `src/lib.rs` is `("lib.rs", Some("src"))`.
+fn split_path(path: &str) -> (&str, Option<&str>) {
+    path.rsplit_once('/')
+        .map_or((path, None), |(folder, name)| (name, Some(folder)))
+}
+
+/// What a file header says about the change besides its counts.
+fn status_label(status: DiffFileStatus) -> Option<&'static str> {
+    match status {
+        DiffFileStatus::Added => Some("Added"),
+        DiffFileStatus::Deleted => Some("Deleted"),
+        DiffFileStatus::Renamed => Some("Renamed"),
+        DiffFileStatus::Copied => Some("Copied"),
+        DiffFileStatus::Conflicted => Some("Conflicted"),
+        _ => None,
+    }
+}
+
+/// A file header's content: icon, name, folder, counts with a zero side left
+/// out, and the change's status. Mono stays for code; the full path, or both
+/// paths of a rename, is in the tooltip.
+fn file_header(file: &DiffFile, theme: &UiTheme) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let c = &theme.colors;
+    let path = file.path().clone();
+    let (name, folder) = split_path(&path);
+    let tip: SharedString = match (file.original_path(), file.modified_path()) {
+        (Some(old), Some(new)) if old != new => format!("{old} → {new}").into(),
+        _ => path.clone(),
+    };
+    // Kit's own header leaves counts off single-column files too.
+    let counts = !matches!(
+        file.status(),
+        DiffFileStatus::Unchanged | DiffFileStatus::Conflicted
+    );
+    div()
+        .id(ElementId::Name(format!("diff.file.{path}.header").into()))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(theme.spacing.unit * 2_f32)
+        .font_family(theme.fonts.body.clone())
+        .tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
+        .child(
+            lucide(file_icon(std::path::Path::new(path.as_ref())))
+                .size(theme.spacing.unit * 3.5_f32)
+                .flex_shrink_0()
+                .text_color(c.muted_foreground),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_sm()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(c.foreground)
+                .child(name.to_owned()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .when_some(folder, |this, folder| this.child(folder.to_owned())),
+        )
+        .when_some(status_label(file.status()), |this, status| {
+            this.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .child(status),
+            )
+        })
+        .when(counts && file.additions() > 0, |this| {
+            this.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(c.success)
+                    .child(format!("+{}", file.additions())),
+            )
+        })
+        .when(counts && file.deletions() > 0, |this| {
+            this.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(c.destructive)
+                    .child(format!("−{}", file.deletions())),
+            )
+        })
+}
+
 fn action_button(
     id: ElementId,
     action: &DiffAction,
@@ -226,8 +323,12 @@ fn action_button(
 }
 
 impl RenderOnce for DiffView {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
+        // Kit's diff body takes focus on Tab; ring the whole pane then, as
+        // `:focus-visible` would, but not after a click.
+        let focus_visible = self.state.read(cx).focus_handle(cx).is_focused(window)
+            && window.last_input_was_keyboard();
         let anchor = selection_anchor(
             self.state.read(cx),
             self.read_only,
@@ -349,33 +450,43 @@ impl RenderOnce for DiffView {
                 });
         }
 
-        if !self.read_only && !self.file_actions.is_empty() {
-            let actions = Rc::new(self.file_actions);
-            let handler = self.on_intent;
-            let header_theme = theme.clone();
-            diff = diff.render_header_suffix(move |file, _, _| {
-                let mut row = div().flex().gap(header_theme.spacing.unit);
-                for action in actions.iter() {
-                    let handler = handler.clone();
-                    let intent = DiffIntent {
-                        action: action.id.clone(),
-                        path: file.path().clone(),
-                        range: None,
-                    };
-                    row = row.child(action_button(
-                        ElementId::Name(format!("diff.file.{}.{}", file.path(), action.id).into()),
-                        action,
-                        &header_theme,
-                        move |window, cx| {
-                            if let Some(handler) = &handler {
-                                handler(&intent, window, cx);
-                            }
-                        },
-                    ));
-                }
-                row
-            });
-        }
+        // Our own header content, in the vocabulary of the Changes list: icon,
+        // name, folder and counts in the UI font. Kit keeps the shell, the
+        // separator and the collapse button.
+        let actions = Rc::new(if self.read_only {
+            Vec::new()
+        } else {
+            self.file_actions
+        });
+        let handler = self.on_intent;
+        let header_theme = theme.clone();
+        diff = diff.render_header(move |file, _, _| {
+            let mut row = file_header(file, &header_theme);
+            if actions.is_empty() {
+                return row;
+            }
+            let mut buttons = div().flex().flex_shrink_0().gap(header_theme.spacing.unit);
+            for action in actions.iter() {
+                let handler = handler.clone();
+                let intent = DiffIntent {
+                    action: action.id.clone(),
+                    path: file.path().clone(),
+                    range: None,
+                };
+                buttons = buttons.child(action_button(
+                    ElementId::Name(format!("diff.file.{}.{}", file.path(), action.id).into()),
+                    action,
+                    &header_theme,
+                    move |window, cx| {
+                        if let Some(handler) = &handler {
+                            handler(&intent, window, cx);
+                        }
+                    },
+                ));
+            }
+            row = row.child(buttons);
+            row
+        });
 
         let mut root = div()
             .size_full()
@@ -384,7 +495,11 @@ impl RenderOnce for DiffView {
             .overflow_hidden()
             .rounded(theme.radius.md)
             .border_1()
-            .border_color(theme.colors.border)
+            .border_color(if focus_visible {
+                theme.colors.ring
+            } else {
+                theme.colors.border
+            })
             .bg(theme.colors.background)
             .child(diff.size_full());
         root.style().refine(&self.style);

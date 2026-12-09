@@ -9,7 +9,7 @@ use std::{
 
 use bonsai_git::{
     Change, ChangeKind, DiffTarget, EntryStatus, IgnoreRule, InProgress, LineCount, LineCounts,
-    OperationAction, Side, Snapshot,
+    OperationAction, Side, Snapshot, sensitive_name,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -85,6 +85,13 @@ impl Group {
             Self::Untracked => "untracked",
         }
     }
+}
+
+/// Whether a change not yet staged looks like a secrets file, by the names the
+/// purge scanner looks for. Staged rows are left alone: that choice is made.
+fn looks_secret(group: Group, path: &Path) -> bool {
+    matches!(group, Group::Unstaged | Group::Untracked)
+        && sensitive_name(path.as_os_str().as_encoded_bytes())
 }
 
 /// One row: a group heading or a change within a group.
@@ -1043,6 +1050,27 @@ impl ChangesView {
             }
         };
         let mut items = Vec::new();
+        // A secrets file's first choice is to keep it out of Git. Only for an
+        // untracked file: ignoring a tracked one doesn't stop tracking it.
+        if let [path] = targets.untracked.as_slice()
+            && targets.single().is_some()
+            && looks_secret(Group::Untracked, path)
+        {
+            let path = path.clone();
+            items.push(
+                MenuItem::new("changes.ignore.secret", "Add to .gitignore")
+                    .icon(LucideIcon::EyeOff)
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            let _ = this.update(cx, |view, cx| {
+                                view.ignore(IgnoreRule::Path(path.clone()), cx);
+                            });
+                        }
+                    }),
+            );
+            items.push(MenuItem::separator());
+        }
         if !targets.conflicted.is_empty() {
             let operation = self.model.read(cx).snapshot().and_then(|s| s.operation);
             for side in [Side::Ours, Side::Theirs] {
@@ -1524,7 +1552,23 @@ impl ChangesView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(
+            .child(if looks_secret(row.group, &change.path) {
+                div()
+                    .id(SharedString::from(format!("changes.secret.{key}")))
+                    .flex_shrink_0()
+                    .tooltip(|_, cx| {
+                        text_tooltip(
+                            "Looks like a secrets file. Ignore it rather than commit it.".into(),
+                            cx,
+                        )
+                    })
+                    .child(
+                        lucide(LucideIcon::ShieldAlert)
+                            .size(px(15.))
+                            .text_color(c.warning),
+                    )
+                    .into_any_element()
+            } else {
                 lucide(if change.submodule {
                     LucideIcon::Package
                 } else {
@@ -1532,8 +1576,9 @@ impl ChangesView {
                 })
                 .size(px(15.))
                 .flex_shrink_0()
-                .text_color(c.muted_foreground),
-            )
+                .text_color(c.muted_foreground)
+                .into_any_element()
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -2218,6 +2263,31 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_unstaged_secrets_files_by_the_purge_scanners_names() {
+        for path in [
+            ".env",
+            "config/.env.production",
+            "deploy/id_ed25519",
+            "certs/server.pem",
+            "service-account-prod.json",
+        ] {
+            assert!(looks_secret(Group::Untracked, Path::new(path)), "{path}");
+            assert!(looks_secret(Group::Unstaged, Path::new(path)), "{path}");
+        }
+        for path in [
+            ".env.example",
+            "id_rsa.pub",
+            "src/environment.rs",
+            "README.md",
+        ] {
+            assert!(!looks_secret(Group::Untracked, Path::new(path)), "{path}");
+        }
+        // Staged and conflicted rows keep their file icon.
+        assert!(!looks_secret(Group::Staged, Path::new(".env")));
+        assert!(!looks_secret(Group::Conflicted, Path::new(".env")));
+    }
 
     fn change(path: &str, kind: ChangeKind) -> Change {
         Change {

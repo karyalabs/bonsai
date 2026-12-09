@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use bonsai_git::{EXTERNAL_TOOLS, ExternalTool, FolderIdentity, Git, folder_pattern};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, SharedString, Styled, Subscription, Window, div,
+    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -50,8 +51,22 @@ impl EventEmitter<SettingsEvent> for SettingsSheet {}
 fn detect(path: &str) -> Result<SharedString, SharedString> {
     let configured = (!path.is_empty()).then(|| std::path::Path::new(path));
     Git::locate(configured)
-        .map(|git| format!("Git {} at {}", git.version(), git.program().display()).into())
+        .map(|git| found_caption(&git, configured.is_none()).into())
         .map_err(|error| error.to_string().into())
+}
+
+/// Names the Git the path field finds. An empty field means Git from PATH,
+/// whose program is a bare `git` that reads badly as a path.
+fn found_caption(git: &Git, from_path: bool) -> String {
+    let source = if from_path {
+        "your PATH".to_owned()
+    } else {
+        git.program().display().to_string()
+    };
+    format!(
+        "Using Git {} from {source}. Tabs you open from now on use it.",
+        git.version()
+    )
 }
 
 impl SettingsSheet {
@@ -490,7 +505,7 @@ fn segmented<T: Copy + PartialEq + 'static>(
 }
 
 impl Render for SettingsSheet {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let current = settings::get(cx);
@@ -557,7 +572,7 @@ impl Render for SettingsSheet {
                 )
         };
         let (detected, detected_color) = match &self.detected {
-            Ok(found) => (format!("{found}. New tabs use it."), None),
+            Ok(found) => (found.to_string(), None),
             Err(error) => (error.to_string(), Some(c.destructive)),
         };
         let pull_caption = match current.pull {
@@ -572,105 +587,116 @@ impl Render for SettingsSheet {
             .flex_col()
             .gap(px(16.))
             .child(dialog_title("settings.title", cx).child("Settings"))
-            .child(Self::section(
-                "General",
-                LucideIcon::SlidersHorizontal,
-                vec![Self::row(
-                    "Appearance",
-                    "Follow macOS or pick a side.",
-                    None,
-                    appearance,
-                    &theme,
-                )],
-                &theme,
-            ))
-            .child(Self::section(
-                "Syncing",
-                LucideIcon::RefreshCw,
-                vec![
-                    Self::row("Pull", pull_caption, None, pull, &theme),
-                    Self::row(
-                        "Fetch in the background",
-                        "Keeps ahead and behind counts current.",
-                        None,
-                        fetch,
+            // Only the sections scroll, so the title and Done stay in view on
+            // a short window.
+            .child(
+                div()
+                    .id("settings.body")
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .max_h(body_height(window.viewport_size().height))
+                    .overflow_y_scroll()
+                    .child(Self::section(
+                        "General",
+                        LucideIcon::SlidersHorizontal,
+                        vec![Self::row(
+                            "Appearance",
+                            "Follow macOS or pick a side.",
+                            None,
+                            appearance,
+                            &theme,
+                        )],
                         &theme,
-                    ),
-                ],
-                &theme,
-            ))
-            .child(Self::section(
-                "Tools",
-                LucideIcon::Wrench,
-                vec![
-                    Self::field_row(
-                        "Git",
-                        detected,
-                        detected_color,
-                        Input::new(&self.git_path).aria_label("Git path"),
+                    ))
+                    .child(Self::section(
+                        "Syncing",
+                        LucideIcon::RefreshCw,
+                        vec![
+                            Self::row("Pull", pull_caption, None, pull, &theme),
+                            Self::row(
+                                "Fetch in the background",
+                                "Keeps ahead and behind counts current.",
+                                None,
+                                fetch,
+                                &theme,
+                            ),
+                        ],
                         &theme,
-                    ),
-                    Self::field_row(
-                        "Editor",
-                        "Open in Editor uses it. Leave empty for each file's default app.",
-                        None,
-                        Input::new(&self.editor).aria_label("Editor"),
+                    ))
+                    .child(Self::section(
+                        "Tools",
+                        LucideIcon::Wrench,
+                        vec![
+                            Self::field_row(
+                                "Git",
+                                detected,
+                                detected_color,
+                                Input::new(&self.git_path).aria_label("Git path"),
+                                &theme,
+                            ),
+                            Self::field_row(
+                                "Editor",
+                                "Open in Editor uses it. Leave empty for each file's default app.",
+                                None,
+                                Input::new(&self.editor).aria_label("Editor"),
+                                &theme,
+                            ),
+                            Self::field_row(
+                                "Terminal",
+                                "Open in Terminal uses it.",
+                                None,
+                                Input::new(&self.terminal).aria_label("Terminal"),
+                                &theme,
+                            ),
+                            Self::row(
+                                "Merge tool",
+                                "Open in Merge Tool and Open in Diff Tool use it.",
+                                None,
+                                merge_tool,
+                                &theme,
+                            ),
+                        ],
                         &theme,
-                    ),
-                    Self::field_row(
-                        "Terminal",
-                        "Open in Terminal uses it.",
-                        None,
-                        Input::new(&self.terminal).aria_label("Terminal"),
+                    ))
+                    .child(self.render_identities(&theme, cx))
+                    .child(Self::section(
+                        "Updates",
+                        LucideIcon::CircleArrowDown,
+                        vec![Self::row(
+                            "Check for updates automatically",
+                            format!("You have Bonsai {}.", env!("CARGO_PKG_VERSION")),
+                            None,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    Button::new("settings.check-now")
+                                        .label("Check Now")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm)
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(crate::commands::CheckForUpdates),
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .child(
+                                    Switch::new("settings.check-updates")
+                                        .aria_label("Check for updates automatically")
+                                        .checked(current.check_for_updates)
+                                        .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                            let on = *on;
+                                            this.save(cx, |s| s.check_for_updates = on);
+                                        })),
+                                ),
+                            &theme,
+                        )],
                         &theme,
-                    ),
-                    Self::row(
-                        "Merge tool",
-                        "Open in Merge Tool and Open in Diff Tool use it.",
-                        None,
-                        merge_tool,
-                        &theme,
-                    ),
-                ],
-                &theme,
-            ))
-            .child(self.render_identities(&theme, cx))
-            .child(Self::section(
-                "Updates",
-                LucideIcon::CircleArrowDown,
-                vec![Self::row(
-                    "Check for updates automatically",
-                    format!("You have Bonsai {}.", env!("CARGO_PKG_VERSION")),
-                    None,
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            Button::new("settings.check-now")
-                                .label("Check Now")
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Sm)
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(
-                                        Box::new(crate::commands::CheckForUpdates),
-                                        cx,
-                                    );
-                                }),
-                        )
-                        .child(
-                            Switch::new("settings.check-updates")
-                                .aria_label("Check for updates automatically")
-                                .checked(current.check_for_updates)
-                                .on_change(cx.listener(|this, on: &bool, _, cx| {
-                                    let on = *on;
-                                    this.save(cx, |s| s.check_for_updates = on);
-                                })),
-                        ),
-                    &theme,
-                )],
-                &theme,
-            ))
+                    )),
+            )
             .when_some(self.error.clone(), |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
             })
@@ -690,6 +716,12 @@ impl Render for SettingsSheet {
                     ),
             )
     }
+}
+
+/// How tall the scrolling sections may be: 520 px, less on a window too short
+/// to fit that with the title, footer and the sheet's margins.
+fn body_height(window: Pixels) -> Pixels {
+    px(520.).min(window - px(160.)).max(px(120.))
 }
 
 /// Folder identities and what reads and writes them.
@@ -772,6 +804,24 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     use super::*;
+
+    #[test]
+    fn names_where_git_comes_from() {
+        let git = Git::locate(None).unwrap();
+        let version = git.version();
+        assert_eq!(
+            found_caption(&git, true),
+            format!("Using Git {version} from your PATH. Tabs you open from now on use it.")
+        );
+        assert!(found_caption(&git, false).starts_with(&format!("Using Git {version} from git.")));
+    }
+
+    #[test]
+    fn body_fits_short_windows() {
+        assert_eq!(body_height(px(1000.)), px(520.));
+        assert_eq!(body_height(px(600.)), px(440.));
+        assert_eq!(body_height(px(200.)), px(120.));
+    }
 
     #[gpui_kit::test]
     fn changes_apply_and_save(cx: &mut TestAppContext) {

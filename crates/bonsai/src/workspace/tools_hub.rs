@@ -4,13 +4,16 @@
 
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    App, InteractiveElement as _, IntoElement, OperatingSystem, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     commands,
-    ui::{kbd::Kbd, theme::UiTheme},
+    ui::{
+        kbd::{Kbd, format_shortcut},
+        theme::UiTheme,
+    },
 };
 
 /// One tool: the command it runs and how the page describes it.
@@ -276,6 +279,15 @@ fn tool_commands() -> impl Iterator<Item = &'static str> {
         .flat_map(|(_, _, tools)| tools.iter().map(|tool| tool.command))
 }
 
+/// The line under the page title, with the palette's shortcut written the way
+/// `os` writes it.
+fn subtitle(repository: &str, os: OperatingSystem) -> String {
+    format!(
+        "Everything Bonsai can do with {repository} beyond committing and syncing. Every tool is also in the command palette ({}).",
+        format_shortcut("secondary-k", os)
+    )
+}
+
 /// The Tools page for the repository called `repository`. `hosted` says
 /// whether it has a remote on a service Bonsai can talk to.
 pub fn render(repository: SharedString, hosted: bool, cx: &App) -> impl IntoElement + use<> {
@@ -305,9 +317,7 @@ pub fn render(repository: SharedString, hosted: bool, cx: &App) -> impl IntoElem
                     div()
                         .text_sm()
                         .text_color(c.muted_foreground)
-                        .child(format!(
-                            "Everything Bonsai can do with {repository} beyond committing and syncing. Every tool is also in the command palette (⌘K)."
-                        )),
+                        .child(subtitle(&repository, cx.platform_info().os)),
                 ),
         );
     for (group_index, (name, blurb, tools)) in GROUPS.iter().enumerate() {
@@ -418,6 +428,12 @@ pub fn render(repository: SharedString, hosted: bool, cx: &App) -> impl IntoElem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_writes_the_palette_shortcut_for_the_platform() {
+        assert!(subtitle("orchard", OperatingSystem::Mac).ends_with("command palette (⌘K)."));
+        assert!(subtitle("orchard", OperatingSystem::Linux).ends_with("command palette (Ctrl+K)."));
+    }
 
     #[test]
     fn every_tool_runs_a_real_command() {

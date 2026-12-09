@@ -30,9 +30,9 @@ pub use git_flow::{GIT_FLOW, GitFlowDialog, GitFlowEvent, GitFlowStatus};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task,
-    Window, div, img, prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, ObjectFit, OperatingSystem, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    StyledImage as _, Subscription, Task, Window, div, img, prelude::FluentBuilder as _, px,
 };
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
 pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
@@ -80,6 +80,7 @@ use crate::{
         context_menu::context_menu,
         dialog::{DialogHandle, dialog, dialog_popup, dialog_with},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
+        kbd::{Kbd, format_shortcut},
         menu::{MenuItem, MenuState},
         resizable::{PaneLimits, Resizable},
         sidebar::{Sidebar, SidebarItem, sidebar_badge, sidebar_group_label},
@@ -4008,16 +4009,7 @@ impl Workspace {
                                 .bg(c.primary.opacity(0.1))
                                 .child(lucide(icon).size(px(17.)).text_color(c.primary)),
                         )
-                        .child(
-                            div()
-                                .px(px(5.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(c.border)
-                                .text_xs()
-                                .text_color(c.muted_foreground)
-                                .child(keys),
-                        ),
+                        .child(Kbd::shortcut(keys)),
                 )
                 .child(
                     div()
@@ -4048,7 +4040,7 @@ impl Workspace {
                     LucideIcon::FolderOpen,
                     "Open Repository",
                     "A Git folder on this Mac",
-                    "⌘O",
+                    "secondary-o",
                 )
                 .when(available, |this| {
                     this.on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx)))
@@ -4060,7 +4052,7 @@ impl Workspace {
                     LucideIcon::Download,
                     "Clone",
                     "From GitHub, GitLab or any URL",
-                    "⇧⌘O",
+                    "secondary-shift-o",
                 )
                 .when(available, |this| {
                     this.on_click(
@@ -4074,7 +4066,7 @@ impl Workspace {
                     LucideIcon::FolderPlus,
                     "New Repository",
                     "Start one in a new folder",
-                    "⌘N",
+                    "secondary-n",
                 )
                 .when(available, |this| {
                     this.on_click(cx.listener(|this, _, window, cx| this.show_new_repo(window, cx)))
@@ -4309,7 +4301,7 @@ impl Workspace {
                         self.remote_browser().cloned(),
                         gpui_kit::ParentElement::child,
                     )
-                    .child(welcome_highlights(c))
+                    .child(welcome_highlights(c, cx.platform_info().os))
                     .child(
                         div()
                             .flex()
@@ -4411,7 +4403,10 @@ impl Workspace {
                 });
                 let state = state.read(cx).0.clone();
                 state.update(cx, |state, cx| state.focus(window, cx));
+                // The input border, a step lighter than the surface border,
+                // keeps the palette apart from the overlay in dark mode.
                 command_dialog_popup("workspace.palette.popup", &state, cx)
+                    .border_color(UiTheme::read(cx).colors.input)
             },
             window,
             cx,
@@ -4872,10 +4867,16 @@ pub(crate) fn bonsai_mark(mode: ThemeMode) -> Arc<Image> {
     }
 }
 
+/// A sentence that starts with a shortcut, written the way `os` writes it:
+/// "⌘K does everything" on macOS and "Ctrl+K does everything" elsewhere.
+fn shortcut_sentence(source: &str, rest: &str, os: OperatingSystem) -> SharedString {
+    format!("{} {rest}", format_shortcut(source, os)).into()
+}
+
 /// Four things worth knowing on day one, on the Welcome screen, so the
 /// features that make Bonsai different are seen before they're needed.
-fn welcome_highlights(c: &UiColors) -> impl IntoElement + use<> {
-    let card = |icon: LucideIcon, title: &'static str, body: &'static str| {
+fn welcome_highlights(c: &UiColors, os: OperatingSystem) -> impl IntoElement + use<> {
+    let card = |icon: LucideIcon, title: SharedString, body: &'static str| {
         div()
             .w(px(290.))
             .min_h(px(84.))
@@ -4925,22 +4926,22 @@ fn welcome_highlights(c: &UiColors) -> impl IntoElement + use<> {
                 .gap(px(12.))
                 .child(card(
                     LucideIcon::Command,
-                    "⌘K does everything",
+                    shortcut_sentence("secondary-k", "does everything", os),
                     "Type what you want to do. It also suggests what's next for the repository.",
                 ))
                 .child(card(
                     LucideIcon::Undo2,
-                    "⌘Z undoes Git",
+                    shortcut_sentence("secondary-z", "undoes Git", os),
                     "Undo a commit, a branch switch, a discard or a deleted branch.",
                 ))
                 .child(card(
                     LucideIcon::ShieldAlert,
-                    "Purge a leaked secret",
+                    "Purge a leaked secret".into(),
                     "Find .env files and credentials in history and remove them from every commit.",
                 ))
                 .child(card(
                     LucideIcon::GitPullRequest,
-                    "Pull requests, issues and CI",
+                    "Pull requests, issues and CI".into(),
                     "Review, merge and rerun without leaving the app, on GitHub, GitLab, Bitbucket or Gitea.",
                 )),
         )

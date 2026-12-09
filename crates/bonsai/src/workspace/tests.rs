@@ -25,6 +25,24 @@ fn setup(
     (workspace, cx)
 }
 
+#[test]
+fn shortcut_sentences_use_the_platforms_notation() {
+    use gpui_kit::OperatingSystem;
+    assert_eq!(
+        super::shortcut_sentence("secondary-k", "does everything", OperatingSystem::Mac).as_ref(),
+        "⌘K does everything"
+    );
+    assert_eq!(
+        super::shortcut_sentence("secondary-z", "undoes Git", OperatingSystem::Linux).as_ref(),
+        "Ctrl+Z undoes Git"
+    );
+    assert_eq!(
+        super::shortcut_sentence("secondary-k", "does everything", OperatingSystem::Windows)
+            .as_ref(),
+        "Ctrl+K does everything"
+    );
+}
+
 #[gpui_kit::test]
 fn opens_tabs_once_and_saves_them(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
