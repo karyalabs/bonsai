@@ -128,12 +128,14 @@ pub struct RepoSettingsEdit {
     pub show_base: Option<bool>,
 }
 
+/// Git reads the style case-sensitively and refuses any other spelling.
 fn shows_base(style: &str) -> bool {
-    matches!(style.to_ascii_lowercase().as_str(), "diff3" | "zdiff3")
+    matches!(style, "diff3" | "zdiff3")
 }
 
 /// The first Git with `zdiff3`, which leaves lines both sides changed the
-/// same way out of the marked region; older Git gets `diff3`.
+/// same way out of the marked region; older Git gets `diff3`. An older Git
+/// sharing the repository (such as in a container) refuses `zdiff3`.
 const ZDIFF3_SINCE: crate::GitVersion = crate::GitVersion::new(2, 35, 0);
 
 fn is_true(value: &str) -> bool {
@@ -270,13 +272,25 @@ impl Repository {
             Some(false) => (Some("false"), None),
         };
         self.set_local_config("core.fsmonitor", fsmonitor)?;
-        let style = edit.show_base.map(|on| match on {
-            false => "merge",
-            true if self.git().version() >= ZDIFF3_SINCE => "zdiff3",
-            true => "diff3",
-        });
-        self.set_local_config("merge.conflictStyle", style)?;
         self.set_local_config("core.untrackedCache", untracked)?;
+        // Leave a style the user set alone unless the choice changed: a
+        // hand-set diff3 stays diff3, and an odd value isn't replaced.
+        let current = self
+            .config_git(["config", "--local", "--get", "merge.conflictStyle"])?
+            .stdout_lossy();
+        let current = Some(current.trim()).filter(|v| !v.is_empty());
+        if edit.show_base != current.map(shows_base) {
+            let style = edit.show_base.map(|on| {
+                if !on {
+                    "merge"
+                } else if self.git().version() >= ZDIFF3_SINCE {
+                    "zdiff3"
+                } else {
+                    "diff3"
+                }
+            });
+            self.set_local_config("merge.conflictStyle", style)?;
+        }
         Ok(())
     }
 

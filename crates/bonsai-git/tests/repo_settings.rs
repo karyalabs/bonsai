@@ -344,3 +344,28 @@ fn conflicts_show_the_original_lines_when_asked() {
     run(root, &["merge", "-q", "pear"]);
     assert_eq!(base(&repository), None);
 }
+
+#[test]
+fn keeps_a_hand_set_conflict_style_on_save() {
+    let (dir, repository) = repo();
+    run(dir.path(), &["config", "merge.conflictStyle", "diff3"]);
+    let settings = repository.repo_settings().unwrap();
+    assert_eq!(settings.shows_base(), Some(true));
+    repository
+        .apply_repo_settings(&RepoSettingsEdit {
+            name: None,
+            email: None,
+            signing: SigningChoice::Inherit,
+            key: None,
+            prune: None,
+            rerere: None,
+            update_refs: None,
+            fsmonitor: None,
+            show_base: settings.shows_base(),
+        })
+        .unwrap();
+    assert_eq!(
+        config(&repository, "merge.conflictStyle").as_deref(),
+        Some("diff3")
+    );
+}

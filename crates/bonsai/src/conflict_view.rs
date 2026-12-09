@@ -240,7 +240,8 @@ impl ConflictView {
         let text = input.read(cx).value().to_string();
         if bonsai_git::Conflict::has_markers(&text) {
             self.edit_error = Some(
-                "Remove the conflict marker lines (<<<<<<<, ======= or >>>>>>>) first.".into(),
+                "Remove the conflict marker lines (<<<<<<<, |||||||, ======= or >>>>>>>) first."
+                    .into(),
             );
             cx.notify();
             return;
