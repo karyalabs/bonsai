@@ -86,6 +86,20 @@ impl OperationAction {
     }
 }
 
+/// How a cherry-pick applies its commits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CherryPick {
+    /// Adds "(cherry picked from commit …)" to each message, so the copy
+    /// can be traced back to its original.
+    pub record_origin: bool,
+    /// Applies the changes to the work tree and index and makes no commit,
+    /// to edit or combine them before committing.
+    pub no_commit: bool,
+    /// The commits are merges: take what each merged in, measured from its
+    /// first parent.
+    pub mainline: bool,
+}
+
 impl Repository {
     /// Runs an integrating command; a stop with conflicts is not an error.
     pub(crate) fn integrate(&self, args: Vec<OsString>) -> Result<Integration> {
@@ -270,9 +284,32 @@ impl Repository {
 
     /// Applies these commits, oldest first, on the current branch.
     pub fn cherry_pick(&self, commits: &[&str]) -> Result<Integration> {
+        self.cherry_pick_with(commits, CherryPick::default())
+    }
+
+    /// Applies these commits, oldest first, on the current branch, as
+    /// `options` say. A merge among them brings in what it merged, measured
+    /// from its first parent.
+    pub fn cherry_pick_with(&self, commits: &[&str], options: CherryPick) -> Result<Integration> {
         let mut args: Vec<OsString> = vec!["cherry-pick".into()];
+        if options.mainline {
+            args.extend(["-m".into(), "1".into()]);
+        }
+        if options.record_origin {
+            args.push("-x".into());
+        }
+        if options.no_commit {
+            args.push("--no-commit".into());
+        }
         args.extend(commits.iter().map(OsString::from));
-        self.integrate(args)
+        match self.integrate(args) {
+            // Applying one commit without committing leaves no cherry-pick in
+            // progress when it conflicts, only the conflicted files.
+            Err(Error::Failed { .. }) if options.no_commit && self.has_conflicts()? => {
+                Ok(Integration::Conflicts)
+            }
+            result => result,
+        }
     }
 
     /// Creates a commit that undoes `commit`.
@@ -295,12 +332,13 @@ impl Repository {
     /// Applies the changes merge commit `commit` brought in, measured from
     /// its first parent, as one commit on the current branch.
     pub fn cherry_pick_merge(&self, commit: &str) -> Result<Integration> {
-        self.integrate(vec![
-            "cherry-pick".into(),
-            "-m".into(),
-            "1".into(),
-            commit.into(),
-        ])
+        self.cherry_pick_with(
+            &[commit],
+            CherryPick {
+                mainline: true,
+                ..CherryPick::default()
+            },
+        )
     }
 
     /// Creates a commit undoing each of `commits`, in the order given:

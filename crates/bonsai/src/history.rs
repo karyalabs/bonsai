@@ -10,8 +10,8 @@ use std::{
 };
 
 use bonsai_git::{
-    BisectVerdict, CommitInfo, Head, LineRange, LogFilter, LogReader, LogScope, Oid, RebaseAction,
-    ResetMode, Snapshot,
+    BisectVerdict, CherryPick, CommitInfo, Head, LineRange, LogFilter, LogReader, LogScope, Oid,
+    RebaseAction, ResetMode, Snapshot,
 };
 use bonsai_graph::{Commit, Layout, Row};
 use bonsai_providers::CheckState;
@@ -1500,36 +1500,91 @@ impl HistoryView {
     /// Cherry-picks the commit onto the current branch. A merge brings the
     /// changes it merged in, as one commit.
     pub fn cherry_pick(&mut self, oid: Oid, cx: &mut Context<Self>) {
-        let name = format!("Cherry-pick {}", short(&oid));
-        let merge = self.is_merge(&oid);
+        self.cherry_pick_with(vec![oid], CherryPick::default(), cx);
+    }
+
+    /// Cherry-picks `oids` onto the current branch, oldest first.
+    pub fn cherry_pick_all(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
+        self.cherry_pick_with(oids, CherryPick::default(), cx);
+    }
+
+    /// Cherry-picks `oids` (newest first, as History lists them) onto the
+    /// current branch, oldest first, as `options` say. A single merge
+    /// brings in what it merged, as one commit.
+    pub fn cherry_pick_with(
+        &mut self,
+        oids: Vec<Oid>,
+        mut options: CherryPick,
+        cx: &mut Context<Self>,
+    ) {
+        let what = match oids.as_slice() {
+            [oid] => short(oid),
+            _ => format!("{} commits", oids.len()),
+        };
+        let name = if options.no_commit {
+            format!("Apply the changes of {what}")
+        } else {
+            format!("Cherry-pick {what}")
+        };
+        options.mainline = matches!(oids.as_slice(), [oid] if self.is_merge(oid));
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
                 move |repository| {
-                    if merge {
-                        repository.cherry_pick_merge(oid.as_str()).map(drop)
-                    } else {
-                        repository.cherry_pick(&[oid.as_str()]).map(drop)
-                    }
+                    let hashes: Vec<&str> = oids.iter().rev().map(Oid::as_str).collect();
+                    repository.cherry_pick_with(&hashes, options).map(drop)
                 },
                 cx,
             );
         });
     }
 
-    /// Cherry-picks `oids` onto the current branch, oldest first.
-    pub fn cherry_pick_all(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
-        let name = format!("Cherry-pick {} commits", oids.len());
-        self.model.update(cx, |model, cx| {
-            model.run(
-                name,
-                move |repository| {
-                    let hashes: Vec<&str> = oids.iter().rev().map(Oid::as_str).collect();
-                    repository.cherry_pick(&hashes).map(drop)
-                },
-                cx,
-            );
-        });
+    /// Cherry-pick's other ways, for `oids`: note the original in the
+    /// message, or apply the changes without committing.
+    fn cherry_pick_options(
+        &self,
+        id: &'static str,
+        oids: &[Oid],
+        disabled: bool,
+        cx: &Context<Self>,
+    ) -> MenuItem {
+        let this = cx.entity().downgrade();
+        let option = |id: &'static str, label: &'static str, text: &'static str, options| {
+            let this = this.clone();
+            let oids = oids.to_vec();
+            MenuItem::new(id, label)
+                .description(text)
+                .on_click(move |_, _, cx| {
+                    let oids = oids.clone();
+                    let _ = this.update(cx, |view, cx| view.cherry_pick_with(oids, options, cx));
+                })
+        };
+        MenuItem::submenu(
+            id,
+            "Cherry-pick with Options",
+            vec![
+                option(
+                    "history.cherry-pick.record",
+                    "Note the Original in the Message",
+                    "Adds \u{201c}cherry picked from commit\u{201d} and its hash",
+                    CherryPick {
+                        record_origin: true,
+                        ..CherryPick::default()
+                    },
+                ),
+                option(
+                    "history.cherry-pick.no-commit",
+                    "Apply Changes without Committing",
+                    "Stages them in Changes, to edit before you commit",
+                    CherryPick {
+                        no_commit: true,
+                        ..CherryPick::default()
+                    },
+                ),
+            ],
+        )
+        .icon(LucideIcon::Cherry)
+        .disabled(disabled)
     }
 
     /// Reverts `oids`, newest first.
@@ -1593,6 +1648,7 @@ impl HistoryView {
                     let oids = oids.clone();
                     move |view, cx| view.cherry_pick_all(oids.clone(), cx)
                 })),
+                self.cherry_pick_options("history.cherry-pick-all.options", &oids, has_merge, cx),
                 MenuItem::new("history.squash-all", format!("Squash {count} Commits…"))
                     .icon(LucideIcon::Combine)
                     .disabled(squash.is_none())
@@ -2112,6 +2168,12 @@ impl HistoryView {
                     let oid = oid.clone();
                     Box::new(move |view, cx| view.cherry_pick(oid.clone(), cx))
                 })),
+                self.cherry_pick_options(
+                    "history.cherry-pick.options",
+                    std::slice::from_ref(&oid),
+                    false,
+                    cx,
+                ),
                 for_merge(
                     MenuItem::new(
                         "history.revert",
