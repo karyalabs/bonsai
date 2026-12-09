@@ -1791,7 +1791,13 @@ impl RefsPanel {
     }
 
     /// Merge, rebase and reset items for a revision other than HEAD.
-    fn integrate_items(&self, revision: &str, cx: &Context<Self>) -> Vec<MenuItem> {
+    /// `local_branch` when `revision` names a local branch, from its menu.
+    fn integrate_items(
+        &self,
+        revision: &str,
+        local_branch: bool,
+        cx: &Context<Self>,
+    ) -> Vec<MenuItem> {
         let Some(current) = self.current_branch(cx) else {
             return Vec::new();
         };
@@ -1819,7 +1825,7 @@ impl RefsPanel {
                 },
             )),
         ];
-        vec![
+        let mut items = vec![
             MenuItem::separator(),
             MenuItem::new("refs.compare", format!("Compare with {current}"))
                 .icon(LucideIcon::GitCompareArrows)
@@ -1888,9 +1894,63 @@ impl RefsPanel {
                 let rev = rev.clone();
                 move |view, _, cx| view.rebase(rev.clone(), None, cx)
             })),
+        ];
+        // The other way round, for a local branch: no checkout needed.
+        if local_branch && self.lookups.local_branches.contains(&rev) {
+            let old_git =
+                self.model.read(cx).repository().git().version() < bonsai_git::PICK_ONTO_SINCE;
+            items.push(
+                MenuItem::new(
+                    "refs.rebase-elsewhere",
+                    format!("Rebase {rev} onto {current}"),
+                )
+                .icon(LucideIcon::GitBranch)
+                .description(if old_git {
+                    "Needs Git 2.40 or later"
+                } else {
+                    "Without switching to it; stops before any conflict"
+                })
+                .disabled(old_git)
+                .on_click(with(&this, {
+                    let (rev, current) = (rev.clone(), current.clone());
+                    move |view, _, cx| view.rebase_elsewhere(rev.clone(), current.clone(), cx)
+                })),
+            );
+        }
+        items.push(
             MenuItem::submenu("refs.reset", format!("Reset {current} to {rev}"), reset)
                 .icon(LucideIcon::RotateCcw),
-        ]
+        );
+        items
+    }
+
+    /// Rebases `branch`, which isn't checked out, onto `onto` without
+    /// switching to it. A conflict leaves it as it was, and says where.
+    fn rebase_elsewhere(&mut self, branch: String, onto: String, cx: &mut Context<Self>) {
+        let name = format!("Rebase {branch} onto {onto}");
+        self.run(
+            name,
+            // The branch, not a tag of the same name.
+            move |repository| match repository
+                .rebase_elsewhere(&branch, &format!("refs/heads/{onto}"))?
+            {
+                bonsai_git::RebasedElsewhere::UpToDate => Err(bonsai_git::Error::Refused(format!(
+                    "{branch} already sits on {onto}, so there's nothing to rebase."
+                ))),
+                bonsai_git::RebasedElsewhere::Done { .. } => Ok(()),
+                bonsai_git::RebasedElsewhere::Conflicts {
+                    position,
+                    total,
+                    summary,
+                    files,
+                    ..
+                } => Err(bonsai_git::Error::Refused(format!(
+                    "Commit {position} of {total}, “{summary}”, would conflict in {} once replayed onto {onto}. {branch} didn't change: switch to it and rebase there to resolve the conflicts.",
+                    file_list(&files)
+                ))),
+            },
+            cx,
+        );
     }
 
     fn run(
@@ -2718,7 +2778,7 @@ impl RefsPanel {
                     },
                 )),
         );
-        let integrate = self.integrate_items(&name, cx);
+        let integrate = self.integrate_items(&name, true, cx);
         if !integrate.is_empty() {
             items.push(MenuItem::separator());
             items.extend(integrate);
@@ -2850,7 +2910,7 @@ impl RefsPanel {
         let this = cx.entity().downgrade();
         let full = format!("{remote}/{branch}");
         let target = self.remote_checkout(remote, branch);
-        let integrate = self.integrate_items(&full, cx);
+        let integrate = self.integrate_items(&full, false, cx);
         let oid = self.snapshot(cx).and_then(|s| {
             s.remote_branches
                 .iter()
@@ -3096,7 +3156,7 @@ impl RefsPanel {
                 )),
             );
         }
-        items.extend(self.integrate_items(&name, cx));
+        items.extend(self.integrate_items(&name, false, cx));
         items.push(MenuItem::separator());
         items.push(copy_item(name));
         items
@@ -5981,7 +6041,7 @@ mod tests {
             panel.set_ref_menu(
                 "calm".into(),
                 "refs/heads/calm".into(),
-                |this, cx| this.integrate_items("calm", cx),
+                |this, cx| this.integrate_items("calm", true, cx),
                 cx,
             );
         });

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use bonsai_git::{Git, PickedOnto, Repository};
+use bonsai_git::{Git, PickedOnto, RebasedElsewhere, Repository};
 
 fn git() -> Git {
     Git::locate(None).expect("git is installed")
@@ -157,4 +157,101 @@ fn copies_a_latin1_commit_as_utf8() {
     );
     assert_eq!(run(root, &["log", "-1", "--format=%s", "old"]), "Café");
     assert!(!run(root, &["cat-file", "commit", "old"]).contains("encoding"));
+}
+
+#[test]
+fn rebases_a_branch_that_isnt_checked_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    commit(root, "a", "one\n", "start");
+    run(root, &["checkout", "-q", "-b", "feature"]);
+    commit(root, "f", "feature\n", "Add f");
+    commit(root, "shared", "same\n", "Add shared");
+    commit(root, "merge-me", "x\n", "Side");
+    run(root, &["checkout", "-q", "main"]);
+    commit(root, "shared", "same\n", "Add shared on main");
+    commit(root, "m", "main\n", "Add m");
+    std::fs::write(root.join("a"), "dirty\n").unwrap();
+
+    // Already on main's tip: nothing moves.
+    run(root, &["branch", "fresh", "main"]);
+    assert_eq!(
+        repository.rebase_elsewhere("fresh", "main").unwrap(),
+        RebasedElsewhere::UpToDate
+    );
+    assert!(
+        repository.rebase_elsewhere("main", "feature").is_err(),
+        "checked out"
+    );
+
+    let done = repository.rebase_elsewhere("feature", "main").unwrap();
+    // "Add shared" is already on main.
+    assert_eq!(
+        done,
+        RebasedElsewhere::Done {
+            copied: 2,
+            skipped: 1
+        }
+    );
+    assert_eq!(
+        run(root, &["log", "--format=%s", "main..feature"]),
+        "Side\nAdd f"
+    );
+    assert_eq!(
+        run(root, &["merge-base", "main", "feature"]),
+        run(root, &["rev-parse", "main"])
+    );
+    assert_eq!(run(root, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "dirty\n");
+    assert!(run(root, &["reflog", "-1", "feature"]).contains("rebase"));
+
+    // A conflicting rebase leaves the branch where it was.
+    run(root, &["branch", "clash", "main~2"]);
+    run(root, &["checkout", "-q", "clash"]);
+    commit(root, "m", "other\n", "Other m");
+    run(root, &["checkout", "-q", "main"]);
+    let before = run(root, &["rev-parse", "clash"]);
+    match repository.rebase_elsewhere("clash", "main").unwrap() {
+        RebasedElsewhere::Conflicts { files, summary, .. } => {
+            assert_eq!(files, ["m"]);
+            assert_eq!(summary, "Other m");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(run(root, &["rev-parse", "clash"]), before);
+
+    // A commit that was empty to begin with stays, as in git rebase.
+    run(root, &["branch", "notes", "main~1"]);
+    run(root, &["checkout", "-q", "notes"]);
+    run(
+        root,
+        &["commit", "-q", "--allow-empty", "-m", "Empty marker"],
+    );
+    run(root, &["checkout", "-q", "main"]);
+    assert_eq!(
+        repository.rebase_elsewhere("notes", "main").unwrap(),
+        RebasedElsewhere::Done {
+            copied: 1,
+            skipped: 0
+        }
+    );
+    assert_eq!(
+        run(root, &["log", "--format=%s", "main..notes"]),
+        "Empty marker"
+    );
+
+    // Merges would be flattened, so those branches are refused.
+    run(root, &["checkout", "-q", "-b", "merged", "main~2"]);
+    run(root, &["merge", "-q", "--no-ff", "--no-edit", "clash"]);
+    run(root, &["checkout", "-q", "main"]);
+    let error = repository.rebase_elsewhere("merged", "main").unwrap_err();
+    assert!(error.to_string().contains("merge commits"), "{error}");
 }
