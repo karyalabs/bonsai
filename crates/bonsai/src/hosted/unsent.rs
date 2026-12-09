@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use bonsai_providers::DraftComment;
-use gpui_kit::Context;
+use gpui_kit::{App, Context};
 
 use super::{Availability, HostedKind, HostedView};
 use crate::pending_comments::{self, HeldComment, Unsent};
@@ -51,7 +51,7 @@ impl HostedView {
     }
 
     /// What's unsent on item `number` now.
-    fn unsent_now(&self, number: u64, cx: &Context<Self>) -> Unsent {
+    fn unsent_now(&self, number: u64, cx: &App) -> Unsent {
         let comment = match (&self.composer, self.composer_for == Some(number)) {
             (Some(composer), true) => composer.read(cx).value().to_string(),
             _ => self.unsent.get(&number).cloned().unwrap_or_default(),
@@ -69,7 +69,7 @@ impl HostedView {
 
     /// Keeps what's unsent on item `number` on this Mac, or forgets it
     /// once there is none.
-    pub(super) fn keep_unsent_now(&mut self, number: u64, cx: &Context<Self>) {
+    pub(super) fn keep_unsent_now(&mut self, number: u64, cx: &App) {
         let Some(scope) = &self.unsent_scope else {
             return;
         };
@@ -90,6 +90,14 @@ impl HostedView {
             self.unsent_kept.remove(&number);
         } else {
             self.unsent_kept.insert(number, now);
+        }
+    }
+
+    /// Keeps the comment being written at once, as the view or the app
+    /// goes before typing has paused.
+    pub(super) fn keep_written(&mut self, cx: &App) {
+        if let Some(number) = self.composer_for {
+            self.keep_unsent_now(number, cx);
         }
     }
 
@@ -142,7 +150,12 @@ impl HostedView {
     /// Holds `draft` back to send with a review of pull request `number`,
     /// on its head commit now.
     pub(super) fn hold_draft(&mut self, number: u64, draft: DraftComment, cx: &Context<Self>) {
-        let head = self.head_of(number).map(str::to_owned);
+        // The commit the files shown were read for, which the list's head
+        // may already be past.
+        let head = match self.files_head.get(&number) {
+            Some(head) => head.clone(),
+            None => self.head_of(number).map(str::to_owned),
+        };
         self.drafts
             .entry(number)
             .or_default()

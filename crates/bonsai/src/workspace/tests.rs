@@ -6409,6 +6409,48 @@ mod hosted {
         let saved = std::fs::read_to_string(root.join("unsent-comments.json")).unwrap();
         assert!(!saved.contains("Name this"), "{saved}");
     }
+
+    #[gpui_kit::test]
+    fn a_refresh_keeps_the_shown_pull_request_and_closing_keeps_its_comment(
+        cx: &mut TestAppContext,
+    ) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let client = Arc::new(Live::default());
+        let (workspace, cx, view) = open_pulls(cx, &root, client.clone());
+        let composer = view
+            .read_with(cx, |view, _| view.composer().cloned())
+            .unwrap();
+        composer.update_in(cx, |input, window, cx| {
+            input.set_value("Half a thought", window, cx);
+        });
+        cx.run_until_parked();
+
+        // The list's first page no longer holds it, as when it was merged
+        // or was on a later page: it stays shown, with what is written.
+        client.set(Method::Get, "/pulls?", "[]".into());
+        view.update(cx, HostedView::reload);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected().map(|item| item.number), Some(7));
+        });
+        assert_eq!(bodies(&view, cx), ["First"]);
+        assert_eq!(
+            composer.read_with(cx, |input, _| input.value().to_string()),
+            "Half a thought"
+        );
+
+        // Closed before typing paused: the comment is kept all the same.
+        composer.update_in(cx, |input, window, cx| {
+            input.set_value("A whole thought", window, cx);
+        });
+        workspace.update(cx, |workspace, cx| workspace.close_tab(0, cx));
+        drop((view, composer));
+        cx.run_until_parked();
+        let saved = std::fs::read_to_string(root.join("unsent-comments.json")).unwrap();
+        assert!(saved.contains("A whole thought"), "{saved}");
+    }
 }
 
 #[gpui_kit::test]
