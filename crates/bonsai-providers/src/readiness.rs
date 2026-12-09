@@ -10,6 +10,10 @@ pub struct MergeReadiness {
     /// The base branch takes merges through a merge queue, so merging adds
     /// the pull request to it.
     pub merge_queue: Option<MergeQueue>,
+    /// The fork its branch is in, for resolving its conflicts here:
+    /// `None` for a branch in the same repository, or when the host
+    /// doesn't say where the fork is.
+    pub fork: Option<ForkHead>,
 }
 
 impl MergeReadiness {
@@ -17,6 +21,23 @@ impl MergeReadiness {
     pub fn is_blocked(&self) -> bool {
         !self.blockers.is_empty()
     }
+}
+
+/// The fork a pull request's branch is in, as Git reaches it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForkHead {
+    /// Who owns the fork: a user or organization, or on GitLab a group's
+    /// path, such as `ada` or `team/web`.
+    pub owner: String,
+    /// The fork's HTTPS clone URL.
+    pub https_url: String,
+    /// The fork's SSH clone URL, when the host has one.
+    pub ssh_url: Option<String>,
+    /// Whether people who can merge the pull request may push to its
+    /// branch (GitHub: allow edits from maintainers; GitLab: allow
+    /// commits from members who can merge; Gitea: allow edits from
+    /// maintainers). `None` when the host doesn't say.
+    pub maintainers_can_push: Option<bool>,
 }
 
 /// A base branch's merge queue, as one pull request sees it.

@@ -4,8 +4,8 @@
 mod recorded;
 
 use bonsai_providers::{
-    AzureDevOps, Bitbucket, GitHub, GitLab, Gitea, MergeBlocker, MergeQueue, MergeReadiness,
-    Method, Provider,
+    AzureDevOps, Bitbucket, ForkHead, GitHub, GitLab, Gitea, MergeBlocker, MergeQueue,
+    MergeReadiness, Method, Provider,
 };
 use futures::executor::block_on;
 use recorded::{Offline, Recorded, json};
@@ -61,6 +61,7 @@ fn github_names_what_blocks_a_merge() {
                 MergeBlocker::UnresolvedConversations(Some(1)),
             ],
             merge_queue: None,
+            fork: None,
         }
     );
     let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
@@ -456,6 +457,160 @@ fn azure_devops_reads_policy_evaluations() {
             MergeBlocker::ChecksFailing(vec!["CI build".into()]),
         ]
     );
+    assert!(client.finished());
+}
+
+#[test]
+fn github_says_where_a_forks_branch_is_and_whether_maintainers_may_push() {
+    let pull = |cross: bool, can_modify: bool, head: &str| {
+        format!(
+            r#"{{"data":{{"repository":{{"viewerPermission":"WRITE","pullRequest":{{"isDraft":false,"isCrossRepository":{cross},"maintainerCanModify":{can_modify},"headRepository":{head},"mergeable":"CONFLICTING","mergeStateStatus":"DIRTY","reviewDecision":null,"isMergeQueueEnabled":false,"isInMergeQueue":false,"mergeQueueEntry":null,"baseRefName":"main","baseRef":null,"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"nodes":[]}},"commits":{{"nodes":[]}}}}}}}}}}"#
+        )
+    };
+    let grace = r#"{"url":"https://github.com/grace/engine","sshUrl":"git@github.com:grace/engine.git","owner":{"login":"grace"}}"#;
+    let same = r#"{"url":"https://github.com/ada/engine","sshUrl":"git@github.com:ada/engine.git","owner":{"login":"ada"}}"#;
+    let rules = "https://api.github.com/repos/ada/engine/rules/branches/main?per_page=100";
+    let graphql = "https://api.github.com/graphql";
+    let client = Recorded::new(vec![
+        (Method::Post, graphql, json(200, &pull(true, true, grace))),
+        (Method::Get, rules, json(200, "[]")),
+        (Method::Post, graphql, json(200, &pull(true, false, grace))),
+        (Method::Get, rules, json(200, "[]")),
+        (Method::Post, graphql, json(200, &pull(false, true, same))),
+        (Method::Get, rules, json(200, "[]")),
+        // The fork was deleted.
+        (Method::Post, graphql, json(200, &pull(true, false, "null"))),
+        (Method::Get, rules, json(200, "[]")),
+    ]);
+    let github = GitHub::new(&client);
+    let fork = || {
+        block_on(github.merge_readiness("t", "ada/engine", 7))
+            .unwrap()
+            .unwrap()
+            .fork
+    };
+    assert_eq!(
+        fork(),
+        Some(ForkHead {
+            owner: "grace".into(),
+            https_url: "https://github.com/grace/engine.git".into(),
+            ssh_url: Some("git@github.com:grace/engine.git".into()),
+            maintainers_can_push: Some(true),
+        })
+    );
+    assert_eq!(fork().unwrap().maintainers_can_push, Some(false));
+    assert_eq!(fork(), None);
+    assert_eq!(fork(), None);
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
+    let query = sent["query"].as_str().unwrap();
+    assert!(query.contains("maintainerCanModify headRepository { url sshUrl owner { login } }"));
+    assert!(client.finished());
+}
+
+#[test]
+fn gitlab_reads_where_a_forks_branch_is() {
+    let mr = "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4";
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            mr,
+            json(
+                200,
+                r#"{"id":1,"iid":4,"state":"opened","draft":false,"has_conflicts":true,"detailed_merge_status":"conflict","source_project_id":9,"target_project_id":3,"source_branch":"fast","allow_collaboration":true,"allow_maintainer_to_push":true,"reviewers":[]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &format!("{mr}/approvals"),
+            json(404, r#"{"message":"404 Not found"}"#),
+        ),
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/9",
+            json(
+                200,
+                r#"{"id":9,"name":"engine","path_with_namespace":"grace/labs/engine","ssh_url_to_repo":"git@gitlab.com:grace/labs/engine.git","http_url_to_repo":"https://gitlab.com/grace/labs/engine.git","namespace":{"id":5,"name":"labs","path":"labs","kind":"group","full_path":"grace/labs"}}"#,
+            ),
+        ),
+    ]);
+    let readiness = block_on(GitLab::new(&client).merge_readiness("t", "team/engine", 4))
+        .unwrap()
+        .unwrap();
+    assert_eq!(readiness.blockers, vec![MergeBlocker::Conflicts]);
+    assert_eq!(
+        readiness.fork,
+        Some(ForkHead {
+            owner: "grace/labs".into(),
+            https_url: "https://gitlab.com/grace/labs/engine.git".into(),
+            ssh_url: Some("git@gitlab.com:grace/labs/engine.git".into()),
+            maintainers_can_push: Some(true),
+        })
+    );
+    assert!(client.finished());
+}
+
+#[test]
+fn gitea_reads_where_a_forks_branch_is() {
+    let repo = "https://codeberg.org/api/v1/repos/ada/engine";
+    let pull = |head_repo: &str, allow: &str| {
+        format!(
+            r#"{{"number":7,"draft":false,"mergeable":false,{allow}"head":{{"ref":"fast","sha":"abc123","repo_id":9,"repo":{head_repo}}},"base":{{"ref":"main","repo_id":3}},"requested_reviewers":null}}"#
+        )
+    };
+    let grace = r#"{"id":9,"full_name":"grace/engine","clone_url":"https://codeberg.org/grace/engine.git","ssh_url":"git@codeberg.org:grace/engine.git","owner":{"id":2,"login":"grace"}}"#;
+    let same = r#"{"id":3,"full_name":"Ada/Engine","clone_url":"https://codeberg.org/ada/engine.git","ssh_url":"git@codeberg.org:ada/engine.git","owner":{"id":1,"login":"ada"}}"#;
+    let branch = format!("{repo}/branches/main");
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &format!("{repo}/pulls/7"),
+            json(200, &pull(grace, r#""allow_maintainer_edit":false,"#)),
+        ),
+        (
+            Method::Get,
+            &branch,
+            json(404, r#"{"message":"not found"}"#),
+        ),
+        // An older Gitea doesn't say whether maintainers may push.
+        (
+            Method::Get,
+            &format!("{repo}/pulls/7"),
+            json(200, &pull(grace, "")),
+        ),
+        (
+            Method::Get,
+            &branch,
+            json(404, r#"{"message":"not found"}"#),
+        ),
+        (
+            Method::Get,
+            &format!("{repo}/pulls/7"),
+            json(200, &pull(same, r#""allow_maintainer_edit":true,"#)),
+        ),
+        (
+            Method::Get,
+            &branch,
+            json(404, r#"{"message":"not found"}"#),
+        ),
+    ]);
+    let gitea = Gitea::new(&client, "codeberg.org");
+    let fork = || {
+        block_on(gitea.merge_readiness("t", "ada/engine", 7))
+            .unwrap()
+            .unwrap()
+            .fork
+    };
+    assert_eq!(
+        fork(),
+        Some(ForkHead {
+            owner: "grace".into(),
+            https_url: "https://codeberg.org/grace/engine.git".into(),
+            ssh_url: Some("git@codeberg.org:grace/engine.git".into()),
+            maintainers_can_push: Some(false),
+        })
+    );
+    assert_eq!(fork().unwrap().maintainers_can_push, None);
+    assert_eq!(fork(), None);
     assert!(client.finished());
 }
 

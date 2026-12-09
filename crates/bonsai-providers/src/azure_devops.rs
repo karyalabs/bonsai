@@ -1,12 +1,18 @@
-//! Azure DevOps Services (`dev.azure.com`): REST 7.1 with a personal access
-//! token, sent as Basic auth with an empty user name.
+//! Azure DevOps Services (`dev.azure.com`) and Azure DevOps Server (a
+//! company's own, such as `https://tfs.example.com/tfs/DefaultCollection`):
+//! REST 7.1 with a personal access token, sent as Basic auth with an empty
+//! user name. A server too old for 7.1 (Server 2020 has 6.0, 2022 has 7.0)
+//! says so, and requests drop to the newest version it names.
 //!
-//! A repository's full name is `organization/project/repository`. The
-//! account remembers one organization, in its API URL, for listing
-//! repositories; everything else reads the organization from the full name.
+//! A repository's full name is `organization/project/repository`; on a
+//! server the collection stands in for the organization. The account
+//! remembers one organization or collection, in its API URL, for listing
+//! repositories; everything else reads it from the full name.
 
 mod readiness;
 mod work_items;
+
+use std::{collections::BTreeMap, sync::Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -17,21 +23,252 @@ use crate::{
     FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment,
     LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person, Provider,
     ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, StateFilter, Verdict, commit_title, percent_encode,
+    Result, StateFilter, Verdict, commit_title, percent_encode, remote_url,
 };
 
-/// The web and API host.
+/// The web and API host of Azure DevOps Services.
 pub const HOST: &str = "dev.azure.com";
-const BASE: &str = "https://dev.azure.com";
+const CLOUD: &str = "https://dev.azure.com";
 const VERSION: &str = "api-version=7.1";
+/// The versions a server that refuses one is tried with, newest first,
+/// when its answer doesn't name the newest it has: Server 2022 has 7.0,
+/// Server 2020 6.0, Server 2019 5.0.
+const OLDER_VERSIONS: [(u32, u32); 4] = [(7, 0), (6, 0), (5, 1), (5, 0)];
 const PER_PAGE: u32 = 50;
 /// The identity Azure DevOps gives a request it doesn't know the sender of.
 const ANONYMOUS: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 
-pub struct AzureDevOps<C> {
-    client: C,
-    /// The organization repositories are listed from, when known.
-    organization: Option<String>,
+/// Where an Azure DevOps organization, or a server's collection, lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instance {
+    /// What comes before the organization or collection in every URL:
+    /// `https://dev.azure.com`, or a server's `https://tfs.example.com/tfs`.
+    pub base: String,
+    /// The web host, lowercase, with a port when not the default.
+    pub host: String,
+    /// The organization or collection, when known.
+    pub organization: Option<String>,
+}
+
+impl Instance {
+    fn cloud(organization: Option<String>) -> Self {
+        Self {
+            base: CLOUD.to_owned(),
+            host: HOST.to_owned(),
+            organization,
+        }
+    }
+
+    /// What the user typed or the account stored: `dev.azure.com/fabrikam`
+    /// (or the other forms [`organization`] reads) for Azure DevOps
+    /// Services, or a server's collection URL, such as
+    /// `https://tfs.example.com/tfs/DefaultCollection` or
+    /// `tfs.example.com:8443/DefaultCollection`. A server is reached over
+    /// HTTPS only, so `http://` is not one.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if let Some(org) = organization(text) {
+            return Some(Self::cloud(Some(org)));
+        }
+        let lower = text.to_ascii_lowercase();
+        let (scheme, rest) = match lower.find("://") {
+            Some(i) => (&lower[..i], &text[i + 3..]),
+            None => ("https", text),
+        };
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let authority = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, h)| h)
+            .to_ascii_lowercase();
+        let name = authority.split(':').next().unwrap_or_default();
+        if name == HOST || name.ends_with(".visualstudio.com") {
+            // Azure DevOps Services, without an organization.
+            return Some(Self::cloud(None));
+        }
+        if scheme != "https" {
+            return None;
+        }
+        let host = server_host(&authority)?;
+        // A repository's address names a project too, which can't be told
+        // from a collection: the collection's own URL is wanted.
+        if path.contains(['?', '#']) || path.split('/').any(|s| s == "_git") {
+            return None;
+        }
+        // The collection is the last segment before any of Azure's own
+        // pages (`_apis`, `_settings`), which start with `_`.
+        let segments: Vec<String> = path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .take_while(|s| !s.starts_with('_'))
+            .map(decode)
+            .collect::<Option<_>>()?;
+        let (organization, prefix) = match segments.split_last() {
+            Some((last, prefix)) => (Some(last.clone()), prefix),
+            None => (None, &[][..]),
+        };
+        if organization.as_deref().is_some_and(|c| !is_collection(c))
+            || prefix.iter().any(|s| !is_collection(s))
+        {
+            return None;
+        }
+        let mut base = format!("https://{host}");
+        for segment in prefix {
+            base.push('/');
+            base.push_str(&percent_encode(segment));
+        }
+        Some(Self {
+            base,
+            host,
+            organization,
+        })
+    }
+
+    /// Whether this is a company's own Azure DevOps Server.
+    #[must_use]
+    pub fn is_server(&self) -> bool {
+        self.host != HOST
+    }
+
+    /// The organization's or collection's URL, which an account stores.
+    #[must_use]
+    pub fn api_url(&self) -> Option<String> {
+        let org = self.organization.as_deref()?;
+        Some(format!("{}/{}", self.base, percent_encode(org)))
+    }
+
+    /// The web page of a repository named `organization/project/repository`.
+    #[must_use]
+    pub fn web_home(&self, full_name: &str) -> String {
+        let path = full_name.split('/').map(percent_encode).collect::<Vec<_>>();
+        match path.as_slice() {
+            [org, project, repo] => format!("{}/{org}/{project}/_git/{repo}", self.base),
+            _ => format!("{}/{}", self.base, path.join("/")),
+        }
+    }
+
+    /// The `collection/project/repository` a remote URL names on this
+    /// server: `https://{host}/{base path}/{collection}/{project}/_git/{repo}`,
+    /// or over SSH the same with or without the base path. `None` for
+    /// Azure DevOps Services, whose remotes [`crate::hosted_repository`]
+    /// reads, and for a remote on another host or collection.
+    #[must_use]
+    pub fn repository(&self, url: &str) -> Option<String> {
+        if !self.is_server() {
+            return None;
+        }
+        let collection = self.organization.as_deref()?;
+        let (host, path) = remote_url::host_and_path(url)?;
+        // The remote's port is its protocol's (SSH's 22, say), not the web's.
+        let name = |h: &str| -> String {
+            if let Some(rest) = h.strip_prefix('[') {
+                rest.split(']').next().unwrap_or_default().to_owned()
+            } else {
+                h.split(':').next().unwrap_or_default().to_owned()
+            }
+        };
+        if name(&host) != name(&self.host) {
+            return None;
+        }
+        let segments: Vec<String> = path.split('/').map(decode).collect::<Option<_>>()?;
+        let git = segments.iter().position(|s| s == "_git")?;
+        let [repo] = &segments[git + 1..] else {
+            return None;
+        };
+        let before = &segments[..git];
+        let base_path: Vec<String> = self
+            .base
+            .split('/')
+            .skip(3)
+            .map(decode)
+            .collect::<Option<_>>()?;
+        let same = |a: &[String], b: &[String]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b))
+        };
+        // Past the base path (which SSH remotes can leave out): the
+        // collection, then the project unless it's the project's default
+        // repository, named like it.
+        let rest =
+            if before.len() >= base_path.len() && same(&before[..base_path.len()], &base_path) {
+                &before[base_path.len()..]
+            } else {
+                before
+            };
+        let (found, project) = match rest {
+            [found, project] => (found, project),
+            [found] => (found, repo),
+            _ => return None,
+        };
+        (found.eq_ignore_ascii_case(collection) && !project.is_empty() && !repo.is_empty())
+            .then(|| format!("{collection}/{project}/{repo}"))
+    }
+}
+
+/// A server's `host[:port]`, lowercase, without the default HTTPS port:
+/// letters, digits, hyphens and dots, and a port of digits.
+fn server_host(authority: &str) -> Option<String> {
+    let (name, port) = match authority.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (authority, None),
+    };
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if name.is_empty() || !name.split('.').all(label_ok) {
+        return None;
+    }
+    match port {
+        None | Some("443") => Some(name.to_owned()),
+        Some(port)
+            if !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(format!("{name}:{port}"))
+        }
+        Some(_) => None,
+    }
+}
+
+/// A collection's (or a server's virtual directory's) name, as Azure
+/// DevOps Server allows it: up to 64 characters, none of
+/// `\ / : * ? " < > ; # $ { } , + = [ ] |` or control characters, no `..`,
+/// and not starting with `_` or starting or ending with `.`.
+fn is_collection(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 64
+        && !name.starts_with(['_', '.'])
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "\\/:*?\"<>;#${},+=[]|%".contains(c))
+}
+
+/// Undoes percent-encoding, as in `Default%20Collection`.
+fn decode(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            out.push(u8::from_str_radix(segment.get(i + 1..i + 3)?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The organization or collection an account's API URL names, on Azure
+/// DevOps Services or a server.
+#[must_use]
+pub fn collection(api_url: &str) -> Option<String> {
+    Instance::parse(api_url)?.organization
 }
 
 /// The organization in what the user typed or the account stored:
@@ -61,14 +298,11 @@ pub fn organization(text: &str) -> Option<String> {
         .then(|| org.to_owned())
 }
 
-/// The web page of a repository named `organization/project/repository`.
+/// The web page of a repository named `organization/project/repository`
+/// on Azure DevOps Services.
 #[must_use]
 pub fn web_home(full_name: &str) -> String {
-    let path = full_name.split('/').map(percent_encode).collect::<Vec<_>>();
-    match path.as_slice() {
-        [org, project, repo] => format!("{BASE}/{org}/{project}/_git/{repo}"),
-        _ => format!("{BASE}/{}", path.join("/")),
-    }
+    Instance::cloud(None).web_home(full_name)
 }
 
 /// The three parts of `organization/project/repository`.
@@ -84,60 +318,224 @@ fn parts(full_name: &str) -> Result<(&str, &str, &str)> {
     }
 }
 
-/// `https://dev.azure.com/{org}/{project}/_apis`.
-fn project_api(full_name: &str) -> Result<String> {
-    let (org, project, _) = parts(full_name)?;
-    Ok(format!(
-        "{BASE}/{}/{}/_apis",
-        percent_encode(org),
-        percent_encode(project)
-    ))
-}
-
-/// The repository's API URL; the API takes its name in place of its id.
-fn repo_api(full_name: &str) -> Result<String> {
-    let (_, _, repo) = parts(full_name)?;
-    Ok(format!(
-        "{}/git/repositories/{}",
-        project_api(full_name)?,
-        percent_encode(repo)
-    ))
-}
-
-fn pull_api(full_name: &str, number: u64) -> Result<String> {
-    Ok(format!("{}/pullRequests/{number}", repo_api(full_name)?))
-}
-
 fn strip_heads(name: &str) -> String {
     name.strip_prefix("refs/heads/").unwrap_or(name).to_owned()
 }
 
+/// `major.minor` at the start of an `api-version` value, such as `7.1` in
+/// `7.1-preview.4`.
+fn version_number(value: &str) -> Option<(u32, u32)> {
+    let number = value.split('-').next()?;
+    let (major, minor) = number.split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// `url` asking for no newer than `cap`: a preview stays a preview, of
+/// whatever revision the server has.
+fn capped(url: &str, cap: (u32, u32)) -> String {
+    let Some(start) = url.find("api-version=").map(|i| i + "api-version=".len()) else {
+        return url.to_owned();
+    };
+    let end = url[start..].find('&').map_or(url.len(), |i| start + i);
+    let value = &url[start..end];
+    if version_number(value).is_none_or(|v| v <= cap) {
+        return url.to_owned();
+    }
+    let preview = if value.contains("-preview") {
+        "-preview"
+    } else {
+        ""
+    };
+    format!(
+        "{}{}.{}{preview}{}",
+        &url[..start],
+        cap.0,
+        cap.1,
+        &url[end..]
+    )
+}
+
+/// `url` asking for a preview of the version it names.
+fn as_preview(url: &str) -> Option<String> {
+    let start = url.find("api-version=")? + "api-version=".len();
+    let end = url[start..].find('&').map_or(url.len(), |i| start + i);
+    let value = &url[start..end];
+    (!value.contains("-preview"))
+        .then(|| format!("{}{value}-preview{}", &url[..start], &url[end..]))
+}
+
+/// What a server said about the version a request asked for.
+enum VersionRefusal {
+    /// Too new: the newest the server has, when it said.
+    OutOfRange(Option<(u32, u32)>),
+    /// The version is a preview there, and must say so.
+    PreviewOnly,
+}
+
+fn version_refusal(response: &Response) -> Option<VersionRefusal> {
+    if response.status != 400 {
+        return None;
+    }
+    let body = serde_json::from_slice::<ErrorBody>(&response.body).ok()?;
+    let message = body.message.unwrap_or_default();
+    let kind = body.type_key.unwrap_or_default();
+    if kind == "VssVersionOutOfRangeException"
+        || message.contains("is out of range for this server")
+        || message.contains("outside the valid version range")
+    {
+        // "… The latest REST API version this server supports is 6.0."
+        let latest = message
+            .rsplit_once("supports is ")
+            .and_then(|(_, v)| version_number(v.trim_end_matches('.').trim()));
+        return Some(VersionRefusal::OutOfRange(latest));
+    }
+    (kind == "VssInvalidPreviewVersionException"
+        || message.contains("-preview flag must be supplied"))
+    .then_some(VersionRefusal::PreviewOnly)
+}
+
+/// The newest REST version each server said it has, by [`Instance::base`]:
+/// a provider lives for one operation, and the next one shouldn't have to
+/// be refused again to learn it.
+static SERVER_VERSIONS: Mutex<BTreeMap<String, (u32, u32)>> = Mutex::new(BTreeMap::new());
+
+pub struct AzureDevOps<C> {
+    client: C,
+    instance: Instance,
+    /// The newest REST version the server has, once it refused a newer one.
+    cap: Mutex<Option<(u32, u32)>>,
+}
+
 impl<C: HttpClient> AzureDevOps<C> {
-    /// `host` is `dev.azure.com/{organization}`, or just `dev.azure.com`
-    /// when only repository-scoped calls are made.
+    /// `host` is `dev.azure.com/{organization}` (or just `dev.azure.com`
+    /// when only repository-scoped calls are made), or a server's
+    /// collection URL, such as `tfs.example.com/tfs/DefaultCollection`.
     pub fn new(client: C, host: &str) -> Self {
+        let instance = Instance::parse(host).unwrap_or_else(|| Instance::cloud(None));
+        let cap = SERVER_VERSIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&instance.base)
+            .copied();
         Self {
             client,
-            organization: organization(host),
+            instance,
+            cap: Mutex::new(cap),
+        }
+    }
+
+    fn host(&self) -> String {
+        self.instance.host.clone()
+    }
+
+    /// `{base}/{org}/{project}/_apis`.
+    fn project_api(&self, full_name: &str) -> Result<String> {
+        let (org, project, _) = parts(full_name)?;
+        Ok(format!(
+            "{}/{}/{}/_apis",
+            self.instance.base,
+            percent_encode(org),
+            percent_encode(project)
+        ))
+    }
+
+    /// The repository's API URL; the API takes its name in place of its id.
+    fn repo_api(&self, full_name: &str) -> Result<String> {
+        let (_, _, repo) = parts(full_name)?;
+        Ok(format!(
+            "{}/git/repositories/{}",
+            self.project_api(full_name)?,
+            percent_encode(repo)
+        ))
+    }
+
+    fn pull_api(&self, full_name: &str, number: u64) -> Result<String> {
+        Ok(format!(
+            "{}/pullRequests/{number}",
+            self.repo_api(full_name)?
+        ))
+    }
+
+    fn web_home(&self, full_name: &str) -> String {
+        self.instance.web_home(full_name)
+    }
+
+    fn cap(&self) -> Option<(u32, u32)> {
+        *self
+            .cap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lowers the cap, never raises it: requests in flight together may
+    /// learn it in any order. One the server `named` as its newest is kept
+    /// for later providers too; a guess is not.
+    fn set_cap(&self, cap: (u32, u32), named: bool) {
+        let mut mine = self
+            .cap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *mine = Some(mine.map_or(cap, |old| old.min(cap)));
+        drop(mine);
+        if named && self.instance.is_server() {
+            SERVER_VERSIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(self.instance.base.clone())
+                .and_modify(|old| *old = (*old).min(cap))
+                .or_insert(cap);
         }
     }
 
     async fn send(&self, request: Request, token: &str, accept: &str) -> Result<Response> {
-        let request = request
+        let mut request = request
             .header("Accept", accept)
             .header("User-Agent", "Bonsai")
             .header(
                 "Authorization",
                 format!("Basic {}", STANDARD.encode(format!(":{token}"))),
             );
-        let response = self
-            .client
-            .send(request)
-            .await
-            .map_err(|message| Error::Network {
-                host: HOST.to_owned(),
-                message,
-            })?;
+        if let Some(cap) = self.cap() {
+            request.url = capped(&request.url, cap);
+        }
+        // A server refuses a version it hasn't got; ask again with the
+        // newest it has, and remember it.
+        let mut tries = 0;
+        let response = loop {
+            let response =
+                self.client
+                    .send(request.clone())
+                    .await
+                    .map_err(|message| Error::Network {
+                        host: self.host(),
+                        message,
+                    })?;
+            tries += 1;
+            if tries > OLDER_VERSIONS.len() + 1 {
+                break response;
+            }
+            let asked = request
+                .url
+                .split_once("api-version=")
+                .and_then(|(_, v)| version_number(v.split('&').next()?));
+            let retry = match (version_refusal(&response), asked) {
+                (Some(VersionRefusal::OutOfRange(latest)), Some(asked)) => {
+                    let named = latest.filter(|latest| *latest < asked);
+                    named
+                        .or_else(|| OLDER_VERSIONS.into_iter().find(|v| *v < asked))
+                        .map(|cap| {
+                            self.set_cap(cap, named.is_some());
+                            capped(&request.url, cap)
+                        })
+                }
+                (Some(VersionRefusal::PreviewOnly), _) => as_preview(&request.url),
+                _ => None,
+            };
+            match retry {
+                Some(url) => request.url = url,
+                None => break response,
+            }
+        };
         // A token Azure DevOps doesn't take gets its sign-in page, not an
         // error: with 203, as a redirect, or as the page a followed
         // redirect ends on.
@@ -145,20 +543,27 @@ impl<C: HttpClient> AzureDevOps<C> {
             .header("Content-Type")
             .is_some_and(|kind| kind.trim_start().starts_with("text/html"));
         if matches!(response.status, 203 | 302) || (html && response.is_success()) {
-            return Err(Error::Unauthorized(HOST.to_owned()));
+            return Err(Error::Unauthorized(self.host()));
         }
         if response.is_success() {
             Ok(response)
         } else {
-            Err(error(&response))
+            Err(error(&response, &self.host()))
         }
+    }
+
+    fn parse<T: serde::de::DeserializeOwned>(&self, body: &[u8]) -> Result<T> {
+        serde_json::from_slice(body).map_err(|error| Error::Parse {
+            host: self.host(),
+            message: error.to_string(),
+        })
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, token: &str, url: String) -> Result<T> {
         let response = self
             .send(Request::get(url), token, "application/json")
             .await?;
-        parse(&response.body)
+        self.parse(&response.body)
     }
 
     async fn send_json<T: serde::de::DeserializeOwned>(
@@ -176,26 +581,30 @@ impl<C: HttpClient> AzureDevOps<C> {
                 "application/json",
             )
             .await?;
-        parse(&response.body)
+        self.parse(&response.body)
     }
 
     async fn me(&self, token: &str, org: &str) -> Result<Identity> {
         let data: ConnectionData = self
             .get(
                 token,
-                format!("{BASE}/{}/_apis/connectionData", percent_encode(org)),
+                format!(
+                    "{}/{}/_apis/connectionData",
+                    self.instance.base,
+                    percent_encode(org)
+                ),
             )
             .await?;
         data.authenticated_user
             // Without a token it takes, Azure DevOps answers as Anonymous.
             .filter(|user| !user.id.is_empty() && user.id != ANONYMOUS)
-            .ok_or_else(|| Error::Unauthorized(HOST.to_owned()))
+            .ok_or_else(|| Error::Unauthorized(self.host()))
     }
 
     fn organization(&self) -> Result<&str> {
-        self.organization.as_deref().ok_or_else(|| {
+        self.instance.organization.as_deref().ok_or_else(|| {
             Error::Rejected(
-                "This Azure DevOps account has no organization. Connect it again in Accounts."
+                "This Azure DevOps account has no organization or collection. Connect it again in Accounts."
                     .to_owned(),
             )
         })
@@ -207,7 +616,8 @@ impl<C: HttpClient> AzureDevOps<C> {
             .get(
                 token,
                 format!(
-                    "{BASE}/{}/_apis/git/repositories?{VERSION}",
+                    "{}/{}/_apis/git/repositories?{VERSION}",
+                    self.instance.base,
                     percent_encode(org)
                 ),
             )
@@ -217,7 +627,7 @@ impl<C: HttpClient> AzureDevOps<C> {
             .value
             .into_iter()
             .filter(|repo| !repo.is_disabled)
-            .map(|repo| repo.into_remote(org))
+            .map(|repo| repo.into_remote(&self.instance, org))
             .filter(|repo| search.is_empty() || repo.full_name.to_lowercase().contains(&search))
             .collect();
         items.sort_by_key(|repo| repo.full_name.to_lowercase());
@@ -243,7 +653,7 @@ impl<C: HttpClient> AzureDevOps<C> {
             .unwrap_or(0);
         let url = format!(
             "{}/pullrequests?searchCriteria.status={status}&$top={PER_PAGE}&$skip={skip}&{VERSION}",
-            repo_api(full_name)?
+            self.repo_api(full_name)?
         );
         let list: List<Pull> = self.get(token, url).await?;
         let full = u32::try_from(list.value.len()).unwrap_or(u32::MAX) >= PER_PAGE;
@@ -251,7 +661,7 @@ impl<C: HttpClient> AzureDevOps<C> {
             items: list
                 .value
                 .into_iter()
-                .map(|pull| pull.into_pull_request(full_name))
+                .map(|pull| pull.into_pull_request(&self.web_home(full_name)))
                 .filter(|pull| query.state.keeps(pull.state))
                 .collect(),
             next: full.then(|| skip.saturating_add(PER_PAGE).to_string()),
@@ -259,15 +669,18 @@ impl<C: HttpClient> AzureDevOps<C> {
     }
 
     async fn pull(&self, token: &str, full_name: &str, number: u64) -> Result<Pull> {
-        self.get(token, format!("{}?{VERSION}", pull_api(full_name, number)?))
-            .await
+        self.get(
+            token,
+            format!("{}?{VERSION}", self.pull_api(full_name, number)?),
+        )
+        .await
     }
 
     async fn threads(&self, token: &str, full_name: &str, number: u64) -> Result<Vec<Thread>> {
         let list: List<Thread> = self
             .get(
                 token,
-                format!("{}/threads?{VERSION}", pull_api(full_name, number)?),
+                format!("{}/threads?{VERSION}", self.pull_api(full_name, number)?),
             )
             .await?;
         Ok(list
@@ -295,7 +708,7 @@ impl<C: HttpClient> AzureDevOps<C> {
         self.send_json(
             Request::post,
             token,
-            format!("{}/threads?{VERSION}", pull_api(full_name, number)?),
+            format!("{}/threads?{VERSION}", self.pull_api(full_name, number)?),
             &thread,
         )
         .await
@@ -311,7 +724,7 @@ impl<C: HttpClient> AzureDevOps<C> {
         self.send_json(
             Request::patch,
             token,
-            format!("{}?{VERSION}", pull_api(full_name, number)?),
+            format!("{}?{VERSION}", self.pull_api(full_name, number)?),
             body,
         )
         .await
@@ -333,7 +746,7 @@ impl<C: HttpClient> AzureDevOps<C> {
     /// Builds filter by the repository's id, not its name.
     async fn repo_id(&self, token: &str, full_name: &str) -> Result<String> {
         let repo: Repo = self
-            .get(token, format!("{}?{VERSION}", repo_api(full_name)?))
+            .get(token, format!("{}?{VERSION}", self.repo_api(full_name)?))
             .await?;
         Ok(repo.id)
     }
@@ -349,7 +762,7 @@ impl<C: HttpClient> AzureDevOps<C> {
     ) -> Result<Vec<Build>> {
         let mut url = format!(
             "{}/build/builds?repositoryId={}&repositoryType=TfsGit&queryOrder=queueTimeDescending&$top={top}",
-            project_api(full_name)?,
+            self.project_api(full_name)?,
             percent_encode(repo)
         );
         if let Some(git_ref) = git_ref {
@@ -362,44 +775,40 @@ impl<C: HttpClient> AzureDevOps<C> {
         Ok(list.value)
     }
 
-    fn build_url(full_name: &str, id: u64) -> Result<String> {
-        Ok(format!("{}/build/builds/{id}", project_api(full_name)?))
+    fn build_url(&self, full_name: &str, id: u64) -> Result<String> {
+        Ok(format!(
+            "{}/build/builds/{id}",
+            self.project_api(full_name)?
+        ))
     }
 }
 
-fn error(response: &Response) -> Error {
+fn error(response: &Response, host: &str) -> Error {
     let message = serde_json::from_slice::<ErrorBody>(&response.body)
         .ok()
         .and_then(|body| body.message)
         .filter(|message| !message.is_empty());
     match response.status {
-        401 => Error::Unauthorized(HOST.to_owned()),
+        401 => Error::Unauthorized(host.to_owned()),
         404 => Error::NotFound,
-        429 => Error::RateLimited(HOST.to_owned(), None),
+        429 => Error::RateLimited(host.to_owned(), None),
         400 | 403 | 409 | 422 => match message {
             Some(message) => Error::Rejected(message),
             None => Error::Status {
-                host: HOST.to_owned(),
+                host: host.to_owned(),
                 status: response.status,
             },
         },
         status => Error::Status {
-            host: HOST.to_owned(),
+            host: host.to_owned(),
             status,
         },
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
-    serde_json::from_slice(body).map_err(|error| Error::Parse {
-        host: HOST.to_owned(),
-        message: error.to_string(),
-    })
-}
-
 /// Adds a check for the latest of each pipeline in `builds` (newest first),
 /// of those on commit `sha` when given, unless one by its name is there.
-fn add_builds(checks: &mut Vec<Check>, full_name: &str, builds: Vec<Build>, sha: Option<&str>) {
+fn add_builds(checks: &mut Vec<Check>, home: &str, builds: Vec<Build>, sha: Option<&str>) {
     for build in builds {
         if sha.is_some_and(|sha| build.source_version.as_deref() != Some(sha)) {
             continue;
@@ -410,7 +819,7 @@ fn add_builds(checks: &mut Vec<Check>, full_name: &str, builds: Vec<Build>, sha:
         }
         checks.push(Check {
             state: build_state(&build.status, build.result.as_deref()),
-            url: Some(build.web_url(full_name)),
+            url: Some(build.web_url(home)),
             job: None,
             name,
         });
@@ -457,8 +866,8 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             let display = user.provider_display_name.filter(|n| !n.is_empty());
             Ok(Account {
                 kind: ProviderKind::AzureDevOps,
-                host: HOST.to_owned(),
-                api_url: format!("{BASE}/{org}"),
+                host: self.host(),
+                api_url: self.instance.api_url().unwrap_or_default(),
                 username: email.or_else(|| display.clone()).unwrap_or(user.id),
                 display_name: display,
                 avatar_url: None,
@@ -482,9 +891,9 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         Box::pin(async move {
             let (org, _, _) = parts(full_name)?;
             let repo: Repo = self
-                .get(token, format!("{}?{VERSION}", repo_api(full_name)?))
+                .get(token, format!("{}?{VERSION}", self.repo_api(full_name)?))
                 .await?;
-            Ok(repo.into_remote(org))
+            Ok(repo.into_remote(&self.instance, org))
         })
     }
 
@@ -503,7 +912,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
     fn git_username(&self, account: &Account) -> String {
         // Azure DevOps takes a token with any user name; its clone URLs
         // carry the organization's.
-        organization(&account.api_url).unwrap_or_else(|| account.username.clone())
+        collection(&account.api_url).unwrap_or_else(|| account.username.clone())
     }
 
     fn pull_requests<'a>(
@@ -548,11 +957,11 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .send_json(
                     Request::post,
                     token,
-                    format!("{}/pullrequests?{VERSION}", repo_api(full_name)?),
+                    format!("{}/pullrequests?{VERSION}", self.repo_api(full_name)?),
                     &body,
                 )
                 .await?;
-            Ok(pull.into_pull_request(full_name))
+            Ok(pull.into_pull_request(&self.web_home(full_name)))
         })
     }
 
@@ -659,7 +1068,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                     token,
                     format!(
                         "{}/reviewers/{}?{VERSION}",
-                        pull_api(full_name, number)?,
+                        self.pull_api(full_name, number)?,
                         percent_encode(&me.id)
                     ),
                     &json!({ "vote": vote, "id": me.id }),
@@ -727,7 +1136,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .into_iter()
                 .next()
                 .ok_or_else(|| Error::Parse {
-                    host: HOST.to_owned(),
+                    host: self.host(),
                     message: "the new thread has no comment".to_owned(),
                 })
         })
@@ -749,7 +1158,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                     token,
                     format!(
                         "{}/threads/{id}/comments?{VERSION}",
-                        pull_api(full_name, number)?
+                        self.pull_api(full_name, number)?
                     ),
                     &json!({ "content": body, "parentCommentId": 1, "commentType": 1 }),
                 )
@@ -772,7 +1181,10 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .send_json(
                     Request::patch,
                     token,
-                    format!("{}/threads/{id}?{VERSION}", pull_api(full_name, number)?),
+                    format!(
+                        "{}/threads/{id}?{VERSION}",
+                        self.pull_api(full_name, number)?
+                    ),
                     &json!({ "status": if resolved { "fixed" } else { "active" } }),
                 )
                 .await?;
@@ -787,7 +1199,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
         Box::pin(async move {
-            let pull = pull_api(full_name, number)?;
+            let pull = self.pull_api(full_name, number)?;
             let iterations: List<Iteration> = self
                 .get(token, format!("{pull}/iterations?{VERSION}"))
                 .await?;
@@ -820,11 +1232,11 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                     token,
                     format!(
                         "{}/commits?$top=100&{VERSION}",
-                        pull_api(full_name, number)?
+                        self.pull_api(full_name, number)?
                     ),
                 )
                 .await?;
-            let home = web_home(full_name);
+            let home = self.web_home(full_name);
             let mut commits: Vec<PullCommit> = list
                 .value
                 .into_iter()
@@ -853,7 +1265,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         Box::pin(async move {
             let mut checks = Vec::new();
             let builds = self.builds(token, full_name, None, 50).await?;
-            add_builds(&mut checks, full_name, builds, Some(sha));
+            add_builds(&mut checks, &self.web_home(full_name), builds, Some(sha));
             checks.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(checks)
         })
@@ -874,15 +1286,15 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             let builds = self
                 .builds_of(token, full_name, &repo, Some(&merge), 50)
                 .await?;
-            add_builds(&mut checks, full_name, builds, None);
+            add_builds(&mut checks, &self.web_home(full_name), builds, None);
             // Pipelines that ran on the head commit itself, as on a push.
             let builds = self.builds_of(token, full_name, &repo, None, 50).await?;
-            add_builds(&mut checks, full_name, builds, Some(sha));
+            add_builds(&mut checks, &self.web_home(full_name), builds, Some(sha));
             // Statuses other services posted to the pull request.
             let mut statuses: Vec<PullStatus> = self
                 .get::<List<PullStatus>>(
                     token,
-                    format!("{}/statuses?{VERSION}", pull_api(full_name, number)?),
+                    format!("{}/statuses?{VERSION}", self.pull_api(full_name, number)?),
                 )
                 .await?
                 .value;
@@ -941,7 +1353,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 )
                 .await?
                 .into_iter()
-                .map(|build| build.into_run(full_name))
+                .map(|build| build.into_run(&self.web_home(full_name)))
                 .collect())
         })
     }
@@ -956,12 +1368,12 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             let timeline: Timeline = self
                 .get(
                     token,
-                    format!("{}/timeline?{VERSION}", Self::build_url(full_name, id)?),
+                    format!("{}/timeline?{VERSION}", self.build_url(full_name, id)?),
                 )
                 .await?;
             let web = format!(
                 "{}/_build/results?buildId={id}",
-                web_home(full_name)
+                self.web_home(full_name)
                     .split("/_git/")
                     .next()
                     .unwrap_or_default()
@@ -1004,7 +1416,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .send(
                     Request::get(format!(
                         "{}/logs/{log}?{VERSION}",
-                        Self::build_url(full_name, run)?
+                        self.build_url(full_name, run)?
                     )),
                     token,
                     "text/plain",
@@ -1026,7 +1438,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         failed_only: bool,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let url = Self::build_url(full_name, id)?;
+            let url = self.build_url(full_name, id)?;
             if failed_only {
                 // Retrying runs the failed jobs again in the same build.
                 let _: serde_json::Value = self
@@ -1048,7 +1460,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .send_json(
                     Request::post,
                     token,
-                    format!("{}/build/builds?{VERSION}", project_api(full_name)?),
+                    format!("{}/build/builds?{VERSION}", self.project_api(full_name)?),
                     &json!({
                         "definition": { "id": definition.id },
                         "sourceBranch": build.source_branch,
@@ -1071,7 +1483,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .send_json(
                     Request::patch,
                     token,
-                    format!("{}?{VERSION}", Self::build_url(full_name, id)?),
+                    format!("{}?{VERSION}", self.build_url(full_name, id)?),
                     &json!({ "status": "cancelling" }),
                 )
                 .await?;
@@ -1103,7 +1515,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .next()
                 .map(|comment| comment.into_comment(id))
                 .ok_or_else(|| Error::Parse {
-                    host: HOST.to_owned(),
+                    host: self.host(),
                     message: "the new thread has no comment".to_owned(),
                 })
         })
@@ -1170,8 +1582,10 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ErrorBody {
     message: Option<String>,
+    type_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1218,9 +1632,9 @@ struct Repo {
 }
 
 impl Repo {
-    fn into_remote(self, org: &str) -> RemoteRepository {
+    fn into_remote(self, instance: &Instance, org: &str) -> RemoteRepository {
         let full_name = format!("{org}/{}/{}", self.project.name, self.name);
-        let home = web_home(&full_name);
+        let home = instance.web_home(&full_name);
         RemoteRepository {
             owner: format!("{org}/{}", self.project.name),
             private: self.project.visibility.as_deref() != Some("public"),
@@ -1314,7 +1728,8 @@ struct Pull {
 }
 
 impl Pull {
-    fn into_pull_request(self, full_name: &str) -> PullRequest {
+    /// `home` is the repository's web page.
+    fn into_pull_request(self, home: &str) -> PullRequest {
         let state = match (self.status.as_str(), self.is_draft) {
             ("completed", _) => ItemState::Merged,
             ("abandoned", _) => ItemState::Closed,
@@ -1353,7 +1768,7 @@ impl Pull {
                 .closed_date
                 .unwrap_or_else(|| self.creation_date.clone()),
             created_at: self.creation_date,
-            web_url: format!("{}/pullrequest/{}", web_home(full_name), self.id),
+            web_url: format!("{home}/pullrequest/{}", self.id),
         }
     }
 }
@@ -1578,13 +1993,13 @@ impl Build {
             .unwrap_or_else(|| "Pipeline".to_owned())
     }
 
-    fn web_url(&self, full_name: &str) -> String {
+    /// `home` is the repository's web page.
+    fn web_url(&self, home: &str) -> String {
         self.links
             .as_ref()
             .and_then(|l| l.web.as_ref())
             .map_or_else(
                 || {
-                    let home = web_home(full_name);
                     let project = home.split("/_git/").next().unwrap_or_default();
                     format!("{project}/_build/results?buildId={}", self.id)
                 },
@@ -1592,11 +2007,11 @@ impl Build {
             )
     }
 
-    fn into_run(self, full_name: &str) -> CiRun {
+    fn into_run(self, home: &str) -> CiRun {
         CiRun {
             id: self.id,
             name: self.name(),
-            url: self.web_url(full_name),
+            url: self.web_url(home),
             title: self
                 .trigger_info
                 .get("ci.message")
@@ -1687,6 +2102,184 @@ mod tests {
         assert_eq!(organization("dev.azure.com/_apis"), None);
         assert_eq!(organization("dev.azure.com/fab?x=1"), None);
         assert_eq!(organization("app.vssps.visualstudio.com"), None);
+    }
+
+    #[test]
+    fn reads_a_server_collection_url() {
+        let server = |base: &str, host: &str, org: Option<&str>| Instance {
+            base: base.to_owned(),
+            host: host.to_owned(),
+            organization: org.map(str::to_owned),
+        };
+        let fabrikam = server(
+            "https://tfs.fabrikam.example/tfs",
+            "tfs.fabrikam.example",
+            Some("DefaultCollection"),
+        );
+        for text in [
+            "https://tfs.fabrikam.example/tfs/DefaultCollection",
+            "tfs.fabrikam.example/tfs/DefaultCollection/",
+            "https://ada@TFS.Fabrikam.example:443/tfs/DefaultCollection/_settings/tokens",
+        ] {
+            assert_eq!(Instance::parse(text).as_ref(), Some(&fabrikam), "{text}");
+        }
+        assert_eq!(
+            fabrikam.api_url().as_deref(),
+            Some("https://tfs.fabrikam.example/tfs/DefaultCollection")
+        );
+        assert!(fabrikam.is_server());
+        // No virtual directory, a port, and a name with a space.
+        let devops = Instance::parse("devops.example.com:8443/Default%20Collection").unwrap();
+        assert_eq!(
+            devops,
+            server(
+                "https://devops.example.com:8443",
+                "devops.example.com:8443",
+                Some("Default Collection")
+            )
+        );
+        assert_eq!(
+            devops.api_url().as_deref(),
+            Some("https://devops.example.com:8443/Default%20Collection")
+        );
+        assert_eq!(
+            collection("https://devops.example.com:8443/Default%20Collection").as_deref(),
+            Some("Default Collection")
+        );
+        // Just the server: no collection yet.
+        assert_eq!(
+            Instance::parse("https://tfs.fabrikam.example"),
+            Some(server(
+                "https://tfs.fabrikam.example",
+                "tfs.fabrikam.example",
+                None
+            ))
+        );
+        // Azure DevOps Services stays itself.
+        assert_eq!(
+            Instance::parse("https://dev.azure.com/fabrikam"),
+            Some(Instance::cloud(Some("fabrikam".to_owned())))
+        );
+        assert!(!Instance::parse("dev.azure.com/").unwrap().is_server());
+        assert_eq!(
+            collection("https://dev.azure.com/fabrikam").as_deref(),
+            Some("fabrikam")
+        );
+        // Not a collection URL: plain HTTP, another scheme, a repository's
+        // address, a query, or names a collection can't have.
+        for text in [
+            "http://tfs.fabrikam.example/tfs/DefaultCollection",
+            "ftp://tfs.fabrikam.example/tfs/DefaultCollection",
+            "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber/_git/app",
+            "https://tfs.fabrikam.example/tfs/DefaultCollection?x=1",
+            "https://tfs.fabrikam.example/tfs/Default$Collection",
+            "https://tfs.fabrikam.example/tfs/..",
+            "https://tfs.fabrikam.example:http/tfs/DefaultCollection",
+            "https://tfs_fabrikam.example/tfs/DefaultCollection",
+            "https:///tfs/DefaultCollection",
+        ] {
+            assert_eq!(Instance::parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn reads_a_server_remote_only_in_its_collection() {
+        let tfs = Instance::parse("https://tfs.fabrikam.example/tfs/DefaultCollection").unwrap();
+        for url in [
+            "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber%20Cloud/_git/app",
+            "https://ada@tfs.fabrikam.example/tfs/defaultcollection/Fiber%20Cloud/_git/app.git",
+            "https://tfs.fabrikam.example:8443/tfs/DefaultCollection/Fiber%20Cloud/_git/app",
+            "ssh://tfs.fabrikam.example:22/tfs/DefaultCollection/Fiber%20Cloud/_git/app",
+            "ssh://tfs.fabrikam.example:22/DefaultCollection/Fiber%20Cloud/_git/app",
+        ] {
+            assert_eq!(
+                tfs.repository(url).as_deref(),
+                Some("DefaultCollection/Fiber Cloud/app"),
+                "{url}"
+            );
+        }
+        // A project's default repository, named like it.
+        assert_eq!(
+            tfs.repository("https://tfs.fabrikam.example/tfs/DefaultCollection/_git/Fiber")
+                .as_deref(),
+            Some("DefaultCollection/Fiber/Fiber")
+        );
+        for url in [
+            "https://tfs.fabrikam.example/tfs/OtherCollection/Fiber/_git/app",
+            "https://evil.example/tfs/DefaultCollection/Fiber/_git/app",
+            "https://tfs.fabrikam.example.evil.example/tfs/DefaultCollection/Fiber/_git/app",
+            "https://tfs.fabrikam.example/other/DefaultCollection/Fiber/_git/app",
+            "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber/_git/app/extra",
+            "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber/app",
+            "https://dev.azure.com/DefaultCollection/Fiber/_git/app",
+        ] {
+            assert_eq!(tfs.repository(url), None, "{url}");
+        }
+        // Azure DevOps Services' remotes are read without an account.
+        let cloud = Instance::parse("dev.azure.com/fabrikam").unwrap();
+        assert_eq!(
+            cloud.repository("https://dev.azure.com/fabrikam/Fiber/_git/app"),
+            None
+        );
+        assert_eq!(
+            tfs.web_home("DefaultCollection/Fiber Cloud/app"),
+            "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber%20Cloud/_git/app"
+        );
+    }
+
+    #[test]
+    fn caps_the_rest_version() {
+        assert_eq!(
+            capped("https://x/_apis/git/repositories?api-version=7.1", (6, 0)),
+            "https://x/_apis/git/repositories?api-version=6.0"
+        );
+        assert_eq!(
+            capped("https://x/a?api-version=7.1-preview.4&b=1", (7, 0)),
+            "https://x/a?api-version=7.0-preview&b=1"
+        );
+        // Older than the cap, or no version: unchanged.
+        assert_eq!(
+            capped("https://x/a?api-version=5.0", (6, 0)),
+            "https://x/a?api-version=5.0"
+        );
+        assert_eq!(
+            capped("https://x/connectionData", (6, 0)),
+            "https://x/connectionData"
+        );
+        assert_eq!(
+            as_preview("https://x/a?api-version=6.0&b=1").as_deref(),
+            Some("https://x/a?api-version=6.0-preview&b=1")
+        );
+        assert_eq!(as_preview("https://x/a?api-version=6.0-preview"), None);
+        let refusal = |status: u16, body: &str| {
+            version_refusal(&Response {
+                status,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            })
+        };
+        assert!(matches!(
+            refusal(
+                400,
+                r#"{"message":"The requested REST API version of 7.1 is out of range for this server. The latest REST API version this server supports is 6.0.","typeKey":"VssVersionOutOfRangeException"}"#
+            ),
+            Some(VersionRefusal::OutOfRange(Some((6, 0))))
+        ));
+        assert!(matches!(
+            refusal(
+                400,
+                r#"{"message":"The requested version \"6.0\" of the resource is under preview. The -preview flag must be supplied in the api-version for such requests. For example: \"6.0-preview\"","typeKey":"VssInvalidPreviewVersionException"}"#
+            ),
+            Some(VersionRefusal::PreviewOnly)
+        ));
+        assert!(
+            refusal(
+                400,
+                r#"{"message":"TF401019: The Git repository does not exist."}"#
+            )
+            .is_none()
+        );
+        assert!(refusal(404, r#"{"typeKey":"VssVersionOutOfRangeException"}"#).is_none());
     }
 
     #[test]

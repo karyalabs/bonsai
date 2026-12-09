@@ -12,7 +12,7 @@ pub enum ProviderKind {
     Bitbucket,
     /// Gitea or Forgejo, such as Codeberg.
     Gitea,
-    /// Azure DevOps Services (`dev.azure.com`).
+    /// Azure DevOps Services (`dev.azure.com`) or Azure DevOps Server.
     AzureDevOps,
 }
 

@@ -267,6 +267,57 @@ mod tests {
     }
 
     #[test]
+    fn answers_an_azure_devops_server_only_at_its_host_and_port() {
+        // Two collections on one server, on a port of its own.
+        let accounts = vec![
+            AccountRef {
+                host: "devops.fabrikam.example:8443".into(),
+                account: "DefaultCollection/FABRIKAM\\ada".into(),
+                git_username: "DefaultCollection".into(),
+            },
+            AccountRef {
+                host: "devops.fabrikam.example:8443".into(),
+                account: "Research/FABRIKAM\\ada".into(),
+                git_username: "Research".into(),
+            },
+        ];
+        let store = MemoryStore::default();
+        for (account, token) in [
+            ("DefaultCollection/FABRIKAM\\ada", "pat-d"),
+            ("Research/FABRIKAM\\ada", "pat-r"),
+        ] {
+            store
+                .set(
+                    &TokenKey::new("devops.fabrikam.example:8443", account),
+                    &Secret::new(token),
+                )
+                .unwrap();
+        }
+        let ask = |prompt: &str| answer(prompt, &accounts, &store).map(|s| s.expose().to_owned());
+        assert_eq!(
+            ask("Password for 'https://Research@devops.fabrikam.example:8443': ").as_deref(),
+            Some("pat-r")
+        );
+        assert_eq!(
+            ask("Password for 'https://DefaultCollection@devops.fabrikam.example:8443': ")
+                .as_deref(),
+            Some("pat-d")
+        );
+        // Without a user, two collections leave it unclear; another port,
+        // the bare host, a lookalike or plain HTTP get nothing.
+        for prompt in [
+            "Username for 'https://devops.fabrikam.example:8443': ",
+            "Password for 'https://Research@devops.fabrikam.example': ",
+            "Password for 'https://Research@devops.fabrikam.example:443': ",
+            "Password for 'https://Research@devops.fabrikam.example:8080': ",
+            "Password for 'https://Research@devops.fabrikam.example.evil.example:8443': ",
+            "Password for 'http://Research@devops.fabrikam.example:8443': ",
+        ] {
+            assert_eq!(ask(prompt), None, "{prompt}");
+        }
+    }
+
+    #[test]
     fn two_accounts_on_one_host_need_the_user_in_the_url() {
         let mut accounts = accounts();
         accounts.push(AccountRef {

@@ -45,7 +45,7 @@ impl Connected {
             (ProviderKind::Bitbucket | ProviderKind::Gitea, _) => self.account.username.clone(),
             // The organization, as Azure DevOps clone URLs carry it.
             (ProviderKind::AzureDevOps, _) => {
-                bonsai_providers::azure::organization(&self.account.api_url)
+                bonsai_providers::azure::collection(&self.account.api_url)
                     .unwrap_or_else(|| self.account.username.clone())
             }
         }
@@ -57,7 +57,7 @@ impl Connected {
         // each with the same address, so the organization tells them apart.
         let account = match (
             self.account.kind,
-            bonsai_providers::azure::organization(&self.account.api_url),
+            bonsai_providers::azure::collection(&self.account.api_url),
         ) {
             (ProviderKind::AzureDevOps, Some(org)) => {
                 format!("{org}/{}", self.account.username)
@@ -228,13 +228,27 @@ fn read(path: &Path) -> Vec<Connected> {
         .unwrap_or_default()
 }
 
+/// A signed-in account's web host, provider and API URL, for links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountHost {
+    /// Lowercase.
+    pub host: String,
+    pub kind: ProviderKind,
+    /// An Azure DevOps Server account's collection URL, say.
+    pub api_url: String,
+}
+
 /// Each signed-in account's web host and provider, from the accounts file,
 /// so links to a self-hosted server know which site it is.
 #[must_use]
-pub fn account_hosts(path: &Path) -> Vec<(String, bonsai_providers::ProviderKind)> {
+pub fn account_hosts(path: &Path) -> Vec<AccountHost> {
     read(path)
         .into_iter()
-        .map(|c| (c.account.host.to_ascii_lowercase(), c.account.kind))
+        .map(|c| AccountHost {
+            host: c.account.host.to_ascii_lowercase(),
+            kind: c.account.kind,
+            api_url: c.account.api_url,
+        })
         .collect()
 }
 
@@ -340,6 +354,11 @@ mod tests {
         // answers for the organization's name.
         assert_eq!(azure.git_username(), "fabrikam");
         assert_eq!(provider_host(&azure.account), "dev.azure.com/fabrikam");
+        // The Keychain entry earlier releases saved the token under.
+        assert_eq!(
+            azure.key(),
+            TokenKey::new("dev.azure.com", "fabrikam/ada@fabrikam.com")
+        );
         // The same person in another organization is another account, with
         // its own token.
         let mut other = azure.clone();
@@ -387,6 +406,78 @@ mod tests {
             SignInMethod::Token,
         );
         assert_eq!(provider_host(&github.account), "github.com");
+    }
+
+    #[test]
+    fn azure_devops_server_accounts_answer_only_their_server() {
+        let mut server = connected(
+            ProviderKind::AzureDevOps,
+            "tfs.fabrikam.example",
+            "FABRIKAM\\ada",
+            SignInMethod::Token,
+        );
+        server.account.api_url = "https://tfs.fabrikam.example/tfs/DefaultCollection".into();
+        assert_eq!(server.git_username(), "DefaultCollection");
+        assert_eq!(
+            provider_host(&server.account),
+            "tfs.fabrikam.example/tfs/DefaultCollection"
+        );
+        assert_eq!(
+            server.key(),
+            TokenKey::new("tfs.fabrikam.example", "DefaultCollection/FABRIKAM\\ada")
+        );
+        let mut cloud = connected(
+            ProviderKind::AzureDevOps,
+            "dev.azure.com",
+            "ada@fabrikam.com",
+            SignInMethod::Token,
+        );
+        cloud.account.api_url = "https://dev.azure.com/fabrikam".into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let mut accounts = Accounts::load(path.clone(), store.clone());
+        accounts.add(server.clone(), &Secret::new("pat-s")).unwrap();
+        accounts.add(cloud.clone(), &Secret::new("pat-c")).unwrap();
+        let reloaded = Accounts::load(path.clone(), store);
+        assert_eq!(reloaded.list().len(), 2);
+        assert_eq!(reloaded.token(&server).unwrap().expose(), "pat-s");
+        let hosts = account_hosts(&path);
+        assert!(hosts.iter().any(|h| h.host == "tfs.fabrikam.example"
+            && h.api_url == "https://tfs.fabrikam.example/tfs/DefaultCollection"));
+
+        let refs = askpass_accounts(&path);
+        let ask = |prompt: &str| {
+            bonsai_keychain::answer(prompt, &refs, reloaded.store().as_ref())
+                .map(|s| s.expose().to_owned())
+        };
+        assert_eq!(
+            ask("Username for 'https://tfs.fabrikam.example': ").as_deref(),
+            Some("DefaultCollection")
+        );
+        assert_eq!(
+            ask("Password for 'https://DefaultCollection@tfs.fabrikam.example': ").as_deref(),
+            Some("pat-s")
+        );
+        // Not another port, host, scheme or user; and the cloud's token
+        // never goes to the server.
+        for prompt in [
+            "Password for 'https://DefaultCollection@tfs.fabrikam.example:8443': ",
+            "Password for 'https://DefaultCollection@tfs.fabrikam.example.evil.example': ",
+            "Password for 'https://DefaultCollection@evil.example': ",
+            "Password for 'http://DefaultCollection@tfs.fabrikam.example': ",
+            "Password for 'https://fabrikam@tfs.fabrikam.example': ",
+        ] {
+            assert_eq!(ask(prompt), None, "{prompt}");
+        }
+        assert_eq!(
+            ask("Password for 'https://fabrikam@dev.azure.com': ").as_deref(),
+            Some("pat-c")
+        );
+        assert_eq!(
+            account_provider(&server.account, crate::http::default_client()).kind(),
+            ProviderKind::AzureDevOps
+        );
     }
 
     #[test]

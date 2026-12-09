@@ -206,6 +206,31 @@ impl Repository {
         self.network(args, progress, cancel)
     }
 
+    /// Fetches one branch of a remote into its remote-tracking branch,
+    /// `refs/remotes/<remote>/<branch>`, and none of the remote's tags:
+    /// for a remote that isn't the user's own, such as a pull request's
+    /// fork, whose other branches and tags have no business here.
+    ///
+    /// # Errors
+    /// When the fetch fails, such as when the remote has no such branch.
+    pub fn fetch_branch(
+        &self,
+        remote: &str,
+        branch: &str,
+        progress: Option<Progress>,
+        cancel: Option<CancelToken>,
+    ) -> Result<()> {
+        let args = vec![
+            OsString::from("fetch"),
+            "--progress".into(),
+            "--no-tags".into(),
+            "--".into(),
+            remote.into(),
+            format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}").into(),
+        ];
+        self.network(args, progress, cancel)
+    }
+
     /// Fetches `source` (such as `refs/pull/7/head`) from a remote into the
     /// local branch `local`, creating it or fast-forwarding it, without
     /// switching to it. A branch that has moved on from the fetched commit
@@ -555,6 +580,13 @@ impl Repository {
     /// path or `file://`.
     pub fn add_remote(&self, name: &str, url: &str) -> Result<()> {
         self.config_remote(&["remote", "add", "--", name, url])
+    }
+
+    /// Adds a remote whose tags fetching leaves alone (`tagOpt =
+    /// --no-tags`): one for somebody else's fork, whose tags would
+    /// otherwise land among this repository's.
+    pub fn add_remote_without_tags(&self, name: &str, url: &str) -> Result<()> {
+        self.config_remote(&["remote", "add", "--no-tags", "--", name, url])
     }
 
     pub fn set_remote_url(&self, name: &str, url: &str) -> Result<()> {

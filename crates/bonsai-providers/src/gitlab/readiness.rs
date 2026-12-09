@@ -5,7 +5,7 @@
 use serde::Deserialize;
 
 use super::GitLab;
-use crate::{HttpClient, MergeBlocker, MergeReadiness, Request, Result};
+use crate::{Error, ForkHead, HttpClient, MergeBlocker, MergeReadiness, Request, Result};
 
 impl<C: HttpClient> GitLab<C> {
     pub(super) async fn readiness(
@@ -37,11 +37,40 @@ impl<C: HttpClient> GitLab<C> {
         } else {
             None
         };
-        Ok(Some(readiness(
-            merge,
-            approvals,
-            reviewers.unwrap_or_default(),
-        )))
+        let fork = match (merge.source_project_id, merge.target_project_id) {
+            (Some(source), Some(target)) if source != target => {
+                self.fork(token, source, merge.allow_collaboration).await?
+            }
+            _ => None,
+        };
+        let mut readiness = readiness(merge, approvals, reviewers.unwrap_or_default());
+        readiness.fork = fork;
+        Ok(Some(readiness))
+    }
+
+    /// The fork project `id` a merge request comes from, or `None` when it
+    /// can't be read, such as one that was deleted or is private.
+    async fn fork(
+        &self,
+        token: &str,
+        id: u64,
+        allow_collaboration: Option<bool>,
+    ) -> Result<Option<ForkHead>> {
+        let url = format!("{}/projects/{id}", self.api);
+        let project: Project = match self.send(Request::get(url), Some(token)).await {
+            Ok(response) => match self.parse(&response.body) {
+                Ok(project) => project,
+                Err(_) => return Ok(None),
+            },
+            Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
+            Err(_) => return Ok(None),
+        };
+        Ok(Some(ForkHead {
+            owner: project.namespace.full_path,
+            https_url: project.http_url_to_repo,
+            ssh_url: project.ssh_url_to_repo,
+            maintainers_can_push: allow_collaboration,
+        }))
     }
 }
 
@@ -120,6 +149,7 @@ fn readiness(
     MergeReadiness {
         blockers,
         merge_queue: None,
+        fork: None,
     }
 }
 
@@ -134,6 +164,23 @@ struct MergeRequest {
     blocking_discussions_resolved: Option<bool>,
     #[serde(default)]
     reviewers: Vec<Username>,
+    source_project_id: Option<u64>,
+    target_project_id: Option<u64>,
+    /// Whether members who can merge may push to a fork's branch.
+    allow_collaboration: Option<bool>,
+}
+
+/// `GET /projects/:id`: where a merge request's fork is.
+#[derive(Deserialize)]
+struct Project {
+    http_url_to_repo: String,
+    ssh_url_to_repo: Option<String>,
+    namespace: Namespace,
+}
+
+#[derive(Deserialize)]
+struct Namespace {
+    full_path: String,
 }
 
 #[derive(Deserialize)]
