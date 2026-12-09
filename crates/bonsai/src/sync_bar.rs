@@ -15,6 +15,7 @@ use crate::{
         button::{Button, ButtonSize, ButtonVariant},
         checkbox::Checkbox,
         dialog::{DialogHandle, dialog},
+        input::InputEvent,
         menu::{Menu, MenuItem, MenuState},
         progress::Progress,
         textarea::{Textarea, TextareaState},
@@ -152,6 +153,11 @@ pub struct SyncBar {
     notice: Option<&'static str>,
     /// The pull in flight that a push follows once it lands.
     push_after: Option<SharedString>,
+    /// The push with options that Pull and Push repeats after the pull,
+    /// so a `ci.skip` isn't lost on the way.
+    push_after_request: Option<PushRequest>,
+    /// The last push with options, which a refusal can repeat without them.
+    last_with_options: Option<PushRequest>,
     /// Push with Options: the push it changes, and the options picked.
     options: DialogHandle,
     options_request: Option<PushRequest>,
@@ -173,6 +179,24 @@ pub struct PushChoices {
     pub delete_branch: bool,
 }
 
+/// `key="a value"` as `key=a value`: Git sends an option as it is, quotes
+/// and all, while GitLab's docs write values in shell quotes.
+fn unquote(option: &str) -> String {
+    if let Some((key, value)) = option.split_once('=') {
+        let value = value.trim();
+        for quote in ['"', '\''] {
+            if let Some(inner) = value
+                .strip_prefix(quote)
+                .and_then(|v| v.strip_suffix(quote))
+                .filter(|_| value.len() >= 2)
+            {
+                return format!("{key}={inner}");
+            }
+        }
+    }
+    option.to_owned()
+}
+
 impl PushChoices {
     /// The push options these send, then `more`'s lines, trimmed, with
     /// blank ones left out.
@@ -182,8 +206,11 @@ impl PushChoices {
             (self.skip_ci, "ci.skip"),
             (self.merge_request, "merge_request.create"),
             (self.merge_request && self.draft, "merge_request.draft"),
+            // The older name, which GitLab still takes (17.11 added
+            // merge_request.auto_merge), so older servers understand it too.
+            // Not with ci.skip: there'd be no pipeline to wait for.
             (
-                self.merge_request && self.auto_merge,
+                self.merge_request && self.auto_merge && !self.skip_ci,
                 "merge_request.merge_when_pipeline_succeeds",
             ),
             (
@@ -199,7 +226,7 @@ impl PushChoices {
             more.lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
-                .map(str::to_owned),
+                .map(unquote),
         );
         options
     }
@@ -217,8 +244,14 @@ impl SyncBar {
                     if this.push_after.as_ref() == Some(name) =>
                 {
                     this.push_after = None;
+                    let again = this.push_after_request.take();
                     if error.is_none() {
-                        this.push(cx);
+                        match again {
+                            Some(request) => this.run_push(request, cx),
+                            None => {
+                                this.push(cx);
+                            }
+                        }
                     }
                 }
                 RepositoryEvent::OperationFinished { .. } => {}
@@ -237,6 +270,8 @@ impl SyncBar {
             stack_task: None,
             notice: None,
             push_after: None,
+            push_after_request: None,
+            last_with_options: None,
             options: DialogHandle::new(false),
             options_request: None,
             options_picked: PushChoices::default(),
@@ -315,14 +350,45 @@ impl SyncBar {
     /// Pulls, then pushes once the pull lands: the fix for a push the
     /// remote rejected because it has commits this branch lacks.
     pub fn pull_then_push(&mut self, cx: &mut Context<Self>) {
+        // Repeats a refused push with options, options and all.
+        let target = self.plan_target(cx);
+        let again = self
+            .last_with_options
+            .clone()
+            .filter(|r| target.as_ref() == Some(&(r.remote.clone(), r.branch.clone())));
         let name = self.pull(cx);
         self.push_after = Some(name);
+        self.push_after_request = again;
+    }
+
+    /// The remote and branch a plain push of the current branch goes to.
+    fn plan_target(&self, cx: &gpui_kit::App) -> Option<(String, String)> {
+        match self.snapshot(cx).map(PushPlan::from_snapshot)? {
+            PushPlan::Upstream(r) => Some((r.remote, r.branch)),
+            _ => None,
+        }
+    }
+
+    /// Pushes the last push with options again, without its options, after
+    /// the remote refused them.
+    pub fn push_without_options(&mut self, cx: &mut Context<Self>) {
+        if let Some(request) = self.last_with_options.take() {
+            self.run_push(request.with_options(Vec::new()), cx);
+        }
+    }
+
+    /// Whether the last push sent options, so Push Without Options has
+    /// something to repeat.
+    #[must_use]
+    pub fn can_push_without_options(&self) -> bool {
+        self.last_with_options.is_some()
     }
 
     /// Pulls the current branch's upstream; returns the operation's name.
     pub fn pull(&mut self, cx: &mut Context<Self>) -> SharedString {
         self.notice = None;
         self.push_after = None;
+        self.push_after_request = None;
         let mode = if self.rebase {
             PullMode::Rebase
         } else if crate::settings::get(cx).pull == crate::settings::PullSetting::FastForwardOnly {
@@ -348,6 +414,7 @@ impl SyncBar {
     }
 
     fn run_push(&mut self, request: PushRequest, cx: &mut Context<Self>) {
+        self.last_with_options = (!request.options.is_empty()).then(|| request.clone());
         let name = format!(
             "{} {} to {}",
             if request.force {
@@ -401,16 +468,17 @@ impl SyncBar {
             let more = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .rows(3)
-                    .placeholder("More options, one per line, such as merge_request.label=docs")
+                    .placeholder("More options, one per line, such as merge_request.target=main")
             });
-            self._options_typed = Some(cx.observe(&more, |_, _, cx| cx.notify()));
+            self._options_typed = Some(cx.subscribe(&more, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
             self.options_more = Some(more);
         }
-        let Some(more) = self.options_more.clone() else {
-            return;
-        };
-        more.update(cx, |more, cx| more.set_value(String::new(), window, cx));
-        self.options_picked = PushChoices::default();
+        // The picks and typed options stay from last time, so a push that
+        // failed can be tried again as it was.
         self.options_request = Some(request);
         self.options.open(window, cx);
         cx.notify();
@@ -643,9 +711,14 @@ impl SyncBar {
                         })),
                 );
                 let with_options = request.clone();
+                let gitlab = self.on_gitlab(&request.remote, cx);
                 push.push(
                     MenuItem::new("sync.push.options", "Push with Options…")
-                        .description("Skip CI, open a merge request, and the like")
+                        .description(if gitlab {
+                            "Skip CI, open a merge request, and the like"
+                        } else {
+                            "Send push options to the server"
+                        })
                         .icon(LucideIcon::SlidersHorizontal)
                         .on_click(with(&this, move |bar, window, cx| {
                             bar.choose_push_options(with_options.clone(), window, cx);
@@ -719,10 +792,14 @@ impl SyncBar {
                 let first = PushRequest::new(remotes[0].clone(), branch.clone()).set_upstream();
                 let publish_options =
                     MenuItem::new("sync.publish.options", "Publish with Options…")
-                        .description(format!(
-                            "To {}: skip CI, open a merge request, and the like",
-                            remotes[0]
-                        ))
+                        .description(if self.on_gitlab(&remotes[0], cx) {
+                            format!(
+                                "To {}: skip CI, open a merge request, and the like",
+                                remotes[0]
+                            )
+                        } else {
+                            format!("To {}, sending push options to the server", remotes[0])
+                        })
                         .icon(LucideIcon::SlidersHorizontal)
                         .on_click(with(&this, move |bar, window, cx| {
                             bar.choose_push_options(first.clone(), window, cx);
@@ -866,7 +943,7 @@ impl SyncBar {
             )
         } else {
             format!(
-                "Push options ask the server to do something with this push. {} must accept them, as GitLab and Gerrit do; GitHub doesn't.",
+                "Push options ask the server to do something with this push, as GitLab and Gerrit do. Other servers may ignore them, or refuse the push if {} doesn't accept them.",
                 request.remote
             )
         };
@@ -900,7 +977,7 @@ impl SyncBar {
             fields = fields
                 .child(check(
                     "sync.options.skip_ci",
-                    "Skip the CI pipeline",
+                    "Skip the branch pipeline",
                     picked.skip_ci,
                     true,
                     |p, on| p.skip_ci = on,
@@ -932,7 +1009,7 @@ impl SyncBar {
                             "sync.options.auto_merge",
                             "Merge when the pipeline succeeds",
                             picked.auto_merge,
-                            picked.merge_request,
+                            picked.merge_request && !picked.skip_ci,
                             |p, on| p.auto_merge = on,
                             cx,
                         ))
@@ -949,16 +1026,25 @@ impl SyncBar {
         if let Some(more) = &self.options_more {
             fields = fields.child(Textarea::new(more).aria_label("More push options"));
         }
-        let ready = !self.picked_options(cx).is_empty();
+        // An up-to-date push sends nothing, so the server never sees the
+        // options.
+        let up_to_date = !publish
+            && self
+                .snapshot(cx)
+                .and_then(|s| s.branches.iter().find(|b| b.name == request.branch))
+                .and_then(|b| b.upstream.as_ref())
+                .is_some_and(|u| u.ahead == 0);
+        let ready = !up_to_date && !self.picked_options(cx).is_empty();
         let popup = confirm::popup("sync.options", title, body, cx)
             .child(fields)
             .when(!ready, |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(c.muted_foreground)
-                        .child("Pick or type at least one option."),
-                )
+                this.child(div().text_xs().text_color(c.muted_foreground).child(
+                    if up_to_date {
+                        format!("{target} already has every commit, so a push would send nothing and the server would never see the options. Commit first.")
+                    } else {
+                        "Pick or type at least one option.".to_owned()
+                    },
+                ))
             })
             .child(
                 Confirm::new(
@@ -1205,17 +1291,30 @@ mod tests {
         };
         // The merge request's own options need the merge request.
         assert_eq!(all.options(""), ["ci.skip"]);
+        // Quotes as GitLab's docs write them are taken off.
+        assert_eq!(
+            none.options("merge_request.title=\"My title\"\nx='y'\nz=\"\nw=\"a"),
+            ["merge_request.title=My title", "x=y", "z=\"", "w=\"a"]
+        );
         let all = PushChoices {
             merge_request: true,
             ..all
         };
+        assert!(
+            PushChoices {
+                skip_ci: false,
+                ..all
+            }
+            .options("")
+            .contains(&"merge_request.merge_when_pipeline_succeeds".to_owned())
+        );
         assert_eq!(
             all.options("  merge_request.label=docs \n\ntopic=x"),
             [
+                // No merging when the pipeline succeeds: there's none.
                 "ci.skip",
                 "merge_request.create",
                 "merge_request.draft",
-                "merge_request.merge_when_pipeline_succeeds",
                 "merge_request.remove_source_branch",
                 "merge_request.label=docs",
                 "topic=x",
