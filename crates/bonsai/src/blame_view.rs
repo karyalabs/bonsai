@@ -41,6 +41,8 @@ struct Links {
     /// The file the lines were moved or copied from, when Blame follows
     /// moved lines and they came from another file.
     moved_from: Option<String>,
+    /// The pointer is over this commit's lines, so rarer actions show.
+    hovered: bool,
 }
 
 pub enum BlameEvent {
@@ -482,6 +484,7 @@ impl BlameView {
                                             && !commit.path.as_os_str().is_empty()
                                             && commit.path != self.path)
                                             .then(|| commit.path.to_string_lossy().into_owned()),
+                                        hovered,
                                     },
                                     dark,
                                     &theme,
@@ -695,7 +698,11 @@ impl BlameView {
                         ),
                 )
             })
-            .child(
+            // Git can only look past a commit that changed lines an
+            // earlier one wrote, and editing a tracked file is rare: show
+            // it on hover.
+            .when(links.hovered && commit.previous.is_some() && !commit.boundary, |this| {
+                this.child(
                 div()
                     .id(SharedString::from(format!(
                         "blame.skip.{}.{line}",
@@ -723,7 +730,8 @@ impl BlameView {
                             .size(px(12.))
                             .text_color(c.muted_foreground),
                     ),
-            )
+                )
+            })
             .into_any_element()
     }
 }

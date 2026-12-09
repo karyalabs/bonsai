@@ -287,10 +287,12 @@ fn refuses_to_skip_a_commit_no_remote_has() {
     commit(&root, "Ada", "ada@example.com", "Start the notes");
     let g = git();
     g.run(
-        &g.command(["remote", "add", "origin", "https://example.com/x.git"])
+        &g.command(["update-ref", "refs/remotes/origin/main", "HEAD"])
             .cwd(&root),
     )
     .unwrap();
+    std::fs::write(root.join("notes.txt"), "one\ntwo\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Add two");
 
     let error = repository.skip_in_blame("HEAD").unwrap_err();
     assert!(
@@ -298,4 +300,51 @@ fn refuses_to_skip_a_commit_no_remote_has() {
         "{error}"
     );
     assert!(!root.join(".git-blame-ignore-revs").exists());
+}
+
+#[test]
+fn explains_a_missing_configured_ignore_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    let g = git();
+    g.run(
+        &g.command(["config", "blame.ignoreRevsFile", "missing-file"])
+            .cwd(&root),
+    )
+    .unwrap();
+
+    let error = repository.blame(Path::new("notes.txt"), None).unwrap_err();
+    assert!(error.to_string().contains("names missing-file"), "{error}");
+    // Skipping a commit creates it, and blame works again.
+    repository.skip_in_blame("HEAD").unwrap();
+    assert!(repository.blame(Path::new("notes.txt"), None).is_ok());
+}
+
+#[test]
+fn skips_when_a_remote_was_added_but_never_fetched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("notes.txt"), "one\r\n").unwrap();
+    commit(&root, "Ada", "ada@example.com", "Start the notes");
+    std::fs::write(root.join(".git-blame-ignore-revs"), "# Old\r\nabc\r\n").unwrap();
+    let g = git();
+    g.run(
+        &g.command(["remote", "add", "origin", "https://example.com/x.git"])
+            .cwd(&root),
+    )
+    .unwrap();
+
+    assert!(repository.skip_in_blame("HEAD").unwrap());
+    let text = std::fs::read_to_string(root.join(".git-blame-ignore-revs")).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "# Old\r\nabc\r\n\r\n# Start the notes\r\n{}\r\n",
+            head(&root)
+        )
+    );
 }
