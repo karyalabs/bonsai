@@ -713,6 +713,17 @@ fn saves_and_applies_a_patch_series() {
     let first = std::fs::read_to_string(&files[0]).unwrap();
     assert!(first.contains("Subject: [PATCH 1/2] one"), "{first}");
 
+    // One commit is that commit, not everything since it.
+    let single = repository.format_patches(&[&one]).unwrap();
+    assert!(single.contains("Subject: [PATCH] one"), "{single}");
+    assert!(!single.contains("three"), "{single}");
+
+    // Config that adds a cover letter or base doesn't leak in.
+    run(root, &["config", "format.coverLetter", "true"]);
+    run(root, &["config", "format.useAutoBase", "true"]);
+    let series = repository.format_patches(&[&three, &one]).unwrap();
+    assert!(!series.contains("PATCH 0/2"), "{series}");
+
     // Not into a folder that already has files.
     let error = repository
         .save_patch_series(&[&three], &folder)
@@ -763,4 +774,53 @@ fn refuses_merges_in_a_patch_series() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("merge"), "{error}");
+}
+
+#[test]
+fn applies_all_or_nothing() {
+    let (dir, repository) = repo("one\ntwo\nthree\n");
+    let root = dir.path();
+    let out = tempfile::tempdir().unwrap();
+    let good = out.path().join("1.diff");
+    std::fs::write(
+        &good,
+        "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n",
+    )
+    .unwrap();
+    let bad = out.path().join("2.diff");
+    std::fs::write(
+        &bad,
+        "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-nope\n+changed\n",
+    )
+    .unwrap();
+    assert!(repository.apply_patch_files(&[good.clone(), bad]).is_err());
+    assert_eq!(
+        run(root, &["status", "--porcelain"]),
+        "",
+        "nothing half-applied"
+    );
+
+    // A mail series where a later patch doesn't fit is taken back whole.
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    run(root, &["add", "--all"]);
+    run(root, &["commit", "-qm", "add a"]);
+    std::fs::write(root.join("a.txt"), "aa").unwrap();
+    run(root, &["commit", "-qam", "change a"]);
+    let first = out.path().join("0001.patch");
+    let second = out.path().join("0002.patch");
+    std::fs::write(
+        &first,
+        run(root, &["format-patch", "--stdout", "-1", "HEAD~1"]),
+    )
+    .unwrap();
+    std::fs::write(&second, "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\nFrom: A <a@b>\nSubject: [PATCH] empty\n\n---\n").unwrap();
+    let (other, applied) = repo("one\ntwo\nthree\n");
+    let head = run(other.path(), &["rev-parse", "HEAD"]);
+    let error = applied
+        .apply_patch_files(&[first, second])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nothing changed"), "{error}");
+    assert_eq!(run(other.path(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(applied.in_progress(), None);
 }

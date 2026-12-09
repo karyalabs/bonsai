@@ -517,9 +517,10 @@ impl Repository {
         folder: &std::path::Path,
     ) -> Result<Vec<std::path::PathBuf>> {
         self.refuse_merges_in_series(commits)?;
+        let folder = &self.root().join(folder);
         match std::fs::read_dir(folder) {
             Ok(mut entries) => {
-                if entries.next().is_some() {
+                if entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() != ".DS_Store")) {
                     return Err(crate::Error::Refused(format!(
                         "{} already has files in it. Choose a new or empty folder for the patches.",
                         folder.display()
@@ -529,7 +530,7 @@ impl Repository {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => {
                 return Err(crate::Error::Io {
-                    path: folder.to_path_buf(),
+                    path: folder.clone(),
                     source,
                 });
             }
@@ -552,7 +553,14 @@ impl Repository {
         commits: &[&str],
         folder: Option<&std::path::Path>,
     ) -> crate::runner::GitCommand {
-        let mut args: Vec<std::ffi::OsString> = vec!["format-patch".into()];
+        // A cover letter or base from the user's config would make the
+        // series fail to apply, and a missing signature file fails outright.
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "format-patch".into(),
+            "--no-cover-letter".into(),
+            "--no-base".into(),
+            "--no-signature".into(),
+        ];
         if commits.len() > 1 {
             args.push("--numbered".into());
         }
@@ -563,10 +571,16 @@ impl Repository {
             }
             None => args.push("--stdout".into()),
         }
-        // Unsorted keeps the order given, and format-patch writes the
-        // commits in reverse of it, so newest first comes out oldest first.
-        args.push("--no-walk=unsorted".into());
-        args.extend(commits.iter().map(std::ffi::OsString::from));
+        if let [commit] = commits {
+            // A lone revision would mean "everything since".
+            args.push("-1".into());
+            args.push((*commit).into());
+        } else {
+            // Unsorted keeps the order given, and format-patch writes the
+            // commits in reverse of it, so newest first comes out oldest first.
+            args.push("--no-walk=unsorted".into());
+            args.extend(commits.iter().map(std::ffi::OsString::from));
+        }
         args.push("--".into());
         self.git().command(args)
     }
@@ -597,48 +611,111 @@ impl Repository {
 
     /// Applies several patch files in the order given. Email-style patches
     /// become commits in one `git am` session that stops on a conflict like
-    /// a rebase; plain diffs all apply to the work tree and index, or none
-    /// do. Mixing the two is refused.
+    /// a rebase; plain diffs all apply to the work tree and index together.
+    /// Mixing the two is refused.
     pub fn apply_patch_files(&self, paths: &[std::path::PathBuf]) -> Result<crate::Integration> {
-        let mut mailbox = 0;
+        let mut texts = Vec::with_capacity(paths.len());
         for path in paths {
-            let mut head = [0_u8; 5];
-            let read = std::fs::File::open(path)
-                .and_then(|mut file| std::io::Read::read(&mut file, &mut head))
-                .map_err(|source| crate::Error::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-            if head[..read] == *b"From " {
-                mailbox += 1;
-            }
+            texts.push(std::fs::read(path).map_err(|source| crate::Error::Io {
+                path: path.clone(),
+                source,
+            })?);
         }
+        let mailbox = texts.iter().filter(|text| is_mail(text)).count();
         if paths.is_empty() {
             return Ok(crate::Integration::Completed);
         }
-        let mut args: Vec<std::ffi::OsString> = if mailbox == paths.len() {
-            vec!["am".into(), "--3way".into(), "--".into()]
-        } else if mailbox == 0 {
-            vec![
-                "apply".into(),
-                "--3way".into(),
-                "--whitespace=nowarn".into(),
-                "--".into(),
-            ]
-        } else {
+        if mailbox == paths.len() {
+            return self.apply_mail(paths);
+        }
+        if mailbox > 0 {
             return Err(crate::Error::Refused(
                 "Some of these are email-style patches that become commits and some are plain \
                  diffs. Apply each kind on its own."
                     .to_owned(),
             ));
-        };
-        args.extend(paths.iter().map(|path| path.as_os_str().to_owned()));
-        if mailbox > 0 {
-            return self.integrate(args);
+        }
+        // One patch on stdin, so a file that doesn't fit leaves nothing
+        // half-applied; separate files would be applied one by one.
+        let mut patch = Vec::new();
+        for text in texts {
+            patch.extend_from_slice(&text);
+            if !patch.ends_with(b"\n") {
+                patch.push(b'\n');
+            }
         }
         let git = self.git();
-        git.run(&git.command(args).cwd(self.work_tree()?))?;
+        git.run(
+            &git.command(["apply", "--3way", "--whitespace=nowarn", "-"])
+                .cwd(self.work_tree()?)
+                .stdin(patch),
+        )?;
         Ok(crate::Integration::Completed)
+    }
+
+    /// `git am` for `paths`. A failure that isn't a conflict, like a patch
+    /// that no longer fits or an empty one, puts everything back instead of
+    /// leaving the series half-applied.
+    fn apply_mail(&self, paths: &[std::path::PathBuf]) -> Result<crate::Integration> {
+        let head = self
+            .git()
+            .run(
+                &self
+                    .git()
+                    .command(["rev-parse", "-q", "--verify", "HEAD"])
+                    .cwd(self.root()),
+            )
+            .ok();
+        let mut args: Vec<std::ffi::OsString> = vec!["am".into(), "--3way".into(), "--".into()];
+        args.extend(paths.iter().map(|path| path.as_os_str().to_owned()));
+        match self.integrate(args) {
+            Err(error @ crate::Error::Failed { .. })
+                if self.in_progress() == Some(crate::InProgress::ApplyMailbox) =>
+            {
+                let before = head.map(|output| output.stdout_lossy().trim().to_owned());
+                let applied = before
+                    .as_deref()
+                    .and_then(|before| {
+                        self.git()
+                            .run(
+                                &self
+                                    .git()
+                                    .command(["rev-list", "--count", &format!("{before}..HEAD")])
+                                    .cwd(self.root()),
+                            )
+                            .ok()
+                    })
+                    .map(|output| output.stdout_lossy().trim().to_owned());
+                let _ = self
+                    .git()
+                    .run(&self.git().command(["am", "--abort"]).cwd(self.root()));
+                let crate::Error::Failed { record } = &error else {
+                    unreachable!()
+                };
+                let reason = record
+                    .stdout
+                    .lines()
+                    .chain(record.stderr.lines())
+                    .filter(|line| {
+                        !line.trim().is_empty()
+                            && !line.starts_with("hint:")
+                            && !line.contains("git am --")
+                            && !line.starts_with("When you have resolved")
+                            && !line.starts_with("If you prefer")
+                            && !line.starts_with("To restore")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let applied = match applied.as_deref() {
+                    Some("0") | None => String::new(),
+                    Some(n) => format!(" The {n} that applied before it were taken back too."),
+                };
+                Err(crate::Error::Refused(format!(
+                    "The patches couldn't be applied, so nothing changed.{applied}\n\n{reason}"
+                )))
+            }
+            result => result,
+        }
     }
 
     /// Applies a patch file. One made by `git format-patch` becomes commits
@@ -651,7 +728,7 @@ impl Repository {
             source,
         })?;
         let path = path.as_os_str().to_owned();
-        if head.starts_with(b"From ") {
+        if is_mail(&head) {
             return self.integrate(vec!["am".into(), "--3way".into(), "--".into(), path]);
         }
         let git = self.git();
@@ -667,6 +744,13 @@ impl Repository {
         )?;
         Ok(crate::Integration::Completed)
     }
+}
+
+/// Whether `text` is an email-style patch for `git am`: an mbox
+/// (`From <hash> …`) or a bare mail starting with its headers.
+fn is_mail(text: &[u8]) -> bool {
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+    text.starts_with(b"From ") || text.starts_with(b"From: ") || text.starts_with(b"Subject: ")
 }
 
 #[cfg(test)]

@@ -1977,7 +1977,7 @@ impl Workspace {
                 return;
             };
             // Numbered patches (0001-…, 0002-…) apply in their order.
-            paths.sort();
+            paths.sort_by_key(|path| path.file_name().map(ToOwned::to_owned));
             let name = match &paths[..] {
                 [] => return,
                 [path] => path
