@@ -76,6 +76,8 @@ pub struct Settings {
     pub diff_algorithm: bonsai_git::DiffAlgorithm,
     /// Diffs show the whole function around each change.
     pub diff_function_context: bool,
+    /// Diffs mark code that moved without changing.
+    pub diff_mark_moved: bool,
 }
 
 impl Default for Settings {
@@ -95,6 +97,7 @@ impl Default for Settings {
             blame_moves: bonsai_git::BlameMoves::Off,
             diff_algorithm: bonsai_git::DiffAlgorithm::Default,
             diff_function_context: false,
+            diff_mark_moved: true,
         }
     }
 }

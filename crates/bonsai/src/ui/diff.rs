@@ -146,6 +146,7 @@ pub struct DiffView {
     soft_wrap: bool,
     header_visible: bool,
     hunk_separator: DiffHunkSeparator,
+    decorations: Vec<DiffDecoration>,
     style: gpui_kit::StyleRefinement,
 }
 
@@ -164,8 +165,15 @@ impl DiffView {
             soft_wrap: false,
             header_visible: true,
             hunk_separator: DiffHunkSeparator::Metadata,
+            decorations: Vec::new(),
             style: Default::default(),
         }
+    }
+
+    /// Backgrounds that mark lines in place, such as moved code.
+    pub fn decorations(mut self, decorations: impl IntoIterator<Item = DiffDecoration>) -> Self {
+        self.decorations = decorations.into_iter().collect();
+        self
     }
 
     /// How the start of each hunk is marked. Default is the `@@` header.
@@ -447,7 +455,8 @@ impl RenderOnce for DiffView {
             .soft_wrap(self.soft_wrap)
             .header_visible(self.header_visible)
             .hunk_separator(self.hunk_separator)
-            .font_family(theme.fonts.mono.clone());
+            .font_family(theme.fonts.mono.clone())
+            .decorations(self.decorations);
 
         if let Some((range, end)) = anchor {
             let actions = Rc::new(self.selection_actions);
