@@ -90,6 +90,11 @@ pub enum RefDialog {
         remote: String,
         name: String,
     },
+    /// Pushes a tag over the remote's tag of that name, as after moving it.
+    ReplaceRemoteTag {
+        remote: String,
+        name: String,
+    },
     /// A switch was refused; offer to stash first.
     CheckoutBlocked {
         target: Checkout,
@@ -717,6 +722,8 @@ pub struct RefsPanel {
     subtrees: Option<Result<Vec<bonsai_git::Subtree>, String>>,
     /// Check Tag's findings, once read.
     tag_check: Option<Result<bonsai_git::TagCheck, String>>,
+    /// Where the remote's tag points, for an open Replace on Remote.
+    remote_tag: Option<Result<bonsai_git::RemoteTag, String>>,
     /// The branches ticked in Merge Branches, in the order ticked.
     merge_chosen: Vec<String>,
     /// A merge Git refused because the histories share no commit, for
@@ -890,6 +897,7 @@ impl RefsPanel {
             subtree: SubtreeChoice::default(),
             subtrees: None,
             tag_check: None,
+            remote_tag: None,
             unrelated: Arc::default(),
             branch_merges: None,
             tag_sync: None,
@@ -948,7 +956,38 @@ impl RefsPanel {
         self.load_tag_sync(cx);
         self.load_subtrees(cx);
         self.load_tag_check(cx);
+        self.load_remote_tag(cx);
         cx.notify();
+    }
+
+    /// Asks the remote where its tag points for an open Replace on
+    /// Remote, so the push only replaces what the dialog showed.
+    fn load_remote_tag(&mut self, cx: &mut Context<Self>) {
+        let Some(RefDialog::ReplaceRemoteTag { remote, name }) = self.dialog.clone() else {
+            return;
+        };
+        self.remote_tag = None;
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn({
+                    let (remote, name) = (remote.clone(), name.clone());
+                    async move {
+                        repository
+                            .remote_tag(&remote, &name)
+                            .map_err(|error| error.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(&this.dialog, Some(RefDialog::ReplaceRemoteTag { remote: r, name: n }) if *r == remote && *n == name)
+                {
+                    this.remote_tag = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Reads the tag and checks its signature for an open Check Tag.
@@ -1560,6 +1599,16 @@ impl RefsPanel {
         );
     }
 
+    /// Moves tag `name` to `target` here; Undo moves it back.
+    pub fn move_tag(&mut self, name: String, target: String, cx: &mut Context<Self>) {
+        let short: String = target.chars().take(7).collect();
+        self.run(
+            format!("Move tag {name} to {short}"),
+            move |repository| repository.move_tag(&name, &target),
+            cx,
+        );
+    }
+
     /// Shows a stash's tracked changes in the diff pane.
     pub fn view_stash(&mut self, stash: &Stash, cx: &mut Context<Self>) {
         cx.emit(RefsEvent::ShowDiff(
@@ -2047,6 +2096,9 @@ impl RefsPanel {
             Some(RefDialog::CheckTag { .. }) => {
                 matches!(&self.tag_check, Some(Ok(check)) if check.commit.is_some())
             }
+            Some(RefDialog::ReplaceRemoteTag { .. }) => {
+                matches!(&self.remote_tag, Some(Ok(tag)) if tag.theirs.as_deref() != Some(tag.ours.as_str()))
+            }
             Some(RefDialog::SyncTags { remote }) => {
                 matches!(self.loaded_tag_sync(remote), Some(Ok(sync)) if !sync.only_here.is_empty() || !sync.only_there.is_empty())
             }
@@ -2492,6 +2544,20 @@ impl RefsPanel {
                     model.run_network(
                         format!("Delete tag {name} on {remote}"),
                         move |repository, _, _| repository.delete_remote_tag(&remote, &name),
+                        cx,
+                    );
+                });
+            }
+            RefDialog::ReplaceRemoteTag { remote, name } => {
+                let Some(Ok(seen)) = self.remote_tag.clone() else {
+                    return;
+                };
+                self.model.update(cx, |model, cx| {
+                    model.run_network(
+                        format!("Replace tag {name} on {remote}"),
+                        move |repository, _, _| {
+                            repository.replace_remote_tag(&remote, &name, seen.theirs.as_deref())
+                        },
                         cx,
                     );
                 });
@@ -3127,6 +3193,23 @@ impl RefsPanel {
                         });
                     }
                 })),
+            );
+        }
+        for (i, remote) in snapshot.remotes.iter().enumerate() {
+            items.push(
+                MenuItem::new(
+                    SharedString::from(format!("refs.tag.replace.{i}")),
+                    format!("Replace on {}…", remote.name),
+                )
+                .description("After moving it: push over the tag there")
+                .icon(LucideIcon::CloudUpload)
+                .on_click(show(
+                    &this,
+                    RefDialog::ReplaceRemoteTag {
+                        remote: remote.name.clone(),
+                        name: name.clone(),
+                    },
+                )),
             );
         }
         for (i, remote) in snapshot.remotes.iter().enumerate() {
@@ -3935,6 +4018,25 @@ impl RefsPanel {
                 "Its remote branches disappear from Bonsai and branches stop tracking them. Nothing on the server changes."
                     .to_owned(),
                 "Remove",
+                true,
+            ),
+            RefDialog::ReplaceRemoteTag { remote, name } => (
+                format!("Replace tag {name} on {remote}?"),
+                match &self.remote_tag {
+                    None => format!("Asking {remote} where its {name} points…"),
+                    Some(Err(error)) => error.clone(),
+                    Some(Ok(tag)) if tag.theirs.as_deref() == Some(tag.ours.as_str()) => {
+                        format!("{remote}'s {name} already matches yours. Nothing to replace.")
+                    }
+                    Some(Ok(tag)) => match tag.theirs_commit.as_deref() {
+                        None => format!("{remote} has no {name} yet, so this simply pushes yours."),
+                        Some(commit) => format!(
+                            "{remote}'s {name} points to {}. It moves to where yours points, unless someone changes it there first. Anyone who already fetched it keeps the old one until they fetch tags with force.",
+                            &commit[..commit.len().min(7)]
+                        ),
+                    },
+                },
+                "Replace on Remote",
                 true,
             ),
             RefDialog::DeleteRemoteTag { remote, name } => (

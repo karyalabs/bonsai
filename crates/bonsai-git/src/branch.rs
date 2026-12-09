@@ -685,6 +685,55 @@ impl Repository {
         Ok(())
     }
 
+    /// Moves tag `name` to `target`. An annotated tag stays annotated,
+    /// with its message, and is signed again if it was signed (the tagger
+    /// and date become yours and now); a lightweight tag stays lightweight.
+    /// Git's reflog keeps no record of tags, so Undo is what brings it back.
+    ///
+    /// # Errors
+    /// When the tag doesn't exist, `target` isn't a commit, or signing
+    /// fails.
+    pub fn move_tag(&self, name: &str, target: &str) -> Result<()> {
+        if name.starts_with('-') || target.starts_with('-') {
+            return Err(crate::Error::Refused(format!("{name} isn't a tag.")));
+        }
+        let git = self.git();
+        let refname = format!("refs/tags/{name}");
+        let run = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .run(&git.command(args).cwd(self.root()))?
+                .stdout_lossy()
+                .trim_end()
+                .to_owned())
+        };
+        let kind = run(&["cat-file", "-t", &refname])
+            .map_err(|_| crate::Error::Refused(format!("There's no tag called {name}.")))?;
+        let commit = run(&["rev-parse", "--verify", &format!("{target}^{{commit}}")])?;
+        if kind != "tag" {
+            run(&["tag", "-f", "--no-sign", "--", name, &commit])?;
+            return Ok(());
+        }
+        // The message exactly as written, without its signature, which
+        // can't carry over: `%(contents)` would fold a wrapped subject and
+        // `--cleanup=strip` would drop lines starting with `#`.
+        let raw = git.run(&git.command(["cat-file", "tag", &refname]).cwd(self.root()))?;
+        let (message, signed) = tag_message(&raw.stdout);
+        let mut args = vec!["tag", "-f", "-a", "--cleanup=verbatim", "-F", "-"];
+        args.push(if signed { "-s" } else { "--no-sign" });
+        args.extend(["--", name, &commit]);
+        git.run(&git.command(args).stdin(message).cwd(self.root()))
+            .map_err(|error| {
+                if signed {
+                    crate::Error::Refused(format!(
+                        "{name} is signed, and signing it again failed, so it stays where it was. Check your signing key in Settings. ({error})"
+                    ))
+                } else {
+                    error
+                }
+            })?;
+        Ok(())
+    }
+
     pub fn delete_tag(&self, name: &str) -> Result<()> {
         self.run_args(["tag", "-d", "--", name])
     }
@@ -692,6 +741,31 @@ impl Repository {
     /// Stashes every change, untracked files included, with a message.
     pub fn stash_all(&self, message: &str) -> Result<()> {
         self.run_args(["stash", "push", "--include-untracked", "-m", message])
+    }
+}
+
+/// A raw tag object's message, without the headers or a trailing
+/// signature, and whether it had one.
+fn tag_message(raw: &[u8]) -> (Vec<u8>, bool) {
+    let body = raw
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .map_or(&raw[raw.len()..], |at| &raw[at + 2..]);
+    let signature = [
+        &b"-----BEGIN PGP SIGNATURE-----"[..],
+        b"-----BEGIN SSH SIGNATURE-----",
+        b"-----BEGIN SIGNED MESSAGE-----",
+    ]
+    .iter()
+    .filter_map(|marker| {
+        // A signature starts a line of its own.
+        (0..body.len())
+            .find(|&at| (at == 0 || body[at - 1] == b'\n') && body[at..].starts_with(marker))
+    })
+    .min();
+    match signature {
+        Some(at) => (body[..at].to_vec(), true),
+        None => (body.to_vec(), false),
     }
 }
 

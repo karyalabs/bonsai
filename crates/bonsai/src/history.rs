@@ -2507,6 +2507,43 @@ impl HistoryView {
                     })
                 })),
         ];
+        // Tags that point elsewhere, to move here: newest names first.
+        let mut tags: Vec<String> = self.model.read(cx).snapshot().map_or_default(|s| {
+            s.tags
+                .iter()
+                .filter(|tag| tag.target != oid)
+                .map(|tag| tag.name.clone())
+                .collect()
+        });
+        if !tags.is_empty() {
+            const SHOWN: usize = 25;
+            tags.reverse();
+            let hidden = tags.len().saturating_sub(SHOWN);
+            let mut moves: Vec<MenuItem> = tags
+                .into_iter()
+                .take(SHOWN)
+                .enumerate()
+                .map(|(index, tag)| {
+                    MenuItem::new(("history.move-tag.tag", index), tag.clone())
+                        .icon(LucideIcon::Tag)
+                        .on_click(refs_do({
+                            let hash = hash.clone();
+                            Box::new(move |refs, cx| refs.move_tag(tag.clone(), hash.clone(), cx))
+                        }))
+                })
+                .collect();
+            if hidden > 0 {
+                moves.push(
+                    MenuItem::new("history.move-tag.more", format!("and {hidden} more"))
+                        .disabled(true),
+                );
+            }
+            items.push(
+                MenuItem::submenu("history.move-tag", "Move Tag Here", moves)
+                    .description("Keeps its message; the tag date becomes now")
+                    .icon(LucideIcon::Tags),
+            );
+        }
         if let Some(item) = self.push_up_to_item(&commit, cx) {
             // After Browse, Compare, Copy, Export and their separator.
             items.insert(5, item);
