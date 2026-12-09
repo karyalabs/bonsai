@@ -78,11 +78,13 @@ impl CleanUpDialog {
                 this.status = match result {
                     Ok(branches) => {
                         // Branches whose work is in the base are safe to
-                        // delete; ones whose upstream is gone may hold
-                        // unmerged work, so they start unticked.
+                        // delete; the rest may hold unmerged work, so
+                        // they start unticked.
                         this.selected = branches
                             .iter()
-                            .filter(|b| b.reason != StaleReason::UpstreamGone)
+                            .filter(|b| {
+                                matches!(b.reason, StaleReason::Merged | StaleReason::ChangesInBase)
+                            })
                             .map(|b| b.name.clone())
                             .collect();
                         Status::Ready(branches)
@@ -173,16 +175,23 @@ impl Render for CleanUpDialog {
                 .children(branches.iter().enumerate().map(|(i, branch)| {
                     let name = branch.name.clone();
                     let checked = self.selected.contains(&name);
+                    let into = branch.into.as_deref().unwrap_or(&base);
                     let detail = match branch.reason {
-                        StaleReason::Merged => format!("Merged into {base}"),
+                        StaleReason::Merged => format!("Merged into {into}"),
                         StaleReason::ChangesInBase => {
-                            format!("Its changes are in {base}, as after a squash merge")
+                            format!("Its changes are in {into}, as after a squash merge")
                         }
+                        StaleReason::PatchInBase => format!(
+                            "A commit in {into} makes the same change, but {into} has changed it since"
+                        ),
                         StaleReason::UpstreamGone => {
                             "Deleted on the remote; may have unmerged commits".to_owned()
                         }
                     };
-                    let warn = branch.reason == StaleReason::UpstreamGone;
+                    let warn = matches!(
+                        branch.reason,
+                        StaleReason::UpstreamGone | StaleReason::PatchInBase
+                    );
                     div()
                         .flex()
                         .items_center()

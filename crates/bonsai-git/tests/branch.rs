@@ -226,10 +226,12 @@ fn finds_merged_branches_and_ones_whose_upstream_is_gone() {
             StaleBranch {
                 name: "done".into(),
                 reason: StaleReason::Merged,
+                into: Some("main".into()),
             },
             StaleBranch {
                 name: "gone".into(),
                 reason: StaleReason::UpstreamGone,
+                into: None,
             },
         ]
     );
@@ -432,10 +434,15 @@ fn finds_branches_whose_changes_were_squash_merged() {
     commit(root, "b.txt", "b\nmore\n", "second");
     run(root, &["switch", "-q", "-c", "unmerged", "main"]);
     commit(root, "c.txt", "c\n", "not landed");
+    run(root, &["switch", "-q", "-c", "reverted", "main"]);
+    commit(root, "e.txt", "e\n", "landed then reverted");
     run(root, &["switch", "-q", "main"]);
     run(root, &["merge", "-q", "--squash", "squashed"]);
     run(root, &["commit", "-q", "-m", "Squash of squashed"]);
-    // main moves on after the squash.
+    run(root, &["merge", "-q", "--squash", "reverted"]);
+    run(root, &["commit", "-q", "-m", "Squash of reverted"]);
+    run(root, &["revert", "--no-edit", "HEAD"]);
+    // main changes the squashed lines again, so only the patch matches.
     commit(root, "b.txt", "b\nmore\nlater\n", "later");
     run(root, &["switch", "-q", "-c", "rebased", "main"]);
     commit(root, "a.txt", "1\n2\n", "a two");
@@ -451,10 +458,55 @@ fn finds_branches_whose_changes_were_squash_merged() {
             StaleBranch {
                 name: "rebased".into(),
                 reason: StaleReason::ChangesInBase,
+                into: Some("main".into()),
             },
             StaleBranch {
                 name: "squashed".into(),
+                reason: StaleReason::PatchInBase,
+                into: Some("main".into()),
+            },
+        ]
+    );
+}
+
+#[test]
+fn finds_work_that_landed_only_on_the_upstream() {
+    use bonsai_git::{StaleBranch, StaleReason};
+    let (dir, repository) = repo();
+    let root = dir.path();
+    let remote = tempfile::tempdir().unwrap();
+    run(remote.path(), &["init", "-q", "--bare"]);
+    run(
+        root,
+        &["remote", "add", "origin", &remote.path().to_string_lossy()],
+    );
+    run(root, &["push", "-q", "-u", "origin", "main"]);
+    run(root, &["switch", "-q", "-c", "topic"]);
+    commit(root, "t.txt", "t\n", "topic");
+    run(root, &["switch", "-q", "-c", "landed", "main"]);
+    commit(root, "l.txt", "l\n", "landed");
+    // The pull requests merge on the remote; local main stays behind.
+    run(root, &["switch", "-q", "--detach", "main"]);
+    run(root, &["merge", "-q", "--squash", "topic"]);
+    run(root, &["commit", "-q", "-m", "Squash of topic"]);
+    run(root, &["merge", "-q", "--no-edit", "landed"]);
+    run(root, &["push", "-q", "origin", "HEAD:main"]);
+    run(root, &["switch", "-q", "main"]);
+    run(root, &["fetch", "-q", "origin"]);
+
+    let stale = repository.stale_branches("main").unwrap();
+    assert_eq!(
+        stale,
+        [
+            StaleBranch {
+                name: "landed".into(),
+                reason: StaleReason::Merged,
+                into: Some("origin/main".into()),
+            },
+            StaleBranch {
+                name: "topic".into(),
                 reason: StaleReason::ChangesInBase,
+                into: Some("origin/main".into()),
             },
         ]
     );
