@@ -347,7 +347,10 @@ fn error(response: &Response) -> Error {
         });
     match response.status {
         401 => Error::Unauthorized(HOST.to_owned()),
-        429 => Error::RateLimited("Bitbucket".to_owned(), None),
+        429 => Error::RateLimited(
+            "Bitbucket".to_owned(),
+            crate::http::retry_at(response, None, crate::token::now()),
+        ),
         404 => Error::NotFound,
         403 if required_scopes(&response.body).is_some() => Error::MissingScope {
             host: HOST.to_owned(),

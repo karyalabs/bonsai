@@ -263,6 +263,31 @@ impl<T: HttpClient + ?Sized> HttpClient for std::sync::Arc<T> {
     }
 }
 
+/// When an answer that limits requests says to ask again, in seconds
+/// since the epoch, read at `now`. Its `Retry-After` says how long this
+/// limit lasts, in seconds or as a date, and comes first: a limit on
+/// bursts ends long before the hour's quota in `reset` is whole again.
+/// `reset` is the header that gives that time, in seconds since the
+/// epoch, on hosts that send one.
+pub(crate) fn retry_at(response: &Response, reset: Option<&str>, now: u64) -> Option<u64> {
+    let after = response.header("retry-after").map(str::trim);
+    after
+        .and_then(|after| {
+            after
+                .parse::<u64>()
+                .ok()
+                .map(|seconds| now.saturating_add(seconds))
+                .or_else(|| {
+                    crate::conditional::http_date(after).and_then(|at| u64::try_from(at).ok())
+                })
+        })
+        .or_else(|| {
+            response
+                .header(reset?)
+                .and_then(|at| at.trim().parse().ok())
+        })
+}
+
 /// The URL a `Link` header gives for `rel` (`next`, `last`…).
 pub(crate) fn link_rel(link: &str, rel: &str) -> Option<String> {
     let wanted = format!("rel=\"{rel}\"");
@@ -423,7 +448,53 @@ pub fn form_file_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileBody, Request, multipart_file};
+    use super::{FileBody, Request, Response, multipart_file, retry_at};
+
+    #[test]
+    fn a_limited_answer_says_when_to_ask_again() {
+        let answer = |headers: &[(&str, &str)]| Response {
+            status: 429,
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            body: Vec::new(),
+        };
+        let reset = Some("ratelimit-reset");
+        // Seconds from now.
+        assert_eq!(
+            retry_at(&answer(&[("Retry-After", "30")]), reset, 1_000),
+            Some(1_030)
+        );
+        // A date.
+        assert_eq!(
+            retry_at(
+                &answer(&[("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT")]),
+                reset,
+                1_000
+            ),
+            Some(784_111_777)
+        );
+        // It comes before the quota's reset, which is later.
+        assert_eq!(
+            retry_at(
+                &answer(&[("RateLimit-Reset", "4600"), ("Retry-After", "60")]),
+                reset,
+                1_000
+            ),
+            Some(1_060)
+        );
+        // The reset alone, where the host sends one.
+        let quota = answer(&[("RateLimit-Reset", "4600")]);
+        assert_eq!(retry_at(&quota, reset, 1_000), Some(4_600));
+        assert_eq!(retry_at(&quota, None, 1_000), None);
+        // Neither, or one that can't be read.
+        assert_eq!(retry_at(&answer(&[]), reset, 1_000), None);
+        assert_eq!(
+            retry_at(&answer(&[("Retry-After", "soon")]), None, 1_000),
+            None
+        );
+    }
 
     #[test]
     fn reads_a_file_body_into_memory_for_clients_that_cannot_stream() {

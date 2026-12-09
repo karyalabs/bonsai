@@ -152,6 +152,18 @@ pub(crate) fn either(items: &[String]) -> String {
     }
 }
 
+/// What a rate limit says: with how long until `at`, when the host said
+/// to ask again, as of `now` (both in seconds since the epoch).
+pub(crate) fn rate_limit_text(host: &str, at: Option<u64>, now: u64) -> String {
+    let wait = match at.map(|at| at.saturating_sub(now)) {
+        None => "later".to_owned(),
+        Some(0..=60) => "in a minute".to_owned(),
+        Some(seconds @ 61..=5_400) => format!("in {} minutes", seconds.div_ceil(60)),
+        Some(seconds) => format!("in about {} hours", (seconds + 1_800) / 3_600),
+    };
+    format!("{host} is rate limiting requests. Try again {wait}.")
+}
+
 pub(crate) fn sso_text(host: &str, url: Option<&str>) -> String {
     match url {
         Some(url) => format!(

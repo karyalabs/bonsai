@@ -334,7 +334,7 @@ fn dated_before_sent(response: &Response) -> bool {
 }
 
 /// The seconds since 1970 of an HTTP date, `Sun, 06 Nov 1994 08:49:37 GMT`.
-fn http_date(text: &str) -> Option<i64> {
+pub(crate) fn http_date(text: &str) -> Option<i64> {
     let mut parts = text.split_once(',')?.1.split_whitespace();
     let day: i64 = parts.next()?.parse().ok()?;
     let month = parts.next()?;

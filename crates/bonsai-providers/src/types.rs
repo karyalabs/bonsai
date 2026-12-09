@@ -1298,7 +1298,9 @@ pub enum Error {
     Network { host: String, message: String },
     #[error("The sign-in has expired or was revoked. Sign in to {0} again.")]
     Unauthorized(String),
-    #[error("{0} is rate limiting requests. Try again later.")]
+    /// The host limits requests; with when it says to ask again, in
+    /// seconds since the epoch, where it says.
+    #[error("{}", crate::token::rate_limit_text(.0, *.1, crate::token::now()))]
     RateLimited(String, Option<u64>),
     #[error("Not found, or this account can't see it.")]
     NotFound,
