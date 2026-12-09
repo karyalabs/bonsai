@@ -3662,8 +3662,15 @@ mod hosted {
         view.read_with(cx, |view, _| {
             assert_eq!(view.selected().unwrap().state, ItemState::Merged);
         });
-        let merged = client.sent.lock().unwrap()[0].clone();
-        assert!(merged.0.ends_with("/pulls/7/merge"));
+        // Asking why it can't merge yet goes first.
+        let merged = client
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(url, _)| url.ends_with("/pulls/7/merge"))
+            .cloned()
+            .expect("the merge is sent");
         assert_eq!(merged.1["merge_method"], "squash");
 
         // The repository's issue template fills in the description.
@@ -3690,8 +3697,9 @@ mod hosted {
                 crate::new_issue_sheet::Phase::Done(issue) if issue.number == 10
             ));
         });
-        assert_eq!(client.sent.lock().unwrap()[1].1["title"], "Crash");
-        assert_eq!(client.sent.lock().unwrap()[1].1["body"], "What happened?");
+        let created = client.sent.lock().unwrap().last().unwrap().1.clone();
+        assert_eq!(created["title"], "Crash");
+        assert_eq!(created["body"], "What happened?");
     }
 
     #[gpui_kit::test]

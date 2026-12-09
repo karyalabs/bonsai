@@ -786,13 +786,15 @@ pub struct ReleaseEdit {
     pub prerelease: bool,
 }
 
-/// A file to attach to a release.
+/// A file to attach to a release. It is sent from disk as it is read, not
+/// held in memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetUpload {
     /// The file name it gets on the host.
     pub name: String,
     pub content_type: String,
-    pub bytes: Vec<u8>,
+    /// The local file, by its absolute path.
+    pub path: std::path::PathBuf,
 }
 
 /// A file attached to a release.
@@ -1847,6 +1849,32 @@ pub trait Provider: Send + Sync {
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} pull requests can't be updated from Bonsai."
+            )))
+        })
+    }
+
+    /// What stands between pull request `number` and its merge, as its
+    /// host reports it; `None` from a host Bonsai doesn't ask.
+    fn merge_readiness<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Adds pull request `number` to its base branch's merge queue.
+    fn enqueue_pull_request<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} pull requests can't be added to a merge queue from Bonsai."
             )))
         })
     }

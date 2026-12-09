@@ -1,0 +1,236 @@
+//! Why an Azure DevOps pull request can't be completed yet: its merge
+//! status, and the branch policies evaluated on it.
+
+use serde::Deserialize;
+
+use super::{AzureDevOps, VERSION, project_api, pull_api};
+use crate::{Error, HttpClient, MergeBlocker, MergeReadiness, Result, percent_encode};
+
+/// The policy types Bonsai names (their ids are the same in every
+/// organization).
+const MINIMUM_REVIEWERS: &str = "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd";
+const BUILD: &str = "0609b952-1397-4640-95ec-e00a01b2c241";
+
+impl<C: HttpClient> AzureDevOps<C> {
+    pub(super) async fn readiness(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<Option<MergeReadiness>> {
+        let pull: Pull = self
+            .get(token, format!("{}?{VERSION}", pull_api(full_name, number)?))
+            .await?;
+        let evaluations = match &pull.repository {
+            Some(repository) => {
+                let artifact = format!(
+                    "vstfs:///CodeReview/CodeReviewId/{}/{number}",
+                    repository.project.id
+                );
+                let url = format!(
+                    "{}/policy/evaluations?artifactId={}&api-version=7.1-preview.1",
+                    project_api(full_name)?,
+                    percent_encode(&artifact)
+                );
+                match self.get::<Evaluations>(token, url).await {
+                    Ok(list) => list.into_vec(),
+                    Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
+                    Err(_) => Vec::new(),
+                }
+            }
+            None => Vec::new(),
+        };
+        Ok(Some(readiness(&pull, &evaluations)))
+    }
+}
+
+fn readiness(pull: &Pull, evaluations: &[Evaluation]) -> MergeReadiness {
+    let mut blockers = Vec::new();
+    if pull.is_draft {
+        blockers.push(MergeBlocker::Draft);
+    }
+    match pull.merge_status.as_deref() {
+        Some("conflicts") => blockers.push(MergeBlocker::Conflicts),
+        Some("queued") => blockers.push(MergeBlocker::Checking),
+        Some("failure") => blockers.push(MergeBlocker::Other(
+            pull.merge_failure_message
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| "Azure DevOps couldn't merge it.".to_owned()),
+        )),
+        _ => {}
+    }
+    let name = |e: &Evaluation| {
+        e.configuration
+            .settings
+            .as_ref()
+            .and_then(|s| s.display_name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| e.configuration.kind.display_name.clone())
+    };
+    let (mut failing, mut pending) = (Vec::new(), Vec::new());
+    let unmet = evaluations.iter().filter(|e| {
+        e.configuration.is_blocking
+            && e.configuration.is_enabled
+            && matches!(
+                e.status.as_str(),
+                "queued" | "running" | "rejected" | "broken"
+            )
+    });
+    for evaluation in unmet {
+        let kind = &evaluation.configuration.kind;
+        if kind.id.eq_ignore_ascii_case(BUILD) {
+            if evaluation.status == "rejected" || evaluation.status == "broken" {
+                failing.push(name(evaluation));
+            } else {
+                pending.push(name(evaluation));
+            }
+        } else if kind.id.eq_ignore_ascii_case(MINIMUM_REVIEWERS) {
+            let approved = pull.reviewers.iter().filter(|r| r.vote >= 5).count();
+            let rejected: Vec<String> = pull
+                .reviewers
+                .iter()
+                .filter(|r| r.vote < 0)
+                .map(Reviewer::name)
+                .collect();
+            if !rejected.is_empty() {
+                blockers.push(MergeBlocker::ChangesRequested(rejected));
+            }
+            blockers.push(MergeBlocker::Approvals {
+                approved: u32::try_from(approved).unwrap_or(u32::MAX),
+                required: evaluation
+                    .configuration
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.minimum_approver_count)
+                    .filter(|n| *n > 0),
+                requested: pull
+                    .reviewers
+                    .iter()
+                    .filter(|r| r.vote == 0 && !r.is_container)
+                    .map(Reviewer::name)
+                    .collect(),
+            });
+        } else if kind.display_name == "Comment requirements" {
+            blockers.push(MergeBlocker::UnresolvedConversations(None));
+        } else {
+            blockers.push(MergeBlocker::Other(format!(
+                "The {} policy isn't met yet.",
+                name(evaluation)
+            )));
+        }
+    }
+    if !failing.is_empty() {
+        blockers.push(MergeBlocker::ChecksFailing(failing));
+    }
+    if !pending.is_empty() {
+        blockers.push(MergeBlocker::ChecksPending(pending));
+    }
+    if blockers.is_empty() && pull.merge_status.as_deref() == Some("rejectedByPolicy") {
+        blockers.push(MergeBlocker::Other(
+            "A branch policy rejects the merge.".to_owned(),
+        ));
+    }
+    MergeReadiness {
+        blockers,
+        merge_queue: None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pull {
+    #[serde(default)]
+    is_draft: bool,
+    merge_status: Option<String>,
+    merge_failure_message: Option<String>,
+    #[serde(default)]
+    reviewers: Vec<Reviewer>,
+    repository: Option<Repository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Reviewer {
+    /// 10 approved, 5 approved with suggestions, 0 no vote, -5 waiting
+    /// for the author, -10 rejected.
+    #[serde(default)]
+    vote: i32,
+    display_name: Option<String>,
+    unique_name: Option<String>,
+    /// A group asked to review.
+    #[serde(default)]
+    is_container: bool,
+}
+
+impl Reviewer {
+    fn name(&self) -> String {
+        self.display_name
+            .clone()
+            .or_else(|| self.unique_name.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Deserialize)]
+struct Repository {
+    project: Project,
+}
+
+#[derive(Deserialize)]
+struct Project {
+    id: String,
+}
+
+/// The documented answer is a bare array; Azure DevOps lists usually come
+/// wrapped in `value`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Evaluations {
+    Wrapped { value: Vec<Evaluation> },
+    Bare(Vec<Evaluation>),
+}
+
+impl Evaluations {
+    fn into_vec(self) -> Vec<Evaluation> {
+        match self {
+            Self::Wrapped { value } | Self::Bare(value) => value,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Evaluation {
+    configuration: Configuration,
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Configuration {
+    #[serde(default)]
+    is_blocking: bool,
+    #[serde(default)]
+    is_enabled: bool,
+    settings: Option<Settings>,
+    #[serde(rename = "type")]
+    kind: PolicyType,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    /// A build policy's own name, when it was given one.
+    display_name: Option<String>,
+    /// How many approvals the minimum reviewers policy asks for.
+    minimum_approver_count: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PolicyType {
+    id: String,
+    #[serde(default)]
+    display_name: String,
+}

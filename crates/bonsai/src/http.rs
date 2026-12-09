@@ -9,7 +9,9 @@ use std::{
     process::{Command, Stdio},
 };
 
-use bonsai_providers::{BoxFuture, HttpClient, Method, Request, Response};
+use bonsai_providers::{
+    BoxFuture, FileBody, HttpClient, Method, Request, Response, form_file_name,
+};
 use futures::channel::oneshot;
 
 #[derive(Clone, Debug)]
@@ -96,8 +98,90 @@ fn text_body(body: &[u8]) -> Option<&str> {
 
 /// Seconds a request may take: a minute, and more for large uploads at
 /// 50 KB/s at least.
-fn max_time(body: &[u8]) -> usize {
-    60 + body.len() / 50_000
+fn max_time(body_len: u64) -> u64 {
+    60 + body_len / 50_000
+}
+
+/// Quotes a value inside one of curl's `--form` fields, such as a path or
+/// a file name, where `;` and `,` would otherwise end the value.
+fn form_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// A file body's path as text curl can take: absolute, so it can't be
+/// curl's `-` for standard input, and UTF-8, as the config file is.
+fn file_path(file: &FileBody) -> Result<&str, String> {
+    let path = file.path();
+    if !path.is_absolute() {
+        return Err("The file to send must have an absolute path.".to_owned());
+    }
+    path.to_str()
+        .ok_or_else(|| "The file to send must have a path that is text.".to_owned())
+}
+
+/// Whether curl's `--upload-file` would add the file's name to `url`, as
+/// it does to a URL that ends with `/` or whose path is empty or ends with
+/// `/`, which would send the file somewhere the provider didn't name.
+fn takes_file_name(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let before_query = rest.split(['?', '#']).next().unwrap_or(rest);
+    rest.ends_with('/') || before_query.ends_with('/') || !before_query.contains('/')
+}
+
+/// Whether a media type is `type/subtype` in plain token characters, as
+/// curl's form syntax takes it unquoted.
+fn plain_media_type(content_type: &str) -> bool {
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$&-^_.+".contains(c))
+    };
+    content_type
+        .split_once('/')
+        .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
+}
+
+/// The config lines that send a file body from disk as curl reads it, so
+/// it is never held in memory: the file as the raw body, or as the one
+/// file field of a multipart form, whose `Content-Type` curl sets.
+fn file_lines(file: &FileBody, url: &str) -> Result<Vec<String>, String> {
+    let path = file_path(file)?;
+    Ok(match file {
+        FileBody::Raw(_) => {
+            if takes_file_name(url) {
+                return Err("The address to send the file to must name a path.".to_owned());
+            }
+            vec![format!("upload-file = {}", quote(path))]
+        }
+        FileBody::Multipart {
+            field,
+            file_name,
+            content_type,
+            ..
+        } => {
+            // The field name and media type go unquoted, so they must be
+            // plain tokens; the path and file name are quoted.
+            if field.is_empty()
+                || !field
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err("The form field's name must be a plain word.".to_owned());
+            }
+            let content_type = if plain_media_type(content_type) {
+                content_type.as_str()
+            } else {
+                "application/octet-stream"
+            };
+            let value = format!(
+                "{field}=@{};filename={};type={content_type}",
+                form_quote(path),
+                form_quote(&form_file_name(file_name)),
+            );
+            vec![format!("form = {}", quote(&value))]
+        }
+    })
 }
 
 /// Config lines every request has. The URL and any output path are taken
@@ -114,12 +198,24 @@ fn literal_and_secure(url: &str) -> Vec<String> {
 /// curl's config, and the file holding a binary body, which must outlive
 /// the request.
 fn config(request: &Request) -> Result<(String, Option<BodyFile>), String> {
+    let body_len = match &request.file {
+        Some(file) => {
+            // A regular file only: a device or pipe has no length to send.
+            let metadata = std::fs::metadata(file.path())
+                .map_err(|e| format!("Bonsai could not read the file to send: {e}"))?;
+            if !metadata.is_file() {
+                return Err("Bonsai can only send a regular file.".to_owned());
+            }
+            metadata.len()
+        }
+        None => request.body.len() as u64,
+    };
     let mut lines = vec![
         format!("url = {}", quote(&request.url)),
         "silent".to_owned(),
         "show-error".to_owned(),
         "include".to_owned(),
-        format!("max-time = {}", max_time(&request.body)),
+        format!("max-time = {}", max_time(body_len)),
         // Follow redirects, such as Bitbucket's diffs. curl drops the
         // Authorization header if a redirect leaves the host.
         "location".to_owned(),
@@ -131,6 +227,9 @@ fn config(request: &Request) -> Result<(String, Option<BodyFile>), String> {
     lines.extend(literal_and_secure(&request.url));
     let mut file = None;
     match request.method {
+        Method::Get | Method::Delete if request.file.is_some() => {
+            return Err("Only a POST, PUT or PATCH sends a file.".to_owned());
+        }
         Method::Get => {}
         Method::Delete => lines.push("request = \"DELETE\"".to_owned()),
         Method::Post | Method::Put | Method::Patch => {
@@ -140,7 +239,9 @@ fn config(request: &Request) -> Result<(String, Option<BodyFile>), String> {
                 _ => "POST",
             };
             lines.push(format!("request = \"{verb}\""));
-            if let Some(body) = text_body(&request.body) {
+            if let Some(file) = &request.file {
+                lines.extend(file_lines(file, &request.url)?);
+            } else if let Some(body) = text_body(&request.body) {
                 lines.push(format!("data-binary = {}", quote(body)));
             } else {
                 let staged = BodyFile::write(&request.body)?;
@@ -150,7 +251,12 @@ fn config(request: &Request) -> Result<(String, Option<BodyFile>), String> {
             }
         }
     }
+    // A multipart form's Content-Type names curl's boundary, so curl sets it.
+    let multipart = matches!(request.file, Some(FileBody::Multipart { .. }));
     for (name, value) in &request.headers {
+        if multipart && name.eq_ignore_ascii_case("Content-Type") {
+            continue;
+        }
         lines.push(format!("header = {}", quote(&format!("{name}: {value}"))));
     }
     Ok((lines.join("\n") + "\n", file))
@@ -321,6 +427,11 @@ impl HttpClient for CurlClient {
             rx.await
                 .unwrap_or_else(|_| Err("The request stopped.".to_owned()))
         })
+    }
+
+    /// curl reads a file body from disk as it sends it.
+    fn upload(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        self.send(request)
     }
 
     fn download<'a>(
@@ -659,6 +770,184 @@ mod tests {
         assert!(String::from_utf8_lossy(&response.body).contains("Gone"));
         assert!(!dest.exists());
         assert!(!partial(&dest).exists());
+    }
+
+    /// Answers one request with `reply`, and returns its request lines and
+    /// body.
+    fn serve_upload(
+        listener: TcpListener,
+        reply: &'static str,
+    ) -> std::thread::JoinHandle<(Vec<String>, Vec<u8>)> {
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = Vec::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                head.push(line.trim().to_owned());
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let mut stream = stream;
+            stream.write_all(reply.as_bytes()).unwrap();
+            (head, body)
+        })
+    }
+
+    const CREATED: &str = "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}";
+
+    #[test]
+    fn streams_a_raw_file_body_from_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Bonsai \"1.2\" [a].dmg");
+        let bytes = vec![b'@', 0, 159, 146, 150, b'"', b'\n', 255];
+        std::fs::write(&path, &bytes).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve_upload(listener, CREATED);
+        let request = Request::post(format!("http://127.0.0.1:{port}/assets?name=a"), Vec::new())
+            .header("Content-Type", "application/x-apple-diskimage")
+            .header("Authorization", "Bearer secret-token")
+            .file(FileBody::Raw(path.clone()));
+        let (config, staged) = config(&request).unwrap();
+        // Sent from where it is: no staged copy, nothing read inline.
+        assert!(staged.is_none());
+        assert!(!config.contains("data-binary"), "{config}");
+        assert!(
+            config.contains(&format!(
+                "upload-file = {}\n",
+                quote(path.to_str().unwrap())
+            )),
+            "{config}"
+        );
+        let response = futures::executor::block_on(CurlClient::default().upload(request)).unwrap();
+        assert_eq!(response.status, 201);
+        let (head, body) = server.join().unwrap();
+        assert!(
+            head[0].starts_with("POST /assets?name=a HTTP/1.1"),
+            "{head:?}"
+        );
+        assert!(
+            head.iter()
+                .any(|h| h == "Content-Type: application/x-apple-diskimage")
+        );
+        assert!(
+            head.iter()
+                .any(|h| h == "Authorization: Bearer secret-token")
+        );
+        assert_eq!(body, bytes);
+    }
+
+    #[test]
+    fn streams_a_multipart_file_from_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // curl's form syntax splits on `;` and `,` and reads `"` and `\`,
+        // so the path is quoted, and only it is read as a file.
+        let path = dir.path().join("a;b,c\"d\\e @f.zip");
+        let bytes = b"PK\x03\x04\0\xff;type=text/plain".to_vec();
+        std::fs::write(&path, &bytes).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve_upload(listener, CREATED);
+        let request = Request::post(format!("http://127.0.0.1:{port}/assets"), Vec::new())
+            .header("Content-Type", "application/json")
+            .header("Authorization", "token secret-token")
+            .file(FileBody::Multipart {
+                field: "attachment".to_owned(),
+                file_name: "x\";filename=\"@/etc/passwd\r\nX-Evil: 1.zip".to_owned(),
+                content_type: "application/zip".to_owned(),
+                path: path.clone(),
+            });
+        let (config, staged) = config(&request).unwrap();
+        assert!(staged.is_none());
+        assert!(!config.contains("application/json"), "{config}");
+        let response = futures::executor::block_on(CurlClient::default().upload(request)).unwrap();
+        assert_eq!(response.status, 201);
+        let (head, body) = server.join().unwrap();
+        assert!(head[0].starts_with("POST /assets HTTP/1.1"), "{head:?}");
+        let content_type = head
+            .iter()
+            .find_map(|h| h.strip_prefix("Content-Type: "))
+            .unwrap();
+        assert!(
+            content_type.starts_with("multipart/form-data; boundary="),
+            "{content_type}"
+        );
+        assert!(
+            head.iter()
+                .any(|h| h == "Authorization: token secret-token")
+        );
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains(
+                "name=\"attachment\"; filename=\"x_;filename=_@/etc/passwd__X-Evil: 1.zip\""
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Content-Type: application/zip\r\n"), "{text}");
+        assert!(!text.contains("X-Evil: 1.zip\r\n"), "{text}");
+        assert!(body.windows(bytes.len()).any(|w| w == bytes));
+    }
+
+    #[test]
+    fn a_file_body_must_be_a_plain_absolute_path_and_form() {
+        let form = |field: &str, content_type: &str, path: &str| {
+            Request::post("https://h/a", Vec::new()).file(FileBody::Multipart {
+                field: field.to_owned(),
+                file_name: "a.zip".to_owned(),
+                content_type: content_type.to_owned(),
+                path: PathBuf::from(path),
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zip");
+        std::fs::write(&path, b"PK").unwrap();
+        let path = path.to_str().unwrap();
+        // curl's `-` is standard input; a relative path is never sent.
+        let relative = Request::post("https://h/a", Vec::new()).file(FileBody::Raw("-".into()));
+        assert!(file_lines(relative.file.as_ref().unwrap(), "https://h/a").is_err());
+        // curl would add the file's name to an address that ends with `/`.
+        for url in [
+            "https://h",
+            "https://h/",
+            "https://h/a/",
+            "https://h/a/?n=1",
+            "https://h/a?n=/",
+        ] {
+            let raw = Request::post(url, Vec::new()).file(FileBody::Raw(path.into()));
+            assert!(config(&raw).is_err(), "{url}");
+        }
+        let raw = Request::post("https://h/a?n=b/c", Vec::new()).file(FileBody::Raw(path.into()));
+        assert!(config(&raw).is_ok());
+        // Not a regular file, such as a directory or a device.
+        let device =
+            Request::post("https://h/a", Vec::new()).file(FileBody::Raw("/dev/null".into()));
+        assert!(config(&device).is_err());
+        // A media type curl's form syntax would refuse is sent as plain bytes.
+        for odd in ["zip", "a/", "/b", "a/b/c"] {
+            let (odd, _) = config(&form("attachment", odd, path)).unwrap();
+            assert!(odd.contains(";type=application/octet-stream\"\n"), "{odd}");
+        }
+        assert!(config(&form("a=b", "application/zip", path)).is_err());
+        assert!(config(&form("", "application/zip", path)).is_err());
+        let get = Request::get("https://h/a").file(FileBody::Raw(path.into()));
+        assert!(config(&get).is_err());
+        // A media type that isn't a plain token is sent as plain bytes.
+        let (odd, _) = config(&form("attachment", "text/plain;x=@/etc/passwd", path)).unwrap();
+        assert!(odd.contains(";type=application/octet-stream\"\n"), "{odd}");
+        assert!(!odd.contains("/etc/passwd"), "{odd}");
+        assert!(odd.contains("\ngloboff\n"), "{odd}");
+        assert!(odd.contains("\nproto-redir = \"=https\"\n"), "{odd}");
+        // A missing file fails before curl runs.
+        assert!(config(&form("attachment", "application/zip", "/nonexistent/a.zip")).is_err());
     }
 
     #[test]

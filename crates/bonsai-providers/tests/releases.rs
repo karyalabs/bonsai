@@ -2,9 +2,11 @@
 
 mod recorded;
 
+use std::sync::Mutex;
+
 use bonsai_providers::{
-    AssetUpload, Bitbucket, GitHub, GitLab, Gitea, Method, NewRelease, Provider, Release,
-    ReleaseEdit,
+    AssetUpload, Bitbucket, BoxFuture, FileBody, GitHub, GitLab, Gitea, HttpClient, Method,
+    NewRelease, Provider, Release, ReleaseEdit, Request, Response,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json};
@@ -271,12 +273,91 @@ fn only_github_generates_release_notes() {
     assert!(block_on(GitLab::new(&none).generate_release_notes("t", "a/b", "v1")).is_err());
 }
 
-fn upload() -> AssetUpload {
+/// The bytes of the file every upload test sends.
+const ASSET_BYTES: [u8; 4] = [0, 159, 146, 150];
+
+/// A release file on disk, for one test.
+fn upload(test: &str) -> AssetUpload {
+    let dir = std::env::temp_dir().join(format!("bonsai-asset-{}-{test}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Bonsai 1.2.dmg");
+    std::fs::write(&path, ASSET_BYTES).unwrap();
     AssetUpload {
         name: "Bonsai 1.2.dmg".to_owned(),
         content_type: "application/x-apple-diskimage".to_owned(),
-        bytes: vec![0, 159, 146, 150],
+        path,
     }
+}
+
+/// A client that streams file bodies: it keeps the requests it got through
+/// `upload`, and fails any that come through `send`.
+#[derive(Default)]
+struct Streaming(Mutex<Vec<Request>>);
+
+impl HttpClient for &Streaming {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        Box::pin(async move { Err(format!("{} was not streamed", request.url)) })
+    }
+
+    fn upload(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        self.0.lock().unwrap().push(request);
+        Box::pin(async { Ok(json(201, ASSET)) })
+    }
+}
+
+#[test]
+fn assets_stream_from_disk_to_a_client_that_can() {
+    let file = upload("stream");
+    let client = Streaming::default();
+    block_on(GitHub::new(&client).upload_release_asset(
+        "t",
+        "ada/engine",
+        &published(Some(71)),
+        file.clone(),
+    ))
+    .unwrap();
+    block_on(Gitea::new(&client, "codeberg.org").upload_release_asset(
+        "t",
+        "ada/engine",
+        &published(Some(71)),
+        file.clone(),
+    ))
+    .unwrap();
+    let sent = client.0.lock().unwrap().clone();
+    // Nothing read into memory: the client gets the path.
+    assert!(sent.iter().all(|r| r.body.is_empty()));
+    assert_eq!(sent[0].file, Some(FileBody::Raw(file.path.clone())));
+    assert_eq!(
+        sent[0].header_value("Content-Type"),
+        Some("application/x-apple-diskimage")
+    );
+    assert_eq!(
+        sent[1].file,
+        Some(FileBody::Multipart {
+            field: "attachment".to_owned(),
+            file_name: "Bonsai 1.2.dmg".to_owned(),
+            content_type: "application/x-apple-diskimage".to_owned(),
+            path: file.path.clone(),
+        })
+    );
+    // The client sets the multipart Content-Type, which names its boundary.
+    assert_eq!(sent[1].header_value("Content-Type"), None);
+    assert_eq!(sent[1].header_value("Authorization"), Some("token t"));
+    let _ = std::fs::remove_dir_all(file.path.parent().unwrap());
+}
+
+#[test]
+fn an_unreadable_asset_is_an_error() {
+    let client = Recorded::new(Vec::new());
+    let mut file = upload("missing");
+    let _ = std::fs::remove_dir_all(file.path.parent().unwrap());
+    file.path = file.path.with_file_name("gone.dmg");
+    let github = GitHub::new(&client);
+    assert!(
+        block_on(github.upload_release_asset("t", "ada/engine", &published(Some(71)), file))
+            .is_err()
+    );
+    assert_eq!(client.requests().len(), 0);
 }
 
 const ASSET: &str = r#"{"name":"Bonsai.1.2.dmg","browser_download_url":"https://github.com/ada/engine/releases/download/v1.2.0/Bonsai.1.2.dmg","size":4,"download_count":0}"#;
@@ -302,8 +383,9 @@ fn github_uploads_raw_assets_to_its_upload_server() {
     release.upload_url = Some(
         "https://uploads.github.com/repos/ada/engine/releases/71/assets{?name,label}".to_owned(),
     );
+    let file = upload("github");
     let asset =
-        block_on(github.upload_release_asset("t", "ada/engine", &release, upload())).unwrap();
+        block_on(github.upload_release_asset("t", "ada/engine", &release, file.clone())).unwrap();
     assert_eq!(asset.name, "Bonsai.1.2.dmg");
     assert_eq!(asset.size, Some(4));
     let sent = &client.requests()[0];
@@ -312,9 +394,10 @@ fn github_uploads_raw_assets_to_its_upload_server() {
         sent.header_value("Content-Type"),
         Some("application/x-apple-diskimage")
     );
-    block_on(github.upload_release_asset("t", "ada/engine", &published(Some(71)), upload()))
+    block_on(github.upload_release_asset("t", "ada/engine", &published(Some(71)), file.clone()))
         .unwrap();
     assert!(client.finished());
+    let _ = std::fs::remove_dir_all(file.path.parent().unwrap());
 }
 
 #[test]
@@ -327,7 +410,8 @@ fn github_never_sends_the_token_to_another_upload_host() {
     let github = GitHub::enterprise(&client, "github.example.com");
     let mut release = published(Some(71));
     release.upload_url = Some("https://evil.example.net/assets{?name,label}".to_owned());
-    block_on(github.upload_release_asset("t", "ada/engine", &release, upload())).unwrap();
+    block_on(github.upload_release_asset("t", "ada/engine", &release, upload("enterprise")))
+        .unwrap();
     assert!(client.finished());
 }
 
@@ -340,7 +424,7 @@ fn gitea_uploads_assets_as_multipart_and_gitlab_does_not() {
     )]);
     let gitea = Gitea::new(&client, "codeberg.org");
     assert!(gitea.can_upload_release_assets());
-    block_on(gitea.upload_release_asset("t", "ada/engine", &published(Some(71)), upload()))
+    block_on(gitea.upload_release_asset("t", "ada/engine", &published(Some(71)), upload("gitea")))
         .unwrap();
     let sent = &client.requests()[0];
     let content_type = sent.header_value("Content-Type").unwrap();
@@ -357,5 +441,8 @@ fn gitea_uploads_assets_as_multipart_and_gitlab_does_not() {
     let none = Recorded::new(Vec::new());
     let gitlab = GitLab::new(&none);
     assert!(!gitlab.can_upload_release_assets());
-    assert!(block_on(gitlab.upload_release_asset("t", "a/b", &published(None), upload())).is_err());
+    assert!(
+        block_on(gitlab.upload_release_asset("t", "a/b", &published(None), upload("gitlab")))
+            .is_err()
+    );
 }

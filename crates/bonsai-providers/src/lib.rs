@@ -9,6 +9,7 @@ mod github;
 mod gitlab;
 mod http;
 mod oauth;
+mod readiness;
 mod remote_url;
 mod types;
 mod web_links;
@@ -19,9 +20,11 @@ pub use gitea::Gitea;
 pub use github::{DeviceCode, DevicePoll, GitHub};
 pub use gitlab::GitLab;
 pub use http::{
-    BoxFuture, HttpClient, Method, Request, Response, form_encode, multipart_file, percent_encode,
+    BoxFuture, FileBody, HttpClient, Method, Request, Response, form_encode, form_file_name,
+    multipart_file, percent_encode,
 };
 pub use oauth::{Pkce, Tokens};
+pub use readiness::{MergeBlocker, MergeQueue, MergeReadiness};
 pub use remote_url::hosted_repository;
 /// Azure DevOps helpers for the app: its host, an account's organization,
 /// and a repository's web page.

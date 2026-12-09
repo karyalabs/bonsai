@@ -257,6 +257,15 @@ repository: Review Requests (waiting for its review) and Your Pull Requests
 clone.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
 
+**Merge blocker**:
+One reason the host gives that a pull request can't be merged yet:
+conflicts, a branch behind a base that must be up to date, required checks
+failing or still running, approvals missing, changes requested,
+unresolved conversations, a draft, or a rule or policy in the host's own
+words. The merge box lists them with what to do about each. A base branch
+with a merge queue (GitHub) takes Add to Merge Queue in place of Merge.
+_Avoid_: Merge check (Bitbucket's term), merge status
+
 **Viewed file**:
 A file of a pull request the reviewer has ticked Viewed in its Files tab,
 which folds its diff; the tab counts them ("12 of 40 files viewed"). On

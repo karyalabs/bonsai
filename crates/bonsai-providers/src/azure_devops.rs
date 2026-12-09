@@ -5,6 +5,7 @@
 //! account remembers one organization, in its API URL, for listing
 //! repositories; everything else reads the organization from the full name.
 
+mod readiness;
 mod work_items;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -909,6 +910,15 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             checks.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(checks)
         })
+    }
+
+    fn merge_readiness<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
+        Box::pin(self.readiness(token, full_name, number))
     }
 
     fn can_list_runs(&self) -> bool {
