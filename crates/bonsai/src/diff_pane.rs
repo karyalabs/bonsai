@@ -61,6 +61,12 @@ pub struct LfsDiff {
     pub path: SharedString,
     pub before: Option<LfsPointer>,
     pub after: Option<LfsPointer>,
+    /// The size of a side kept whole in the repository, when the file
+    /// moved into or out of Git LFS.
+    pub plain_before: Option<u64>,
+    pub plain_after: Option<u64>,
+    /// Staged or in the work tree, not yet committed.
+    pub uncommitted: bool,
 }
 
 impl LfsDiff {
@@ -71,8 +77,85 @@ impl LfsDiff {
             path: file.path().as_ref().to_owned().into(),
             before,
             after,
+            plain_before: None,
+            plain_after: None,
+            uncommitted: false,
         })
     }
+
+    /// The LFS view for a diff where one side is an LFS pointer, or a
+    /// binary file moved into or out of Git LFS, with the size of a side
+    /// kept whole. `target` says whether the new side is in the work tree.
+    fn read_with(
+        repository: &bonsai_git::Repository,
+        target: &DiffTarget,
+        files: &[DiffFile],
+        patch: &str,
+    ) -> Option<Self> {
+        let [file] = files else { return None };
+        let text = Self::read(files, patch);
+        let binary = patch.contains("\nGIT binary patch");
+        if text.is_none() && !binary {
+            return None;
+        }
+        let in_work_tree = matches!(
+            target,
+            DiffTarget::Unstaged(_) | DiffTarget::Untracked(_) | DiffTarget::WorkTreeSince { .. }
+        );
+        let uncommitted = in_work_tree || matches!(target, DiffTarget::Staged(_));
+        let (old, new) = index_oids(patch).unwrap_or(("0", "0"));
+        let zero = |oid: &str| oid.bytes().all(|b| b == b'0');
+        let mut sides = repository.blobs_lfs_pointers(&[old, new]).into_iter();
+        let (mut old_side, mut new_side) = (sides.next().flatten(), sides.next().flatten());
+        // A work-tree side isn't in the object database. Git compared the
+        // file as cleaned, which is a pointer when Git LFS stores it.
+        if new_side.is_none() && !zero(new) && in_work_tree {
+            let file_path = std::path::Path::new(file.path().as_ref());
+            new_side = match repository.lfs_pointer_for_file(file_path) {
+                Some(pointer) => Some((pointer.size, Some(pointer))),
+                None => std::fs::metadata(repository.root().join(file_path))
+                    .ok()
+                    .map(|meta| (meta.len(), None)),
+            };
+        }
+        if zero(old) {
+            old_side = None;
+        }
+        let mut lfs = text.unwrap_or(Self {
+            path: file.path().as_ref().to_owned().into(),
+            before: None,
+            after: None,
+            plain_before: None,
+            plain_after: None,
+            uncommitted,
+        });
+        lfs.uncommitted = uncommitted;
+        if lfs.before.is_none() {
+            lfs.before = old_side.as_ref().and_then(|(_, p)| p.clone());
+            lfs.plain_before = old_side
+                .as_ref()
+                .filter(|(_, p)| p.is_none())
+                .map(|(s, _)| *s);
+        }
+        if lfs.after.is_none() {
+            lfs.after = new_side.as_ref().and_then(|(_, p)| p.clone());
+            lfs.plain_after = new_side
+                .as_ref()
+                .filter(|(_, p)| p.is_none())
+                .map(|(s, _)| *s);
+        }
+        (lfs.before.is_some() || lfs.after.is_some()).then_some(lfs)
+    }
+}
+
+/// The two blob names on a patch's `index` line.
+fn index_oids(patch: &str) -> Option<(&str, &str)> {
+    let range = patch
+        .lines()
+        .find_map(|line| line.strip_prefix("index "))?
+        .split(' ')
+        .next()?;
+    range.split_once("..")
 }
 
 /// The two sides of a changed image, for a preview instead of a patch.
@@ -858,7 +941,12 @@ impl DiffPane {
                         let preview =
                             Self::load_preview(&preview_repository, &preview_target, &files);
                         let submodule = Self::load_submodule(&preview_repository, &files, &patch);
-                        let lfs = LfsDiff::read(&files, &patch);
+                        let lfs = LfsDiff::read_with(
+                            &preview_repository,
+                            &preview_target,
+                            &files,
+                            &patch,
+                        );
                         let hunks = hunk_ranges(&patch, &files);
                         let moved = if mark_moved {
                             moved_decorations(&patch, ignore_indent)
@@ -3109,45 +3197,63 @@ impl DiffPane {
     fn render_lfs(lfs: &LfsDiff, theme: &UiTheme) -> gpui_kit::Div {
         let c = &theme.colors;
         let mono = theme.fonts.mono.clone();
-        let side = |label: &'static str, pointer: Option<&LfsPointer>, color| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(12.))
-                .py(px(10.))
-                .child(div().w(px(3.)).h(px(28.)).rounded(px(2.)).bg(color))
-                .child(
-                    div()
-                        .w(px(56.))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(c.muted_foreground)
-                        .child(label),
-                )
-                .child(match pointer {
-                    Some(pointer) => div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
+        let side =
+            |label: &'static str, pointer: Option<&LfsPointer>, plain: Option<u64>, color| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .child(div().w(px(3.)).h(px(28.)).rounded(px(2.)).bg(color))
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child(label),
+                    )
+                    .child(match pointer {
+                        Some(pointer) => div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .child(format_bytes(pointer.size)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child(format!("sha256 {}", pointer.short())),
+                            ),
+                        None => match plain {
+                            Some(size) => div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child(format_bytes(size)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.muted_foreground)
+                                        .child("In the repository, not Git LFS"),
+                                ),
+                            None => div()
                                 .text_sm()
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .child(format_bytes(pointer.size)),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .text_xs()
                                 .text_color(c.muted_foreground)
-                                .child(format!("sha256 {}", pointer.short())),
-                        ),
-                    None => div()
-                        .text_sm()
-                        .text_color(c.muted_foreground)
-                        .child("Not stored with LFS"),
-                })
-        };
+                                .child("Not stored with LFS"),
+                        },
+                    })
+            };
         let headline = match (&lfs.before, &lfs.after) {
             (Some(before), Some(after)) if after.size >= before.size => {
                 format!("{} larger", format_bytes(after.size - before.size))
@@ -3155,7 +3261,14 @@ impl DiffPane {
             (Some(before), Some(after)) => {
                 format!("{} smaller", format_bytes(before.size - after.size))
             }
+            (None, Some(_)) if lfs.plain_before.is_some() && lfs.uncommitted => {
+                "Moved into Git LFS; commit it to keep it out of the repository".to_owned()
+            }
+            (None, Some(_)) if lfs.plain_before.is_some() => "Moved into Git LFS".to_owned(),
             (None, Some(_)) => "Added to Git LFS".to_owned(),
+            (Some(_), None) if lfs.plain_after.is_some() => {
+                "Moved out of Git LFS, back into the repository".to_owned()
+            }
             (Some(_), None) => "No longer in Git LFS".to_owned(),
             (None, None) => String::new(),
         };
@@ -3183,7 +3296,11 @@ impl DiffPane {
                                 div()
                                     .text_sm()
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .child(format!("{} is stored with Git LFS", lfs.path)),
+                                    .child(if lfs.after.is_some() {
+                                        format!("{} is stored with Git LFS", lfs.path)
+                                    } else {
+                                        format!("{} is no longer stored with Git LFS", lfs.path)
+                                    }),
                             )
                             .child(
                                 div()
@@ -3200,9 +3317,9 @@ impl DiffPane {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(c.border)
-                    .child(side("Before", lfs.before.as_ref(), c.destructive))
+                    .child(side("Before", lfs.before.as_ref(), lfs.plain_before, c.destructive))
                     .child(
-                        side("After", lfs.after.as_ref(), c.success)
+                        side("After", lfs.after.as_ref(), lfs.plain_after, c.success)
                             .border_t_1()
                             .border_color(c.border),
                     ),
@@ -4304,6 +4421,13 @@ index 0000000..2222222
         assert_eq!(lfs.path.as_ref(), "cover.psd");
         assert_eq!(lfs.before.unwrap().size, 2048);
         assert_eq!(lfs.after.unwrap().size, 4096);
+    }
+
+    #[test]
+    fn finds_the_blobs_of_a_binary_patch() {
+        let patch = "diff --git a/a.psd b/a.psd\nindex 50d8073..26e3e2a 100644\nGIT binary patch\nliteral 3\n";
+        assert_eq!(index_oids(patch), Some(("50d8073", "26e3e2a")));
+        assert_eq!(index_oids("@@ -1 +1 @@\n"), None);
     }
 
     #[gpui_kit::test]

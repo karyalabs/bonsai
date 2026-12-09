@@ -138,3 +138,41 @@ fn leaves_files_outside_the_sparse_checkout_alone() {
         [std::path::PathBuf::from("a.psd")]
     );
 }
+
+#[test]
+fn reads_blobs_and_work_tree_files_as_pointers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    if repository.lfs_version().is_none() {
+        eprintln!("Git LFS isn't installed; skipping");
+        return;
+    }
+    std::fs::write(root.join("a.psd"), "abc").unwrap();
+    std::fs::write(root.join("notes.txt"), "notes").unwrap();
+    run(root, &["add", "."]);
+    let plain = run(root, &["rev-parse", ":a.psd"]).trim().to_owned();
+    repository.lfs_track("*.psd").unwrap();
+    repository.lfs_store_committed(&["a.psd".into()]).unwrap();
+    let pointer = run(root, &["rev-parse", ":a.psd"]).trim().to_owned();
+
+    let sides =
+        repository.blobs_lfs_pointers(&[&plain, &pointer, "0000000", "not-hex", "deadbeef"]);
+    assert_eq!(sides[0], Some((3, None)));
+    assert_eq!(sides[1].as_ref().unwrap().1.as_ref().unwrap().size, 3);
+    assert_eq!(sides[2], None);
+    assert_eq!(sides[3], None);
+    assert_eq!(sides[4], None);
+
+    assert_eq!(
+        repository
+            .lfs_pointer_for_file(Path::new("a.psd"))
+            .unwrap()
+            .size,
+        3
+    );
+    assert_eq!(
+        repository.lfs_pointer_for_file(Path::new("notes.txt")),
+        None
+    );
+}
