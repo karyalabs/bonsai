@@ -266,8 +266,23 @@ jobs:
           security create-keychain -p "$keychain_password" "$BONSAI_NOTARY_KEYCHAIN"
           security set-keychain-settings -lut 21600 "$BONSAI_NOTARY_KEYCHAIN"
           security unlock-keychain -p "$keychain_password" "$BONSAI_NOTARY_KEYCHAIN"
-          security list-keychains -d user -s "$BONSAI_NOTARY_KEYCHAIN"
-          security default-keychain -s "$BONSAI_NOTARY_KEYCHAIN"
+          # Put this keychain first and keep the ones already searched
+          # (login, System), as gpuicn does on the same Mac. Replacing the
+          # list with only this keychain, and making it the default, left
+          # codesign unable to build the certificate chain
+          # ("errSecInternalComponent") on the shared runner.
+          # Earlier runs replaced the list and then deleted their keychain,
+          # so it may be empty now: name the login keychain too.
+          login_keychain="$HOME/Library/Keychains/login.keychain-db"
+          security list-keychains -d user -s "$BONSAI_NOTARY_KEYCHAIN" \
+            $(security list-keychains -d user | sed 's/^ *"//; s/"$//' | grep -vxF "$login_keychain") \
+            "$login_keychain"
+          security list-keychains -d user
+          # Earlier runs also made their deleted keychain the default.
+          default_keychain="$(security default-keychain -d user | sed 's/^ *"//; s/"$//')"
+          if [[ ! -f "$default_keychain" ]]; then
+            security default-keychain -d user -s "$login_keychain"
+          fi
 
           developer_id_g2_path="$RUNNER_TEMP/DeveloperIDG2CA.cer"
           curl --fail --show-error --silent --location \
@@ -339,4 +354,10 @@ jobs:
         run: |
           if [[ -n "${BONSAI_NOTARY_KEYCHAIN:-}" && -f "$BONSAI_NOTARY_KEYCHAIN" ]]; then
             security delete-keychain "$BONSAI_NOTARY_KEYCHAIN"
+            # delete-keychain drops it from the search list too; make sure,
+            # so other jobs on this Mac don't search a deleted file.
+            login_keychain="$HOME/Library/Keychains/login.keychain-db"
+            security list-keychains -d user -s \
+              $(security list-keychains -d user | sed 's/^ *"//; s/"$//' | grep -vxF -e "$BONSAI_NOTARY_KEYCHAIN" -e "$login_keychain") \
+              "$login_keychain"
           fi
