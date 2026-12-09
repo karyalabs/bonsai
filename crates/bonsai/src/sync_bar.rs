@@ -468,7 +468,7 @@ impl SyncBar {
             let more = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .rows(3)
-                    .placeholder("More options, one per line, such as merge_request.target=main")
+                    .placeholder("Other options, one per line, as key=value")
             });
             self._options_typed = Some(cx.subscribe(&more, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -1056,6 +1056,7 @@ impl SyncBar {
                     },
                     Self::push_with_picked_options,
                 )
+                .destructive(false)
                 .enabled(ready)
                 .footer(cx),
             );
