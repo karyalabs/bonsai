@@ -173,16 +173,58 @@ fn write_pasted(format: ImageFormat, bytes: &[u8]) -> Option<PathBuf> {
         ImageFormat::Tiff => "tiff",
         _ => return None,
     };
+    // The folder and file are the user's alone, and the file is new: a
+    // shared temporary folder may hold a link someone left under the name.
     let dir = paste_dir().join(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
-    std::fs::create_dir_all(&dir).ok()?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir).ok()?;
     let path = dir.join(format!("Pasted image.{extension}"));
-    std::fs::write(&path, bytes).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, bytes));
+    if written.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
     Some(path)
 }
 
 /// Whether `path` is a pasted image's temporary copy, removed once sent.
 fn is_pasted(path: &Path) -> bool {
     path.starts_with(paste_dir())
+}
+
+/// Removes the temporary copies among `paths`: pasted images that won't be
+/// sent after all.
+pub fn discard(paths: &[PathBuf]) {
+    for path in paths {
+        drop(Pasted::of(path));
+    }
+}
+
+/// A pasted image's temporary copy, removed when this drops: when its
+/// upload ends, or is given up on because its view closed.
+struct Pasted(Option<PathBuf>);
+
+impl Pasted {
+    fn of(path: &Path) -> Self {
+        Self(is_pasted(path).then(|| path.parent().unwrap_or(path).to_path_buf()))
+    }
+}
+
+impl Drop for Pasted {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 /// Asks for files to attach, and runs `then` with them.
@@ -222,14 +264,18 @@ pub fn upload<V: 'static>(
     let mut files = Vec::new();
     for path in paths {
         let name = upload_name(&path);
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => match too_large(&name, meta.len(), limit) {
-                Some(error) => errors.push(error),
-                None => files.push((name, path)),
-            },
-            Ok(_) => errors.push(format!("{name} is a folder, not a file.")),
-            Err(error) => errors.push(format!("Couldn't read {name}: {error}")),
-        }
+        let refused = match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => too_large(&name, meta.len(), limit),
+            Ok(_) => Some(format!("{name} is a folder, not a file.")),
+            Err(error) => Some(format!("Couldn't read {name}: {error}")),
+        };
+        let Some(error) = refused else {
+            files.push((name, path));
+            continue;
+        };
+        errors.push(error);
+        // Not sent: a pasted image's copy has no more use.
+        discard(&[path]);
     }
     let session = std::rc::Rc::new(session);
     let mut tasks = Vec::new();
@@ -244,10 +290,11 @@ pub fn upload<V: 'static>(
             held.clone()
         };
         editor.update(cx, |input, cx| input.replace(inserted, window, cx));
+        let pasted = Pasted::of(&path);
         let upload = AssetUpload {
             content_type: crate::releases_view::content_type(&name).to_owned(),
             name: name.clone(),
-            path: path.clone(),
+            path,
         };
         let session = session.clone();
         let sending = async move {
@@ -259,9 +306,7 @@ pub fn upload<V: 'static>(
         let finish = finish.clone();
         tasks.push(cx.spawn_in(window, async move |this, cx| {
             let result = sending.await;
-            if is_pasted(&path) {
-                let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
-            }
+            drop(pasted);
             let finished = Finished {
                 placeholder: held,
                 result: result.map_err(|error| format!("Couldn't attach {name}: {error}")),

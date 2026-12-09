@@ -3843,9 +3843,11 @@ impl HostedView {
         cx: &mut Context<Self>,
     ) {
         let (Some(number), Some(composer)) = (self.selected, self.composer.clone()) else {
+            crate::attach::discard(&paths);
             return;
         };
         if !self.can_attach() {
+            crate::attach::discard(&paths);
             return;
         }
         // The composer holds this item's comment before anything goes in.
@@ -3853,6 +3855,7 @@ impl HostedView {
         let (target, api, provider) = match self.session() {
             Ok(session) => session,
             Err(error) => {
+                crate::attach::discard(&paths);
                 self.action_error = Some((number, error));
                 cx.notify();
                 return;

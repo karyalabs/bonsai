@@ -1159,9 +1159,11 @@ impl CreatePullSheet {
         cx: &mut Context<Self>,
     ) {
         if !self.can_attach() {
+            attach::discard(&paths);
             return;
         }
         let Some(token) = self.token.clone() else {
+            attach::discard(&paths);
             self.error = Some("This account has no token. Sign in again in Accounts.".into());
             cx.notify();
             return;
