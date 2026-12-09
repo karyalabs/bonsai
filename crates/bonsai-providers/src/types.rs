@@ -750,6 +750,28 @@ pub struct CiRun {
     pub created_at: String,
     pub url: String,
     pub actor: Option<String>,
+    /// The run waits for someone to approve a deployment to a protected
+    /// environment, as far as the list says: a GitHub run's `waiting`
+    /// status. Other hosts say so only in [`Provider::pending_approvals`].
+    pub awaiting_approval: bool,
+}
+
+/// A deployment a CI run waits on someone to approve: a GitHub
+/// environment's required reviewers, a GitLab protected environment's
+/// deployment approval or an Azure Pipelines approval check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingApproval {
+    /// The host's id for it: the environment's on GitHub, the
+    /// deployment's on GitLab, the approval's on Azure DevOps.
+    pub id: String,
+    /// The environment it deploys to; on Azure DevOps, the stage that
+    /// waits.
+    pub environment: String,
+    /// Whether the signed-in account may approve it; `None` when the host
+    /// doesn't say until it's tried.
+    pub can_approve: Option<bool>,
+    /// The people and teams who may approve it, where the host says.
+    pub reviewers: Vec<String>,
 }
 
 /// A file a CI run kept: a GitHub Actions artifact, or a GitLab job's
@@ -840,6 +862,9 @@ pub struct MergeOptions {
     /// The rest of that commit's message; `None` lets the host write it.
     pub message: Option<String>,
     /// Deletes the pull request's branch once it merges (never a fork's).
+    /// Sent either way, so the host's own setting doesn't decide instead,
+    /// except on GitHub, whose repository setting can't be overridden
+    /// (see [`Provider::keeps_branch_when_asked`]).
     pub delete_branch: bool,
     /// The head commit the merge is for: the host refuses, with
     /// [`Error::HeadMoved`], when the branch has moved on since.
@@ -1938,6 +1963,44 @@ pub trait Provider: Send + Sync {
         })
     }
 
+    /// Whether runs waiting on a deployment approval can be approved or
+    /// rejected from Bonsai: GitHub environments with required reviewers,
+    /// GitLab protected environments with deployment approvals (Premium)
+    /// and Azure Pipelines approval checks can. Gitea, Forgejo and
+    /// Bitbucket have no such API.
+    fn can_approve_deployments(&self) -> bool {
+        false
+    }
+
+    /// The deployments CI run `run` waits on someone to approve.
+    fn pending_approvals<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _run: u64,
+    ) -> BoxFuture<'a, Result<Vec<PendingApproval>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Approves or rejects the pending deployments `approvals` of CI run
+    /// `run`, with a comment the host keeps beside the decision.
+    fn review_deployments<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _run: u64,
+        _approvals: &'a [PendingApproval],
+        _approve: bool,
+        _comment: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} deployments can't be approved from Bonsai."
+            )))
+        })
+    }
+
     /// Stops a queued or running CI run.
     fn cancel_ci_run<'a>(
         &'a self,
@@ -2311,6 +2374,33 @@ pub trait Provider: Send + Sync {
         _number: u64,
     ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Whether the host would delete pull request `number`'s branch when
+    /// it merges, by its own setting for the pull request or its
+    /// repository; `None` when it doesn't say. Delete branch starts from
+    /// it.
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Whether [`Provider::deletes_branch_on_merge`] answers for the
+    /// repository, the same for each of its pull requests, so it's asked
+    /// once: GitHub's and Gitea's settings are the repository's.
+    fn branch_setting_is_repository_wide(&self) -> bool {
+        false
+    }
+
+    /// Whether a merge that doesn't ask to delete the branch keeps it.
+    /// GitHub's repository setting (`delete_branch_on_merge`) deletes it
+    /// whatever the merge asks.
+    fn keeps_branch_when_asked(&self) -> bool {
+        true
     }
 
     /// Adds pull request `number` to its base branch's merge queue, for

@@ -5,8 +5,8 @@
 mod recorded;
 
 use bonsai_providers::{
-    Bitbucket, Error, GitHub, GitLab, Gitea, ItemEdit, ItemKind, MergeMethod, MergeOptions, Method,
-    Provider,
+    AzureDevOps, Bitbucket, Error, GitHub, GitLab, Gitea, ItemEdit, ItemKind, MergeMethod,
+    MergeOptions, Method, Provider,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json, with_header};
@@ -316,7 +316,8 @@ fn gitea_names_the_title_message_branch_and_head() {
     assert_eq!(sent["MergeMessageField"], "* Cache\n* Inline");
     assert_eq!(sent["delete_branch_after_merge"], true);
     assert_eq!(sent["head_commit_id"], "abc123");
-    // Unticked, the repository's own default decides.
+    // Unticked is sent too, so the repository's own default doesn't
+    // decide instead.
     block_on(gitea.merge_pull_request(
         "t",
         "ada/engine",
@@ -324,7 +325,10 @@ fn gitea_names_the_title_message_branch_and_head() {
         &MergeOptions::new(MergeMethod::Merge),
     ))
     .unwrap();
-    assert_eq!(body(&client, 1), serde_json::json!({ "Do": "merge" }));
+    assert_eq!(
+        body(&client, 1),
+        serde_json::json!({ "Do": "merge", "delete_branch_after_merge": false })
+    );
     assert_eq!(
         block_on(gitea.merge_pull_request("t", "ada/engine", 5, &options(MergeMethod::Merge))),
         Err(Error::HeadMoved)
@@ -516,5 +520,119 @@ fn reads_every_page_of_a_short_list_on_gitlab_and_gitea() {
         block_on(Gitea::new(&client, "codeberg.org").pull_commits("t", "ada/engine", 5)).unwrap();
     let shas: Vec<&str> = commits.iter().map(|c| c.sha.as_str()).collect();
     assert_eq!(shas, ["a1", "b2"]);
+    assert!(client.finished());
+}
+
+#[test]
+fn reads_what_each_host_does_with_the_branch_by_its_own_setting() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine",
+            json(
+                200,
+                r#"{"full_name":"ada/engine","delete_branch_on_merge":true}"#,
+            ),
+        ),
+        // Shown only to accounts that can push.
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine",
+            json(200, r#"{"full_name":"ada/engine"}"#),
+        ),
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4",
+            json(200, r#"{"iid":4,"force_remove_source_branch":true}"#),
+        ),
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/5",
+            json(200, r#"{"iid":5,"force_remove_source_branch":null}"#),
+        ),
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/ada/engine",
+            json(
+                200,
+                r#"{"full_name":"ada/engine","default_delete_branch_after_merge":true}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/12",
+            json(200, r#"{"id":12,"close_source_branch":true}"#),
+        ),
+        (
+            Method::Get,
+            "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/git/repositories/app/pullRequests/22?api-version=7.1",
+            json(
+                200,
+                r#"{"pullRequestId":22,"status":"active","title":"Speed up","sourceRefName":"refs/heads/fast","targetRefName":"refs/heads/main","creationDate":"2026-11-01T16:28:08Z","createdBy":{"displayName":"Ada"},"completionOptions":{"deleteSourceBranch":true}}"#,
+            ),
+        ),
+    ]);
+    let github = GitHub::new(&client);
+    assert_eq!(
+        block_on(github.deletes_branch_on_merge("t", "ada/engine", 7)),
+        Ok(Some(true))
+    );
+    assert_eq!(
+        block_on(github.deletes_branch_on_merge("t", "ada/engine", 7)),
+        Ok(None)
+    );
+    // GitHub's setting deletes the branch whatever the merge asks.
+    assert!(!github.keeps_branch_when_asked());
+    let gitlab = GitLab::new(&client);
+    assert_eq!(
+        block_on(gitlab.deletes_branch_on_merge("t", "team/engine", 4)),
+        Ok(Some(true))
+    );
+    assert_eq!(
+        block_on(gitlab.deletes_branch_on_merge("t", "team/engine", 5)),
+        Ok(Some(false))
+    );
+    assert!(gitlab.keeps_branch_when_asked());
+    let gitea = Gitea::new(&client, "codeberg.org");
+    assert_eq!(
+        block_on(gitea.deletes_branch_on_merge("t", "ada/engine", 5)),
+        Ok(Some(true))
+    );
+    let bitbucket = Bitbucket::new(&client);
+    assert_eq!(
+        block_on(bitbucket.deletes_branch_on_merge("t", "analytical/engine", 12)),
+        Ok(Some(true))
+    );
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    assert_eq!(
+        block_on(azure.deletes_branch_on_merge("t", "fabrikam/Fiber Cloud/app", 22)),
+        Ok(Some(true))
+    );
+    assert!(client.finished());
+}
+
+#[test]
+fn an_unticked_delete_branch_is_sent_so_the_host_keeps_it() {
+    let pull = "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/12";
+    let client = Recorded::new(vec![
+        (
+            Method::Put,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4/merge",
+            json(200, r#"{"iid":4}"#),
+        ),
+        (
+            Method::Post,
+            &format!("{pull}/merge"),
+            json(200, r#"{"id":12}"#),
+        ),
+    ]);
+    let keep = MergeOptions::new(MergeMethod::Merge);
+    block_on(GitLab::new(&client).merge_pull_request("t", "team/engine", 4, &keep)).unwrap();
+    // Left out, the merge request's own "Delete source branch" decides.
+    assert_eq!(body(&client, 0)["should_remove_source_branch"], false);
+    block_on(Bitbucket::new(&client).merge_pull_request("t", "analytical/engine", 12, &keep))
+        .unwrap();
+    // Left out, the pull request's own "Close source branch" decides.
+    assert_eq!(body(&client, 1)["close_source_branch"], false);
     assert!(client.finished());
 }

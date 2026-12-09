@@ -913,8 +913,16 @@ pub struct HostedView {
     merge_method: MergeMethod,
     /// The commit message being written for a merge.
     merge_message: Option<MergeMessage>,
-    /// Whether merging deletes the pull request's branch.
-    branch_after_merge: merge_options::AfterMerge,
+    /// Delete branch as someone ticked or unticked it, for the pull
+    /// request by number; until then it shows the host's own setting.
+    delete_choice: Option<(u64, bool)>,
+    /// What each pull request's host does with its branch by its own
+    /// setting, once read.
+    branch_settings: std::collections::HashMap<u64, merge_options::BranchSetting>,
+    /// The repository's own setting, once read, on a host where it is the
+    /// repository's and not each pull request's: read once, not per pull
+    /// request.
+    repository_setting: Option<merge_options::BranchSetting>,
     /// The branch that merged while checked out here.
     merged_here: Option<MergedHere>,
     /// The switch away from a merged branch, after which Clean Up
@@ -1601,7 +1609,9 @@ impl HostedView {
             section: DetailSection::Conversation,
             merge_method: MergeMethod::Merge,
             merge_message: None,
-            branch_after_merge: merge_options::AfterMerge::KeepBranch,
+            delete_choice: None,
+            branch_settings: std::collections::HashMap::new(),
+            repository_setting: None,
             merged_here: None,
             clean_up_after: None,
             base_menu,
@@ -1742,6 +1752,9 @@ impl HostedView {
             self.merge_message = None;
             self.merged_here = None;
             self.base_menu_for = None;
+            self.delete_choice = None;
+            self.branch_settings.clear();
+            self.repository_setting = None;
             self.reload(cx);
         } else if let Some(number) = self.selected {
             // Shown again: its merge may have moved on meanwhile.

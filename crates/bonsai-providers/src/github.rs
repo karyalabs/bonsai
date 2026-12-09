@@ -11,10 +11,10 @@ use crate::{
     FileViews, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
     ItemState, KeyUse, Label, LastReview, LineComment, LineTarget, MergeMethod, MergeOptions,
     Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll,
-    NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS,
-    Reaction, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
-    RepositoryScope, Request, Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict,
-    Workflow, form_encode, path_on_host, percent_encode,
+    NotificationSubject, Page, PendingApproval, Person, Provider, ProviderKind, PullCommit,
+    PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
+    RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs, StateFilter,
+    TimelineEvent, Verdict, Workflow, form_encode, path_on_host, percent_encode,
     token::{self, Expiry, TokenInfo, TokenKind},
     types::{image_bytes, image_request},
     url_on_host,
@@ -1911,6 +1911,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 .workflow_runs
                 .into_iter()
                 .map(|run| CiRun {
+                    awaiting_approval: run.status == "waiting",
                     id: run.id,
                     state: run_state(&run.status, run.conclusion.as_deref()),
                     title: run
@@ -2060,6 +2061,83 @@ impl<C: HttpClient> Provider for GitHub<C> {
         Box::pin(async move {
             let url = format!("{}/actions/runs/{id}/cancel", self.repo_url(full_name)?);
             self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
+        })
+    }
+
+    fn can_approve_deployments(&self) -> bool {
+        true
+    }
+
+    /// The environments a run waits on (`GET .../pending_deployments`),
+    /// with whether this account is one of their required reviewers.
+    fn pending_approvals<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<PendingApproval>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/runs/{run}/pending_deployments",
+                self.repo_url(full_name)?
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let pending: Vec<PendingDeployment> = self.parse(&response.body)?;
+            Ok(pending
+                .into_iter()
+                .map(|deployment| PendingApproval {
+                    id: deployment.environment.id.to_string(),
+                    environment: deployment.environment.name,
+                    can_approve: Some(deployment.current_user_can_approve),
+                    reviewers: deployment
+                        .reviewers
+                        .into_iter()
+                        .filter_map(|r| {
+                            let who = r.reviewer?;
+                            who.login.or(who.slug).or(who.name)
+                        })
+                        .collect(),
+                })
+                .collect())
+        })
+    }
+
+    /// `POST .../pending_deployments` with the environments' ids, which
+    /// GitHub requires a comment for, if empty.
+    fn review_deployments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+        approvals: &'a [PendingApproval],
+        approve: bool,
+        comment: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Never a different set than the one shown: an id that isn't
+            // an environment's stops it.
+            let ids = approvals
+                .iter()
+                .map(|a| a.id.parse::<u64>().map_err(|_| Error::NotFound))
+                .collect::<Result<Vec<u64>>>()?;
+            if ids.is_empty() {
+                return Err(Error::NotFound);
+            }
+            let url = format!(
+                "{}/actions/runs/{run}/pending_deployments",
+                self.repo_url(full_name)?
+            );
+            let body = json!({
+                "environment_ids": ids,
+                "state": if approve { "approved" } else { "rejected" },
+                "comment": comment.trim(),
+            });
+            self.send(
+                Request::post(url, body.to_string()).header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
             Ok(())
         })
     }
@@ -2317,6 +2395,35 @@ impl<C: HttpClient> Provider for GitHub<C> {
             .await?;
             Ok(())
         })
+    }
+
+    /// The repository's "Automatically delete head branches"
+    /// (`delete_branch_on_merge`), which GitHub shows only to accounts
+    /// that can push.
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async move {
+            let response = self
+                .send(Request::get(self.repo_url(full_name)?), Some(token))
+                .await?;
+            let repo: serde_json::Value = self.parse(&response.body)?;
+            Ok(repo
+                .get("delete_branch_on_merge")
+                .and_then(serde_json::Value::as_bool))
+        })
+    }
+
+    fn branch_setting_is_repository_wide(&self) -> bool {
+        true
+    }
+
+    /// The merge API can't override the repository's setting.
+    fn keeps_branch_when_asked(&self) -> bool {
+        false
     }
 
     fn merge_readiness<'a>(
@@ -3470,6 +3577,36 @@ fn run_state(status: &str, conclusion: Option<&str>) -> CheckState {
         ("completed", _) => CheckState::Skipped,
         _ => CheckState::Pending,
     }
+}
+
+/// An environment a workflow run waits on.
+#[derive(Deserialize)]
+struct PendingDeployment {
+    environment: PendingEnvironment,
+    #[serde(default)]
+    current_user_can_approve: bool,
+    #[serde(default)]
+    reviewers: Vec<DeploymentReviewer>,
+}
+
+#[derive(Deserialize)]
+struct PendingEnvironment {
+    id: u64,
+    #[serde(default)]
+    name: String,
+}
+
+/// A user (`login`) or team (`slug`, `name`) who may approve.
+#[derive(Deserialize)]
+struct DeploymentReviewer {
+    reviewer: Option<ReviewerName>,
+}
+
+#[derive(Deserialize)]
+struct ReviewerName {
+    login: Option<String>,
+    slug: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -56,6 +56,7 @@ impl HostedView {
         }
         self.readiness.insert(number, Readiness::Loading);
         self.fetch_readiness(number, cx);
+        self.load_branch_setting(number, cx);
     }
 
     /// Asks again, keeping what was said until the answer comes.

@@ -522,6 +522,7 @@ impl Pipeline {
         };
         let pattern = text("/selector/pattern");
         CiRun {
+            awaiting_approval: false,
             id: self.build_number,
             state: pipeline_state(&self.state),
             name: if pattern.is_empty() {
@@ -863,10 +864,9 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             {
                 body["message"] = json!(message);
             }
-            // Left out, the pull request's own setting decides.
-            if options.delete_branch {
-                body["close_source_branch"] = json!(true);
-            }
+            // Sent either way: left out, the pull request's own "Close
+            // source branch" (`close_source_branch`) decides.
+            body["close_source_branch"] = json!(options.delete_branch);
             self.send(
                 Request::post(format!("{url}/merge"), body.to_string())
                     .header("Content-Type", "application/json"),
@@ -874,6 +874,27 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             )
             .await?;
             Ok(None)
+        })
+    }
+
+    /// The pull request's "Close source branch after the pull request is
+    /// merged" (`close_source_branch`), which its author ticks or the
+    /// repository's default sets.
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async move {
+            let url = format!("{}/pullrequests/{number}", repo_url(full_name)?);
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let pull: Value = parse(&response.body)?;
+            Ok(Some(
+                pull.get("close_source_branch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ))
         })
     }
 

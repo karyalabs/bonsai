@@ -386,10 +386,9 @@ fn merge_body(options: &MergeOptions) -> serde_json::Value {
             body["MergeMessageField"] = json!(message.trim());
         }
     }
-    // Left out, the repository's own default decides.
-    if options.delete_branch {
-        body["delete_branch_after_merge"] = json!(true);
-    }
+    // Sent either way: left out, the repository's own default
+    // (`default_delete_branch_after_merge`) decides.
+    body["delete_branch_after_merge"] = json!(options.delete_branch);
     if let Some(sha) = &options.expected_head {
         body["head_commit_id"] = json!(sha);
     }
@@ -1410,6 +1409,29 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    /// The repository's "Delete pull request branch after merge by
+    /// default" (`default_delete_branch_after_merge`).
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async move {
+            let response = self
+                .send(Request::get(self.repo_url(full_name)?), Some(token))
+                .await?;
+            let repo: serde_json::Value = self.parse(&response.body)?;
+            Ok(repo
+                .get("default_delete_branch_after_merge")
+                .and_then(serde_json::Value::as_bool))
+        })
+    }
+
+    fn branch_setting_is_repository_wide(&self) -> bool {
+        true
+    }
+
     fn merge_readiness<'a>(
         &'a self,
         token: &'a str,
@@ -2140,6 +2162,7 @@ fn runs_from_tasks(tasks: Vec<ActionTask>) -> Vec<CiRun> {
         };
         runs.push((
             CiRun {
+                awaiting_approval: false,
                 id: task.run_number,
                 name: task.workflow_id.unwrap_or_else(|| "Workflow".into()),
                 title: task.display_title.unwrap_or_default(),
@@ -2226,6 +2249,7 @@ impl ActionRun {
             .unwrap_or("Workflow")
             .to_owned();
         CiRun {
+            awaiting_approval: false,
             id: self.id,
             state: action_state(&self.status, self.conclusion.as_deref()),
             title: self

@@ -1195,9 +1195,11 @@ fn drafts_and_auto_completes_pull_requests() {
         sent["autoCompleteSetBy"]["id"],
         "d6245f20-2af8-44f4-9451-8107cb2767db"
     );
-    // The strategy picked, and the options set on Azure DevOps kept.
+    // The strategy picked, deleting the branch as chosen (Bonsai's box
+    // starts from the pull request's own setting), and the other options
+    // set on Azure DevOps kept.
     assert_eq!(sent["completionOptions"]["mergeStrategy"], "squash");
-    assert_eq!(sent["completionOptions"]["deleteSourceBranch"], true);
+    assert_eq!(sent["completionOptions"]["deleteSourceBranch"], false);
     assert_eq!(sent["completionOptions"]["mergeCommitMessage"], "Ship it");
     // Never over the policies auto-complete waits for.
     assert!(sent["completionOptions"].get("bypassPolicy").is_none());

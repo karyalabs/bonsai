@@ -298,7 +298,13 @@ The list's filter matches the loaded ones at once and, once typing
 pauses, searches the host for more of the same state (every host but Azure
 DevOps pull requests, which filter only what is loaded).
 Merging can set the commit's title and message (a squash starts as the
-title and `#number`) and delete the branch (never a fork's), and is only
+title and `#number`) and delete the branch (never a fork's). Delete
+branch starts as the host's own setting for that pull request would
+leave it (GitHub's and Gitea's repository setting, GitLab's merge
+request's, Bitbucket's pull request's, Azure DevOps's completion
+options), and the merge says either way, so it does what the box shows;
+only GitHub's repository setting deletes the branch whatever the merge
+says, and the box says so. Merging is only
 for the head commit shown: if the branch has moved on since, the host
 refuses and Bonsai reads the pull request again. Its base branch can be
 changed from the remote's branches in its header.
@@ -317,6 +323,17 @@ _Avoid_: Parameter (except on Azure DevOps), argument
 A GitLab job that waits for someone to start it (`when: manual`), such as
 a deploy. CI Runs shows it as waiting to be run by hand, with Run.
 _Avoid_: Skipped, blocked
+
+**Deployment approval**:
+A CI run held before it deploys to a protected environment until a
+reviewer approves it: a GitHub environment's required reviewers, a
+GitLab protected environment's approval rules (Premium) or an Azure
+Pipelines approval check. CI Runs shows such a run as "Waiting for
+approval: production" with who may approve, and Approve and Deploy or
+Reject send the decision with a comment. On GitLab a deploy job that
+waits to be run by hand still needs Run afterwards. Gitea, Forgejo and
+Bitbucket have no such API.
+_Avoid_: Gate, sign-off, review (that's a pull request's)
 
 **Line comment**:
 A review comment on a pull request's diff, under the line it's on. On
