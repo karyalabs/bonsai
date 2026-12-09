@@ -483,7 +483,7 @@ impl Repository {
 
 /// `refs/remotes/origin/main` as `origin/main`, `refs/heads/main` as
 /// `main`; anything else as it is.
-fn short_ref(full: &str) -> &str {
+pub(crate) fn short_ref(full: &str) -> &str {
     full.strip_prefix("refs/remotes/")
         .or_else(|| full.strip_prefix("refs/heads/"))
         .unwrap_or(full)

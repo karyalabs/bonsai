@@ -522,3 +522,38 @@ fn sends_push_options_when_the_remote_accepts_them() {
     let split = PushRequest::new("origin", "main").with_options(vec!["a\nb".to_owned()]);
     assert!(s.a.push(&split, None, None).is_err());
 }
+
+#[test]
+fn pushes_up_to_a_commit_keeping_later_ones_local() {
+    let s = setup();
+    commit(s.a.root(), "two.txt", "2");
+    let two = run(s.a.root(), &["rev-parse", "HEAD"]).trim().to_owned();
+    commit(s.a.root(), "three.txt", "3");
+    assert_eq!(upstream(&s.a, "main"), Some(("origin/main".into(), 2, 0)));
+
+    s.a.push_up_to("main", &two, None, None).unwrap();
+    assert_eq!(
+        run(&s.remote, &["rev-parse", "refs/heads/main"]).trim(),
+        two
+    );
+    assert_eq!(upstream(&s.a, "main"), Some(("origin/main".into(), 1, 0)));
+
+    // A commit not on the branch, and an upstream that moved on.
+    run(s.a.root(), &["switch", "-qc", "side", "HEAD~2"]);
+    commit(s.a.root(), "side.txt", "s");
+    let side = run(s.a.root(), &["rev-parse", "HEAD"]).trim().to_owned();
+    run(s.a.root(), &["switch", "-q", "main"]);
+    assert!(s.a.push_up_to("main", &side, None, None).is_err());
+
+    commit(s.b.root(), "other.txt", "o");
+    run(s.b.root(), &["pull", "-q", "--no-rebase"]);
+    s.b.push(&PushRequest::new("origin", "main"), None, None)
+        .unwrap();
+    s.a.fetch(None, true, None, None).unwrap();
+    let head = run(s.a.root(), &["rev-parse", "HEAD"]).trim().to_owned();
+    let refused = s.a.push_up_to("main", &head, None, None).unwrap_err();
+    assert!(refused.to_string().contains("Pull first"), "{refused}");
+
+    // A branch that tracks nothing.
+    assert!(s.a.push_up_to("side", &side, None, None).is_err());
+}

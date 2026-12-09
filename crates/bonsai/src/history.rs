@@ -1939,6 +1939,54 @@ impl HistoryView {
             .is_some_and(|head| on_linear_line(&self.commits, &head.oid, oid))
     }
 
+    /// Push Up to Here, for an unpushed commit before the tip of the
+    /// current branch, when its upstream has nothing the branch lacks.
+    fn push_up_to_item(&mut self, commit: &CommitInfo, cx: &mut Context<Self>) -> Option<MenuItem> {
+        let snapshot = self.model.read(cx).snapshot()?;
+        let head = snapshot.branches.iter().find(|b| b.is_head)?.clone();
+        let tracking = head
+            .upstream
+            .clone()
+            .filter(|t| !t.gone && t.behind == 0 && t.ahead > 1)?;
+        if commit.oid == head.oid
+            || !self.unpushed_commits(cx).contains(&commit.oid)
+            || !self.on_own_line(&commit.oid, cx)
+        {
+            return None;
+        }
+        let later = commits_from(&self.commits, &head.oid, &commit.oid)?.checked_sub(1)?;
+        let sent = usize::try_from(tracking.ahead).ok()?.checked_sub(later)?;
+        let this = cx.entity().downgrade();
+        let oid = commit.oid.clone();
+        Some(
+            MenuItem::new("history.push-up-to", "Push Up to Here")
+                .icon(LucideIcon::ArrowUpToLine)
+                .description(format!(
+                    "Sends {} to {}; {} stay{} local",
+                    commit_count(sent),
+                    tracking.name,
+                    commit_count(later),
+                    if later == 1 { "s" } else { "" }
+                ))
+                .on_click(with_this(&this, move |view, cx| {
+                    view.push_up_to(head.name.clone(), oid.clone(), sent, cx);
+                })),
+        )
+    }
+
+    /// Pushes `branch`'s commits up to `oid` to its upstream.
+    pub fn push_up_to(&mut self, branch: String, oid: Oid, count: usize, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("Push {} of {branch}", commit_count(count)),
+                move |repository, progress, cancel| {
+                    repository.push_up_to(&branch, oid.as_str(), Some(progress), Some(cancel))
+                },
+                cx,
+            );
+        });
+    }
+
     /// Signs `oid` and the commits after it on the current branch.
     pub fn sign_from(&mut self, oid: Oid, cx: &mut Context<Self>) {
         let name = match self.line_from(&oid, cx) {
@@ -2255,6 +2303,10 @@ impl HistoryView {
                     })
                 })),
         ];
+        if let Some(item) = self.push_up_to_item(&commit, cx) {
+            // After Browse, Compare, Copy, Export and their separator.
+            items.insert(5, item);
+        }
         items.extend(self.pull_items(&commit, &this, cx));
         items.extend(crate::custom_commands::submenu(
             crate::custom_commands::CommandTarget::Commit,

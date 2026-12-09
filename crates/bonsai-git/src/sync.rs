@@ -2,7 +2,7 @@
 
 use std::{ffi::OsString, sync::Arc};
 
-use crate::{CancelToken, CloneProgress, Error, GitCommand, Repository, Result};
+use crate::{CancelToken, CloneProgress, Error, GitCommand, Repository, Result, branch::short_ref};
 
 /// How `pull` combines the upstream's commits with the current branch's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -524,6 +524,80 @@ impl Repository {
         args.push(request.remote.clone().into());
         args.push(format!("refs/heads/{}:refs/heads/{target}", request.branch).into());
         self.network(args, progress, cancel)
+    }
+
+    /// Pushes `branch`'s commits up to and including `oid` to the branch
+    /// it tracks, keeping the later ones local: `git push <remote>
+    /// <oid>:<upstream>`. Never forces.
+    ///
+    /// # Errors
+    /// Refuses when the branch tracks nothing on a remote, when `oid`
+    /// isn't on the branch, or when the upstream has commits `oid`
+    /// doesn't (pull first).
+    pub fn push_up_to(
+        &self,
+        branch: &str,
+        oid: &str,
+        progress: Option<Progress>,
+        cancel: Option<CancelToken>,
+    ) -> Result<()> {
+        let git = self.git();
+        let read = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .run_unchecked(&git.command(args.iter().copied()).cwd(self.root()))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        let is_ancestor = |a: &str, b: &str| -> Result<bool> {
+            Ok(git
+                .run_unchecked(
+                    &git.command(["merge-base", "--is-ancestor", a, b])
+                        .cwd(self.root()),
+                )?
+                .status
+                .success())
+        };
+        let local = format!("refs/heads/{branch}");
+        let remote = read(&["config", "--get", &format!("branch.{branch}.remote")])?;
+        let merge = read(&["config", "--get", &format!("branch.{branch}.merge")])?;
+        let tracking = read(&["for-each-ref", "--format=%(upstream)", &local])?;
+        if remote.is_empty() || remote == "." || !merge.starts_with("refs/heads/") {
+            return Err(Error::Refused(format!(
+                "{branch} doesn't track a branch on a remote. Push the whole branch to publish it."
+            )));
+        }
+        let commit = read(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{oid}^{{commit}}"),
+        ])?;
+        if commit.is_empty() || !is_ancestor(&commit, &local)? {
+            return Err(Error::Refused(format!(
+                "That commit isn't on {branch}, so it can't be pushed as part of it."
+            )));
+        }
+        let upstream = short_ref(&tracking);
+        if !tracking.is_empty()
+            && !read(&["rev-parse", "--verify", "--quiet", &tracking])?.is_empty()
+            && !is_ancestor(&tracking, &commit)?
+        {
+            return Err(Error::Refused(format!(
+                "{upstream} has commits that this one doesn't. Pull first, then push up to here."
+            )));
+        }
+        self.network(
+            vec![
+                "push".into(),
+                "--progress".into(),
+                "--".into(),
+                remote.into(),
+                format!("{commit}:{merge}").into(),
+            ],
+            progress,
+            cancel,
+        )
     }
 
     /// Force pushes several branches to one remote in a single atomic push,
