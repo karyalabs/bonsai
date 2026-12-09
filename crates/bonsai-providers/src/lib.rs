@@ -24,12 +24,13 @@ pub use http::{
     multipart_file, percent_encode,
 };
 pub use oauth::{Pkce, Tokens};
-pub use readiness::{MergeBlocker, MergeQueue, MergeReadiness};
+pub use readiness::{ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
 pub use remote_url::hosted_repository;
-/// Azure DevOps helpers for the app: its host, an account's organization,
+/// Azure DevOps helpers for the app: its host, an account's organization
+/// or a server's collection, where it lives,
 /// and a repository's web page.
 pub mod azure {
-    pub use crate::azure_devops::{HOST, organization, web_home};
+    pub use crate::azure_devops::{HOST, Instance, collection, organization, web_home};
 }
 pub use types::{
     Account, AnnotationLevel, AssetUpload, Capabilities, ChangedFile, Check, CheckState,

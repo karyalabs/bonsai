@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AzureDevOps, BASE, IdentityRef, PER_PAGE, VERSION, parse, parts, project_api};
+use super::{AzureDevOps, IdentityRef, PER_PAGE, VERSION, parts};
 use crate::{
     Comment, Error, HttpClient, Issue, ItemEdit, ItemQuery, ItemState, Label, NewIssue, Page,
     Request, Result, StateFilter, percent_encode,
@@ -29,33 +29,32 @@ const NEW_TYPES: [&str; 3] = ["Issue", "Bug", "Task"];
 const REPRO_STEPS: &str = "Microsoft.VSTS.TCM.ReproSteps";
 const DESCRIPTION: &str = "System.Description";
 
-/// `https://dev.azure.com/{org}/{project}`, the project's web page.
-fn project_home(full_name: &str) -> Result<String> {
-    let (org, project, _) = parts(full_name)?;
-    Ok(format!(
-        "{BASE}/{}/{}",
-        percent_encode(org),
-        percent_encode(project)
-    ))
-}
-
-/// A work item's web page.
-pub(crate) fn work_item_url(full_name: &str, id: u64) -> Result<String> {
-    Ok(format!("{}/_workitems/edit/{id}", project_home(full_name)?))
-}
-
 /// A WIQL string literal.
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
 impl<C: HttpClient> AzureDevOps<C> {
+    /// `{base}/{org}/{project}`, the project's web page.
+    fn project_home(&self, full_name: &str) -> Result<String> {
+        let (org, project, _) = parts(full_name)?;
+        Ok(format!(
+            "{}/{}/{}",
+            self.instance.base,
+            percent_encode(org),
+            percent_encode(project)
+        ))
+    }
+
     /// The project's work item types that are in use.
     async fn work_item_types(&self, token: &str, full_name: &str) -> Result<Vec<WorkItemType>> {
         let list: super::List<WorkItemType> = self
             .get(
                 token,
-                format!("{}/wit/workitemtypes?{VERSION}", project_api(full_name)?),
+                format!(
+                    "{}/wit/workitemtypes?{VERSION}",
+                    self.project_api(full_name)?
+                ),
             )
             .await?;
         Ok(list.value.into_iter().filter(|t| !t.is_disabled).collect())
@@ -118,18 +117,19 @@ impl<C: HttpClient> AzureDevOps<C> {
                 token,
                 format!(
                     "{}/wit/workitems?ids={}&errorPolicy=omit&{VERSION}",
-                    project_api(full_name)?,
+                    self.project_api(full_name)?,
                     ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
                 ),
             )
             .await?;
         // In the query's order; ones that went away since are left out.
+        let home = self.project_home(full_name)?;
         let mut items: Vec<Issue> = Vec::with_capacity(ids.len());
         let mut found: Vec<WorkItem> = list.value.into_iter().flatten().collect();
         for id in ids {
             if let Some(index) = found.iter().position(|w| w.id == id) {
                 let item = found.swap_remove(index);
-                items.push(item.into_issue(full_name, &states)?);
+                items.push(item.into_issue(&home, &states));
             }
         }
         Ok(Page { items, next })
@@ -151,7 +151,10 @@ impl<C: HttpClient> AzureDevOps<C> {
         self.send_json(
             Request::post,
             token,
-            format!("{}/wit/wiql?$top={MOST}&{VERSION}", project_api(full_name)?),
+            format!(
+                "{}/wit/wiql?$top={MOST}&{VERSION}",
+                self.project_api(full_name)?
+            ),
             &json!({ "query": wiql }),
         )
         .await
@@ -160,7 +163,10 @@ impl<C: HttpClient> AzureDevOps<C> {
     async fn work_item(&self, token: &str, full_name: &str, id: u64) -> Result<WorkItem> {
         self.get(
             token,
-            format!("{}/wit/workitems/{id}?{VERSION}", project_api(full_name)?),
+            format!(
+                "{}/wit/workitems/{id}?{VERSION}",
+                self.project_api(full_name)?
+            ),
         )
         .await
     }
@@ -187,7 +193,7 @@ impl<C: HttpClient> AzureDevOps<C> {
                 "application/json",
             )
             .await?;
-        parse(&response.body)
+        self.parse(&response.body)
     }
 
     pub(super) async fn work_item_comments(
@@ -201,7 +207,7 @@ impl<C: HttpClient> AzureDevOps<C> {
                 token,
                 format!(
                     "{}/wit/workItems/{id}/comments?$top=100&order=asc&{COMMENTS_VERSION}",
-                    project_api(full_name)?
+                    self.project_api(full_name)?
                 ),
             )
             .await?;
@@ -230,7 +236,7 @@ impl<C: HttpClient> AzureDevOps<C> {
                 token,
                 format!(
                     "{}/wit/workItems/{id}/comments?{ADD_COMMENT_VERSION}",
-                    project_api(full_name)?
+                    self.project_api(full_name)?
                 ),
                 &json!({ "text": html }),
             )
@@ -278,14 +284,14 @@ impl<C: HttpClient> AzureDevOps<C> {
                 token,
                 format!(
                     "{}/wit/workitems/${}?{VERSION}",
-                    project_api(full_name)?,
+                    self.project_api(full_name)?,
                     percent_encode(&kind.name)
                 ),
                 true,
                 &Value::Array(operations),
             )
             .await?;
-        item.into_issue(full_name, &States::of(&types))
+        Ok(item.into_issue(&self.project_home(full_name)?, &States::of(&types)))
     }
 
     /// Moves a work item to its type's first Completed state, or back to
@@ -314,7 +320,10 @@ impl<C: HttpClient> AzureDevOps<C> {
             })?;
         self.patch_work_item(
             token,
-            format!("{}/wit/workitems/{id}?{VERSION}", project_api(full_name)?),
+            format!(
+                "{}/wit/workitems/{id}?{VERSION}",
+                self.project_api(full_name)?
+            ),
             false,
             &json!([{ "op": "add", "path": "/fields/System.State", "value": state }]),
         )
@@ -341,7 +350,10 @@ impl<C: HttpClient> AzureDevOps<C> {
         };
         self.patch_work_item(
             token,
-            format!("{}/wit/workitems/{id}?{VERSION}", project_api(full_name)?),
+            format!(
+                "{}/wit/workitems/{id}?{VERSION}",
+                self.project_api(full_name)?
+            ),
             false,
             &json!([{ "op": "add", "path": "/fields/System.Title", "value": title }]),
         )
@@ -442,10 +454,11 @@ impl WorkItem {
         Some(if markdown { text } else { html_text(&text) })
     }
 
-    fn into_issue(self, full_name: &str, states: &States) -> Result<Issue> {
+    /// `project` is the project's web page.
+    fn into_issue(self, project: &str, states: &States) -> Issue {
         let state = self.text("System.State").unwrap_or_default();
         let closed = states.done.contains(&state);
-        Ok(Issue {
+        Issue {
             number: self.id,
             title: self.text("System.Title").unwrap_or_default(),
             body: self
@@ -490,8 +503,8 @@ impl WorkItem {
                 .and_then(|n| u32::try_from(n).ok()),
             created_at: self.text("System.CreatedDate").unwrap_or_default(),
             updated_at: self.text("System.ChangedDate").unwrap_or_default(),
-            web_url: work_item_url(full_name, self.id)?,
-        })
+            web_url: format!("{project}/_workitems/edit/{}", self.id),
+        }
     }
 }
 

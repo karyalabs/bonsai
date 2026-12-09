@@ -54,7 +54,19 @@ API features.
   in the URL is declined with exit code 1, so Git reports it could not read
   a credential. An Azure DevOps organization's older address,
   `{org}.visualstudio.com`, is answered with the token of the
-  `dev.azure.com` account for that organization, and no other. Credential helpers run before askpass, as Git orders them.
+  `dev.azure.com` account for that organization, and no other. An Azure
+  DevOps Server account is answered for its exact host and port, with the
+  collection's name as the Git user; two collections on one server need
+  the user in the URL. Credential helpers run before askpass, as Git
+  orders them.
+- An Azure DevOps Server account stores its collection URL as its API URL
+  and its `host[:port]` as its host. Its remotes are recognised only
+  against a connected collection (any `/_git/` URL elsewhere stays a plain
+  remote), over HTTPS with the server's path, or over SSH with or without
+  it. Requests ask for REST 7.1; a server that refuses it
+  (`VssVersionOutOfRangeException`, Server 2020 has 6.0 and 2022 7.0) is
+  asked again with the version it names, or the next older one, and the
+  provider keeps that version for later requests.
 - Large request bodies, such as release assets, are a `FileBody` (a path)
   sent with `HttpClient::upload`. The app's curl client streams the file
   from disk (`upload-file` for a raw body, `form` for multipart); a client

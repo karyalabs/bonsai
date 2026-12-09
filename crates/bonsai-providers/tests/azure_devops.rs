@@ -906,3 +906,154 @@ fn opens_a_bug_with_repro_steps_where_there_is_no_issue_type() {
     );
     assert!(client.finished());
 }
+
+/// Azure DevOps Server 2020's answer to a REST version newer than its own.
+const TOO_NEW: &str = r#"{"$id":"1","innerException":null,"message":"The requested REST API version of 7.1 is out of range for this server. The latest REST API version this server supports is 6.0.","typeName":"Microsoft.VisualStudio.Services.WebApi.VssVersionOutOfRangeException, Microsoft.VisualStudio.Services.WebApi","typeKey":"VssVersionOutOfRangeException","errorCode":0,"eventId":3000}"#;
+
+const SERVER_ME: &str = r#"{"authenticatedUser":{"id":"0d1a3b5c-7e9f-4a2b-8c4d-6e8f0a2b4c6d","descriptor":"System.Security.Principal.WindowsIdentity;S-1-5-21-1","providerDisplayName":"Ada Lovelace","isActive":true,"properties":{"Account":{"$type":"System.String","$value":"FABRIKAM\\ada"}}},"instanceId":"c2a9e1f4-0b4e-4f0a-9d0c-5c1d4b3e2a10","deploymentType":"onPremises"}"#;
+
+#[test]
+fn signs_in_to_a_server_collection_and_falls_back_to_its_rest_version() {
+    let base = "https://tfs.fabrikam.example/tfs/DefaultCollection";
+    let repo = format!("{base}/Fiber/_apis/git/repositories/app");
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://tfs.fabrikam.example/tfs/DefaultCollection/_apis/connectionData",
+            json(200, SERVER_ME),
+        ),
+        // 7.1 is refused once; the version the server names is kept.
+        (
+            Method::Get,
+            "https://tfs.fabrikam.example/tfs/DefaultCollection/_apis/git/repositories?api-version=7.1",
+            json(400, TOO_NEW),
+        ),
+        (
+            Method::Get,
+            "https://tfs.fabrikam.example/tfs/DefaultCollection/_apis/git/repositories?api-version=6.0",
+            json(
+                200,
+                r#"{"count":1,"value":[{"id":"5febef5a","name":"app","project":{"id":"6ce954b1","name":"Fiber","state":"wellFormed"},"defaultBranch":"refs/heads/main","remoteUrl":"https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber/_git/app","sshUrl":"ssh://tfs.fabrikam.example:22/tfs/DefaultCollection/Fiber/_git/app"}]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &format!(
+                "{repo}/pullrequests?searchCriteria.status=active&$top=50&$skip=0&api-version=6.0"
+            ),
+            json(
+                200,
+                &format!(
+                    r#"{{"count":1,"value":[{}]}}"#,
+                    pull(7, "Fiber speeds", "active", false)
+                ),
+            ),
+        ),
+        // A preview API drops to the server's version, still a preview.
+        (
+            Method::Get,
+            &format!(
+                "{base}/Fiber/_apis/wit/workItems/3/comments?$top=100&order=asc&api-version=6.0-preview"
+            ),
+            json(200, r#"{"totalCount":0,"count":0,"comments":[]}"#),
+        ),
+        // The next provider for the server starts from what it said.
+        (
+            Method::Get,
+            &format!("{repo}?api-version=6.0"),
+            json(404, ""),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "tfs.fabrikam.example/tfs/DefaultCollection");
+    let account = block_on(azure.current_user("pat")).unwrap();
+    assert_eq!(account.host, "tfs.fabrikam.example");
+    assert_eq!(account.api_url, base);
+    assert_eq!(account.username, "FABRIKAM\\ada");
+    assert_eq!(azure.git_username(&account), "DefaultCollection");
+    assert_eq!(
+        client.requests()[0].header_value("Authorization"),
+        Some("Basic OnBhdA==")
+    );
+
+    let page = block_on(azure.repositories(
+        "pat",
+        &RepositoryQuery {
+            search: String::new(),
+            cursor: None,
+        },
+    ))
+    .unwrap();
+    let found = &page.items[0];
+    assert_eq!(found.full_name, "DefaultCollection/Fiber/app");
+    assert_eq!(
+        found.web_url,
+        "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber/_git/app"
+    );
+
+    let pulls = block_on(azure.pull_requests(
+        "pat",
+        "DefaultCollection/Fiber/app",
+        &ItemQuery {
+            state: StateFilter::Open,
+            cursor: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(pulls.items[0].number, 7);
+    assert_eq!(
+        pulls.items[0].web_url,
+        "https://tfs.fabrikam.example/tfs/DefaultCollection/Fiber/_git/app/pullrequest/7"
+    );
+
+    let comments =
+        block_on(azure.comments("pat", "DefaultCollection/Fiber/app", ItemKind::Issue, 3)).unwrap();
+    assert_eq!(comments.len(), 0);
+
+    let again = AzureDevOps::new(&client, "tfs.fabrikam.example/tfs/DefaultCollection");
+    assert!(matches!(
+        block_on(again.repository("pat", "DefaultCollection/Fiber/app")),
+        Err(Error::NotFound)
+    ));
+    assert!(client.finished());
+}
+
+#[test]
+fn steps_down_when_the_server_names_no_version() {
+    let base = "https://devops.example.com:8443/Projects";
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://devops.example.com:8443/Projects/_apis/git/repositories?api-version=7.1",
+            json(
+                400,
+                r#"{"message":"The request matched route git/repositories, but the requested REST API version 7.1 was outside the valid version range for this route.","typeKey":"VssVersionOutOfRangeException"}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://devops.example.com:8443/Projects/_apis/git/repositories?api-version=7.0",
+            json(200, r#"{"count":0,"value":[]}"#),
+        ),
+        // Unauthorized names the server.
+        (
+            Method::Get,
+            "https://devops.example.com:8443/Projects/_apis/connectionData",
+            json(401, ""),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, &format!("{base}/"));
+    let page = block_on(azure.repositories(
+        "pat",
+        &RepositoryQuery {
+            search: String::new(),
+            cursor: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(page.items.len(), 0);
+    assert!(matches!(
+        block_on(azure.current_user("pat")),
+        Err(Error::Unauthorized(host)) if host == "devops.example.com:8443"
+    ));
+    assert!(client.finished());
+}

@@ -231,7 +231,11 @@ A Git hosting service Bonsai speaks to over its API: GitHub, GitLab,
 Bitbucket, Gitea or Azure DevOps. A remote on any other server is a plain
 remote with no provider. An Azure DevOps repository is named
 `organization/project/repository`, and its account remembers the
-organization it lists repositories from. Its Issues are the project's
+organization it lists repositories from. On Azure DevOps Server (a
+company's own, connected with its collection URL such as
+`https://tfs.example.com/tfs/DefaultCollection`) the collection stands in
+for the organization, and only remotes in a connected collection are its
+repositories. Its Issues are the project's
 Azure Boards work items, and `#12` there names work item 12. Bitbucket
 has no issue tracker, so Bonsai offers no New Issue for it.
 _Avoid_: Host, integration, forge
