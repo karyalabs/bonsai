@@ -127,6 +127,29 @@ impl Repository {
         self.run_args(args)
     }
 
+    /// Switches to a new branch `name` with no history: its first commit
+    /// will have no parents, and the branch exists once that's made. With
+    /// `keep_files`, HEAD's files are staged, ready to be that first
+    /// commit, and uncommitted changes stay as they are. Without it the
+    /// branch starts with nothing tracked, and Git refuses while tracked
+    /// files have changes it would lose. Untracked files stay either way.
+    ///
+    /// # Errors
+    /// When a merge, rebase, bisect or the like is in progress, the branch
+    /// exists, or Git refuses to switch.
+    pub fn create_orphan_branch(&self, name: &str, keep_files: bool) -> Result<()> {
+        if self.in_progress().is_some() {
+            return Err(Error::Refused(
+                "Finish or stop the merge, rebase or bisect in progress first.".to_owned(),
+            ));
+        }
+        if keep_files {
+            self.run_args(["checkout", "-q", "--orphan", name])
+        } else {
+            self.run_args(["switch", "-q", "--orphan", name])
+        }
+    }
+
     pub fn rename_branch(&self, old: &str, new: &str) -> Result<()> {
         self.run_args(["branch", "-m", "--", old, new])
     }
