@@ -199,6 +199,9 @@ pub struct Workspace {
     /// pages' sign-in state.
     connected: std::cell::RefCell<Option<(Instant, Vec<crate::accounts::Connected>)>>,
     palette_suggestions: Vec<palette::Suggestion>,
+    /// Commands the palette leaves out for the active repository, such as
+    /// New Issue on a host with no issue tracker.
+    palette_hidden: Vec<&'static str>,
     clone_handle: DialogHandle,
     clone: Option<Entity<CloneDialog>>,
     clone_events: Option<Subscription>,
@@ -317,6 +320,7 @@ impl Workspace {
             palette_generation: 0,
             connected: std::cell::RefCell::new(None),
             palette_suggestions: Vec::new(),
+            palette_hidden: Vec::new(),
             clone_handle: DialogHandle::new(false),
             clone: None,
             clone_events: None,
@@ -2239,7 +2243,7 @@ impl Workspace {
             cx.open_url(&web.home);
         } else {
             self.message =
-                Some("This repository has no remote on GitHub, GitLab, Bitbucket or Gitea.".into());
+                Some("This repository has no remote on GitHub, GitLab, Bitbucket, Gitea or Azure DevOps.".into());
             cx.notify();
         }
     }
@@ -2510,6 +2514,19 @@ impl Workspace {
             return;
         };
         let env = self.hosted_env();
+        if !crate::accounts::account_provider(&target.connected.account, env.client.clone())
+            .has_issues()
+        {
+            self.message = Some(
+                format!(
+                    "{} has no issue tracker.",
+                    target.connected.account.kind.name()
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
         let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
         let root = self.tabs[self.active]
             .model
@@ -2920,6 +2937,10 @@ impl Workspace {
             })
         });
         self.palette_suggestions = palette::suggestions(snapshot.as_ref(), hosted);
+        self.palette_hidden = snapshot
+            .as_ref()
+            .map(|s| hidden_commands(s, cx))
+            .unwrap_or_default();
         self.palette_generation += 1;
         self.palette.open(window, cx);
         cx.notify();
@@ -4020,7 +4041,8 @@ impl Workspace {
                     .get(self.active)
                     .map(|tab| tab.title.clone())
                     .unwrap_or_default();
-                tools_hub::render(name, hosted, cx).into_any_element()
+                let hidden = hidden_commands(snapshot, cx);
+                tools_hub::render(name, hosted, &hidden, cx).into_any_element()
             }
             (Section::Inbox, Some(_), _) => match self.inbox_view() {
                 Some(view) => view.into_any_element(),
@@ -4489,12 +4511,13 @@ impl Workspace {
             self.palette_generation
         ));
         let suggestions = self.palette_suggestions.clone();
+        let hidden = self.palette_hidden.clone();
         dialog_with(
             "workspace.palette",
             &self.palette,
             move |window, cx| {
                 let state = window.use_keyed_state(key.clone(), cx, |window, cx| {
-                    let items = palette::items(&suggestions);
+                    let items = palette::items(&suggestions, &hidden);
                     let state = cx.new(|cx| CommandState::new(items, window, cx));
                     let handle = handle.clone();
                     let workspace = workspace.clone();
@@ -4708,12 +4731,22 @@ pub fn split_message(message: &str) -> (String, String) {
 }
 
 /// The sidebar heading for a hosting service's places, by its host.
+/// Commands that don't apply to the repository's host: New Issue where it
+/// has no issue tracker.
+fn hidden_commands(snapshot: &Snapshot, cx: &gpui_kit::App) -> Vec<&'static str> {
+    match crate::web::repository_web(snapshot, cx) {
+        Some(web) if !crate::accounts::has_issues(web.kind) => vec!["repository.new-issue"],
+        _ => Vec::new(),
+    }
+}
+
 fn host_label(host: &str) -> SharedString {
     match host {
         "github.com" => "GitHub".into(),
         "gitlab.com" => "GitLab".into(),
         "bitbucket.org" => "Bitbucket".into(),
         "codeberg.org" => "Codeberg".into(),
+        "dev.azure.com" => "Azure DevOps".into(),
         other => SharedString::from(other.to_owned()),
     }
 }
@@ -5059,7 +5092,7 @@ fn welcome_highlights(c: &UiColors) -> impl IntoElement + use<> {
                 .child(card(
                     LucideIcon::GitPullRequest,
                     "Pull requests, issues and CI",
-                    "Review, merge and rerun without leaving the app, on GitHub, GitLab, Bitbucket or Gitea.",
+                    "Review, merge and rerun without leaving the app, on GitHub, GitLab, Bitbucket, Gitea or Azure DevOps.",
                 )),
         )
 }

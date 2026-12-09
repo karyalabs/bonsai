@@ -12,6 +12,8 @@ pub enum ProviderKind {
     Bitbucket,
     /// Gitea or Forgejo, such as Codeberg.
     Gitea,
+    /// Azure DevOps Services (`dev.azure.com`).
+    AzureDevOps,
 }
 
 impl ProviderKind {
@@ -22,6 +24,7 @@ impl ProviderKind {
             Self::GitLab => "GitLab",
             Self::Bitbucket => "Bitbucket",
             Self::Gitea => "Gitea",
+            Self::AzureDevOps => "Azure DevOps",
         }
     }
 }
@@ -921,6 +924,12 @@ pub trait Provider: Send + Sync {
         new: &'a NewIssue,
     ) -> BoxFuture<'a, Result<Issue>>;
 
+    /// Whether the host has an issue tracker to list and open issues in:
+    /// Bitbucket Cloud no longer does.
+    fn has_issues(&self) -> bool {
+        true
+    }
+
     /// Whether the host has releases: GitHub and GitLab do, Bitbucket
     /// doesn't.
     fn supports_releases(&self) -> bool {
@@ -1151,6 +1160,19 @@ pub trait Provider: Send + Sync {
         full_name: &'a str,
         sha: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Check>>>;
+
+    /// The CI checks on pull request `number`, whose head commit is `sha`.
+    /// Most hosts report them on the head commit; Azure DevOps builds a
+    /// pull request's merge with its target branch instead.
+    fn pull_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _number: u64,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Check>>> {
+        self.checks(token, full_name, sha)
+    }
 
     /// Whether failed checks can be started again from Bonsai: GitHub
     /// Actions and GitLab pipelines can.

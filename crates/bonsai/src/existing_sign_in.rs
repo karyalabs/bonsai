@@ -73,7 +73,9 @@ fn find(kind: ProviderKind, host: &str) -> Option<Found> {
         // Git's saved app passwords don't match. Git's saved credentials
         // for Gitea are often the account password, which its API doesn't
         // take as a token.
-        ProviderKind::Bitbucket | ProviderKind::Gitea => return None,
+        // Git Credential Manager keeps Azure DevOps sign-ins as Entra
+        // tokens, not the personal access tokens Bonsai's API calls take.
+        ProviderKind::Bitbucket | ProviderKind::Gitea | ProviderKind::AzureDevOps => return None,
     };
     let (source, token) = cli.or_else(|| {
         let input = format!("protocol=https\nhost={host}\n\n");

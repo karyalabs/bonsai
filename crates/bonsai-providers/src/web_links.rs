@@ -1,7 +1,9 @@
 //! Links to a repository's pages on its hosting site, for Open on GitHub
 //! and the like.
 
-use crate::{ProviderKind, http::percent_encode, remote_url::hosted_repository};
+use std::fmt::Write as _;
+
+use crate::{ProviderKind, azure_devops, http::percent_encode, remote_url::hosted_repository};
 
 /// A repository's home on GitHub, GitLab or Bitbucket.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +29,9 @@ impl WebRepository {
     pub fn from_remote(url: &str, kind: Option<ProviderKind>) -> Option<Self> {
         let (host, path) = hosted_repository(url)?;
         let kind = kind.or_else(|| {
-            if host.contains("github") {
+            if host == azure_devops::HOST {
+                Some(ProviderKind::AzureDevOps)
+            } else if host.contains("github") {
                 Some(ProviderKind::GitHub)
             } else if host.contains("gitlab") {
                 Some(ProviderKind::GitLab)
@@ -39,10 +43,18 @@ impl WebRepository {
                 None
             }
         })?;
-        Some(Self {
-            kind,
-            home: format!("https://{host}/{path}"),
-        })
+        Some(Self::hosted(kind, &host, &path))
+    }
+
+    /// The site of the repository `full_name` (as
+    /// [`hosted_repository`] names it) on `host`.
+    #[must_use]
+    pub fn hosted(kind: ProviderKind, host: &str, full_name: &str) -> Self {
+        let home = match kind {
+            ProviderKind::AzureDevOps => azure_devops::web_home(full_name),
+            _ => format!("https://{host}/{full_name}"),
+        };
+        Self { kind, home }
     }
 
     /// "Open on GitHub" and the like.
@@ -55,9 +67,10 @@ impl WebRepository {
     fn pages(&self) -> String {
         match self.kind {
             ProviderKind::GitLab => format!("{}/-", self.home),
-            ProviderKind::GitHub | ProviderKind::Bitbucket | ProviderKind::Gitea => {
-                self.home.clone()
-            }
+            ProviderKind::GitHub
+            | ProviderKind::Bitbucket
+            | ProviderKind::Gitea
+            | ProviderKind::AzureDevOps => self.home.clone(),
         }
     }
 
@@ -65,7 +78,9 @@ impl WebRepository {
     pub fn commit(&self, oid: &str) -> String {
         match self.kind {
             ProviderKind::Bitbucket => format!("{}/commits/{oid}", self.home),
-            ProviderKind::Gitea => format!("{}/commit/{oid}", self.home),
+            ProviderKind::Gitea | ProviderKind::AzureDevOps => {
+                format!("{}/commit/{oid}", self.home)
+            }
             ProviderKind::GitHub | ProviderKind::GitLab => format!("{}/commit/{oid}", self.pages()),
         }
     }
@@ -77,6 +92,7 @@ impl WebRepository {
         match self.kind {
             ProviderKind::Bitbucket => format!("{}/src/{name}", self.home),
             ProviderKind::Gitea => format!("{}/src/branch/{name}", self.home),
+            ProviderKind::AzureDevOps => format!("{}?version=GB{name}", self.home),
             ProviderKind::GitHub | ProviderKind::GitLab => format!("{}/tree/{name}", self.pages()),
         }
     }
@@ -91,6 +107,9 @@ impl WebRepository {
     /// "Copy Link to Lines" shares them. One line when they're the same.
     #[must_use]
     pub fn file_lines(&self, revision: &str, path: &str, lines: Option<(u32, u32)>) -> String {
+        if self.kind == ProviderKind::AzureDevOps {
+            return self.azure_file(revision, path, lines);
+        }
         let path = encode_path(path);
         let revision = encode_path(revision);
         let anchor = lines.map_or_else(String::new, |(first, last)| {
@@ -100,7 +119,7 @@ impl WebRepository {
                 (ProviderKind::Bitbucket, false) => format!("#lines-{first}:{last}"),
                 (_, true) => format!("#L{first}"),
                 (ProviderKind::GitLab, false) => format!("#L{first}-{last}"),
-                (ProviderKind::GitHub | ProviderKind::Gitea, false) => {
+                (ProviderKind::GitHub | ProviderKind::Gitea | ProviderKind::AzureDevOps, false) => {
                     format!("#L{first}-L{last}")
                 }
             }
@@ -118,10 +137,34 @@ impl WebRepository {
                     };
                 format!("{}/src/{kind}/{revision}/{path}{anchor}", self.home)
             }
-            ProviderKind::GitHub | ProviderKind::GitLab => {
+            ProviderKind::GitHub | ProviderKind::GitLab | ProviderKind::AzureDevOps => {
                 format!("{}/blob/{revision}/{path}{anchor}", self.pages())
             }
         }
+    }
+
+    /// Azure DevOps names the file, revision and lines in the query: `GC`
+    /// before a commit, `GB` before a branch.
+    fn azure_file(&self, revision: &str, path: &str, lines: Option<(u32, u32)>) -> String {
+        let version = if revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit()) {
+            "GC"
+        } else {
+            "GB"
+        };
+        let mut url = format!(
+            "{}?path=/{}&version={version}{}",
+            self.home,
+            encode_path(path),
+            encode_path(revision)
+        );
+        if let Some((first, last)) = lines {
+            let (first, last) = (first.min(last), first.max(last));
+            let _ = write!(
+                url,
+                "&line={first}&lineEnd={last}&lineStartColumn=1&lineStyle=plain&_a=contents"
+            );
+        }
+        url
     }
 }
 
@@ -194,6 +237,32 @@ mod tests {
         assert_eq!(
             bit.file("abc", "a.rs", Some(3)),
             "https://bitbucket.org/ada/engine/src/abc/a.rs#lines-3"
+        );
+    }
+
+    #[test]
+    fn links_to_azure_devops_pages() {
+        let web =
+            WebRepository::from_remote("git@ssh.dev.azure.com:v3/fabrikam/Fiber%20Cloud/app", None)
+                .unwrap();
+        assert_eq!(web.open_label(), "Open on Azure DevOps");
+        let home = "https://dev.azure.com/fabrikam/Fiber%20Cloud/_git/app";
+        assert_eq!(web.home, home);
+        assert_eq!(web.commit("abc"), format!("{home}/commit/abc"));
+        assert_eq!(
+            web.branch("feature/tabs"),
+            format!("{home}?version=GBfeature/tabs")
+        );
+        assert_eq!(
+            web.file("main", "src/a b.rs", None),
+            format!("{home}?path=/src/a%20b.rs&version=GBmain")
+        );
+        let full = "a".repeat(40);
+        assert_eq!(
+            web.file_lines(&full, "a.rs", Some((7, 3))),
+            format!(
+                "{home}?path=/a.rs&version=GC{full}&line=3&lineEnd=7&lineStartColumn=1&lineStyle=plain&_a=contents"
+            )
         );
     }
 

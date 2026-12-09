@@ -10,8 +10,8 @@ use std::{
 
 use bonsai_keychain::{AccountRef, Secret, TokenKey, TokenStore};
 use bonsai_providers::{
-    Account, Bitbucket, BitbucketCredential, GitHub, GitLab, Gitea, HttpClient, Provider,
-    ProviderKind,
+    Account, AzureDevOps, Bitbucket, BitbucketCredential, GitHub, GitLab, Gitea, HttpClient,
+    Provider, ProviderKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,12 +43,28 @@ impl Connected {
             (ProviderKind::GitLab, _) => "oauth2".to_owned(),
             (ProviderKind::Bitbucket, SignInMethod::OAuth) => "x-token-auth".to_owned(),
             (ProviderKind::Bitbucket | ProviderKind::Gitea, _) => self.account.username.clone(),
+            // The organization, as Azure DevOps clone URLs carry it.
+            (ProviderKind::AzureDevOps, _) => {
+                bonsai_providers::azure::organization(&self.account.api_url)
+                    .unwrap_or_else(|| self.account.username.clone())
+            }
         }
     }
 
     #[must_use]
     pub fn key(&self) -> TokenKey {
-        TokenKey::new(&self.account.host, &self.account.username)
+        // Azure DevOps organizations share a host, and a person signs in to
+        // each with the same address, so the organization tells them apart.
+        let account = match (
+            self.account.kind,
+            bonsai_providers::azure::organization(&self.account.api_url),
+        ) {
+            (ProviderKind::AzureDevOps, Some(org)) => {
+                format!("{org}/{}", self.account.username)
+            }
+            _ => self.account.username.clone(),
+        };
+        TokenKey::new(&self.account.host, account)
     }
 
     /// The credential string the provider's API calls take.
@@ -77,7 +93,48 @@ pub fn provider<C: HttpClient + 'static>(
         ProviderKind::GitLab => Box::new(GitLab::self_managed(client, host)),
         ProviderKind::Bitbucket => Box::new(Bitbucket::new(client)),
         ProviderKind::Gitea => Box::new(Gitea::new(client, host)),
+        ProviderKind::AzureDevOps => Box::new(AzureDevOps::new(client, host)),
     }
+}
+
+/// The provider for a connected account. Azure DevOps lists the
+/// repositories of the organization the account signed in with.
+pub fn account_provider<C: HttpClient + 'static>(
+    account: &Account,
+    client: C,
+) -> Box<dyn Provider> {
+    provider(account.kind, &provider_host(account), client)
+}
+
+/// What [`provider`] takes as the host for an account: the web host, or
+/// for Azure DevOps `dev.azure.com/{organization}`.
+#[must_use]
+pub fn provider_host(account: &Account) -> String {
+    match account.kind {
+        ProviderKind::AzureDevOps => account
+            .api_url
+            .trim_start_matches("https://")
+            .trim_end_matches('/')
+            .to_owned(),
+        _ => account.host.clone(),
+    }
+}
+
+/// Whether repositories on `kind` have an issue tracker, for showing New
+/// Issue before any account or request is involved.
+#[must_use]
+pub fn has_issues(kind: ProviderKind) -> bool {
+    /// Answers nothing: the provider is only asked what it can do.
+    struct Offline;
+    impl HttpClient for Offline {
+        fn send(
+            &self,
+            _: bonsai_providers::Request,
+        ) -> bonsai_providers::BoxFuture<'_, Result<bonsai_providers::Response, String>> {
+            Box::pin(async { Err("offline".to_owned()) })
+        }
+    }
+    provider(kind, default_host(kind), Offline).has_issues()
 }
 
 /// The default host for each provider.
@@ -88,6 +145,8 @@ pub fn default_host(kind: ProviderKind) -> &'static str {
         ProviderKind::GitLab => "gitlab.com",
         ProviderKind::Bitbucket => "bitbucket.org",
         ProviderKind::Gitea => "codeberg.org",
+        // The organization goes after it.
+        ProviderKind::AzureDevOps => "dev.azure.com/",
     }
 }
 
@@ -184,10 +243,14 @@ pub fn account_hosts(path: &Path) -> Vec<(String, bonsai_providers::ProviderKind
 pub fn askpass_accounts(path: &Path) -> Vec<AccountRef> {
     read(path)
         .into_iter()
-        .map(|c| AccountRef {
-            git_username: c.git_username(),
-            host: c.account.host,
-            account: c.account.username,
+        .map(|c| {
+            // The Keychain entry askpass reads is the account's key.
+            let key = c.key();
+            AccountRef {
+                git_username: c.git_username(),
+                host: c.account.host,
+                account: key.account,
+            }
         })
         .collect()
 }
@@ -262,5 +325,75 @@ mod tests {
         accounts.remove(&github.key()).unwrap();
         assert_eq!(accounts.token(&github), None);
         assert_eq!(Accounts::load(path, store).list(), [bitbucket]);
+    }
+
+    #[test]
+    fn azure_devops_accounts_carry_their_organization() {
+        let mut azure = connected(
+            ProviderKind::AzureDevOps,
+            "dev.azure.com",
+            "ada@fabrikam.com",
+            SignInMethod::Token,
+        );
+        azure.account.api_url = "https://dev.azure.com/fabrikam".into();
+        // Clone URLs read `https://fabrikam@dev.azure.com/...`, so askpass
+        // answers for the organization's name.
+        assert_eq!(azure.git_username(), "fabrikam");
+        assert_eq!(provider_host(&azure.account), "dev.azure.com/fabrikam");
+        // The same person in another organization is another account, with
+        // its own token.
+        let mut other = azure.clone();
+        other.account.api_url = "https://dev.azure.com/contoso".into();
+        assert_ne!(azure.key(), other.key());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let mut accounts = Accounts::load(path.clone(), store);
+        accounts.add(azure.clone(), &Secret::new("pat-f")).unwrap();
+        accounts.add(other.clone(), &Secret::new("pat-c")).unwrap();
+        assert_eq!(accounts.list().len(), 2);
+        assert_eq!(accounts.token(&azure).unwrap().expose(), "pat-f");
+        let refs = askpass_accounts(&path);
+        let answer = bonsai_keychain::answer(
+            "Password for 'https://contoso@dev.azure.com': ",
+            &refs,
+            accounts.store().as_ref(),
+        );
+        assert_eq!(answer.unwrap().expose(), "pat-c");
+        // An older `{org}.visualstudio.com` remote gets its organization's
+        // token, and only its.
+        let legacy = bonsai_keychain::answer(
+            "Password for 'https://fabrikam.visualstudio.com': ",
+            &refs,
+            accounts.store().as_ref(),
+        );
+        assert_eq!(legacy.unwrap().expose(), "pat-f");
+        assert!(
+            bonsai_keychain::answer(
+                "Password for 'https://northwind.visualstudio.com': ",
+                &refs,
+                accounts.store().as_ref(),
+            )
+            .is_none()
+        );
+        assert_eq!(
+            account_provider(&azure.account, crate::http::default_client()).kind(),
+            ProviderKind::AzureDevOps
+        );
+        let github = connected(
+            ProviderKind::GitHub,
+            "github.com",
+            "ada",
+            SignInMethod::Token,
+        );
+        assert_eq!(provider_host(&github.account), "github.com");
+    }
+
+    #[test]
+    fn bitbucket_has_no_issue_tracker() {
+        assert!(!has_issues(ProviderKind::Bitbucket));
+        assert!(has_issues(ProviderKind::GitHub));
+        assert!(has_issues(ProviderKind::GitLab));
+        assert!(has_issues(ProviderKind::Gitea));
     }
 }

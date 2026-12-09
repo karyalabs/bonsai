@@ -1,7 +1,8 @@
 //! Git hosting provider APIs for Bonsai (ADR 3): one [`Provider`] trait,
-//! implemented for GitHub, GitLab, Bitbucket and Gitea, over an [`HttpClient`]
+//! implemented for GitHub, GitLab, Bitbucket, Gitea and Azure DevOps, over an [`HttpClient`]
 //! the app supplies.
 
+mod azure_devops;
 mod bitbucket;
 mod gitea;
 mod github;
@@ -12,6 +13,7 @@ mod remote_url;
 mod types;
 mod web_links;
 
+pub use azure_devops::AzureDevOps;
 pub use bitbucket::{Bitbucket, BitbucketCredential};
 pub use gitea::Gitea;
 pub use github::{DeviceCode, DevicePoll, GitHub};
@@ -21,6 +23,11 @@ pub use http::{
 };
 pub use oauth::{Pkce, Tokens};
 pub use remote_url::hosted_repository;
+/// Azure DevOps helpers for the app: its host, an account's organization,
+/// and a repository's web page.
+pub mod azure {
+    pub use crate::azure_devops::{HOST, organization, web_home};
+}
 pub use types::{
     Account, AnnotationLevel, AssetUpload, Capabilities, ChangedFile, Check, CheckState,
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
