@@ -51,7 +51,7 @@ impl Comparison {
 
 /// Past this many commits on the two sides together, finding which are
 /// already in the base (by patch) takes too long to do on every compare.
-const CHERRY_MARK_LIMIT: usize = 2_000;
+const CHERRY_MARK_LIMIT: usize = 500;
 
 impl Repository {
     /// Compares `head` with `base`, listing up to `limit` commits a side.

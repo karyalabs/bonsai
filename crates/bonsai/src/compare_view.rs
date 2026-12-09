@@ -911,9 +911,11 @@ impl CompareView {
                 .filter(|missing| !missing.is_empty())
                 .filter(|_| self.current_branch(cx).as_deref() == Some(base.as_str()));
             let already = comparison.already_in_base.len();
+            // Until the pick finishes and Compare reloads, the list is old.
+            let busy = self.model.read(cx).running().is_some();
             let detail = if already > 0 {
                 format!(
-                    "{}, {already} already in",
+                    "{}, {already} already on {base}",
                     more(comparison.ahead_count, comparison.ahead.len())
                 )
             } else {
@@ -932,6 +934,7 @@ impl CompareView {
                         .label(label)
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
+                        .disabled(busy)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.cherry_pick_missing(missing.clone(), cx);
                         })),
