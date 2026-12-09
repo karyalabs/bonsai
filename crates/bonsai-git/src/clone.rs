@@ -315,6 +315,25 @@ impl Repository {
             command = command.env("GIT_LFS_SKIP_SMUDGE", "1");
         }
         match git.run(&command) {
+            Ok(_) if bundle => {
+                // Clone brings only branches and tags; a saved bundle also
+                // holds notes. A bundle without any matches nothing.
+                let notes = git
+                    .command([
+                        "-c",
+                        NO_EXT_TRANSPORT,
+                        "fetch",
+                        "--no-write-fetch-head",
+                        "--",
+                        url,
+                        "refs/notes/*:refs/notes/*",
+                    ])
+                    .cwd(destination)
+                    .env("GIT_LFS_SKIP_SMUDGE", "1");
+                // Notes are a nicety: the clone stands without them.
+                let _ = git.run(&notes);
+                Self::open(git, destination)
+            }
             Ok(_) => Self::open(git, destination),
             Err(error) => {
                 if !existed && matches!(error, Error::Cancelled | Error::Failed { .. }) {

@@ -255,3 +255,34 @@ fn rebases_a_branch_that_isnt_checked_out() {
     let error = repository.rebase_elsewhere("merged", "main").unwrap_err();
     assert!(error.to_string().contains("merge commits"), "{error}");
 }
+
+#[test]
+fn keeps_a_commit_made_empty_on_purpose() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    commit(root, "a", "one\n", "start");
+    run(root, &["branch", "release"]);
+    run(root, &["commit", "-q", "--allow-empty", "-m", "Run CI"]);
+    let empty = run(root, &["rev-parse", "HEAD"]);
+
+    let done = repository.pick_onto("release", &[&empty]).unwrap();
+    assert_eq!(
+        done,
+        PickedOnto::Done {
+            copied: 1,
+            skipped: 0
+        }
+    );
+    assert_eq!(
+        run(root, &["log", "-1", "--format=%s", "release"]),
+        "Run CI"
+    );
+}

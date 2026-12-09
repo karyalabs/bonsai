@@ -94,7 +94,8 @@ impl Repository {
         let git = self.git();
         // HEAD lets a clone pick a branch to check out. Bundles keep HEAD as
         // a commit, so Git guesses among the branches at that commit.
-        let args: [&std::ffi::OsStr; 7] = [
+        // Notes too, so the backup keeps them.
+        let args: [&std::ffi::OsStr; 8] = [
             "bundle".as_ref(),
             "create".as_ref(),
             "--quiet".as_ref(),
@@ -102,6 +103,7 @@ impl Repository {
             "HEAD".as_ref(),
             "--branches".as_ref(),
             "--tags".as_ref(),
+            "--glob=refs/notes/*".as_ref(),
         ];
         let created = git.run(&git.command(args).cwd(self.root()));
         let verified = created.and_then(|_| {
