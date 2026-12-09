@@ -646,6 +646,7 @@ enum Paging {
     End,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct HistoryView {
     model: Entity<RepositoryModel>,
     refs: Entity<RefsPanel>,
