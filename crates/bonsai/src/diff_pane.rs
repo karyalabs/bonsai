@@ -19,7 +19,7 @@ use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task, Window,
-    component::diff::{DiffFile, DiffLineRange, DiffMode, DiffSide, DiffState},
+    component::diff::{DiffDecoration, DiffFile, DiffLineRange, DiffMode, DiffSide, DiffState},
     div, img,
     prelude::FluentBuilder as _,
     px,
@@ -154,6 +154,21 @@ fn versions(target: &DiffTarget) -> (Option<FileVersion>, FileVersion) {
 /// The whole-hunk ranges of every file in `patch`, for the gutter buttons.
 /// One pass over the patch, however many files it has. A file whose type
 /// changed is listed twice under one path, and its ranges are added once.
+/// The lines `patch` moves without changing, as decorations still to be
+/// given a color.
+fn moved_decorations(patch: &str, ignore_indent: bool) -> Vec<DiffDecoration> {
+    bonsai_git::moved_lines(patch, ignore_indent)
+        .into_iter()
+        .map(|run| {
+            let side = match run.side {
+                LineSide::Old => DiffSide::Original,
+                LineSide::New => DiffSide::Modified,
+            };
+            DiffDecoration::new(DiffLineRange::new(run.path, side, run.start, run.end))
+        })
+        .collect()
+}
+
 fn hunk_ranges(patch: &str, files: &[DiffFile]) -> DiffHunks {
     let hunks = PatchHunks::new(patch);
     let side = |side: LineSide| match side {
@@ -242,6 +257,12 @@ pub struct DiffPane {
     error: Option<SharedString>,
     /// The first and last changed line of every hunk on screen.
     hunks: DiffHunks,
+    /// Code the shown diff moves without changing, marked when the
+    /// setting is on.
+    /// Built once per diff; the theme's color goes on as it renders.
+    moved: Arc<Vec<DiffDecoration>>,
+    /// Bumped by each search for moved lines, so only the latest lands.
+    moved_generation: u64,
     /// The shown image's two sides, instead of a binary patch.
     preview: Option<ImagePreview>,
     /// The commits a submodule moved across, instead of its one-line patch.
@@ -396,6 +417,8 @@ impl DiffPane {
             pending_discard: None,
             error: None,
             hunks: DiffHunks::default(),
+            moved: Arc::default(),
+            moved_generation: 0,
             preview: None,
             submodule: None,
             lfs: None,
@@ -654,6 +677,9 @@ impl DiffPane {
         });
         let preview_repository = repository.clone();
         let preview_target = target.clone();
+        let mark_moved = crate::settings::get(cx).diff_mark_moved;
+        let ignore_indent = self.whitespace != Whitespace::Show;
+        self.moved_generation += 1;
         let task = cx.background_spawn(async move {
             repository
                 .diff(&target, options)
@@ -671,7 +697,12 @@ impl DiffPane {
                         let submodule = Self::load_submodule(&preview_repository, &files, &patch);
                         let lfs = LfsDiff::read(&files, &patch);
                         let hunks = hunk_ranges(&patch, &files);
-                        (files, patch, (preview, submodule, lfs, hunks))
+                        let moved = if mark_moved {
+                            moved_decorations(&patch, ignore_indent)
+                        } else {
+                            Vec::new()
+                        };
+                        (files, patch, (preview, submodule, lfs, hunks, moved))
                     })
                 })
         });
@@ -686,6 +717,7 @@ impl DiffPane {
                 this.stash_time = stash_time;
                 this.patch = None;
                 this.hunks = DiffHunks::default();
+                this.moved = Arc::default();
                 this.preview = None;
                 this.submodule = None;
                 this.lfs = None;
@@ -695,8 +727,9 @@ impl DiffPane {
                             .update(cx, |state, cx| state.set_files(Vec::new(), cx));
                         PaneStatus::Empty
                     }
-                    Ok(Ok((files, patch, (preview, submodule, lfs, hunks)))) => {
+                    Ok(Ok((files, patch, (preview, submodule, lfs, hunks, moved)))) => {
                         this.hunks = hunks;
+                        this.moved = Arc::new(moved);
                         this.patch = Some(patch);
                         this.preview = preview;
                         this.submodule = submodule;
@@ -1017,7 +1050,53 @@ impl DiffPane {
                     let _ = pane.update(cx, |pane, cx| pane.set_function_context(!whole, cx));
                 }),
         );
+        let mark_moved = crate::settings::get(cx).diff_mark_moved;
+        let pane = cx.entity().downgrade();
+        items.push(
+            MenuItem::new("diff.more.mark-moved", "Mark Moved Lines")
+                .description("Tints code that only moved")
+                .checked(mark_moved)
+                .on_click(move |_, _, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.set_mark_moved(!mark_moved, cx));
+                }),
+        );
         self.more.update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// The moved lines, in the theme's info color over the red or green
+    /// bar that still says which side each line is on.
+    fn moved_decorations(&self, theme: &UiTheme) -> Vec<DiffDecoration> {
+        let background = theme.colors.info.opacity(0.18);
+        self.moved
+            .iter()
+            .map(|decoration| decoration.clone().with_background(background))
+            .collect()
+    }
+
+    /// Marks code that moved without changing from now on, in every
+    /// repository, or stops. The diff on screen is searched again, not
+    /// loaded again.
+    pub fn set_mark_moved(&mut self, mark: bool, cx: &mut Context<Self>) {
+        let _ = crate::settings::update(cx, |settings| settings.diff_mark_moved = mark);
+        self.moved_generation += 1;
+        self.moved = Arc::default();
+        if mark && let Some(patch) = self.patch.clone() {
+            let generation = self.moved_generation;
+            let ignore_indent = self.whitespace != Whitespace::Show;
+            let task = cx.background_spawn(async move { moved_decorations(&patch, ignore_indent) });
+            cx.spawn(async move |this, cx| {
+                let moved = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.moved_generation == generation {
+                        this.moved = Arc::new(moved);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.rebuild_more(cx);
+        cx.notify();
     }
 
     /// Shows the whole function around each change from now on, in every
@@ -2786,6 +2865,7 @@ impl Render for DiffPane {
                         view.hunk_action(action, self.hunks.clone())
                     })
                     .header_visible(!single)
+                    .decorations(self.moved_decorations(&theme))
                     // Line numbers already say where a hunk is; a raw `@@`
                     // header only adds noise.
                     .hunk_separator(DiffHunkSeparator::Simple)
@@ -3237,6 +3317,65 @@ index 0000000..2222222
             assert_eq!(patch.matches("let v0 = 0;").count(), 1, "{patch}");
             assert!(crate::settings::get(cx).diff_function_context);
             assert_eq!(pane.state.read(cx).context_lines(), None, "nothing folded");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn marks_code_that_moved(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        let helper = "fn helper() -> u32 {\n    compute_the_answer(42)\n}\n";
+        let main = "fn main() {\n    run();\n}\n";
+        std::fs::write(dir.path().join("a.rs"), format!("{helper}{main}")).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        std::fs::write(dir.path().join("a.rs"), format!("{main}{helper}")).unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["a.rs".into()])),
+                "a.rs".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, cx| {
+            let theme = crate::ui::theme::UiTheme::read(cx).clone();
+            let marks: Vec<_> = pane
+                .moved_decorations(&theme)
+                .iter()
+                .map(|mark| {
+                    let range = mark.range();
+                    (
+                        range.path().to_string(),
+                        range.side(),
+                        range.start(),
+                        range.end(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                marks,
+                [
+                    ("a.rs".to_owned(), DiffSide::Original, 1, 3),
+                    ("a.rs".to_owned(), DiffSide::Modified, 4, 6)
+                ]
+            );
+        });
+
+        pane.update(cx, |pane, cx| pane.set_mark_moved(false, cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.moved.len(), 0);
+            assert!(!crate::settings::get(cx).diff_mark_moved);
         });
     }
 

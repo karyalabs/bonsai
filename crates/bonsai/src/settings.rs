@@ -48,6 +48,7 @@ impl PullSetting {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools, reason = "independent preferences")]
 pub struct Settings {
     /// A specific `git`; `None` uses the one on `PATH`.
     pub git_path: Option<PathBuf>,
@@ -76,6 +77,8 @@ pub struct Settings {
     pub diff_algorithm: bonsai_git::DiffAlgorithm,
     /// Diffs show the whole function around each change.
     pub diff_function_context: bool,
+    /// Diffs mark code that moved without changing.
+    pub diff_mark_moved: bool,
 }
 
 impl Default for Settings {
@@ -95,6 +98,7 @@ impl Default for Settings {
             blame_moves: bonsai_git::BlameMoves::Off,
             diff_algorithm: bonsai_git::DiffAlgorithm::Default,
             diff_function_context: false,
+            diff_mark_moved: true,
         }
     }
 }

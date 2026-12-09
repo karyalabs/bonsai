@@ -53,7 +53,7 @@ impl ApplyMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Context,
     Removed,
     Added,
@@ -61,19 +61,19 @@ enum Kind {
     NoNewline,
 }
 
-struct Line<'a> {
-    kind: Kind,
-    text: &'a str,
-    old: usize,
-    new: usize,
+pub(crate) struct Line<'a> {
+    pub(crate) kind: Kind,
+    pub(crate) text: &'a str,
+    pub(crate) old: usize,
+    pub(crate) new: usize,
 }
 
-struct Hunk<'a> {
+pub(crate) struct Hunk<'a> {
     old_start: usize,
     new_start: usize,
     /// What follows the second `@@`, such as a function name.
     tail: &'a str,
-    lines: Vec<Line<'a>>,
+    pub(crate) lines: Vec<Line<'a>>,
 }
 
 /// Lines of `text`, each keeping its `\n` (and any `\r` before it).
@@ -135,7 +135,7 @@ pub(crate) fn header_path(line: &str, marker: &str, prefix: &str) -> Option<Stri
 /// own, and a `* Unmerged path` line, which `git diff --cached` prints for
 /// a conflicted file, ends one, so neither becomes part of the file before
 /// it.
-fn split_sections(patch: &str) -> Vec<&str> {
+pub(crate) fn split_sections(patch: &str) -> Vec<&str> {
     let mut sections = Vec::new();
     let mut start = None;
     let mut offset = 0;
@@ -166,7 +166,7 @@ fn split_sections(patch: &str) -> Vec<&str> {
 /// The path is the new one, or the old one for a deleted file, as the diff
 /// view lists the file. A rename's old path doesn't count: it can be another
 /// section's new path, as when two files swap names.
-fn parse_section(section: &str) -> (&str, Option<String>, Option<&str>) {
+pub(crate) fn parse_section(section: &str) -> (&str, Option<String>, Option<&str>) {
     if !section.starts_with("diff --git ") {
         return (section, None, None);
     }
@@ -200,7 +200,7 @@ fn parse_range(text: &str) -> Option<usize> {
     start.parse().ok()
 }
 
-fn parse_hunks(body: &str) -> Option<Vec<Hunk<'_>>> {
+pub(crate) fn parse_hunks(body: &str) -> Option<Vec<Hunk<'_>>> {
     let mut hunks: Vec<Hunk<'_>> = Vec::new();
     let (mut old, mut new) = (0, 0);
     for line in lines(body) {
