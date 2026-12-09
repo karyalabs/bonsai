@@ -1619,7 +1619,13 @@ fn trigger(event: &str) -> String {
 /// A workflow file as `branch` has it, else as the work tree has it.
 fn workflow_file(repository: &Repository, branch: Option<&str>, path: &str) -> Option<String> {
     branch
-        .and_then(|branch| repository.file_at(branch, path).ok().flatten())
+        // The branch by its full name, so a tag of the same name isn't read.
+        .and_then(|branch| {
+            repository
+                .file_at(&format!("refs/heads/{branch}"), path)
+                .ok()
+                .flatten()
+        })
         .or_else(|| {
             repository
                 .work_dir()

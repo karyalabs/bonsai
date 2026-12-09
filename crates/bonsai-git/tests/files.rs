@@ -245,4 +245,23 @@ fn reads_a_file_as_a_revision_has_it() {
         repository.file_at("no-such-branch", "ci.yml").unwrap(),
         None
     );
+    // A branch can be named like an option, and a path can have spaces.
+    std::fs::write(root.join("my file.yml"), "a: 1\n").unwrap();
+    run(root, &["add", "--all"]);
+    run(root, &["commit", "-qm", "second"]);
+    run(root, &["update-ref", "refs/heads/--batch", "HEAD"]);
+    assert_eq!(
+        repository
+            .file_at("--batch", "my file.yml")
+            .unwrap()
+            .as_deref(),
+        Some("a: 1\n")
+    );
+    assert_eq!(
+        repository
+            .file_at("refs/heads/--batch", "my file.yml")
+            .unwrap()
+            .as_deref(),
+        Some("a: 1\n")
+    );
 }

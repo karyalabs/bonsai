@@ -90,9 +90,12 @@ pub fn build_inputs(
                     continue;
                 }
                 if input.kind == InputKind::Number {
-                    if text.parse::<f64>().is_err() {
+                    if !text.parse::<f64>().is_ok_and(f64::is_finite) {
                         return Err(format!("{} must be a number.", input.name));
                     }
+                    InputValue::Number(text.to_owned())
+                } else if input.numeric {
+                    // A choice among numbers, typed as one.
                     InputValue::Number(text.to_owned())
                 } else {
                     InputValue::Text(text.to_owned())
@@ -530,6 +533,7 @@ mod tests {
             kind,
             default: None,
             required,
+            numeric: false,
         }
     }
 
@@ -583,6 +587,32 @@ mod tests {
             build_inputs(&[], &[], &[("A B".into(), "x".into())])
                 .unwrap_err()
                 .contains("spaces")
+        );
+    }
+
+    #[test]
+    fn a_choice_among_numbers_is_sent_as_a_number() {
+        let mut level = input(
+            "level",
+            InputKind::Choice(vec!["1".into(), "2".into()]),
+            false,
+        );
+        level.numeric = true;
+        let name = input("name", InputKind::Choice(vec!["1".into()]), false);
+        let run = build_inputs(
+            &[level, name],
+            &[FieldValue::Text("2".into()), FieldValue::Text("1".into())],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::Object(run.inputs_as_json()),
+            serde_json::json!({"level": 2, "name": "1"})
+        );
+        let count = [input("count", InputKind::Number, false)];
+        assert_eq!(
+            build_inputs(&count, &[FieldValue::Text("inf".into())], &[]).unwrap_err(),
+            "count must be a number."
         );
     }
 

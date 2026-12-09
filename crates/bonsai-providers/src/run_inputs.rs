@@ -36,6 +36,10 @@ pub struct WorkflowInput {
     pub default: Option<String>,
     /// Whether a run can't start without a value.
     pub required: bool,
+    /// Whether a [`InputKind::Choice`] is among numbers, so its value is
+    /// sent as one to a host that checks types (GitLab `type: number` with
+    /// `options`).
+    pub numeric: bool,
 }
 
 impl WorkflowInput {
@@ -46,6 +50,7 @@ impl WorkflowInput {
             kind,
             default: None,
             required: false,
+            numeric: false,
         }
     }
 }
@@ -75,10 +80,19 @@ impl InputValue {
         match self {
             InputValue::Text(text) => Value::String(text.clone()),
             InputValue::Bool(value) => Value::Bool(*value),
-            InputValue::Number(text) => text
-                .trim()
-                .parse::<serde_json::Number>()
-                .map_or_else(|_| Value::String(text.clone()), Value::Number),
+            // As written when that's a JSON number, else by its value
+            // (`+3`, `1.`), else as text for the host to turn down.
+            InputValue::Number(text) => {
+                let text = text.trim();
+                text.parse::<serde_json::Number>()
+                    .ok()
+                    .or_else(|| {
+                        text.parse::<f64>()
+                            .ok()
+                            .and_then(serde_json::Number::from_f64)
+                    })
+                    .map_or_else(|| Value::String(text.to_owned()), Value::Number)
+            }
         }
     }
 }
@@ -219,7 +233,8 @@ fn gitlab_inputs(root: &Yaml) -> Vec<WorkflowInput> {
         .iter()
         .filter_map(|(name, spec)| {
             let choices = options(spec.get("options"));
-            let kind = match spec.get("type").and_then(Yaml::as_str).unwrap_or("string") {
+            let declared = spec.get("type").and_then(Yaml::as_str).unwrap_or("string");
+            let kind = match declared {
                 "boolean" => InputKind::Boolean,
                 "number" if choices.is_empty() => InputKind::Number,
                 "string" | "number" if !choices.is_empty() => InputKind::Choice(choices),
@@ -231,6 +246,7 @@ fn gitlab_inputs(root: &Yaml) -> Vec<WorkflowInput> {
                 description: text(spec.get("description")).unwrap_or_default(),
                 required: spec.get("default").is_none(),
                 default,
+                numeric: declared == "number",
                 ..WorkflowInput::new(name, kind)
             })
         })
@@ -382,6 +398,17 @@ jobs:
         let inputs = workflow_inputs(ProviderKind::GitLab, "pipeline", yaml);
         let names: Vec<_> = inputs.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["environment", "scan", "level", "name"]);
+        assert!(!inputs[0].numeric);
+        let sized = workflow_inputs(
+            ProviderKind::GitLab,
+            "pipeline",
+            "spec:\n  inputs:\n    size:\n      type: number\n      options: [1, 2]\n      default: 1\n",
+        );
+        assert_eq!(
+            sized[0].kind,
+            InputKind::Choice(vec!["1".into(), "2".into()])
+        );
+        assert!(sized[0].numeric);
         assert_eq!(
             inputs[0].kind,
             InputKind::Choice(vec!["staging".into(), "production".into()])

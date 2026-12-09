@@ -1,9 +1,16 @@
 //! A small YAML reader for the parts of CI files Bonsai looks at: block
 //! mappings and sequences, flow `[…]` and `{…}` collections, plain and
 //! quoted scalars, block scalars (`|`, `>`) and comments. Only the first
-//! document is read. Anchors, aliases, tags and complex keys aren't
-//! understood; whatever holds them reads as plain text or is skipped, which
-//! is enough for finding a workflow's inputs.
+//! document is read. Anchors and tags are dropped from the values they
+//! mark; aliases, merge keys and complex keys aren't understood and read as
+//! plain text or are skipped, which is enough for finding a workflow's
+//! inputs. The files are whatever a repository holds, so nothing here may
+//! panic or recurse without bound: nesting past [`MAX_DEPTH`] reads as
+//! [`Yaml::Null`].
+
+/// The deepest nesting that's read. CI files stay far under it; a file
+/// nested deeper is cut off there instead of running out of stack.
+const MAX_DEPTH: usize = 64;
 
 /// A YAML value. Scalars stay text: `true` and `3` are `Scalar("true")`
 /// and `Scalar("3")`, and `null` or nothing is [`Yaml::Null`].
@@ -73,9 +80,14 @@ struct Line {
 #[must_use]
 pub fn parse(text: &str) -> Yaml {
     let mut lines = Vec::new();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut raw = text.lines().peekable();
     while let Some(line) = raw.next() {
         let trimmed = line.trim_end();
+        // A directive (`%YAML 1.2`) before the document.
+        if lines.is_empty() && trimmed.starts_with('%') {
+            continue;
+        }
         if trimmed == "---" || trimmed.starts_with("--- ") {
             if lines.is_empty() {
                 continue;
@@ -119,7 +131,18 @@ pub fn parse(text: &str) -> Yaml {
         return Yaml::Null;
     }
     let indent = lines[0].indent;
-    block(&mut lines, &mut at, indent)
+    block(&mut lines, &mut at, indent, 0)
+}
+
+/// `value` without the anchor (`&name`) or tag (`!!str`) in front of it.
+fn strip_properties(value: &str) -> &str {
+    let mut value = value;
+    while value.starts_with('&') || value.starts_with('!') {
+        value = value
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest.trim_start());
+    }
+    value
 }
 
 /// How far past a line's indent its key starts, after any `- `; none for
@@ -187,9 +210,21 @@ fn fold_block(block: &[String], style: char) -> String {
 fn strip_comment(line: &str) -> &str {
     let mut quote = None;
     let mut prev = ' ';
-    for (index, c) in line.char_indices() {
+    let mut chars = line.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
         match quote {
-            Some(q) if c == q => quote = None,
+            // An escaped character in double quotes, `\"` among them.
+            Some('"') if c == '\\' => {
+                chars.next();
+            }
+            Some(q) if c == q => {
+                // `''` is a quote inside single quotes, not their end.
+                if q == '\'' && chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
             None if (c == '"' || c == '\'')
                 && (prev == ' '
                     || prev == ':'
@@ -251,19 +286,26 @@ fn split_key(text: &str) -> Option<(String, &str)> {
 
 /// A block at `indent`: a sequence if its first line starts with `-`,
 /// else a mapping, else a lone scalar.
-fn block(lines: &mut [Line], at: &mut usize, indent: usize) -> Yaml {
+fn block(lines: &mut [Line], at: &mut usize, indent: usize, depth: usize) -> Yaml {
     let Some(first) = lines.get(*at) else {
         return Yaml::Null;
     };
+    if depth >= MAX_DEPTH {
+        // Too deep to read: skip the block and what's under it.
+        while lines.get(*at).is_some_and(|l| l.indent >= indent) {
+            *at += 1;
+        }
+        return Yaml::Null;
+    }
     if first.indent == usize::MAX {
         let text = first.text.clone();
         *at += 1;
         return Yaml::Scalar(text);
     }
     if is_item(&first.text) {
-        sequence(lines, at, indent)
+        sequence(lines, at, indent, depth)
     } else if split_key(&first.text).is_some() {
-        mapping(lines, at, indent)
+        mapping(lines, at, indent, depth)
     } else {
         // A scalar on lines of its own, as a continued plain value.
         let mut text = String::new();
@@ -285,29 +327,31 @@ fn is_item(text: &str) -> bool {
     text == "-" || text.starts_with("- ")
 }
 
-fn sequence(lines: &mut [Line], at: &mut usize, indent: usize) -> Yaml {
+fn sequence(lines: &mut [Line], at: &mut usize, indent: usize, depth: usize) -> Yaml {
     let mut items = Vec::new();
     while let Some(line) = lines.get(*at) {
         if line.indent != indent || !is_item(&line.text) {
             break;
         }
         let rest = line.text.get(1..).unwrap_or("").to_owned();
-        let content = rest.trim_start().to_owned();
+        let written = rest.trim_start();
+        let content = strip_properties(written).to_owned();
         let content = content.as_str();
         if content.is_empty() {
             *at += 1;
-            items.push(child(lines, at, indent));
+            items.push(child(lines, at, indent, depth));
             continue;
         }
         // The item's own content, moved to where it starts so a mapping
         // in it lines up with its later keys.
-        let column = indent + 1 + (rest.len() - content.len());
+        // (An anchor before it is where it starts.)
+        let column = indent + 1 + (rest.len() - written.len());
         lines[*at] = Line {
             indent: column,
             text: content.to_owned(),
         };
         if is_item(content) || split_key(content).is_some() {
-            items.push(block(lines, at, column));
+            items.push(block(lines, at, column, depth + 1));
         } else if block_scalar_header(content).is_some() {
             *at += 1;
             match lines.get(*at) {
@@ -325,7 +369,7 @@ fn sequence(lines: &mut [Line], at: &mut usize, indent: usize) -> Yaml {
     Yaml::Seq(items)
 }
 
-fn mapping(lines: &mut [Line], at: &mut usize, indent: usize) -> Yaml {
+fn mapping(lines: &mut [Line], at: &mut usize, indent: usize, depth: usize) -> Yaml {
     let mut entries = Vec::new();
     while let Some(line) = lines.get(*at) {
         if line.indent != indent || is_item(&line.text) {
@@ -339,15 +383,15 @@ fn mapping(lines: &mut [Line], at: &mut usize, indent: usize) -> Yaml {
             }
             continue;
         };
-        let value = value.to_owned();
+        let value = strip_properties(value).to_owned();
         *at += 1;
         let parsed = if value.is_empty() {
             // A sequence may sit at the key's own indent.
             match lines.get(*at) {
                 Some(next) if next.indent == indent && is_item(&next.text) => {
-                    sequence(lines, at, indent)
+                    sequence(lines, at, indent, depth + 1)
                 }
-                _ => child(lines, at, indent),
+                _ => child(lines, at, indent, depth),
             }
         } else if block_scalar_header(&value).is_some() {
             match lines.get(*at) {
@@ -367,11 +411,11 @@ fn mapping(lines: &mut [Line], at: &mut usize, indent: usize) -> Yaml {
 }
 
 /// What's nested under a line at `indent`, or null if nothing is.
-fn child(lines: &mut [Line], at: &mut usize, indent: usize) -> Yaml {
+fn child(lines: &mut [Line], at: &mut usize, indent: usize, depth: usize) -> Yaml {
     match lines.get(*at) {
         Some(next) if next.indent > indent => {
             let deeper = next.indent;
-            block(lines, at, deeper)
+            block(lines, at, deeper, depth + 1)
         }
         _ => Yaml::Null,
     }
@@ -398,7 +442,7 @@ fn inline(text: &str) -> Yaml {
     if text.starts_with('[') || text.starts_with('{') {
         let chars: Vec<char> = text.chars().collect();
         let mut at = 0;
-        return flow(&chars, &mut at);
+        return flow(&chars, &mut at, 0);
     }
     scalar(text)
 }
@@ -444,8 +488,13 @@ fn skip_space(chars: &[char], at: &mut usize) {
 
 /// A flow collection or scalar starting at `at`, up to the `,`, `]` or
 /// `}` that ends it.
-fn flow(chars: &[char], at: &mut usize) -> Yaml {
+fn flow(chars: &[char], at: &mut usize, depth: usize) -> Yaml {
     skip_space(chars, at);
+    if depth >= MAX_DEPTH {
+        // Too deep to read: the rest of the collection is left out.
+        *at = chars.len();
+        return Yaml::Null;
+    }
     match chars.get(*at) {
         Some('[') => {
             *at += 1;
@@ -461,7 +510,7 @@ fn flow(chars: &[char], at: &mut usize) -> Yaml {
                     Some(',') => *at += 1,
                     _ => {
                         let before = *at;
-                        items.push(flow(chars, at));
+                        items.push(flow(chars, at, depth + 1));
                         if *at == before {
                             *at += 1;
                         }
@@ -491,7 +540,7 @@ fn flow(chars: &[char], at: &mut usize) -> Yaml {
                         skip_space(chars, at);
                         let value = if chars.get(*at) == Some(&':') {
                             *at += 1;
-                            flow(chars, at)
+                            flow(chars, at, depth + 1)
                         } else {
                             Yaml::Null
                         };
@@ -529,7 +578,8 @@ fn flow_scalar(chars: &[char], at: &mut usize, key: bool) -> Yaml {
         let text: String = chars[start..(*at).min(chars.len())].iter().collect();
         return scalar(&text);
     }
-    let start = *at;
+    let start = (*at).min(chars.len());
+    *at = start;
     while let Some(&c) = chars.get(*at) {
         if c == ',' || c == ']' || c == '}' {
             break;
@@ -634,5 +684,174 @@ mod tests {
         assert!(yaml.get("a").is_some());
         let yaml = parse("key: value\n  stray: line\nother: 1\n");
         assert_eq!(yaml.get("other"), Some(&s("1")));
+    }
+
+    #[test]
+    fn quotes_escaped_inside_quotes_dont_end_them() {
+        let yaml = parse(
+            "a: \"say \\\"hi\\\" # not a comment\" # a comment\nb: 'it''s # not one' # one\nc: \"back\\\\\" # one\n",
+        );
+        assert_eq!(yaml.get("a"), Some(&s("say \"hi\" # not a comment")));
+        assert_eq!(yaml.get("b"), Some(&s("it's # not one")));
+        assert_eq!(yaml.get("c"), Some(&s("back\\")));
+    }
+
+    #[test]
+    fn reads_quoted_keys_crlf_a_bom_and_a_directive() {
+        let yaml =
+            parse("\u{feff}%YAML 1.2\r\n---\r\n\"on\":\r\n  'push':\r\n    x: 1\r\nname: é ü\r\n");
+        assert_eq!(
+            yaml.get("on").unwrap().get("push").unwrap().get("x"),
+            Some(&s("1"))
+        );
+        assert_eq!(yaml.get("name"), Some(&s("é ü")));
+        // `on` stays a key, not YAML 1.1's `true`.
+        assert!(parse("on: push\n").get("on").is_some());
+    }
+
+    #[test]
+    fn anchors_and_tags_dont_hide_what_they_mark() {
+        let yaml = parse(
+            "inputs: &shared\n  env:\n    default: !!str staging\nsteps:\n  - &build\n    name: build\n  - &test name: test\n    run: !reference [a, b]\nalias: *shared\n",
+        );
+        assert_eq!(
+            yaml.get("inputs")
+                .unwrap()
+                .get("env")
+                .unwrap()
+                .get("default"),
+            Some(&s("staging"))
+        );
+        let steps = yaml.get("steps").unwrap().as_seq().unwrap();
+        assert_eq!(steps[0].get("name"), Some(&s("build")));
+        assert_eq!(steps[1].get("name"), Some(&s("test")));
+        assert_eq!(steps[1].get("run"), Some(&Yaml::Seq(vec![s("a"), s("b")])));
+        assert_eq!(yaml.get("alias"), Some(&s("*shared")));
+    }
+
+    /// Runs `work` on a thread with a small stack, so unbounded recursion
+    /// fails the test instead of passing on a roomy one.
+    fn on_a_small_stack(work: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(work)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn deep_nesting_is_cut_off_instead_of_overflowing_the_stack() {
+        on_a_small_stack(|| {
+            let n = 50_000;
+            let _ = parse(&"- ".repeat(n));
+            let _ = parse(&format!("a: {}", "[".repeat(n)));
+            let _ = parse(&format!("a: {}", "{".repeat(n)));
+            let _ = parse(&format!("a: {}", "{a: [".repeat(n)));
+            let _ = parse(&format!("{}x", "a: - ".repeat(n)));
+            let mut indented = String::new();
+            for depth in 0..1_500 {
+                indented.push_str(&" ".repeat(depth));
+                indented.push_str(if depth % 2 == 0 { "k:\n" } else { "- k:\n" });
+            }
+            let _ = parse(&indented);
+            // What's above the cut is still read.
+            let yaml = parse(&format!("a: 1\nb: {}\nc: 3\n", "[".repeat(n)));
+            assert_eq!(yaml.get("a"), Some(&s("1")));
+            assert_eq!(yaml.get("c"), Some(&s("3")));
+            let mut text = String::from("top: 1\n");
+            for depth in 0..200 {
+                text.push_str(&"  ".repeat(depth));
+                text.push_str("k:\n");
+            }
+            text.push_str("last: 2\n");
+            let yaml = parse(&text);
+            assert_eq!(yaml.get("top"), Some(&s("1")));
+            assert_eq!(yaml.get("last"), Some(&s("2")));
+        });
+    }
+
+    /// A small xorshift generator, so the test is the same every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize
+        }
+    }
+
+    #[test]
+    fn malformed_files_never_panic() {
+        const PIECES: &[&str] = &[
+            "a", "key", "on", "true", "inputs", "é", "日本", "\u{a0}", "\u{feff}", "\u{2028}",
+            "🙂", ":", ": ", ":\t", "- ", "-", "--", "---", "...", "? ", "#", " #", "\"", "'",
+            "''", "\\", "\\\"", "[", "]", "{", "}", ",", "|", ">", "|-", ">+", "|2", "&a", "*a",
+            "!!str", "<<", "%", "@", "`", " ", "  ", "    ", "\t", "\n", "\n", "\r\n", "\r",
+            "\n  ", "\n    ", "\n- ", "\n  - ", "0", "~", "null", "\0",
+        ];
+        const SAMPLES: &[&str] = &[
+            "name: CI # the name\non:\n  push:\n    branches: [main, 'release/*']\n  workflow_dispatch:\n    inputs:\n      level:\n        description: \"Log, # level\"\n        type: choice\n        options:\n          - info\n          - 'it''s'\n        default: info\njobs:\n  - a\n  - b: 1\n    c: |\n      é text\n\n      more\n",
+            "spec:\n  inputs:\n    size: {type: number, options: [1, 2], default: 1}\n    tags:\n      type: array\n---\nbuild:\n  script: >-\n    make\n    all\n",
+            "pipelines:\n  custom:\n    \"deploy é\":\n    - variables:\n      - name: Env\n        allowed-values: [\n          dev,\n          \"prod, eu\"\n        ]\n    - step: &s\n        script:\n        - echo \"a: b\"\n",
+            "parameters:\r\n- name: image\r\n  values:\r\n  - a\r\n  - b\r\n- {name: debug, type: boolean, default: false}\r\n",
+        ];
+        let kinds = [
+            crate::ProviderKind::GitHub,
+            crate::ProviderKind::Gitea,
+            crate::ProviderKind::GitLab,
+            crate::ProviderKind::Bitbucket,
+            crate::ProviderKind::AzureDevOps,
+        ];
+        let read = move |text: &str| {
+            let _ = parse(text);
+            for kind in kinds {
+                let _ = crate::workflow_inputs(kind, "custom:deploy é", text);
+            }
+            let _ = crate::bitbucket_custom_pipelines(text);
+        };
+        on_a_small_stack(move || {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+            // Random runs of the pieces YAML gives a meaning to.
+            for _ in 0..20_000 {
+                let mut text = String::new();
+                for _ in 0..rng.next() % 40 {
+                    text.push_str(PIECES[rng.next() % PIECES.len()]);
+                }
+                read(&text);
+            }
+            for sample in SAMPLES {
+                // Cut off anywhere, and from anywhere.
+                for (index, _) in sample.char_indices() {
+                    read(&sample[..index]);
+                    read(&sample[index..]);
+                }
+                // With pieces dropped in, written over and taken out.
+                let chars: Vec<char> = sample.chars().collect();
+                for _ in 0..5_000 {
+                    let mut chars = chars.clone();
+                    for _ in 0..=rng.next() % 4 {
+                        let at = rng.next() % (chars.len() + 1);
+                        let piece = PIECES[rng.next() % PIECES.len()].chars();
+                        match rng.next() % 3 {
+                            0 => {
+                                chars.splice(at..at, piece);
+                            }
+                            1 => {
+                                let end = (at + rng.next() % 6).min(chars.len());
+                                chars.splice(at..end, piece);
+                            }
+                            _ => {
+                                let end = (at + rng.next() % 6).min(chars.len());
+                                chars.drain(at..end);
+                            }
+                        }
+                    }
+                    read(&chars.iter().collect::<String>());
+                }
+            }
+        });
     }
 }
