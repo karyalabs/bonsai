@@ -1363,6 +1363,25 @@ pub trait Provider: Send + Sync {
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<PullCommit>>>;
 
+    /// Whether [`Self::commit_pull_requests`] can find the pull requests
+    /// that hold a commit. Every host can, Gitea and Forgejo only from the
+    /// commit a pull request was merged as.
+    fn can_find_commit_pulls(&self) -> bool {
+        false
+    }
+
+    /// The pull requests into `full_name` that hold commit `sha`: ones it
+    /// is in, or that merged it. A commit the host hasn't seen, or that no
+    /// pull request holds, has none.
+    fn commit_pull_requests<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// The CI checks on a commit, by name.
     fn checks<'a>(
         &'a self,

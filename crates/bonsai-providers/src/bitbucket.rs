@@ -1241,6 +1241,37 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/commit/{}/pullrequests?pagelen=50",
+                repo_url(full_name)?,
+                percent_encode(sha)
+            );
+            let page: Values<Pull> = match self.send(Request::get(url), Some(token)).await {
+                Ok(response) => parse(&response.body)?,
+                // Also what Bitbucket answers before it has indexed the
+                // repository's pull request commits.
+                Err(Error::NotFound) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            };
+            Ok(page
+                .values
+                .into_iter()
+                .map(|pull| pull.into_pull_request(full_name))
+                .collect())
+        })
+    }
+
     fn pull_commits<'a>(
         &'a self,
         token: &'a str,

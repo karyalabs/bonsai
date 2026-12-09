@@ -1439,6 +1439,52 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/commits/{}/pulls?per_page=100",
+                self.repo_url(full_name)?,
+                percent_encode(sha)
+            );
+            let response = self
+                .client
+                .send(Self::authorize(Request::get(url), Some(token)))
+                .await
+                .map_err(|message| Error::Network {
+                    host: self.host.clone(),
+                    message,
+                })?;
+            // 422: a commit GitHub hasn't seen, such as one not pushed yet.
+            if matches!(response.status, 404 | 422) {
+                return Ok(Vec::new());
+            }
+            if !response.is_success() {
+                return Err(self.error(&response));
+            }
+            let pulls: Vec<Pull> = self.parse(&response.body)?;
+            Ok(pulls
+                .into_iter()
+                // Pull requests in forks that hold the commit too.
+                .filter(|pull| {
+                    pull.base
+                        .repo
+                        .as_ref()
+                        .is_none_or(|repo| repo.full_name.eq_ignore_ascii_case(full_name))
+                })
+                .map(|pull| pull.into_pull_request(full_name))
+                .collect())
+        })
+    }
+
     fn checks<'a>(
         &'a self,
         token: &'a str,

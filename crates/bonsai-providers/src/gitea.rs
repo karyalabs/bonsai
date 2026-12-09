@@ -1023,6 +1023,35 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            // Gitea and Forgejo find only the pull request merged as this
+            // commit: its merge commit, or the commit a squash made.
+            let url = format!(
+                "{}/commits/{}/pull",
+                self.repo_url(full_name)?,
+                percent_encode(sha)
+            );
+            match self.send(Request::get(url), Some(token)).await {
+                Ok(response) => Ok(vec![
+                    self.parse::<Pull>(&response.body)?
+                        .into_pull_request(full_name),
+                ]),
+                Err(Error::NotFound) => Ok(Vec::new()),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
     fn pull_commits<'a>(
         &'a self,
         token: &'a str,

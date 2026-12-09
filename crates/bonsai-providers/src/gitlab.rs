@@ -1319,6 +1319,36 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/repository/commits/{}/merge_requests",
+                self.project_url(full_name),
+                percent_encode(sha)
+            );
+            let requests: Vec<MergeRequest> = match self.send(Request::get(url), Some(token)).await
+            {
+                Ok(response) => self.parse(&response.body)?,
+                // A commit GitLab hasn't seen.
+                Err(Error::NotFound) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            };
+            Ok(requests
+                .into_iter()
+                .map(MergeRequest::into_pull_request)
+                .collect())
+        })
+    }
+
     fn checks<'a>(
         &'a self,
         token: &'a str,
