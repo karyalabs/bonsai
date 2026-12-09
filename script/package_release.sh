@@ -146,6 +146,13 @@ stage_app_bundle() {
 PLIST
 }
 
+# In CI, sign from the job's own keychain, not whatever the shared
+# runner's keychain search list holds at that moment.
+signing_keychain=()
+if [[ -n "${BONSAI_NOTARY_KEYCHAIN:-}" ]]; then
+  signing_keychain=(--keychain "$BONSAI_NOTARY_KEYCHAIN")
+fi
+
 sign_app_bundle() {
   local identity="$1"
   if [[ "$identity" != "-" ]]; then
@@ -154,6 +161,7 @@ sign_app_bundle() {
       --options runtime \
       --timestamp \
       --sign "$identity" \
+      ${signing_keychain[@]+"${signing_keychain[@]}"} \
       "$APP_BUNDLE"
     return
   fi
@@ -248,6 +256,7 @@ sign_archive() {
     --force \
     --timestamp \
     --sign "$identity" \
+    ${signing_keychain[@]+"${signing_keychain[@]}"} \
     "$ARCHIVE_PATH"
   codesign --verify --strict --verbose=2 "$ARCHIVE_PATH"
 }
