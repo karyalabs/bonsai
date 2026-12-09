@@ -461,3 +461,121 @@ fn reads_dates_and_the_current_identity() {
         "Ada Lovelace <ada@example.com>"
     );
 }
+
+#[test]
+fn removes_a_file_from_an_earlier_commit_keeping_it_uncommitted() {
+    let f = Fixture::new();
+    let lines = |changed: &[usize]| -> String {
+        (1..=12)
+            .map(|n| {
+                if changed.contains(&n) {
+                    format!("L{n}\n")
+                } else {
+                    format!("l{n}\n")
+                }
+            })
+            .collect()
+    };
+    f.run(&["reset", "-q", "--hard", "HEAD~4"]);
+    std::fs::write(f.root.join("long.txt"), lines(&[])).unwrap();
+    f.run(&["add", "."]);
+    f.run(&["commit", "-q", "--amend", "--no-edit"]);
+    let one = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(f.root.join("long.txt"), lines(&[2, 11])).unwrap();
+    std::fs::write(f.root.join("base.txt"), "base, changed in two").unwrap();
+    std::fs::write(f.root.join("two.txt"), "two").unwrap();
+    f.run(&["add", "."]);
+    f.run(&["commit", "-qm", "two"]);
+    let two = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    f.commit("three", "three.txt");
+    std::fs::write(f.root.join("three.txt"), "three, not committed").unwrap();
+    // Only the base.txt change and line 2 come out.
+    let whole = f.run(&["diff", &one, &two, "--", "base.txt"]);
+    let long = f.run(&["diff", &one, &two, "--", "long.txt"]);
+    let second = long.find("\n@@ -8").expect("two hunks") + 1;
+    let patch = format!("{whole}{}", &long[..second]);
+
+    let result = f.repository.remove_from_commit(&two, &patch).unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(f.subjects(), ["base", "one", "two", "three"]);
+    assert_eq!(f.run(&["show", "HEAD~1:base.txt"]), "base");
+    assert_eq!(f.run(&["show", "HEAD~1:long.txt"]), lines(&[11]));
+    assert_eq!(f.run(&["show", "HEAD~1:two.txt"]), "two");
+    // The lines wait in the work tree, beside what was there already.
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("base.txt")).unwrap(),
+        "base, changed in two"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("long.txt")).unwrap(),
+        lines(&[2, 11])
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("three.txt")).unwrap(),
+        "three, not committed"
+    );
+    assert!(
+        !f.repository
+            .git_dir()
+            .join("bonsai-removed-lines.patch")
+            .exists()
+    );
+}
+
+#[test]
+fn refuses_to_remove_from_the_first_commit_or_lines_it_lacks() {
+    let f = Fixture::new();
+    let base = f
+        .run(&["rev-list", "--max-parents=0", "HEAD"])
+        .trim()
+        .to_owned();
+    let patch = f.run(&["show", "--format=", &base]);
+    assert!(f.repository.remove_from_commit(&base, &patch).is_err());
+    let two = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    let other = f.run(&["show", "--format=", "HEAD"]);
+    assert!(f.repository.remove_from_commit(&two, &other).is_err());
+    assert_eq!(
+        f.subjects(),
+        ["base", "one", "two", "three", "four", "five"]
+    );
+}
+
+#[test]
+fn puts_removed_lines_back_beside_uncommitted_edits_to_the_same_lines() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("five.txt"), "a\n}\nend\n").unwrap();
+    f.run(&["commit", "-qam", "shape five"]);
+    std::fs::write(f.root.join("five.txt"), "a\n}\nend\nadded\n").unwrap();
+    f.run(&["commit", "-qam", "add a line"]);
+    let added = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    // An uncommitted line right next to the one coming out.
+    std::fs::write(f.root.join("five.txt"), "a\n}\ndebug\nend\nadded\n").unwrap();
+    let patch = f.run(&["show", "--format=", &added]);
+
+    let result = f.repository.remove_from_commit(&added, &patch).unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(f.run(&["show", "HEAD:five.txt"]), "a\n}\nend\n");
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("five.txt")).unwrap(),
+        "a\n}\ndebug\nend\nadded\n"
+    );
+}
+
+#[test]
+fn removing_everything_drops_the_commit_and_leaves_its_file_untracked() {
+    let f = Fixture::new();
+    let five = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    let patch = f.run(&["show", "--format=", &five]);
+
+    let result = f.repository.remove_from_commit(&five, &patch).unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(f.subjects(), ["base", "one", "two", "three", "four"]);
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("five.txt")).unwrap(),
+        "five"
+    );
+    assert_eq!(f.run(&["status", "--short"]), "?? five.txt\n");
+}

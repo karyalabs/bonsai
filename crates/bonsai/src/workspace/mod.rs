@@ -5276,6 +5276,7 @@ pub fn past_tense(operation: &str) -> String {
         ("Stash", "Stashed"),
         ("Apply", "Applied"),
         ("Restore", "Restored"),
+        ("Remove", "Removed"),
         ("Test", "Tested"),
         ("Drop", "Dropped"),
         ("Move", "Moved"),

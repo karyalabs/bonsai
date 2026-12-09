@@ -710,6 +710,238 @@ impl Repository {
         )
     }
 
+    /// Takes the changes in `patch` (some of `target`'s own diff, as the
+    /// diff view selects them) out of `target`, an earlier commit on the
+    /// current branch, and leaves them in the work tree as uncommitted
+    /// changes. A fixup commit undoing them is folded into `target` by an
+    /// interactive rebase, so the commits after it are replayed. A stop
+    /// with conflicts leaves the rebase in progress, and the removed lines
+    /// wait in a patch file in the Git directory.
+    ///
+    /// # Errors
+    /// When `target` is the first commit or isn't on the current branch, a
+    /// merge follows it, the patch isn't part of the commit, or Git fails.
+    /// [`Error::Refused`] naming the patch file when the commit changed but
+    /// the lines couldn't be put back in the work tree.
+    pub fn remove_from_commit(&self, target: &str, patch: &str) -> Result<Integration> {
+        let git = self.git();
+        let run = |args: &[&str]| git.run(&git.command(args).cwd(self.root()));
+        let target = Oid::new(
+            run(&["rev-parse", "--verify", &format!("{target}^{{commit}}")])?
+                .stdout_lossy()
+                .trim(),
+        );
+        if run(&["merge-base", "--is-ancestor", target.as_str(), "HEAD"]).is_err() {
+            return Err(Error::Refused(
+                "That commit isn't on the current branch.".to_owned(),
+            ));
+        }
+        let Ok(parent) = run(&["rev-parse", "--verify", "-q", &format!("{target}^")]) else {
+            return Err(Error::Refused(
+                "Changes can't be taken out of the first commit.".to_owned(),
+            ));
+        };
+        let parent = parent.stdout_lossy().trim().to_owned();
+        // Check before writing anything, so a refusal leaves nothing behind.
+        let mut steps = self.rebase_steps(Some(&parent))?;
+        // The commit without the lines, built in a scratch index so the
+        // real index and work tree stay as they are.
+        let index = self.git_dir().join("bonsai-remove-from-commit.index");
+        let scratch = |args: &[&str]| {
+            git.run(
+                &git.command(args)
+                    .cwd(self.root())
+                    .env("GIT_INDEX_FILE", index.as_os_str()),
+            )
+        };
+        let tree = scratch(&["read-tree", target.as_str()])
+            .and_then(|_| {
+                git.run(
+                    &git.command([
+                        "apply",
+                        "--cached",
+                        "--reverse",
+                        "--whitespace=nowarn",
+                        "--recount",
+                        "-",
+                    ])
+                    .cwd(self.root())
+                    .env("GIT_INDEX_FILE", index.as_os_str())
+                    .stdin(patch.as_bytes().to_vec()),
+                )
+            })
+            .and_then(|_| scratch(&["write-tree"]));
+        let _ = std::fs::remove_file(&index);
+        let tree = tree
+            .map_err(|_| Error::Refused("Those lines aren't part of that commit.".to_owned()))?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        let summary = steps
+            .iter()
+            .find(|step| step.oid == target)
+            .map_or_default(|step| step.summary().to_owned());
+        // Kept until the lines are back in the work tree.
+        let saved = self.git_dir().join("bonsai-removed-lines.patch");
+        std::fs::write(&saved, patch).map_err(|source| Error::Io {
+            path: saved.clone(),
+            source,
+        })?;
+        let parent_tree = run(&["rev-parse", &format!("{parent}^{{tree}}")])?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        let position = steps.iter().position(|step| step.oid == target);
+        if tree == parent_tree {
+            // Nothing would be left of the commit: drop it.
+            if let Some(index) = position {
+                steps[index].action = RebaseAction::Drop;
+            }
+        } else {
+            let fixup = git
+                .run(
+                    &git.command([
+                        "commit-tree",
+                        tree.as_str(),
+                        "-p",
+                        target.as_str(),
+                        "-m",
+                        &format!("fixup! {summary}"),
+                    ])
+                    .cwd(self.root()),
+                )?
+                .stdout_lossy()
+                .trim()
+                .to_owned();
+            steps.insert(
+                position.map_or(1, |index| index + 1),
+                RebaseStep {
+                    action: RebaseAction::Fixup,
+                    oid: Oid::new(&fixup),
+                    message: format!("fixup! {summary}"),
+                    new_message: None,
+                    author: String::new(),
+                    new_author: None,
+                    date: String::new(),
+                    new_date: None,
+                },
+            );
+        }
+        let old_head = run(&["rev-parse", "HEAD"])?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        let result = self.rebase_interactive(Some(&parent), &steps)?;
+        if result != Integration::Completed {
+            return Ok(result);
+        }
+        let new_head = run(&["rev-parse", "HEAD"])?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        if !self.put_back_removed(&old_head, &new_head)? {
+            return Err(Error::Refused(format!(
+                "The lines are out of the commit, but some files changed too much to put them back, so they're saved in {}.",
+                saved.display()
+            )));
+        }
+        let _ = std::fs::remove_file(&saved);
+        Ok(result)
+    }
+
+    /// Puts what `old_head` has and `new_head` lacks back into the work
+    /// tree, merged three ways with what's there now, so uncommitted edits
+    /// to the same files stay. False when a file couldn't be merged, such
+    /// as a binary one that was edited since.
+    fn put_back_removed(&self, old_head: &str, new_head: &str) -> Result<bool> {
+        let git = self.git();
+        let root = self.work_tree()?;
+        let paths = git
+            .run(
+                &git.command([
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    old_head,
+                    new_head,
+                    "--",
+                ])
+                .cwd(self.root()),
+            )?
+            .stdout_lossy();
+        let blob = |commit: &str, path: &str| -> Option<Vec<u8>> {
+            git.run(
+                &git.command(["cat-file", "blob", &format!("{commit}:{path}")])
+                    .cwd(self.root()),
+            )
+            .ok()
+            .map(|output| output.stdout)
+        };
+        let scratch = self.git_dir();
+        let mut all = true;
+        for path in paths.split('\0').filter(|p| !p.is_empty()) {
+            let file = root.join(path);
+            let base = blob(new_head, path);
+            let theirs = blob(old_head, path);
+            let ours = std::fs::read(&file).ok();
+            let io = |source| Error::Io {
+                path: file.clone(),
+                source,
+            };
+            match (&ours, &theirs) {
+                // Untouched since the rewrite: take the old version whole.
+                (ours, theirs) if *ours == base => match theirs {
+                    Some(bytes) => {
+                        if let Some(dir) = file.parent() {
+                            std::fs::create_dir_all(dir).map_err(io)?;
+                        }
+                        std::fs::write(&file, bytes).map_err(io)?;
+                    }
+                    None => std::fs::remove_file(&file).map_err(io)?,
+                },
+                (Some(_), Some(theirs)) => {
+                    let base_file = scratch.join("bonsai-put-back.base");
+                    let theirs_file = scratch.join("bonsai-put-back.theirs");
+                    let write = |at: &std::path::Path, bytes: &[u8]| {
+                        std::fs::write(at, bytes).map_err(|source| Error::Io {
+                            path: at.to_path_buf(),
+                            source,
+                        })
+                    };
+                    write(&base_file, base.as_deref().unwrap_or_default())?;
+                    write(&theirs_file, theirs)?;
+                    // Exits with the number of conflicts, which it marks in
+                    // the file; below zero when it can't merge at all.
+                    let merged = git.run_unchecked(
+                        &git.command([
+                            "merge-file".as_ref(),
+                            "-L".as_ref(),
+                            "Your changes".as_ref(),
+                            "-L".as_ref(),
+                            "Without the lines".as_ref(),
+                            "-L".as_ref(),
+                            "Removed lines".as_ref(),
+                            file.as_os_str(),
+                            base_file.as_os_str(),
+                            theirs_file.as_os_str(),
+                        ])
+                        .cwd(self.root()),
+                    );
+                    let _ = std::fs::remove_file(&base_file);
+                    let _ = std::fs::remove_file(&theirs_file);
+                    let clean = merged
+                        .is_ok_and(|o| o.status.code().is_some_and(|c| (0..128).contains(&c)));
+                    all &= clean;
+                }
+                // Deleted here, or removed lines that deleted the file but
+                // edited since: leave it for the saved patch.
+                _ => all = false,
+            }
+        }
+        Ok(all)
+    }
+
     /// Runs a commit that needs no message from an editor.
     /// Commits the staged changes as a `fixup!` of `target`, without
     /// rewriting anything yet: Edit Commits lines it up under `target`
