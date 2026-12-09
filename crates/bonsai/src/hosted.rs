@@ -46,6 +46,8 @@ use crate::{
     },
 };
 
+mod merge_blockers;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostedKind {
     PullRequests,
@@ -782,6 +784,9 @@ pub struct HostedView {
     checks: std::collections::HashMap<u64, Checks>,
     /// Reads the selected pull request's checks again while some run.
     checks_poll: Option<Task<()>>,
+    /// What each open pull request's host says stands between it and its
+    /// merge, by number, asked each time it is selected.
+    readiness: std::collections::HashMap<u64, merge_blockers::Readiness>,
     /// The pull request whose failed checks are being started again.
     rerunning: Option<u64>,
     /// Each pull request's changed files, loaded when Files is first shown.
@@ -1278,6 +1283,7 @@ impl HostedView {
             code_owners_for: None,
             opening_commit: 0,
             checks: std::collections::HashMap::new(),
+            readiness: std::collections::HashMap::new(),
             checks_poll: None,
             rerunning: None,
             files: std::collections::HashMap::new(),
@@ -1566,6 +1572,7 @@ impl HostedView {
     /// issue under Open, has the list show every state to find it.
     pub fn select(&mut self, number: u64, cx: &mut Context<Self>) {
         self.selected = Some(number);
+        self.readiness.remove(&number);
         let listed = self.items.iter().any(|item| item.number == number);
         self.seeking = (!listed).then_some(number);
         if !listed && !self.loading {
@@ -1858,6 +1865,9 @@ impl HostedView {
             let _ = this.update(cx, |this, cx| {
                 if this.selected == Some(number) {
                     this.fetch_checks(number, sha, cx);
+                    if this.readiness.contains_key(&number) {
+                        this.fetch_readiness(number, cx);
+                    }
                 }
             });
         }));
@@ -1933,6 +1943,7 @@ impl HostedView {
     pub fn load_conversation(&mut self, cx: &mut Context<Self>) {
         self.load_merge_preview(cx);
         self.load_checks(cx);
+        self.load_readiness(cx);
         self.load_files(cx);
         self.load_commits(cx);
         self.load_candidates(cx);
@@ -4374,6 +4385,7 @@ impl HostedView {
                             );
                         });
                         this.checks.remove(&number);
+                        this.readiness.remove(&number);
                         this.reload(cx);
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
@@ -5447,41 +5459,59 @@ impl HostedView {
         } else {
             (conflict_note(conflicts, base).into(), c.destructive)
         };
+        // The host's own reasons it won't merge yet, when it gives them.
+        let readiness = this.merge_readiness(item.number).cloned();
+        let (merge_note, merge_color) = match readiness.as_ref().and_then(merge_blockers::summary) {
+            Some(note) if !auto_merge => (note.into(), c.warning),
+            _ => (merge_note, merge_color),
+        };
+        let host_says_behind = readiness
+            .as_ref()
+            .is_some_and(|r| r.blockers.contains(&bonsai_providers::MergeBlocker::Behind));
+        let queue_label = readiness
+            .as_ref()
+            .and_then(|r| merge_blockers::queue_label(r, merging));
+        let queued = readiness
+            .as_ref()
+            .and_then(|r| r.merge_queue.as_ref())
+            .is_some_and(|q| q.position.is_some());
+        let blockers_box = merge_blockers::render(view, &item, cx);
         let updating_branch = this.updating_branch == Some(item.number);
         let can_update_branch = this.can_update_branch();
-        let behind_row = (item.state == ItemState::Open && behind > 0).then(|| {
-            let on_update = view.clone();
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .p(px(10.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(c.border)
-                .child(
-                    lucide(LucideIcon::GitBranch)
-                        .size(px(16.))
-                        .text_color(c.warning),
-                )
-                .child(div().flex_1().text_sm().child(behind_note(behind, base)))
-                .when(can_update_branch, |this| {
-                    this.child(
-                        Button::new("hosted.update-branch")
-                            .variant(ButtonVariant::Outline)
-                            .size(ButtonSize::Sm)
-                            .label(if updating_branch {
-                                "Updating…"
-                            } else {
-                                "Update Branch"
-                            })
-                            .disabled(updating_branch)
-                            .on_click(move |_, _, cx| {
-                                on_update.update(cx, Self::update_branch);
-                            }),
+        let behind_row =
+            (item.state == ItemState::Open && behind > 0 && !host_says_behind).then(|| {
+                let on_update = view.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c.border)
+                    .child(
+                        lucide(LucideIcon::GitBranch)
+                            .size(px(16.))
+                            .text_color(c.warning),
                     )
-                })
-        });
+                    .child(div().flex_1().text_sm().child(behind_note(behind, base)))
+                    .when(can_update_branch, |this| {
+                        this.child(
+                            Button::new("hosted.update-branch")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .label(if updating_branch {
+                                    "Updating…"
+                                } else {
+                                    "Update Branch"
+                                })
+                                .disabled(updating_branch)
+                                .on_click(move |_, _, cx| {
+                                    on_update.update(cx, Self::update_branch);
+                                }),
+                        )
+                    })
+            });
         let merge_row = mergeable.then(|| {
             let selected = MERGE_METHODS
                 .iter()
@@ -5543,14 +5573,20 @@ impl HostedView {
                             })
                         }),
                 )
-                .child(group)
-                .child(
-                    Button::new("hosted.merge")
+                // A merge queue merges the way its branch says to.
+                .when(queue_label.is_none(), |row| row.child(group))
+                .child(match queue_label {
+                    Some(queue_label) => Button::new("hosted.enqueue")
+                        .size(ButtonSize::Sm)
+                        .label(queue_label)
+                        .disabled(merging || queued)
+                        .on_click(move |_, _, cx| on_merge.update(cx, Self::enqueue)),
+                    None => Button::new("hosted.merge")
                         .size(ButtonSize::Sm)
                         .label(if merging { "Merging…" } else { label })
                         .disabled(merging)
                         .on_click(move |_, _, cx| on_merge.update(cx, Self::merge)),
-                )
+                })
                 // Checks still to pass: the host can merge it once they do.
                 .when(can_auto_merge && (auto_merge || checks_pending), |row| {
                     let on_auto = view.clone();
@@ -5933,6 +5969,7 @@ impl HostedView {
             .children(checks_box)
             .children(draft_row)
             .children(behind_row)
+            .children(blockers_box)
             .children(merge_row)
             .when_some(action_error, |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))

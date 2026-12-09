@@ -15,7 +15,11 @@ use crate::{
     percent_encode,
 };
 
+mod readiness;
+
 const PER_PAGE: u32 = 50;
+/// The most pages of one long list that are read, at 100 a page.
+const MAX_PAGES: usize = 10;
 /// The scopes Bonsai asks for: the API (projects, create) and Git over HTTPS.
 pub const SCOPES: &str = "api read_user write_repository";
 
@@ -146,6 +150,26 @@ impl<C: HttpClient> GitLab<C> {
         } else {
             Err(self.error(&response))
         }
+    }
+
+    /// Every page of a list from `first`, following `Link: rel="next"` for
+    /// up to [`MAX_PAGES`] pages, and only while it stays on this account's
+    /// API, so the token never goes to another host.
+    async fn pages(&self, token: &str, first: String) -> Result<Vec<Response>> {
+        let mut pages = Vec::new();
+        let mut url = Some(first);
+        while let Some(next) = url.take() {
+            let response = self.send(Request::get(next), Some(token)).await?;
+            url = response
+                .header("link")
+                .and_then(next_link)
+                .filter(|next| next.starts_with(&format!("{}/", self.api)));
+            pages.push(response);
+            if pages.len() == MAX_PAGES {
+                break;
+            }
+        }
+        Ok(pages)
     }
 
     fn error(&self, response: &Response) -> Error {
@@ -1396,8 +1420,10 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 "{}/pipelines/{run}/jobs?per_page=100",
                 self.project_url(full_name)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let jobs: Vec<PipelineJob> = self.parse(&response.body)?;
+            let mut jobs = Vec::new();
+            for page in self.pages(token, url).await? {
+                jobs.extend(self.parse::<Vec<PipelineJob>>(&page.body)?);
+            }
             Ok(jobs
                 .into_iter()
                 .filter_map(|job| {
@@ -1558,6 +1584,15 @@ impl<C: HttpClient> Provider for GitLab<C> {
             .await?;
             Ok(())
         })
+    }
+
+    fn merge_readiness<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
+        Box::pin(self.readiness(token, full_name, number))
     }
 
     fn can_set_draft(&self) -> bool {
