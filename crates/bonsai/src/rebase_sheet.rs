@@ -265,7 +265,10 @@ impl RebaseSheet {
         if action == RebaseAction::Reword {
             self.edit_message(index, window, cx);
         } else {
-            step.new_message = None;
+            // An amend! folded in as a fixup brings its message again.
+            step.new_message = (action == RebaseAction::Fixup)
+                .then(|| bonsai_git::amended_message(&step.message))
+                .flatten();
             step.new_author = None;
             step.new_date = None;
             if self.editing == Some(index) {
@@ -295,9 +298,9 @@ impl RebaseSheet {
         let Some(step) = self.steps.get(index) else {
             return;
         };
-        let text = step
-            .new_message
-            .clone()
+        // Starts from the message it would end with, an amend!'s included.
+        let text = self
+            .new_message_of(index)
             .unwrap_or_else(|| step.message.clone());
         let author = step
             .new_author
@@ -495,6 +498,24 @@ impl RebaseSheet {
         (pushed > 0).then(|| (pushed, upstream.name.clone()))
     }
 
+    /// The new message a kept commit ends with, from a rewording of its own
+    /// or an `amend!` folded into it, the way the rebase writes it. Folded
+    /// commits show their own summary.
+    fn new_message_of(&self, index: usize) -> Option<String> {
+        let step = self.steps.get(index)?;
+        if step.action.joins() || step.action == RebaseAction::Drop {
+            return None;
+        }
+        step.new_message.clone().or_else(|| {
+            self.steps[index + 1..]
+                .iter()
+                .filter(|later| later.action != RebaseAction::Drop)
+                .take_while(|later| later.action.joins())
+                .filter_map(|later| later.new_message.clone())
+                .last()
+        })
+    }
+
     fn render_row(&self, index: usize, cx: &mut Context<Self>) -> SortableRow {
         let step = self.steps[index].clone();
         let editing = self.editing == Some(index);
@@ -502,6 +523,7 @@ impl RebaseSheet {
         let paused = self.paused;
         let this = cx.entity().downgrade();
         let label = step.summary().to_owned();
+        let new_message = self.new_message_of(index);
         SortableRow::new(
             SharedString::from(format!("rebase.row.{}", step.oid)),
             label,
@@ -509,8 +531,7 @@ impl RebaseSheet {
                 let theme = UiTheme::read(cx).clone();
                 let c = &theme.colors;
                 let dropped = step.action == RebaseAction::Drop;
-                let summary = step
-                    .new_message
+                let summary = new_message
                     .as_deref()
                     .and_then(|m| m.lines().next())
                     .unwrap_or_else(|| step.summary())
@@ -598,9 +619,7 @@ impl RebaseSheet {
                             .when(step.action == RebaseAction::Fixup, |this| {
                                 this.text_color(c.muted_foreground)
                             })
-                            .when(step.new_message.is_some(), |this| {
-                                this.text_color(c.primary)
-                            })
+                            .when(new_message.is_some(), |this| this.text_color(c.primary))
                             .when(step.action == RebaseAction::Reword && !paused, |this| {
                                 this.cursor_pointer().on_click(move |_, window, cx| {
                                     let _ = on_edit.update(cx, |sheet, cx| {
@@ -802,11 +821,11 @@ impl Render for RebaseSheet {
                 ));
                 if self.lined_up > 0 {
                     let line = if self.lined_up == 1 {
-                        "A fixup! or squash! commit is already lined up under the commit it names."
+                        "A fixup!, amend! or squash! commit is already lined up under the commit it names."
                             .to_owned()
                     } else {
                         format!(
-                            "{} fixup! and squash! commits are already lined up under the commits they name.",
+                            "{} fixup!, amend! and squash! commits are already lined up under the commits they name.",
                             self.lined_up
                         )
                     };
@@ -1165,12 +1184,13 @@ mod tests {
             ("login", "Add login"),
             ("logout", "Add logout"),
             ("login-fix", "fixup! Add login"),
+            ("logout-message", "amend! Add logout\n\nAdd sign-out"),
         ] {
             std::fs::write(root.join(file), file).unwrap();
             git(root, &["add", "."]);
             git(root, &["commit", "-qm", message]);
         }
-        let base = Oid::new(git(root, &["rev-parse", "HEAD~3"]).trim());
+        let base = Oid::new(git(root, &["rev-parse", "HEAD~4"]).trim());
 
         let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
         cx.run_until_parked();
@@ -1190,10 +1210,32 @@ mod tests {
                     ("Add login", RebaseAction::Pick),
                     ("fixup! Add login", RebaseAction::Fixup),
                     ("Add logout", RebaseAction::Pick),
+                    ("amend! Add logout", RebaseAction::Fixup),
                 ]
             );
-            assert_eq!(sheet.lined_up, 1);
+            assert_eq!(
+                sheet.steps()[3].new_message.as_deref(),
+                Some("Add sign-out"),
+                "an amend! brings its message"
+            );
+            assert_eq!(sheet.lined_up, 2);
             assert!(sheet.can_confirm(cx), "lining up is a change to apply");
+            assert_eq!(sheet.new_message_of(2).as_deref(), Some("Add sign-out"));
+            assert_eq!(
+                sheet.new_message_of(3),
+                None,
+                "the folded row keeps its own"
+            );
+        });
+        sheet.update_in(cx, |sheet, window, cx| {
+            sheet.set_action(3, RebaseAction::Pick, window, cx);
+            assert_eq!(sheet.steps()[3].new_message, None);
+            sheet.set_action(3, RebaseAction::Fixup, window, cx);
+            assert_eq!(
+                sheet.steps()[3].new_message.as_deref(),
+                Some("Add sign-out"),
+                "folding it in again brings its message back"
+            );
         });
         sheet.update_in(cx, RebaseSheet::confirm);
         cx.run_until_parked();
@@ -1201,9 +1243,10 @@ mod tests {
             git(root, &["log", "--format=%s"])
                 .lines()
                 .collect::<Vec<_>>(),
-            ["Add logout", "Add login", "base"]
+            ["Add sign-out", "Add login", "base"]
         );
         assert!(root.join("login-fix").exists());
+        assert!(root.join("logout-message").exists());
     }
 
     #[test]

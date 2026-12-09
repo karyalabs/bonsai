@@ -2149,6 +2149,38 @@ impl HistoryView {
         });
     }
 
+    /// Asks for a new message for `oid`, starting from its message now, to
+    /// commit as an `amend!` that Edit Commits folds in later.
+    pub fn reword_later(&mut self, oid: Oid, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let refs = self.refs.downgrade();
+        cx.spawn(async move |_, cx| {
+            let message = cx
+                .background_spawn({
+                    let oid = oid.clone();
+                    async move { repository.commit_message(oid.as_str()) }
+                })
+                .await;
+            // A commit that has gone since is left alone.
+            if let Ok(message) = message {
+                let _ = refs.update(cx, |refs, cx| {
+                    // Not over a dialog opened meanwhile.
+                    if refs.dialog().is_some() {
+                        return;
+                    }
+                    refs.show(
+                        RefDialog::RewordLater {
+                            oid: oid.as_str().to_owned(),
+                            message,
+                        },
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Moves `oid` and the commits after it on the current branch onto
     /// `onto` (a full ref name), leaving behind what came before `oid`.
     pub fn move_onto(&mut self, oid: Oid, onto: String, cx: &mut Context<Self>) {
@@ -2399,6 +2431,21 @@ impl HistoryView {
                     move |view, cx| view.fixup(oid.clone(), cx)
                 })),
         ];
+        // A fixup! or amend! of its own would reword the commit it names.
+        if !["fixup! ", "amend! ", "squash! "]
+            .iter()
+            .any(|prefix| commit.summary.starts_with(prefix))
+        {
+            items.push(
+                MenuItem::new("history.reword_later", "Reword Later\u{2026}")
+                    .icon(LucideIcon::MessageSquareDiff)
+                    .description("Commit a new message to give this one later")
+                    .on_click(with_this(&this, {
+                        let oid = commit.oid.clone();
+                        move |view, cx| view.reword_later(oid.clone(), cx)
+                    })),
+            );
+        }
         if base.is_some() {
             items.push(
                 MenuItem::new("history.split", "Split Commit")
