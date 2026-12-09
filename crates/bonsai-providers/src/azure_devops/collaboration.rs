@@ -435,9 +435,9 @@ impl<C: HttpClient> AzureDevOps<C> {
 }
 
 /// A pull request's completion options with what `options` chooses laid
-/// over them: the strategy, the commit message and deleting the branch
-/// (never a fork's: `fork` says the source branch is in one). The rest,
-/// such as completing its work items, stays.
+/// over them: the strategy, the commit message and, when chosen, deleting
+/// the branch (never a fork's: `fork` says the source branch is in one).
+/// The rest, such as completing its work items, stays.
 pub(super) fn completion_options(
     current: Option<serde_json::Value>,
     options: &MergeOptions,
@@ -452,9 +452,11 @@ pub(super) fn completion_options(
     {
         completion["mergeCommitMessage"] = json!(message);
     }
-    // Set either way: a pull request set to auto-complete may already
-    // ask to delete it.
-    completion["deleteSourceBranch"] = json!(options.delete_branch && !fork);
+    // Set when chosen, as a pull request set to auto-complete may already
+    // ask to delete it; left alone otherwise.
+    if let Some(delete) = options.delete_branch {
+        completion["deleteSourceBranch"] = json!(delete && !fork);
+    }
     completion
 }
 

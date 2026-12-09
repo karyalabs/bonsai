@@ -861,11 +861,13 @@ pub struct MergeOptions {
     pub title: Option<String>,
     /// The rest of that commit's message; `None` lets the host write it.
     pub message: Option<String>,
-    /// Deletes the pull request's branch once it merges (never a fork's).
-    /// Sent either way, so the host's own setting doesn't decide instead,
-    /// except on GitHub, whose repository setting can't be overridden
-    /// (see [`Provider::keeps_branch_when_asked`]).
-    pub delete_branch: bool,
+    /// Whether to delete the pull request's branch once it merges (never
+    /// a fork's). `Some` is sent as it is, so the host's own setting
+    /// doesn't decide instead, except on GitHub, whose repository setting
+    /// can't be overridden (see [`Provider::keeps_branch_when_asked`]).
+    /// `None` leaves it out, so the pull request's own choice stands: a
+    /// fork's author may have asked to delete their branch.
+    pub delete_branch: Option<bool>,
     /// The head commit the merge is for: the host refuses, with
     /// [`Error::HeadMoved`], when the branch has moved on since.
     pub expected_head: Option<String>,

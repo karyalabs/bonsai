@@ -2896,4 +2896,19 @@ mod tests {
         );
         assert!(parts("fabrikam/app").is_err());
     }
+
+    #[test]
+    fn completion_options_keep_delete_branch_unless_chosen() {
+        let current = || Some(serde_json::json!({ "deleteSourceBranch": true }));
+        let mut options = MergeOptions::new(crate::MergeMethod::Merge);
+        let kept = collaboration::completion_options(current(), &options, true);
+        assert_eq!(kept["deleteSourceBranch"], true);
+        options.delete_branch = Some(false);
+        let unticked = collaboration::completion_options(current(), &options, false);
+        assert_eq!(unticked["deleteSourceBranch"], false);
+        // Never a fork's branch.
+        options.delete_branch = Some(true);
+        let fork = collaboration::completion_options(None, &options, true);
+        assert_eq!(fork["deleteSourceBranch"], false);
+    }
 }

@@ -22,7 +22,7 @@ fn options(method: MergeMethod) -> MergeOptions {
         method,
         title: Some("Speed up (#7)".into()),
         message: Some("* Cache\n* Inline".into()),
-        delete_branch: true,
+        delete_branch: Some(true),
         expected_head: Some("abc123".into()),
     }
 }
@@ -173,7 +173,7 @@ fn github_leaves_a_forks_branch_and_says_when_the_head_moved() {
     assert!(sent.get("commit_title").is_none());
     assert!(sent.get("commit_message").is_none());
     let moved = MergeOptions {
-        delete_branch: false,
+        delete_branch: Some(false),
         ..options(MergeMethod::Merge)
     };
     assert_eq!(
@@ -318,13 +318,11 @@ fn gitea_names_the_title_message_branch_and_head() {
     assert_eq!(sent["head_commit_id"], "abc123");
     // Unticked is sent too, so the repository's own default doesn't
     // decide instead.
-    block_on(gitea.merge_pull_request(
-        "t",
-        "ada/engine",
-        5,
-        &MergeOptions::new(MergeMethod::Merge),
-    ))
-    .unwrap();
+    let keep = MergeOptions {
+        delete_branch: Some(false),
+        ..MergeOptions::new(MergeMethod::Merge)
+    };
+    block_on(gitea.merge_pull_request("t", "ada/engine", 5, &keep)).unwrap();
     assert_eq!(
         body(&client, 1),
         serde_json::json!({ "Do": "merge", "delete_branch_after_merge": false })
@@ -626,7 +624,10 @@ fn an_unticked_delete_branch_is_sent_so_the_host_keeps_it() {
             json(200, r#"{"id":12}"#),
         ),
     ]);
-    let keep = MergeOptions::new(MergeMethod::Merge);
+    let keep = MergeOptions {
+        delete_branch: Some(false),
+        ..MergeOptions::new(MergeMethod::Merge)
+    };
     block_on(GitLab::new(&client).merge_pull_request("t", "team/engine", 4, &keep)).unwrap();
     // Left out, the merge request's own "Delete source branch" decides.
     assert_eq!(body(&client, 0)["should_remove_source_branch"], false);
@@ -634,5 +635,35 @@ fn an_unticked_delete_branch_is_sent_so_the_host_keeps_it() {
         .unwrap();
     // Left out, the pull request's own "Close source branch" decides.
     assert_eq!(body(&client, 1)["close_source_branch"], false);
+    assert!(client.finished());
+}
+
+#[test]
+fn a_fork_merge_leaves_its_authors_delete_branch_choice_alone() {
+    let pull = "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/12";
+    let client = Recorded::new(vec![
+        (
+            Method::Put,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4/merge",
+            json(200, r#"{"iid":4}"#),
+        ),
+        (
+            Method::Post,
+            &format!("{pull}/merge"),
+            json(200, r#"{"id":12}"#),
+        ),
+    ]);
+    // What Bonsai sends for a fork's pull request: no choice of its own.
+    let fork = MergeOptions::new(MergeMethod::Merge);
+    assert_eq!(fork.delete_branch, None);
+    block_on(GitLab::new(&client).merge_pull_request("t", "team/engine", 4, &fork)).unwrap();
+    assert!(
+        body(&client, 0)
+            .get("should_remove_source_branch")
+            .is_none()
+    );
+    block_on(Bitbucket::new(&client).merge_pull_request("t", "analytical/engine", 12, &fork))
+        .unwrap();
+    assert!(body(&client, 1).get("close_source_branch").is_none());
     assert!(client.finished());
 }

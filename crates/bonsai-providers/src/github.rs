@@ -735,7 +735,7 @@ impl<C: HttpClient> GitHub<C> {
         }
         // The branch to delete, read first: once merged, it is still the
         // pull request's head.
-        let head = if options.delete_branch {
+        let head = if options.delete_branch == Some(true) {
             Some(self.pull(token, full_name, number).await?)
         } else {
             None

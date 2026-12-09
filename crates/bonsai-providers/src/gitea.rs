@@ -386,9 +386,11 @@ fn merge_body(options: &MergeOptions) -> serde_json::Value {
             body["MergeMessageField"] = json!(message.trim());
         }
     }
-    // Sent either way: left out, the repository's own default
+    // Left out, the repository's own default
     // (`default_delete_branch_after_merge`) decides.
-    body["delete_branch_after_merge"] = json!(options.delete_branch);
+    if let Some(delete) = options.delete_branch {
+        body["delete_branch_after_merge"] = json!(delete);
+    }
     if let Some(sha) = &options.expected_head {
         body["head_commit_id"] = json!(sha);
     }

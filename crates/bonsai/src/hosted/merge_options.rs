@@ -11,7 +11,7 @@ use gpui_kit::{
     SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
-use super::{Availability, Commits, HostedEvent, HostedView, Item};
+use super::{Availability, Commits, HostedEvent, HostedView, Item, PullInfo};
 use crate::ui::{
     button::{Button, ButtonSize, ButtonVariant},
     checkbox::Checkbox,
@@ -30,6 +30,14 @@ pub struct BranchSetting {
     /// Whether a merge that asks to keep it keeps it: GitHub's repository
     /// setting deletes it whatever the merge asks.
     pub keeps_when_asked: bool,
+}
+
+/// What a merge asks of the branch of a pull request whose Delete branch
+/// is `ticked`: nothing for a fork's, whose author may have chosen on the
+/// host (and whose box isn't shown), or while the pull request isn't read
+/// yet; else what the box says.
+fn delete_choice(pull: Option<&PullInfo>, ticked: bool) -> Option<bool> {
+    pull.filter(|p| p.head_fork.is_none()).map(|_| ticked)
 }
 
 /// The most branches the base menu lists.
@@ -322,14 +330,14 @@ impl HostedView {
     }
 
     /// What merging `item` sends: the chosen method, the head commit
-    /// shown, deleting its branch when asked and it isn't a fork's, and
-    /// the message when it was written here.
+    /// shown, whether to delete its branch (left to the pull request for
+    /// a fork's, or while it isn't read yet), and the message when it was
+    /// written here.
     pub(super) fn merge_options(&self, item: &Item, cx: &App) -> MergeOptions {
         let mut options = MergeOptions::new(self.merge_method);
         let pull = item.pull.as_ref();
         options.expected_head = pull.and_then(|p| p.head_sha.clone());
-        options.delete_branch =
-            self.deletes_branch(item.number) && pull.is_some_and(|p| p.head_fork.is_none());
+        options.delete_branch = delete_choice(pull, self.deletes_branch(item.number));
         if let Some(message) = self
             .merge_message
             .as_ref()
@@ -733,7 +741,7 @@ pub fn render_merged_here(view: &Entity<HostedView>, item: &Item, cx: &App) -> O
 mod tests {
     use bonsai_providers::{MergeMethod, Person, ProviderKind, PullCommit};
 
-    use super::{base_choices, default_body, default_title};
+    use super::{base_choices, default_body, default_title, delete_choice};
     use crate::hosted::{Commits, Item, PullInfo};
 
     fn item() -> Item {
@@ -837,6 +845,21 @@ mod tests {
             ),
             "* Cache\n* Inline"
         );
+    }
+
+    #[test]
+    fn leaves_a_forks_branch_to_its_pull_request() {
+        let item = item();
+        let own = item.pull.as_ref();
+        assert_eq!(delete_choice(own, true), Some(true));
+        // Unticked is sent too, so the host's own setting doesn't decide.
+        assert_eq!(delete_choice(own, false), Some(false));
+        let mut fork = item.pull.clone().unwrap();
+        fork.head_fork = Some("grace/engine".into());
+        // Neither deleted nor kept: the fork author's choice stands.
+        assert_eq!(delete_choice(Some(&fork), true), None);
+        assert_eq!(delete_choice(Some(&fork), false), None);
+        assert_eq!(delete_choice(None, true), None);
     }
 
     #[test]
