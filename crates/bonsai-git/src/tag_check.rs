@@ -15,6 +15,12 @@ pub struct TagCheck {
     /// The tag's message, without its signature.
     pub message: String,
     pub signature: TagSignature,
+    /// The commit the tag leads to, through any tags of tags; `None` when
+    /// it tags a tree or a blob.
+    pub commit: Option<crate::Oid>,
+    /// Things worth a second look, such as a key trusted for someone other
+    /// than the tagger, for people.
+    pub notes: Vec<String>,
 }
 
 /// What `git verify-tag` made of a tag's signature.
@@ -58,7 +64,21 @@ impl TagSignature {
                 "The signature doesn't match the tag: the tag changed after it was signed, or the signature is forged. Don't trust it."
                     .to_owned(),
             )
-        } else if let Some(who) = ssh_signer(output) {
+        } else if has("Unable to open allowed keys file") {
+            (
+                SignatureStatus::Unknown,
+                None,
+                "Git's allowed signers file (gpg.ssh.allowedSignersFile) is missing, so SSH signatures can't be checked. Add a key in Settings, SSH Keys, or fix the setting."
+                    .to_owned(),
+            )
+        } else if has("key has expired") || has("Key has expired") {
+            (
+                SignatureStatus::GoodUntrusted,
+                ssh_signer(output),
+                "The signature is intact, but the allowed signers list says its key was no longer valid when the tag was made."
+                    .to_owned(),
+            )
+        } else if let Some(who) = ssh_signer(output).filter(|_| succeeded) {
             (
                 SignatureStatus::Good,
                 Some(who.clone()),
@@ -78,12 +98,25 @@ impl TagSignature {
                 "This tag has an SSH signature, but Git has no allowed signers list to check it against. Add a key in Settings, SSH Keys, or set gpg.ssh.allowedSignersFile."
                     .to_owned(),
             )
-        } else if has("[GNUPG:] NO_PUBKEY") || has("[GNUPG:] ERRSIG") {
+        } else if has("[GNUPG:] NO_PUBKEY") || gpg_error(output) == Some("9") {
             (
                 SignatureStatus::Unknown,
                 None,
                 "This tag has a GPG signature from a key that isn't in your keyring, so it can't be checked. Import the signer's public key, then check again."
                     .to_owned(),
+            )
+        } else if has("[GNUPG:] ERRSIG") {
+            (
+                SignatureStatus::Unknown,
+                None,
+                "GPG couldn't check this signature, for instance because it uses an algorithm it doesn't support. Its message is below."
+                    .to_owned(),
+            )
+        } else if let Some(who) = gpg_word("EXPSIG") {
+            (
+                SignatureStatus::GoodUntrusted,
+                Some(who),
+                "The signature is intact, but the signature itself has expired.".to_owned(),
             )
         } else if let Some(who) = gpg_word("EXPKEYSIG").or_else(|| gpg_word("REVKEYSIG")) {
             (
@@ -97,7 +130,14 @@ impl TagSignature {
                 .to_owned(),
             )
         } else if let Some(who) = gpg_word("GOODSIG") {
-            if has("[GNUPG:] TRUST_UNDEFINED") || has("[GNUPG:] TRUST_NEVER") {
+            if !succeeded {
+                (
+                    SignatureStatus::GoodUntrusted,
+                    Some(who),
+                    "The signature is intact, but Git's trust settings (gpg.minTrustLevel) don't accept its key."
+                        .to_owned(),
+                )
+            } else if has("[GNUPG:] TRUST_UNDEFINED") || has("[GNUPG:] TRUST_NEVER") {
                 (
                     SignatureStatus::GoodUntrusted,
                     Some(who),
@@ -133,6 +173,35 @@ impl TagSignature {
     }
 }
 
+/// The reason code in GPG's `ERRSIG keyid algo hash class time rc` line.
+fn gpg_error(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("[GNUPG:] ERRSIG ")?;
+        rest.split_whitespace().nth(5)
+    })
+}
+
+/// Whether `email` fits an allowed signers principal: a comma-separated
+/// list of patterns where `*` and `?` match any text or character.
+fn principal_fits(principals: &str, email: &str) -> bool {
+    fn fits(pattern: &[u8], text: &[u8]) -> bool {
+        match (pattern.first(), text.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => {
+                fits(&pattern[1..], text) || (!text.is_empty() && fits(pattern, &text[1..]))
+            }
+            (Some(b'?'), Some(_)) => fits(&pattern[1..], &text[1..]),
+            (Some(p), Some(t)) if p.eq_ignore_ascii_case(t) => fits(&pattern[1..], &text[1..]),
+            _ => false,
+        }
+    }
+    principals.split(',').any(|p| {
+        let p = p.trim();
+        // A negated pattern only narrows a list; it never vouches.
+        !p.starts_with('!') && fits(p.as_bytes(), email.as_bytes())
+    })
+}
+
 /// The principal in ssh-keygen's `Good "git" signature for <who> with …`.
 fn ssh_signer(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
@@ -154,14 +223,14 @@ impl Repository {
                 .git()
                 .command([
                     "for-each-ref",
-                    "--format=%(objecttype)%00%(taggername)%00%(taggeremail:trim)%00%(taggerdate:unix)%00%(contents:subject)%0a%0a%(contents:body)",
+                    "--format=%(objecttype)%00%(tag)%00%(taggername)%00%(taggeremail:trim)%00%(taggerdate:unix)%00%(contents:signature)%00%(contents)",
                     "--",
                     &full,
                 ])
                 .cwd(self.root()),
         )?;
         let text = output.stdout_lossy();
-        let mut fields = text.splitn(5, '\0');
+        let mut fields = text.splitn(7, '\0');
         let kind = fields.next().unwrap_or_default().trim();
         if kind.is_empty() {
             return Err(Error::Refused(format!("There's no tag named {name}.")));
@@ -176,34 +245,71 @@ impl Repository {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
+        let made_as = some(fields.next());
         let tagger_name = some(fields.next());
         let tagger_email = some(fields.next());
         let date = fields.next().and_then(|d| d.trim().parse().ok());
-        let message = fields.next().unwrap_or_default().trim().to_owned();
+        let signature_block = fields.next().unwrap_or_default().to_owned();
+        let contents = fields.next().unwrap_or_default().trim_end_matches('\n');
+        let contents = contents
+            .strip_suffix(signature_block.trim_end_matches('\n'))
+            .unwrap_or(contents);
+        // Git before 2.34 doesn't know SSH signatures, so leaves them in.
+        let old_ssh = contents.find("-----BEGIN SSH SIGNATURE-----");
+        let message = old_ssh
+            .map_or(contents, |at| &contents[..at])
+            .trim()
+            .to_owned();
         let tagger = match (&tagger_name, &tagger_email) {
             (Some(name), Some(email)) => Some(format!("{name} <{email}>")),
             (Some(name), None) => Some(name.clone()),
             (None, email) => email.clone(),
         };
+        // Git's messages are matched in English.
         let verify = self.git().run_unchecked(
             &self
                 .git()
                 .command(["verify-tag", "--raw", "--", &full])
+                .env("LC_ALL", "C")
+                .env("LANGUAGE", "C")
                 .cwd(self.root()),
         )?;
         let printed = format!("{}\n{}", verify.record.stderr, verify.record.stdout);
         let mut signature = TagSignature::classify(&printed, verify.status.success());
-        // A trusted key that belongs to someone other than the tagger: the
-        // tag could have been made by anyone holding that key.
-        if signature.status == SignatureStatus::Good
-            && let (Some(signer), Some(email)) = (&signature.signer, &tagger_email)
-            && !signer.to_lowercase().contains(&email.to_lowercase())
-        {
-            signature.status = SignatureStatus::GoodUntrusted;
-            signature.explanation = format!(
-                "The signature is intact, but its key belongs to {signer}, while the tag says it's from {email}."
-            );
+        if old_ssh.is_some() && signature.status == SignatureStatus::Unsigned {
+            signature.status = SignatureStatus::Unknown;
+            "This tag has an SSH signature, which needs Git 2.34 or later to check."
+                .clone_into(&mut signature.explanation);
         }
+        let mut notes = Vec::new();
+        // An allowed signers principal that doesn't fit the tagger: the tag
+        // could have been made by anyone holding that key. GPG keys can
+        // carry several identities, and only the main one is reported, so
+        // they aren't compared.
+        if signature.status == SignatureStatus::Good
+            && ssh_signer(&printed).is_some()
+            && let (Some(signer), Some(email)) = (&signature.signer, &tagger_email)
+            && !principal_fits(signer, email)
+        {
+            notes.push(format!(
+                "The key is trusted for {signer}, but the tag says it's from {email}."
+            ));
+        }
+        if let Some(made_as) = made_as.filter(|made| made != name) {
+            notes.push(format!(
+                "This tag was made as {made_as} and stored here as {name}, so its signature vouches for {made_as}."
+            ));
+        }
+        let commit = self.git().run_unchecked(
+            &self
+                .git()
+                .command(["rev-parse", "--verify", "-q", &format!("{full}^{{commit}}")])
+                .cwd(self.root()),
+        )?;
+        let commit = commit
+            .status
+            .success()
+            .then(|| crate::Oid::new(commit.record.stdout.trim()));
         Ok(TagCheck {
             name: name.to_owned(),
             tagger,
@@ -211,6 +317,8 @@ impl Repository {
             date,
             message,
             signature,
+            commit,
+            notes,
         })
     }
 }

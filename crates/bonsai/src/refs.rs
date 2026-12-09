@@ -308,6 +308,19 @@ fn render_tag_check(check: &bonsai_git::TagCheck, theme: &UiTheme) -> gpui_kit::
                 .child(lucide(icon).size(px(16.)).text_color(color))
                 .child(label),
         )
+        .children(check.notes.iter().map(|note| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .text_sm()
+                .text_color(c.warning)
+                .child(
+                    lucide(LucideIcon::TriangleExclamationPoint)
+                        .size(px(14.))
+                        .text_color(c.warning),
+                )
+                .child(div().min_w_0().child(note.clone()))
+        }))
         .when_some(check.signature.signer.clone(), |this, signer| {
             this.child(row("Key of", signer))
         })
@@ -338,9 +351,13 @@ fn render_tag_check(check: &bonsai_git::TagCheck, theme: &UiTheme) -> gpui_kit::
         .when(raw, |this| {
             this.child(
                 div()
+                    .id("refs.check-tag.output")
+                    .max_h(px(96.))
+                    .overflow_y_scroll()
                     .text_xs()
                     .text_color(c.muted_foreground)
                     .font_family(theme.fonts.mono.clone())
+                    .whitespace_normal()
                     .child(check.signature.output.clone()),
             )
         })
@@ -620,15 +637,22 @@ impl RefsPanel {
         let repository = self.model.read(cx).repository().clone();
         cx.spawn(async move |this, cx| {
             let found = cx
-                .background_spawn(async move {
-                    repository
-                        .check_tag(&name)
-                        .map_err(|error| error.to_string())
+                .background_spawn({
+                    let name = name.clone();
+                    async move {
+                        repository
+                            .check_tag(&name)
+                            .map_err(|error| error.to_string())
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.tag_check = Some(found);
-                cx.notify();
+                // Only for the tag still open: another may have been since.
+                if matches!(&this.dialog, Some(RefDialog::CheckTag { name: open }) if *open == name)
+                {
+                    this.tag_check = Some(found);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1522,7 +1546,9 @@ impl RefsPanel {
                 matches!(self.subtrees, Some(Ok(_))) && self.subtree_problem(cx).is_none()
             }
             Some(RefDialog::AddSubmodule) => self.submodule_problem(cx).is_none(),
-            Some(RefDialog::CheckTag { .. }) => matches!(self.tag_check, Some(Ok(_))),
+            Some(RefDialog::CheckTag { .. }) => {
+                matches!(&self.tag_check, Some(Ok(check)) if check.commit.is_some())
+            }
             Some(RefDialog::SyncTags { remote }) => {
                 matches!(self.loaded_tag_sync(remote), Some(Ok(sync)) if !sync.only_here.is_empty() || !sync.only_there.is_empty())
             }
@@ -1801,14 +1827,10 @@ impl RefsPanel {
                 cx,
             ),
             RefDialog::ResetHard { target } => self.reset(target, ResetMode::Hard, cx),
-            RefDialog::CheckTag { name } => {
-                let target = self.snapshot(cx).and_then(|s| {
-                    s.tags
-                        .iter()
-                        .find(|t| t.name == name)
-                        .map(|t| t.target.clone())
-                });
-                if let Some(oid) = target {
+            RefDialog::CheckTag { .. } => {
+                if let Some(Ok(check)) = &self.tag_check
+                    && let Some(oid) = check.commit.clone()
+                {
                     cx.emit(RefsEvent::ShowInHistory(oid));
                 }
             }

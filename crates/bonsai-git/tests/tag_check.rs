@@ -34,15 +34,50 @@ fn repo() -> (tempfile::TempDir, Repository) {
 fn reads_unsigned_and_lightweight_tags() {
     let (dir, repository) = repo();
     let root = dir.path();
-    run(root, &["tag", "-a", "v1", "-m", "First\n\nThe first one."]);
+    run(
+        root,
+        &[
+            "tag",
+            "-a",
+            "v1",
+            "-m",
+            "First\nstill the subject\n\nThe first one.",
+        ],
+    );
     run(root, &["tag", "light"]);
+    run(root, &["tag", "-a", "outer", "v1", "-m", "A tag of a tag"]);
+    let tree = run(root, &["rev-parse", "HEAD^{tree}"]);
+    run(root, &["tag", "-a", "tree", tree.trim(), "-m", "A tree"]);
+    let head = run(root, &["rev-parse", "HEAD"]);
 
     let check = repository.check_tag("v1").unwrap();
     assert_eq!(check.tagger.as_deref(), Some("Ada <ada@example.com>"));
     assert_eq!(check.tagger_email.as_deref(), Some("ada@example.com"));
     assert!(check.date.is_some());
-    assert_eq!(check.message, "First\n\nThe first one.");
+    assert_eq!(check.message, "First\nstill the subject\n\nThe first one.");
     assert_eq!(check.signature.status, SignatureStatus::Unsigned);
+    assert_eq!(
+        check.commit.as_ref().map(bonsai_git::Oid::as_str),
+        Some(head.trim())
+    );
+    assert!(check.notes.is_empty());
+
+    // Through a tag of a tag to the commit; a tree has none.
+    let outer = repository.check_tag("outer").unwrap();
+    assert_eq!(
+        outer.commit.as_ref().map(bonsai_git::Oid::as_str),
+        Some(head.trim())
+    );
+    assert_eq!(repository.check_tag("tree").unwrap().commit, None);
+
+    // A tag object stored under another name says so.
+    let object = run(root, &["rev-parse", "v1"]);
+    run(root, &["update-ref", "refs/tags/v9", object.trim()]);
+    let moved = repository.check_tag("v9").unwrap();
+    assert!(
+        moved.notes.iter().any(|n| n.contains("made as v1")),
+        "{moved:?}"
+    );
 
     assert!(repository.check_tag("light").is_err());
     assert!(repository.check_tag("missing").is_err());
@@ -85,12 +120,19 @@ fn checks_ssh_signatures_against_allowed_signers() {
     let check = repository.check_tag("v1").unwrap();
     assert_eq!(check.signature.status, SignatureStatus::Good, "{check:?}");
     assert_eq!(check.signature.signer.as_deref(), Some("ada@example.com"));
+    assert!(check.notes.is_empty());
+
+    // Trusted for a pattern that fits the tagger.
+    std::fs::write(&signers, format!("*@example.com {public}")).unwrap();
+    let check = repository.check_tag("v1").unwrap();
+    assert_eq!(check.signature.status, SignatureStatus::Good);
+    assert!(check.notes.is_empty(), "{check:?}");
 
     // Trusted, but for someone else.
     std::fs::write(&signers, format!("bob@example.com {public}")).unwrap();
     let check = repository.check_tag("v1").unwrap();
-    assert_eq!(check.signature.status, SignatureStatus::GoodUntrusted);
-    assert!(check.signature.explanation.contains("bob@example.com"));
+    assert_eq!(check.signature.status, SignatureStatus::Good);
+    assert!(check.notes.iter().any(|n| n.contains("bob@example.com")));
 
     // Not in the list.
     std::fs::write(&signers, "").unwrap();
@@ -133,12 +175,23 @@ fn classifies_gpg_status_lines() {
         TagSignature::classify("[GNUPG:] BADSIG ABCD Ada", false).status,
         SignatureStatus::Bad
     );
+    let missing = TagSignature::classify(
+        "[GNUPG:] ERRSIG ABCD 1 8 00 0 9\n[GNUPG:] NO_PUBKEY ABCD",
+        false,
+    );
+    assert_eq!(missing.status, SignatureStatus::Unknown);
+    assert!(missing.explanation.contains("keyring"));
+    let unsupported = TagSignature::classify("[GNUPG:] ERRSIG ABCD 99 8 00 0 4", false);
+    assert_eq!(unsupported.status, SignatureStatus::Unknown);
+    assert!(!unsupported.explanation.contains("keyring"));
+    // gpg.minTrustLevel refused it.
+    let low = "[GNUPG:] GOODSIG ABCD Ada <ada@example.com>\n[GNUPG:] TRUST_MARGINAL 0 pgp";
     assert_eq!(
-        TagSignature::classify(
-            "[GNUPG:] ERRSIG ABCD 1 8 00 0 9\n[GNUPG:] NO_PUBKEY ABCD",
-            false
-        )
-        .status,
-        SignatureStatus::Unknown
+        TagSignature::classify(low, false).status,
+        SignatureStatus::GoodUntrusted
+    );
+    assert_eq!(
+        TagSignature::classify("[GNUPG:] EXPSIG ABCD Ada", true).status,
+        SignatureStatus::GoodUntrusted
     );
 }
