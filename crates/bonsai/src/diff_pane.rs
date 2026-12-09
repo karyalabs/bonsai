@@ -1593,8 +1593,9 @@ impl DiffPane {
         self.rebuild_more(cx);
     }
 
-    /// The line actions the shown diff offers: none for untracked
-    /// files, or while whitespace is hidden (the patch would not apply).
+    /// The line actions the shown diff offers: none while whitespace or
+    /// lines are hidden, or a converter shows the file (the patch would not
+    /// apply).
     fn line_actions(&self) -> Vec<DiffAction> {
         if self.hides_changes() {
             return Vec::new();
@@ -1609,6 +1610,10 @@ impl DiffPane {
             ],
             Some(DiffTarget::Staged(_)) => {
                 vec![DiffAction::new("unstage", "Unstage Lines").icon(LucideIcon::Minus)]
+            }
+            // Part of a new file: the index gets it with only these lines.
+            Some(DiffTarget::Untracked(_)) => {
+                vec![DiffAction::new("stage", "Stage Lines").icon(LucideIcon::Plus)]
             }
             // Resolutions are against a merge Git never wrote down.
             Some(DiffTarget::Commit(_)) if self.maybe_resolutions() => Vec::new(),
@@ -1630,7 +1635,8 @@ impl DiffPane {
             }
             _ => Vec::new(),
         };
-        if self.target.is_some() {
+        // A new file has no history to search.
+        if self.target.is_some() && !matches!(self.target, Some(DiffTarget::Untracked(_))) {
             actions.push(
                 DiffAction::new("history", "Find Where This Changed").icon(LucideIcon::Clock),
             );
@@ -1666,7 +1672,8 @@ impl DiffPane {
             return None;
         }
         match self.target {
-            Some(DiffTarget::Unstaged(_)) => {
+            // Part of a new file too.
+            Some(DiffTarget::Unstaged(_) | DiffTarget::Untracked(_)) => {
                 Some(DiffAction::new("stage", "Stage Hunk").icon(LucideIcon::Plus))
             }
             Some(DiffTarget::Staged(_)) => {
@@ -1715,6 +1722,21 @@ impl DiffPane {
             "apply" => ApplyMode::Apply,
             _ => return,
         };
+        // A new file's patch has no context for Git to check against, so
+        // text the diff couldn't read as UTF-8 would be staged mangled.
+        if let Some(DiffTarget::Untracked(path)) = &self.target {
+            let root = self.model.read(cx).repository().root().to_path_buf();
+            if std::fs::read(root.join(path))
+                .is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err())
+            {
+                self.error = Some(
+                    "This file isn't UTF-8 text, so Bonsai can't stage part of it. Stage the whole file instead."
+                        .into(),
+                );
+                cx.notify();
+                return;
+            }
+        }
         let Some(partial) = self.partial(range, mode) else {
             let split = self
                 .patch
@@ -4009,6 +4031,14 @@ index 0000000..2222222
             let state = pane.state().read(cx);
             assert_eq!(state.files().len(), 1);
             assert_eq!(state.files()[0].additions(), 1);
+        });
+
+        // Part of a new file can be staged, a line or a hunk at a time.
+        pane.read_with(cx, |pane, _| {
+            let actions = pane.line_actions();
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].id.as_ref(), "stage");
+            assert!(pane.hunk_action().is_some());
         });
 
         // Staging the file empties the untracked diff on the next snapshot.
