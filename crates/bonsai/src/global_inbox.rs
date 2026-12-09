@@ -58,6 +58,9 @@ pub struct Schedule {
     last_modified: Option<String>,
     /// When the whole list was last read, rather than "nothing changed".
     full_read: Option<Instant>,
+    /// Until when the host said not to ask, as it limited requests: not
+    /// even as Bonsai comes back to the front, only on Refresh.
+    held_until: Option<Instant>,
     running: bool,
 }
 
@@ -69,6 +72,7 @@ impl Default for Schedule {
             failures: 0,
             last_modified: None,
             full_read: None,
+            held_until: None,
             running: false,
         }
     }
@@ -77,7 +81,15 @@ impl Default for Schedule {
 impl Schedule {
     #[must_use]
     pub fn is_due(&self, now: Instant) -> bool {
-        !self.running && self.next.is_none_or(|next| now >= next)
+        !self.running
+            && self.next.is_none_or(|next| now >= next)
+            && self.held_until.is_none_or(|until| now >= until)
+    }
+
+    /// Whether the host said not to ask before a time still to come.
+    #[must_use]
+    pub fn is_held(&self, now: Instant) -> bool {
+        self.held_until.is_some_and(|until| now < until)
     }
 
     #[must_use]
@@ -124,6 +136,7 @@ impl Schedule {
     pub fn succeed(&mut self, now: Instant, poll: &NotificationPoll) {
         self.running = false;
         self.failures = 0;
+        self.held_until = None;
         self.interval = poll
             .poll_interval
             .map_or(MIN_INTERVAL, Duration::from_secs)
@@ -152,12 +165,21 @@ impl Schedule {
         if self.next.is_some_and(|next| next < at) {
             self.next = Some(at);
         }
+        self.held_until = self.held_until.max(Some(at));
     }
 
-    /// Reads at the next look, without forgetting the validator. A read in
-    /// flight stays the one.
+    /// Reads at the next look, without forgetting the validator, unless
+    /// the host said to wait (see [`Self::not_before`]). A read in flight
+    /// stays the one.
     pub fn read_now(&mut self) {
         self.next = None;
+    }
+
+    /// Reads at the next look even when the host said to wait, as asked
+    /// for by hand with Refresh.
+    pub fn read_now_anyway(&mut self) {
+        self.next = None;
+        self.held_until = None;
     }
 }
 
@@ -425,7 +447,8 @@ impl GlobalInbox {
                 // the next read, which a validator would answer with
                 // "nothing changed".
                 feed.schedule.forget_validator();
-                if feed.error.is_some() {
+                // Not before the host said, when it limited requests.
+                if feed.error.is_some() && !feed.schedule.is_held(now) {
                     feed.schedule.read_now();
                 }
             }
@@ -437,7 +460,7 @@ impl GlobalInbox {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         for feed in &mut self.feeds {
             feed.schedule.forget_validator();
-            feed.schedule.read_now();
+            feed.schedule.read_now_anyway();
         }
         self.tick(cx);
     }

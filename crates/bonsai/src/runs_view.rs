@@ -163,6 +163,9 @@ pub struct RunsView {
     watch: Watch,
     /// Why the runs shown couldn't be read again, when they couldn't.
     stale: Option<SharedString>,
+    /// Why the selected run's jobs, artifacts or approvals shown couldn't
+    /// be read again, when they couldn't.
+    detail_stale: DetailStale,
     /// The job whose log is open, by run id and job id, and its lines once
     /// read.
     log: Option<(u64, String, Option<LogResult>)>,
@@ -213,6 +216,40 @@ pub struct RunsView {
 
 impl EventEmitter<RunsEvent> for RunsView {}
 
+/// Why each of a run's parts shown couldn't be read again, by the run's
+/// id: they stay, as they were last read, under "Not updated".
+#[derive(Default)]
+struct DetailStale {
+    jobs: Option<(u64, SharedString)>,
+    artifacts: Option<(u64, SharedString)>,
+    approvals: Option<(u64, SharedString)>,
+}
+
+impl DetailStale {
+    /// What a read of run `id`'s part leaves to say: why it failed when
+    /// the part was `shown` before and stays; nothing once it worked, or
+    /// when the failure shows in its place.
+    fn after<T>(
+        id: u64,
+        result: &Result<T, bonsai_providers::Error>,
+        shown: bool,
+    ) -> Option<(u64, SharedString)> {
+        match result {
+            Err(error) if shown => Some((id, error.to_string().into())),
+            _ => None,
+        }
+    }
+
+    /// Why a part of run `id` wasn't updated, if one wasn't.
+    fn why(&self, id: u64) -> Option<&str> {
+        [&self.jobs, &self.artifacts, &self.approvals]
+            .into_iter()
+            .flatten()
+            .find(|(run, _)| *run == id)
+            .map(|(_, why)| why.as_ref())
+    }
+}
+
 /// A job log once read, or why it couldn't be.
 type LogResult = Result<Entity<LogViewer>, SharedString>;
 
@@ -237,6 +274,7 @@ impl RunsView {
             poll: None,
             watch: Watch::default(),
             stale: None,
+            detail_stale: DetailStale::default(),
             log: None,
             auto_log: None,
             log_task: None,
@@ -266,7 +304,12 @@ impl RunsView {
     /// Shown: reads the runs.
     pub fn activate(&mut self, cx: &mut Context<Self>) {
         self.active = true;
-        self.load(cx);
+        match self.watch.held(cx.background_executor().now()) {
+            // A read that failed said to wait: what's left of it, rather
+            // than asking again at once, as a rate limit would refuse.
+            Some(left) => self.poll_in(left, cx),
+            None => self.load(cx),
+        }
     }
 
     /// Whether the view shows, and so reads its runs.
@@ -283,11 +326,14 @@ impl RunsView {
         }
     }
 
-    /// Why the runs shown couldn't be read again, when they couldn't:
-    /// they stay, as they were last read.
+    /// Why the runs shown, or the selected run's jobs, artifacts or
+    /// approvals, couldn't be read again, when they couldn't: they stay,
+    /// as they were last read.
     #[must_use]
     pub fn stale(&self) -> Option<&str> {
-        self.stale.as_deref()
+        self.stale
+            .as_deref()
+            .or_else(|| self.detail_stale.why(self.selected?))
     }
 
     /// Hidden: stops reading them every 20 seconds.
@@ -378,6 +424,7 @@ impl RunsView {
     pub fn set_only_branch(&mut self, only: bool, cx: &mut Context<Self>) {
         self.only_branch = only;
         self.stale = None;
+        self.detail_stale = DetailStale::default();
         self.runs.clear();
         self.selected = None;
         self.jobs = None;
@@ -444,7 +491,12 @@ impl RunsView {
                     // moment offline mustn't end the watch.
                     Err(error) if this.status == Status::Ready && !this.runs.is_empty() => {
                         this.stale = Some(error.to_string().into());
-                        if this.watch.failed(&error, epoch_now()) {
+                        if this.watch.failed(
+                            &error,
+                            POLL,
+                            epoch_now(),
+                            cx.background_executor().now(),
+                        ) {
                             this.schedule_poll(cx);
                         }
                     }
@@ -705,6 +757,11 @@ impl RunsView {
             return;
         }
         let wait = self.watch.wait(POLL);
+        self.poll_in(wait, cx);
+    }
+
+    /// Reads the runs in `wait`, while the view shows.
+    fn poll_in(&mut self, wait: Duration, cx: &mut Context<Self>) {
         self.poll = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |this, cx| {
@@ -745,8 +802,11 @@ impl RunsView {
             let result = provider.ci_run_jobs(&api, &full_name, id).await;
             let _ = this.update(cx, |this, cx| {
                 this.jobs_task = None;
-                // Jobs already shown stay when reading them again fails.
-                if result.is_ok() || !matches!(&this.jobs, Some((run, Ok(_))) if *run == id) {
+                // Jobs already shown stay when reading them again fails,
+                // and say they weren't updated.
+                let shown = matches!(&this.jobs, Some((run, Ok(_))) if *run == id);
+                this.detail_stale.jobs = DetailStale::after(id, &result, shown);
+                if result.is_ok() || !shown {
                     this.jobs = Some((id, result.map_err(|e| e.to_string().into())));
                 }
                 // Open the first failed job's log as the run's jobs are
@@ -784,6 +844,7 @@ impl RunsView {
         if !provider.can_approve_deployments() || !waiting {
             self.approvals = None;
             self.approvals_task = None;
+            self.detail_stale.approvals = None;
             return;
         }
         self.approvals_task = Some(cx.spawn(async move |this, cx| {
@@ -791,11 +852,12 @@ impl RunsView {
             let _ = this.update(cx, |this, cx| {
                 this.approvals_task = None;
                 // Approvals already shown stay when reading them again
-                // fails.
-                if this.selected == Some(id)
-                    && (result.is_ok()
-                        || !matches!(&this.approvals, Some((run, Ok(_))) if *run == id))
-                {
+                // fails, and say they weren't updated.
+                let shown = matches!(&this.approvals, Some((run, Ok(_))) if *run == id);
+                if this.selected == Some(id) {
+                    this.detail_stale.approvals = DetailStale::after(id, &result, shown);
+                }
+                if this.selected == Some(id) && (result.is_ok() || !shown) {
                     this.approvals = Some((id, result.map_err(|e| e.to_string().into())));
                 }
                 cx.notify();
@@ -848,8 +910,11 @@ impl RunsView {
         let pending = self
             .selected()
             .is_some_and(|run| run.state == CheckState::Pending);
-        // A failed read is tried again.
-        if !pending && matches!(&self.artifacts, Some((run, Ok(_))) if *run == id) {
+        // A failed read is tried again, also one that left those shown.
+        if !pending
+            && self.detail_stale.artifacts.is_none()
+            && matches!(&self.artifacts, Some((run, Ok(_))) if *run == id)
+        {
             return;
         }
         let Some((full_name, api, provider)) =
@@ -859,6 +924,7 @@ impl RunsView {
         };
         if !provider.can_list_artifacts() {
             self.artifacts = None;
+            self.detail_stale.artifacts = None;
             return;
         }
         self.artifacts_task = Some(cx.spawn(async move |this, cx| {
@@ -866,8 +932,10 @@ impl RunsView {
             let _ = this.update(cx, |this, cx| {
                 this.artifacts_task = None;
                 // Artifacts already shown stay when reading them again
-                // fails.
-                if result.is_ok() || !matches!(&this.artifacts, Some((run, Ok(_))) if *run == id) {
+                // fails, and say they weren't updated.
+                let shown = matches!(&this.artifacts, Some((run, Ok(_))) if *run == id);
+                this.detail_stale.artifacts = DetailStale::after(id, &result, shown);
+                if result.is_ok() || !shown {
                     this.artifacts = Some((id, result.map_err(|e| e.to_string().into())));
                 }
                 cx.notify();
@@ -2430,8 +2498,8 @@ impl Render for RunsView {
             .child(toolbar)
             // The runs below are as they were last read.
             .when_some(
-                self.stale
-                    .clone()
+                self.stale()
+                    .map(SharedString::new)
                     .filter(|_| self.status == Status::Ready && !self.runs.is_empty()),
                 |this, why| {
                     this.child(
@@ -2466,7 +2534,7 @@ impl Render for RunsView {
 mod tests {
     use bonsai_providers::{Check, CheckState, CiRun, PendingApproval};
 
-    use super::{job_row, run_label, trigger};
+    use super::{DetailStale, job_row, run_label, trigger};
 
     #[test]
     fn a_job_row_is_the_job_wherever_it_is() {
@@ -2538,5 +2606,28 @@ mod tests {
         assert_eq!(trigger("workflow_dispatch"), "Run by hand");
         assert_eq!(trigger("merge_group"), "Merge group");
         assert_eq!(trigger(""), "");
+    }
+
+    #[test]
+    fn a_runs_parts_that_stay_as_last_read_say_why() {
+        let failed: Result<(), bonsai_providers::Error> = Err(bonsai_providers::Error::NotFound);
+        // A failure in place of what was never read says so there.
+        let mut stale = DetailStale {
+            artifacts: DetailStale::after(10, &failed, false),
+            ..DetailStale::default()
+        };
+        assert_eq!(stale.why(10), None);
+        // Artifacts and approvals shown that couldn't be read again.
+        stale.artifacts = DetailStale::after(10, &failed, true);
+        stale.approvals = DetailStale::after(10, &failed, true);
+        let why = stale.why(10).map(str::to_owned);
+        assert!(why.is_some());
+        // Not another run's.
+        assert_eq!(stale.why(11), None);
+        // Each part's read that works takes its own away.
+        stale.artifacts = DetailStale::after(10, &Ok(()), true);
+        assert_eq!(stale.why(10).map(str::to_owned), why);
+        stale.approvals = DetailStale::after(10, &Ok(()), true);
+        assert_eq!(stale.why(10), None);
     }
 }

@@ -2,7 +2,10 @@
 //! filtering it by state, words and who is involved, selecting an item,
 //! and drawing the list pane with its rows.
 
-use std::{fmt::Write as _, time::Instant};
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
 
 use bonsai_keychain::Secret;
 use bonsai_providers::{ItemQuery, ItemState, ProviderKind, StateFilter};
@@ -374,6 +377,20 @@ impl HostedView {
         cx.notify();
     }
 
+    /// Reads the list again in `after`, when the host's wait for it is
+    /// over, if it still shows and still couldn't be read.
+    pub(super) fn retry_list(&mut self, after: Duration, cx: &mut Context<Self>) {
+        self.list_retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |this, cx| {
+                this.list_retry = None;
+                if this.shown && this.error.is_some() && !this.loading {
+                    this.refresh(false, cx);
+                }
+            });
+        }));
+    }
+
     /// The first page of the open pull requests as the branch badges read
     /// it, or of the open issues as the commit composer read it, under a
     /// minute ago for this repository and account, and when.
@@ -419,6 +436,15 @@ impl HostedView {
     ) {
         if first {
             self.listed(read_at);
+        }
+        // The host said when to ask again. Anything else holds nothing
+        // up: an older rate limit's wait is over with it.
+        if let Err(error @ bonsai_providers::Error::RateLimited(..)) = &result {
+            let at = cx.background_executor().now();
+            self.list_watch
+                .failed(error, Duration::ZERO, super::watch::epoch_now(), at);
+        } else {
+            self.list_watch.succeeded();
         }
         match result {
             Ok((items, next)) => {

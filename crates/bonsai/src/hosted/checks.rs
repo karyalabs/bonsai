@@ -87,6 +87,13 @@ impl HostedView {
         self.checks.get(&number)
     }
 
+    /// Why the checks shown for pull request `number` couldn't be read
+    /// again, when they couldn't: they stay, as they were last read.
+    #[must_use]
+    pub fn checks_stale(&self, number: u64) -> Option<&str> {
+        self.checks_stale.get(&number).map(SharedString::as_ref)
+    }
+
     /// Loads the selected pull request's checks the first time it is shown.
     pub(super) fn load_checks(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.selected() else {
@@ -105,9 +112,17 @@ impl HostedView {
                 && self.checks_watch.reads()
                 && self.checks_running(number)
             {
-                self.checks_watch.succeeded();
-                self.checks_watched = Some(number);
-                self.fetch_checks(number, sha, cx);
+                // Another pull request's wait for its next read is over:
+                // only this one's read stays, so it isn't read twice.
+                self.checks_poll = None;
+                if let Some(left) = self.checks_watch.held(cx.background_executor().now()) {
+                    // A read that failed said to wait: what's left of it.
+                    self.poll_checks(number, sha, left, cx);
+                } else {
+                    self.checks_watch.succeeded();
+                    self.checks_watched = Some(number);
+                    self.fetch_checks(number, sha, cx);
+                }
             }
             return;
         }
@@ -116,8 +131,10 @@ impl HostedView {
         if !matches!(self.checks.get(&number), Some(Checks::Loaded(_))) {
             self.checks.insert(number, Checks::Loading);
         }
-        // Asked for anew: reads that failed before don't hold this one up.
+        // Asked for anew: reads that failed before don't hold this one up,
+        // and another pull request's wait for its next is over.
         self.checks_watch.succeeded();
+        self.checks_poll = None;
         self.checks_watched = Some(number);
         self.fetch_checks(number, sha, cx);
     }
@@ -155,11 +172,28 @@ impl HostedView {
                         }
                         true
                     }
-                    Err(error) => !watched || this.checks_watch.failed(error, epoch_now()),
+                    Err(error) => {
+                        !watched
+                            || this.checks_watch.failed(
+                                error,
+                                CHECKS_POLL,
+                                epoch_now(),
+                                cx.background_executor().now(),
+                            )
+                    }
                 };
-                // Checks already shown stay when reading them again fails.
-                if !(result.is_err() && matches!(this.checks.get(&number), Some(Checks::Loaded(_))))
-                {
+                // Checks already shown stay when reading them again fails,
+                // and say they weren't updated.
+                let shown = matches!(this.checks.get(&number), Some(Checks::Loaded(_)));
+                match &result {
+                    Err(error) if shown => {
+                        this.checks_stale.insert(number, error.to_string().into());
+                    }
+                    _ => {
+                        this.checks_stale.remove(&number);
+                    }
+                }
+                if !(result.is_err() && shown) {
                     this.checks.insert(
                         number,
                         match result {

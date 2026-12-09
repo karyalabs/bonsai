@@ -348,7 +348,15 @@ pub(crate) fn http_date(text: &str) -> Option<i64> {
     let mut clock = parts.next()?.split(':');
     let mut field = || clock.next()?.parse::<i64>().ok();
     let (hour, minute, second) = (field()?, field()?, field()?);
-    if parts.next() != Some("GMT") || !(1..=31).contains(&day) {
+    if parts.next() != Some("GMT")
+        || clock.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(1970..=9999).contains(&year)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        // 60 for a leap second.
+        || !(0..=60).contains(&second)
+    {
         return None;
     }
     // Days since 1970 of a date in the Gregorian calendar.
@@ -699,6 +707,24 @@ mod tests {
             Some(1_709_251_199)
         );
         assert_eq!(super::http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+        // Out of range: not a time at all.
+        for wrong in [
+            "Wed, 31 Dec 1969 23:59:59 GMT",
+            "Sat, 01 Jan 10000 00:00:00 GMT",
+            "Thu, 01 Jan -5000 00:00:00 GMT",
+            "Thu, 01 Jan 1970 24:00:00 GMT",
+            "Thu, 01 Jan 1970 -1:00:00 GMT",
+            "Thu, 01 Jan 1970 00:60:00 GMT",
+            "Thu, 01 Jan 1970 00:00:61 GMT",
+            "Thu, 01 Jan 1970 00:00:00:00 GMT",
+            "Sun, 06 Nov 99999999999999 08:49:37 GMT",
+        ] {
+            assert_eq!(super::http_date(wrong), None, "{wrong}");
+        }
+        assert_eq!(
+            super::http_date("Fri, 31 Dec 9999 23:59:59 GMT"),
+            Some(253_402_300_799)
+        );
     }
 
     #[test]

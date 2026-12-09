@@ -315,6 +315,9 @@ pub struct Workspace {
     /// The tab and section whose hosted screen was last shown: see
     /// [`Self::sync_hosted_shown`].
     hosted_shown: Option<(u64, Section)>,
+    /// Whether the window is in front of others, for a hosted screen
+    /// built while it isn't: see [`Self::ensure_runs`].
+    in_front: bool,
     /// Reads the pull requests or issues shown again when the window comes
     /// back to the front after a while.
     _window_activation: Subscription,
@@ -434,10 +437,12 @@ impl Workspace {
             window_save: None,
             window_bounds: None,
             hosted_shown: None,
+            in_front: window.is_window_active(),
             _window_activation: cx.observe_window_activation(
                 window,
                 |this: &mut Self, window, cx| {
                     let active = window.is_window_active();
+                    this.in_front = active;
                     // What's watched while it runs (a pull request's
                     // checks, the CI runs) stops being read once the
                     // window has long been behind others.
@@ -1581,8 +1586,11 @@ impl Workspace {
                     this.accounts_handle.close(window, cx);
                     this.accounts = None;
                     this.remote_browser = None;
-                    if let Some(view) = this.hosted_view() {
-                        view.update(cx, HostedView::activate);
+                    // Every screen that shows reads again, as after a
+                    // sign-in that expired: CI Runs, Releases, the Inbox,
+                    // pull requests and issues.
+                    if this.hosted_showing(cx).is_some() {
+                        this.show_hosted_section(cx);
                     }
                     // Accounts may have changed: the Inbox reads its list
                     // again as it next shows.
@@ -3788,7 +3796,13 @@ impl Workspace {
                 }
             }
         });
-        view.update(cx, HostedView::activate);
+        // Built behind other windows: its checks stop being read in a
+        // while, as an older view's do.
+        let in_front = self.in_front;
+        view.update(cx, |view, cx| {
+            view.set_in_front(in_front, cx);
+            view.activate(cx);
+        });
         let tab = &mut self.tabs[active];
         let slot = match kind {
             HostedKind::PullRequests => &mut tab.pulls,
@@ -3807,7 +3821,14 @@ impl Workspace {
         }
         let model = tab.model.clone();
         let env = self.hosted_env();
-        let runs = cx.new(|_| RunsView::new(model, env));
+        let in_front = self.in_front;
+        let runs = cx.new(|cx| {
+            let mut runs = RunsView::new(model, env);
+            // Built behind other windows: its runs stop being read in a
+            // while, as an older view's do.
+            runs.set_in_front(in_front, cx);
+            runs
+        });
         let events = cx.subscribe(&runs, |this, _, event: &RunsEvent, cx| match event {
             RunsEvent::OpenFile(path, line) => this.show_file_line(path, *line, cx),
         });

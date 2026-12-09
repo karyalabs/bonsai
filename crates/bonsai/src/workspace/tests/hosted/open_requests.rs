@@ -35,6 +35,8 @@ pub(super) struct Host {
     routes: Mutex<Vec<(&'static str, String)>>,
     /// Paths answered with an error the next times they're asked for.
     failing: Mutex<Vec<Failing>>,
+    /// Paths whose next answer waits until the test lets it through.
+    held: Mutex<Vec<(&'static str, futures::channel::oneshot::Receiver<()>)>>,
     seen: Mutex<Vec<Seen>>,
 }
 
@@ -53,6 +55,7 @@ impl Host {
         Arc::new(Self {
             routes: Mutex::new(routes),
             failing: Mutex::new(Vec::new()),
+            held: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
         })
     }
@@ -90,6 +93,15 @@ impl Host {
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
         });
+    }
+
+    /// Holds back the answer to the next request whose path ends with
+    /// `path`, as a slow network would, until what's returned is sent or
+    /// dropped.
+    pub(super) fn hold_once(&self, path: &'static str) -> futures::channel::oneshot::Sender<()> {
+        let (send, receive) = futures::channel::oneshot::channel();
+        self.held.lock().unwrap().push((path, receive));
+        send
     }
 
     /// Answers as it's set up to again.
@@ -175,9 +187,18 @@ impl HttpClient for Host {
                 },
             }
         };
+        let gate = {
+            let mut held = self.held.lock().unwrap();
+            held.iter()
+                .position(|(held, _)| path.ends_with(held))
+                .map(|i| held.remove(i).1)
+        };
         // Each answer takes a turn to come, as over a network, so what's
         // asked at once is in flight at once.
         Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             let mut waited = false;
             futures::future::poll_fn(|cx| {
                 if waited {

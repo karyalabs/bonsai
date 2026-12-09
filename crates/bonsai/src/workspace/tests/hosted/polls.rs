@@ -85,6 +85,8 @@ fn open_other(
 fn a_failed_read_keeps_the_runs_and_the_watch(cx: &mut TestAppContext) {
     let host = runs_host();
     let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    // In front throughout: reads would stop after half an hour behind.
+    cx.update(|window, _| window.activate_window());
     cx.dispatch_action(commands::ShowRuns);
     settle(cx);
     let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
@@ -125,8 +127,20 @@ fn a_failed_read_keeps_the_runs_and_the_watch(cx: &mut TestAppContext) {
         after(cx, &host, 21),
         ["GET /actions/runs 304", "GET /actions/runs/10/jobs 304"]
     );
-    // A run's jobs that fail to read again stay too.
+    // A run's jobs that fail to read again stay too, and say so: before,
+    // nothing said they were as last read.
     host.fail_once("/actions/runs/10/jobs");
+    assert_eq!(after(cx, &host, 21).len(), 2);
+    assert_eq!(
+        shown(cx),
+        (
+            3,
+            Some(2),
+            None,
+            Some("github.com answered with HTTP 500.".to_owned())
+        )
+    );
+    // Read again, they're up to date.
     assert_eq!(after(cx, &host, 21).len(), 2);
     assert_eq!(shown(cx), (3, Some(2), None, None));
     // Offline for half an hour: a read after 40 seconds, 80, 160, then
@@ -324,14 +338,23 @@ fn a_failed_read_keeps_the_checks_and_the_watch(cx: &mut TestAppContext) {
             |view, _| matches!(view.checks(1), Some(Checks::Loaded(checks)) if checks.len() == 1),
         )
     };
+    let stale = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.checks_stale(1).map(str::to_owned))
+    };
     // One read of the checks fails. Before, they were never read again:
     // "1 check running" for as long as the pull request stayed open.
     host.fail_once("/check-runs");
     assert!(after(cx, &host, 21).contains(&"GET /commits/abc1/check-runs".to_owned()));
     assert!(running(cx));
+    // They say they weren't updated: before, nothing did.
+    assert_eq!(
+        stale(cx),
+        Some("github.com answered with HTTP 500.".to_owned())
+    );
     // Read again after twice the wait, then as before.
     assert_eq!(after(cx, &host, 21), Vec::<String>::new());
     assert!(after(cx, &host, 20).contains(&"GET /commits/abc1/check-runs".to_owned()));
+    assert_eq!(stale(cx), None);
     assert!(after(cx, &host, 21).contains(&"GET /commits/abc1/check-runs 304".to_owned()));
     // A host that limits requests is asked again when it says: nothing
     // for five minutes.
@@ -345,6 +368,212 @@ fn a_failed_read_keeps_the_checks_and_the_watch(cx: &mut TestAppContext) {
     assert!(after(cx, &host, 21).contains(&"GET /commits/abc1/check-runs".to_owned()));
     assert_eq!(requests(cx, &host, 15), 0);
     assert!(running(cx));
+    // Signed in again, they're read as the view shows again, and on:
+    // before, they stayed unread.
+    view.update(cx, crate::hosted::HostedView::activate);
+    settle(cx);
+    assert_eq!(check_reads(&asked(&host.take(), API)), 1);
+    after(cx, &host, 5);
+    assert_eq!(check_reads(&after(cx, &host, 21)), 1);
+}
+
+/// How many of `seen` read pull request 1's checks.
+fn check_reads(seen: &[String]) -> usize {
+    seen.iter()
+        .filter(|asked| asked.starts_with("GET /commits/abc1/check-runs"))
+        .count()
+}
+
+/// How many of `seen` read the first page of the list.
+fn list_reads(seen: &[String]) -> usize {
+    seen.iter()
+        .filter(|asked| *asked == "GET /pulls" || *asked == "GET /pulls 304")
+        .count()
+}
+
+/// Opens the Accounts sheet and closes it, as after signing in again.
+fn sign_in_again(
+    workspace: &gpui_kit::Entity<crate::workspace::Workspace>,
+    cx: &mut VisualTestContext,
+) {
+    let env = workspace.read_with(cx, |w, _| w.hosted_env.clone().unwrap());
+    workspace.update_in(cx, |workspace, window, cx| {
+        let accounts =
+            crate::accounts::Accounts::load(env.accounts_path.clone(), env.store.clone());
+        workspace.show_accounts_with(accounts, env.client.clone(), window, cx);
+    });
+    settle(cx);
+    let sheet = workspace.read_with(cx, |w, _| w.accounts_sheet().cloned().unwrap());
+    sheet.update(cx, |_, cx| {
+        cx.emit(crate::accounts_sheet::AccountsEvent::Dismissed);
+    });
+    settle(cx);
+}
+
+#[gpui_kit::test]
+fn signing_in_again_reads_the_runs_again(cx: &mut TestAppContext) {
+    let host = runs_host();
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+    host.take();
+    host.fail("/actions/runs", 1, 401, &[]);
+    assert_eq!(after(cx, &host, 21), ["GET /actions/runs"]);
+    assert_eq!(requests(cx, &host, 3), 0);
+    // Before, only pull requests and issues were read again as the
+    // Accounts sheet closed: the runs stayed unread.
+    sign_in_again(&workspace, cx);
+    let seen = asked(&host.take(), API);
+    assert!(
+        seen.iter()
+            .any(|asked| asked.starts_with("GET /actions/runs")),
+        "{seen:?}"
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.stale().map(str::to_owned)),
+        None
+    );
+    assert_eq!(requests(cx, &host, 2), 4);
+}
+
+#[gpui_kit::test]
+fn signing_in_again_reads_the_releases_again(cx: &mut TestAppContext) {
+    let host = runs_host();
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    host.fail("/releases", 1, 401, &[]);
+    cx.dispatch_action(commands::ShowReleases);
+    settle(cx);
+    assert_eq!(asked(&host.take(), API), ["GET /releases"]);
+    // Before, only pull requests and issues were read again as the
+    // Accounts sheet closed: the releases stayed unread.
+    sign_in_again(&workspace, cx);
+    let seen = asked(&host.take(), API);
+    assert_eq!(
+        seen.iter()
+            .filter(|asked| *asked == "GET /releases")
+            .count(),
+        1,
+        "{seen:?}"
+    );
+    let view = workspace.read_with(cx, |w, _| w.releases_view()).unwrap();
+    assert!(view.read_with(cx, |view, _| view.releases().is_empty()));
+}
+
+#[gpui_kit::test]
+fn runs_shown_again_wait_for_a_limited_host(cx: &mut TestAppContext) {
+    let host = runs_host();
+    let (_workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    host.take();
+    // Ask again in ten minutes.
+    host.fail("/actions/runs", 1, 429, &[("Retry-After", "600")]);
+    assert_eq!(after(cx, &host, 21), ["GET /actions/runs"]);
+    // Another screen, and back a minute on: before, the runs were read
+    // at once, as the host had said not to.
+    cx.dispatch_action(commands::ShowChanges);
+    settle(cx);
+    after(cx, &host, 60);
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    assert_eq!(asked(&host.take(), API), Vec::<String>::new());
+    // Read once the ten minutes are over, and not before.
+    assert_eq!(requests(cx, &host, 25), 0);
+    assert_eq!(
+        after(cx, &host, 21),
+        ["GET /actions/runs", "GET /actions/runs/10/jobs 304"]
+    );
+}
+
+#[gpui_kit::test]
+fn checks_shown_again_wait_for_a_limited_host(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (_view, cx, _dir, _) = open_list(cx, REMOTE, false, &host);
+    host.fail("/check-runs", 1, 429, &[("Retry-After", "300")]);
+    assert_eq!(check_reads(&after(cx, &host, 21)), 1);
+    // Another screen, and back a minute on: not read at once.
+    cx.dispatch_action(commands::ShowChanges);
+    settle(cx);
+    after(cx, &host, 60);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    assert_eq!(check_reads(&asked(&host.take(), API)), 0);
+    // Read once the five minutes are over, and not before.
+    assert_eq!(check_reads(&after(cx, &host, 200)), 0);
+    assert_eq!(check_reads(&after(cx, &host, 50)), 1);
+}
+
+#[gpui_kit::test]
+fn a_limited_list_shown_again_waits_for_the_host(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (view, cx, _dir, _) = open_list(cx, REMOTE, false, &host);
+    after(cx, &host, 5);
+    host.fail("/pulls", 1, 429, &[("Retry-After", "600")]);
+    view.update(cx, crate::hosted::HostedView::reload);
+    settle(cx);
+    assert_eq!(list_reads(&asked(&host.take(), API)), 1);
+    assert!(view.read_with(cx, |view, _| view.error().is_some()));
+    // Another screen, and back a minute on: before, the list was read
+    // at once, as the host had said not to.
+    cx.dispatch_action(commands::ShowChanges);
+    settle(cx);
+    after(cx, &host, 60);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    assert_eq!(list_reads(&asked(&host.take(), API)), 0);
+    // Read once the ten minutes are over, and not before.
+    assert_eq!(list_reads(&after(cx, &host, 500)), 0);
+    assert_eq!(list_reads(&after(cx, &host, 50)), 1);
+    assert!(view.read_with(cx, |view, _| view.error().is_none()));
+}
+
+#[gpui_kit::test]
+fn checks_shown_again_are_read_once(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (view, cx, _dir, _) = open_list(cx, REMOTE, false, &host);
+    after(cx, &host, 5);
+    // Another pull request and back, while both reads of their checks
+    // are slow.
+    let slow = (
+        host.hold_once("/commits/abc2/check-runs"),
+        host.hold_once("/commits/abc1/check-runs"),
+    );
+    view.update(cx, |view, cx| view.select(2, cx));
+    settle(cx);
+    view.update(cx, |view, cx| view.select(1, cx));
+    settle(cx);
+    assert_eq!(check_reads(&asked(&host.take(), API)), 1);
+    // Before, the first one's wait for its next read went on, and read
+    // its checks again while that read was out.
+    assert_eq!(check_reads(&after(cx, &host, 21)), 0);
+    drop(slow);
+    settle(cx);
+    assert_eq!(check_reads(&after(cx, &host, 21)), 1);
+}
+
+#[gpui_kit::test]
+fn runs_first_shown_behind_other_windows_stop_being_read(cx: &mut TestAppContext) {
+    let host = runs_host();
+    let (_workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    cx.deactivate_window();
+    settle(cx);
+    // CI Runs is first shown with the window behind others: before, its
+    // runs were read for as long as it stayed there.
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    host.take();
+    let hour: usize = (0..180)
+        .map(|_| {
+            after(cx, &host, 20)
+                .iter()
+                .filter(|asked| *asked == "GET /actions/runs 304")
+                .count()
+        })
+        .sum();
+    assert_eq!(hour, 89);
 }
 
 #[gpui_kit::test]
