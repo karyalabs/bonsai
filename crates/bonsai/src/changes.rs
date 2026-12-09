@@ -358,6 +358,9 @@ pub struct ChangesView {
     filter: Option<(Entity<InputState>, Subscription)>,
     /// Shows only paths containing this text (case-insensitive).
     filter_text: String,
+    /// Whether a rebase stopped at an `edit` step, checked once per
+    /// snapshot rather than on every frame.
+    stopped_to_edit: bool,
     _events: Subscription,
 }
 
@@ -484,6 +487,7 @@ impl ChangesView {
         let skipped_menu = cx.new(|cx| MenuState::new(Vec::new(), cx));
         let events = cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
             if matches!(event, RepositoryEvent::SnapshotChanged) {
+                this.read_stopped_to_edit(cx);
                 this.sync(cx);
             }
         });
@@ -504,10 +508,20 @@ impl ChangesView {
             counts_task: None,
             filter: None,
             filter_text: String::new(),
+            stopped_to_edit: false,
             _events: events,
         };
+        this.read_stopped_to_edit(cx);
         this.sync(cx);
         this
+    }
+
+    fn read_stopped_to_edit(&mut self, cx: &gpui_kit::App) {
+        let model = self.model.read(cx);
+        self.stopped_to_edit = model
+            .snapshot()
+            .is_some_and(|s| s.operation == Some(InProgress::Rebase))
+            && model.repository().rebase_stopped_to_edit();
     }
 
     /// Commits with the composer's message, as Cmd+Enter does.
@@ -759,6 +773,7 @@ impl ChangesView {
                 UndoHints {
                     backup: paths,
                     reset: None,
+                    irreversible: false,
                 },
                 move |repository| {
                     repository.discard(&unstaged)?;
@@ -981,9 +996,7 @@ impl ChangesView {
             )
         } else if operation == InProgress::Bisect {
             "Bisect in progress.".to_owned()
-        } else if operation == InProgress::Rebase
-            && self.model.read(cx).repository().rebase_stopped_to_edit()
-        {
+        } else if operation == InProgress::Rebase && self.stopped_to_edit {
             "Rebase paused. Commit the parts, then continue.".to_owned()
         } else {
             format!("{name} in progress. Every conflict is resolved.")

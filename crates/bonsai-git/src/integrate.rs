@@ -162,6 +162,112 @@ impl Repository {
         self.integrate(vec!["rebase".into(), onto.into()])
     }
 
+    /// Moves `first` and the commits after it on the current branch onto
+    /// `onto`, leaving behind what came before `first`: for a branch
+    /// started from the wrong place, or one whose base was squash-merged.
+    /// Uncommitted changes are stashed and put back.
+    ///
+    /// # Errors
+    /// When `first` is the first commit, isn't on the current branch, is a
+    /// merge or has a merge after it, or Git fails.
+    pub fn move_commits_onto(&self, first: &str, onto: &str) -> Result<Integration> {
+        let parent = self.linear_parent(first, "moved")?;
+        self.integrate(vec![
+            "rebase".into(),
+            "--autostash".into(),
+            "--onto".into(),
+            onto.into(),
+            parent.into(),
+        ])
+    }
+
+    /// Signs `first` and the commits after it on the current branch with
+    /// the signing key Git is set up with, recreating them. Uncommitted
+    /// changes are stashed and put back.
+    ///
+    /// # Errors
+    /// As [`Repository::move_commits_onto`], or when Git can't sign.
+    pub fn sign_commits_from(&self, first: &str) -> Result<Integration> {
+        if self.in_progress().is_some() {
+            return Err(Error::Refused(
+                "Finish or abort the operation in progress first.".to_owned(),
+            ));
+        }
+        let parent = self.linear_parent(first, "signed")?;
+        // Sign once before anything moves, so a missing key or a signer
+        // that can't ask for a passphrase fails here. The probe commit is
+        // left dangling.
+        let probe = self.git().run(
+            &self
+                .git()
+                .command([
+                    "commit-tree",
+                    "-S",
+                    "-p",
+                    "HEAD",
+                    "-m",
+                    "probe",
+                    "HEAD^{tree}",
+                ])
+                .cwd(self.root()),
+        );
+        if let Err(error) = probe {
+            return Err(Error::Refused(format!("Git couldn't sign: {error}")));
+        }
+        let result = self.integrate(vec![
+            "rebase".into(),
+            "--autostash".into(),
+            "--force-rebase".into(),
+            "--update-refs".into(),
+            "--gpg-sign".into(),
+            parent.into(),
+        ]);
+        // Re-signing onto the same parent can't conflict, so any stop is a
+        // signing failure: put everything back as it was.
+        let stopped = matches!(
+            result,
+            Ok(Integration::Conflicts) | Err(Error::Failed { .. })
+        );
+        if stopped && self.in_progress() == Some(crate::InProgress::Rebase) {
+            let _ = self
+                .git()
+                .run(&self.git().command(["rebase", "--abort"]).cwd(self.root()));
+            if let Err(error) = result {
+                return Err(Error::Refused(format!("Git couldn't sign: {error}")));
+            }
+            return Err(Error::Refused("Git couldn't sign every commit.".to_owned()));
+        }
+        result
+    }
+
+    /// The parent of `first`, a commit on the current branch's own line
+    /// with no merge from it up to HEAD, so a rebase from that parent
+    /// replays exactly `first` and the commits after it. `verb` finishes
+    /// "The first commit can't be …".
+    fn linear_parent(&self, first: &str, verb: &str) -> Result<String> {
+        let run = |args: &[&str]| self.git().run(&self.git().command(args).cwd(self.root()));
+        let first = run(&["rev-parse", "--verify", &format!("{first}^{{commit}}")])?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        if run(&["merge-base", "--is-ancestor", &first, "HEAD"]).is_err() {
+            return Err(Error::Refused(
+                "That commit isn't on the current branch.".to_owned(),
+            ));
+        }
+        let Ok(parent) = run(&["rev-parse", "--verify", "-q", &format!("{first}^")]) else {
+            return Err(Error::Refused(format!("The first commit can't be {verb}.")));
+        };
+        let parent = parent.stdout_lossy().trim().to_owned();
+        let merges = run(&["rev-list", "--merges", &format!("{parent}..HEAD")])?;
+        if !merges.stdout.is_empty() {
+            return Err(Error::Refused(format!(
+                "Commits with a merge among them can't be {verb}."
+            )));
+        }
+        Ok(parent)
+    }
+
     /// Applies these commits, oldest first, on the current branch.
     pub fn cherry_pick(&self, commits: &[&str]) -> Result<Integration> {
         let mut args: Vec<OsString> = vec!["cherry-pick".into()];

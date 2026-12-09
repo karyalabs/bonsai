@@ -5,13 +5,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, Comment, DraftComment, Error,
-    EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
+    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, DraftComment,
+    Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
     ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent, Verdict, count_lines,
-    draft_title, github::next_link, percent_encode,
+    RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
+    count_lines, draft_title, github::next_link, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -1344,9 +1344,582 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn can_list_runs(&self) -> bool {
+        true
+    }
+
+    /// Gitea 1.25 and Forgejo 12 list runs; older servers only list the
+    /// jobs they ran (tasks), which are put back together into runs.
+    fn ci_runs<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        branch: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<CiRun>>> {
+        Box::pin(async move {
+            let repo = self.repo_url(full_name)?;
+            let mut url = format!("{repo}/actions/runs?limit=30");
+            if let Some(branch) = branch {
+                // Gitea filters by `branch`, Forgejo by `ref`; each ignores
+                // the other's.
+                url = format!(
+                    "{url}&branch={}&ref={}",
+                    percent_encode(branch),
+                    percent_encode(&format!("refs/heads/{branch}"))
+                );
+            }
+            let runs = match self.get::<ActionRuns>(token, url).await {
+                Ok(list) => list
+                    .workflow_runs
+                    .into_iter()
+                    .map(ActionRun::into_run)
+                    .collect::<Vec<_>>(),
+                Err(Error::NotFound) => self.runs_from_tasks(token, &repo).await?,
+                Err(error) => return Err(error),
+            };
+            // Forgejo before 15 lists every branch whatever is asked.
+            Ok(runs
+                .into_iter()
+                .filter(|run| branch.is_none_or(|branch| run.branch == branch))
+                .collect())
+        })
+    }
+
+    fn ci_run_jobs<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+    ) -> BoxFuture<'a, Result<Vec<Check>>> {
+        Box::pin(async move {
+            let repo = self.repo_url(full_name)?;
+            match self.run_jobs(token, &repo, id).await {
+                Ok(jobs) => Ok(jobs.into_iter().map(ActionJob::into_check).collect()),
+                // No job list before Gitea 1.25 and Forgejo 16: the run's
+                // tasks stand in, found by its number.
+                Err(Error::NotFound) => {
+                    let number = match self
+                        .get::<ActionRun>(token, format!("{repo}/actions/runs/{id}"))
+                        .await
+                    {
+                        Ok(run) => run.number().unwrap_or(id),
+                        // The run came from the tasks, numbered as such.
+                        Err(Error::NotFound) => id,
+                        Err(error) => return Err(error),
+                    };
+                    let tasks = self.tasks(token, &repo).await?;
+                    Ok(tasks
+                        .into_iter()
+                        .filter(|task| task.run_number == number)
+                        .map(|task| Check {
+                            state: action_state(&task.status, None),
+                            name: task.name,
+                            url: task.url.filter(|url| !url.is_empty()),
+                            // A task's id is not its job's, so its log can't
+                            // be read.
+                            job: None,
+                        })
+                        .collect())
+                }
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn ci_job_log<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _run: u64,
+        job: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/jobs/{}/logs",
+                self.repo_url(full_name)?,
+                percent_encode(job)
+            );
+            match self.send(Request::get(url), Some(token)).await {
+                Ok(response) => Ok(String::from_utf8_lossy(&response.body).into_owned()),
+                // Forgejo answers 404 for a job no runner has picked up.
+                Err(Error::NotFound) => Err(Error::Rejected(
+                    "This job has no log yet, or the server can't send it.".into(),
+                )),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    /// Gitea runs the failed jobs again itself; Forgejo runs each failed job
+    /// again, with the jobs that need it.
+    fn rerun_ci_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+        failed_only: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let repo = self.repo_url(full_name)?;
+            let action = if failed_only {
+                "rerun-failed-jobs"
+            } else {
+                "rerun"
+            };
+            let url = format!("{repo}/actions/runs/{id}/{action}");
+            match self.send(Request::post(url, ""), Some(token)).await {
+                Ok(_) => Ok(()),
+                Err(Error::NotFound) if failed_only => {
+                    self.rerun_failed_jobs(token, &repo, id).await
+                }
+                Err(Error::NotFound) => Err(no_api("run CI again")),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn cancel_ci_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        id: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/actions/runs/{id}/cancel", self.repo_url(full_name)?);
+            match self.send(Request::post(url, ""), Some(token)).await {
+                Ok(_) => Ok(()),
+                Err(Error::NotFound) => Err(no_api("cancel CI runs")),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn can_start_runs(&self) -> bool {
+        true
+    }
+
+    /// Gitea lists its workflows; Forgejo doesn't, so the files in the
+    /// workflow folder it reads stand in.
+    fn workflows<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Workflow>>> {
+        Box::pin(async move {
+            let repo = self.repo_url(full_name)?;
+            match self
+                .get::<WorkflowList>(token, format!("{repo}/actions/workflows"))
+                .await
+            {
+                Ok(list) => Ok(list
+                    .workflows
+                    .into_iter()
+                    .filter(|w| w.state.as_deref().is_none_or(|state| state == "active"))
+                    .map(|w| Workflow {
+                        name: w
+                            .name
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| w.id.clone()),
+                        id: w.id,
+                        path: w.path,
+                    })
+                    .collect()),
+                Err(Error::NotFound) => self.workflow_files(token, &repo).await,
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    /// `workflow` is the workflow's file name, such as `ci.yml`.
+    fn start_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        workflow: &'a str,
+        branch: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/workflows/{}/dispatches",
+                self.repo_url(full_name)?,
+                percent_encode(workflow)
+            );
+            match self
+                .send_json(Request::post, token, url, &json!({ "ref": branch }))
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(Error::NotFound) => Err(Error::Rejected(format!(
+                    "{} couldn't find {workflow} on {branch}, or can't start workflows through its API.",
+                    self.host
+                ))),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
     fn pull_request_ref(&self, number: u64) -> Option<String> {
         Some(format!("pull/{number}/head"))
     }
+}
+
+/// The workflow folders Forgejo and Gitea read, in the order they look.
+const WORKFLOW_DIRS: [&str; 3] = [
+    ".forgejo/workflows",
+    ".gitea/workflows",
+    ".github/workflows",
+];
+
+impl<C: HttpClient> Gitea<C> {
+    async fn run_jobs(&self, token: &str, repo: &str, id: u64) -> Result<Vec<ActionJob>> {
+        let jobs: ActionJobs = self
+            .get(token, format!("{repo}/actions/runs/{id}/jobs?limit=50"))
+            .await?;
+        Ok(jobs.into_vec())
+    }
+
+    /// The jobs the repository ran lately, newest first.
+    async fn tasks(&self, token: &str, repo: &str) -> Result<Vec<ActionTask>> {
+        match self
+            .get::<ActionTasks>(token, format!("{repo}/actions/tasks?limit=50"))
+            .await
+        {
+            Ok(list) => Ok(list.workflow_runs),
+            Err(Error::NotFound) => Err(Error::Rejected(format!(
+                "{} doesn't list CI runs through its API, or Actions is off for this repository.",
+                self.host
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Runs put together from their jobs, for servers that only list those.
+    async fn runs_from_tasks(&self, token: &str, repo: &str) -> Result<Vec<CiRun>> {
+        Ok(runs_from_tasks(self.tasks(token, repo).await?))
+    }
+
+    /// Runs each failed job again on Forgejo, which has no call for them all.
+    /// Cancelled jobs count, as on GitHub: a failed job often cancels the
+    /// others, and a cancelled run is offered this too.
+    async fn rerun_failed_jobs(&self, token: &str, repo: &str, id: u64) -> Result<()> {
+        let failed: Vec<u64> = self
+            .run_jobs(token, repo, id)
+            .await
+            .map_err(|error| match error {
+                Error::NotFound => no_api("run CI again"),
+                error => error,
+            })?
+            .into_iter()
+            .filter(|job| job.state() == CheckState::Failure || job.cancelled())
+            .filter_map(|job| job.id)
+            .collect();
+        let mut started = false;
+        for job in failed {
+            let url = format!("{repo}/actions/jobs/{job}/rerun");
+            match self.send(Request::post(url, ""), Some(token)).await {
+                Ok(_) => started = true,
+                // A job that needs an earlier failed one already started
+                // again with it.
+                Err(_) if started => {}
+                Err(Error::NotFound) => return Err(no_api("run CI again")),
+                Err(error) => return Err(error),
+            }
+        }
+        if started {
+            Ok(())
+        } else {
+            Err(Error::Rejected("No failed jobs to run again.".into()))
+        }
+    }
+
+    /// The workflow files in the first workflow folder the repository has.
+    async fn workflow_files(&self, token: &str, repo: &str) -> Result<Vec<Workflow>> {
+        for dir in WORKFLOW_DIRS {
+            match self
+                .get::<Vec<ContentEntry>>(token, format!("{repo}/contents/{dir}"))
+                .await
+            {
+                Ok(entries) => {
+                    return Ok(entries
+                        .into_iter()
+                        .filter(|entry| {
+                            // The servers match these exactly, so `CI.YML`
+                            // is not a workflow.
+                            entry.kind == "file"
+                                && std::path::Path::new(&entry.name)
+                                    .extension()
+                                    .is_some_and(|ext| ext == "yml" || ext == "yaml")
+                        })
+                        .map(|entry| Workflow {
+                            id: entry.name.clone(),
+                            name: entry.name,
+                            path: entry.path,
+                        })
+                        .collect());
+                }
+                Err(Error::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Vec::new())
+    }
+}
+
+fn no_api(what: &str) -> Error {
+    Error::Rejected(format!(
+        "This server can't {what} through its API. Newer Gitea and Forgejo versions can."
+    ))
+}
+
+/// How far a run or job has got. Gitea answers like GitHub, with a status
+/// (`queued`, `in_progress`, `completed`…) and a conclusion; Forgejo and
+/// tasks give the result as the status (`running`, `success`…).
+fn action_state(status: &str, conclusion: Option<&str>) -> CheckState {
+    match conclusion.filter(|c| !c.is_empty()).unwrap_or(status) {
+        "success" => CheckState::Success,
+        "failure" | "error" | "timed_out" => CheckState::Failure,
+        "cancelled" | "skipped" | "neutral" | "completed" | "unknown" => CheckState::Skipped,
+        _ => CheckState::Pending,
+    }
+}
+
+/// A time, or nothing for an unset one, which the servers send as the
+/// Unix epoch or Go's zero time.
+fn set_time(time: Option<String>) -> Option<String> {
+    time.filter(|t| !t.is_empty() && !t.starts_with("1970-01-01") && !t.starts_with("0001-"))
+}
+
+/// Puts tasks (one per job) back together into runs by run number, newest
+/// first, at most 30.
+fn runs_from_tasks(tasks: Vec<ActionTask>) -> Vec<CiRun> {
+    let mut runs: Vec<(CiRun, Vec<CheckState>)> = Vec::new();
+    for task in tasks {
+        let state = action_state(&task.status, None);
+        if let Some((run, states)) = runs.iter_mut().find(|(run, _)| run.id == task.run_number) {
+            states.push(state);
+            // Tasks come newest first: the last one seen started the run.
+            if let Some(time) = set_time(task.created_at) {
+                run.created_at = time;
+            }
+            continue;
+        }
+        if runs.len() == 30 {
+            continue;
+        }
+        let url = task.url.unwrap_or_default();
+        // A job's page is under its run's: `…/actions/runs/7/jobs/0`.
+        let url = match url.rfind("/jobs/") {
+            Some(at) => url[..at].to_owned(),
+            None => url,
+        };
+        runs.push((
+            CiRun {
+                id: task.run_number,
+                name: task.workflow_id.unwrap_or_else(|| "Workflow".into()),
+                title: task.display_title.unwrap_or_default(),
+                branch: task.head_branch.unwrap_or_default(),
+                sha: task.head_sha.unwrap_or_default(),
+                event: task.event.unwrap_or_default(),
+                state,
+                created_at: set_time(task.created_at).unwrap_or_default(),
+                url,
+                actor: None,
+            },
+            vec![state],
+        ));
+    }
+    runs.into_iter()
+        .map(|(mut run, states)| {
+            run.state = if states.contains(&CheckState::Pending) {
+                CheckState::Pending
+            } else if states.contains(&CheckState::Failure) {
+                CheckState::Failure
+            } else if states.contains(&CheckState::Success) {
+                CheckState::Success
+            } else {
+                CheckState::Skipped
+            };
+            run
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct ActionRuns {
+    #[serde(default)]
+    workflow_runs: Vec<ActionRun>,
+}
+
+/// A run as Gitea (GitHub's shape) or Forgejo (its own) sends it. Each
+/// server's names are read on their own rather than as aliases, so a server
+/// that one day sends both doesn't fail the whole list as a duplicate field.
+#[derive(Deserialize)]
+struct ActionRun {
+    id: u64,
+    run_number: Option<u64>,
+    index_in_repo: Option<u64>,
+    display_title: Option<String>,
+    title: Option<String>,
+    /// Gitea: `ci.yml@refs/heads/main`.
+    path: Option<String>,
+    /// Forgejo: `ci.yml`.
+    workflow_id: Option<String>,
+    head_branch: Option<String>,
+    prettyref: Option<String>,
+    head_sha: Option<String>,
+    commit_sha: Option<String>,
+    event: Option<String>,
+    #[serde(default)]
+    status: String,
+    conclusion: Option<String>,
+    /// Gitea has no creation time.
+    started_at: Option<String>,
+    /// Forgejo's creation time.
+    created: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    actor: Option<Owner>,
+    trigger_actor: Option<Owner>,
+    trigger_user: Option<Owner>,
+}
+
+impl ActionRun {
+    /// The run's number in the repository, which its tasks carry.
+    fn number(&self) -> Option<u64> {
+        self.run_number.or(self.index_in_repo)
+    }
+
+    fn into_run(self) -> CiRun {
+        let workflow = self
+            .path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .or(self.workflow_id.as_deref())
+            .map(|path| path.split('@').next().unwrap_or(path))
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Workflow")
+            .to_owned();
+        CiRun {
+            id: self.id,
+            state: action_state(&self.status, self.conclusion.as_deref()),
+            title: self
+                .display_title
+                .filter(|t| !t.is_empty())
+                .or(self.title.filter(|t| !t.is_empty()))
+                .unwrap_or_else(|| workflow.clone()),
+            name: workflow,
+            branch: self.head_branch.or(self.prettyref).unwrap_or_default(),
+            sha: self.head_sha.or(self.commit_sha).unwrap_or_default(),
+            event: self.event.unwrap_or_default(),
+            created_at: set_time(self.created)
+                .or_else(|| set_time(self.started_at))
+                .unwrap_or_default(),
+            url: self.html_url,
+            actor: self
+                .trigger_user
+                .or(self.trigger_actor)
+                .or(self.actor)
+                .map(|user| user.login),
+        }
+    }
+}
+
+/// Gitea wraps a run's jobs like GitHub; Forgejo sends a bare list.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ActionJobs {
+    Bare(Vec<ActionJob>),
+    Wrapped { jobs: Option<Vec<ActionJob>> },
+}
+
+impl ActionJobs {
+    fn into_vec(self) -> Vec<ActionJob> {
+        match self {
+            Self::Wrapped { jobs } => jobs.unwrap_or_default(),
+            Self::Bare(jobs) => jobs,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ActionJob {
+    id: Option<u64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    conclusion: Option<String>,
+    html_url: Option<String>,
+}
+
+impl ActionJob {
+    fn state(&self) -> CheckState {
+        action_state(&self.status, self.conclusion.as_deref())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.conclusion
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .unwrap_or(&self.status)
+            == "cancelled"
+    }
+
+    fn into_check(self) -> Check {
+        Check {
+            state: self.state(),
+            name: self.name,
+            url: self.html_url.filter(|url| !url.is_empty()),
+            job: self.id.map(|id| id.to_string()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ActionTasks {
+    #[serde(default)]
+    workflow_runs: Vec<ActionTask>,
+}
+
+/// One job a runner ran, as `actions/tasks` lists it.
+#[derive(Deserialize)]
+struct ActionTask {
+    #[serde(default)]
+    name: String,
+    display_title: Option<String>,
+    head_branch: Option<String>,
+    head_sha: Option<String>,
+    event: Option<String>,
+    run_number: u64,
+    #[serde(default)]
+    status: String,
+    created_at: Option<String>,
+    url: Option<String>,
+    workflow_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowList {
+    #[serde(default)]
+    workflows: Vec<WorkflowBody>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowBody {
+    /// The file name, such as `ci.yml`.
+    id: String,
+    name: Option<String>,
+    #[serde(default)]
+    path: String,
+    state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ContentEntry {
+    name: String,
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[derive(Deserialize)]

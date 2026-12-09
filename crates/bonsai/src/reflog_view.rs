@@ -357,8 +357,7 @@ impl Render for ReflogView {
             .flex()
             .flex_col()
             .py(px(4.));
-        let shown: Vec<ReflogEntry> = self.shown().cloned().collect();
-        for entry in shown {
+        for entry in self.shown() {
             let index = entry.index;
             let is_selected = self.selected == Some(index);
             let color = if entry.lost {

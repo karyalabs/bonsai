@@ -1,8 +1,8 @@
 //! The CI Runs view: the repository's latest GitHub Actions workflow runs,
-//! GitLab pipelines or Bitbucket Pipelines, with each run's jobs, buttons to
-//! run one again or stop it, and a Run menu that starts a workflow or
-//! pipeline on the current branch. Read again every 20 seconds while a run is
-//! going.
+//! GitLab pipelines, Bitbucket Pipelines or Gitea and Forgejo Actions runs,
+//! with each run's jobs, buttons to run one again or stop it, and a Run menu
+//! that starts a workflow or pipeline on the current branch. Read again every
+//! 20 seconds while a run is going.
 
 use std::time::Duration;
 
@@ -93,8 +93,9 @@ pub struct LogLine {
 }
 
 /// Cleans a CI log for reading: drops colour codes, GitHub's timestamps and
-/// group markers and GitLab's section markers, marks error lines, and keeps
-/// the last [`LOG_TAIL`] lines.
+/// group markers (`##[group]`, or `::group::` from Gitea and Forgejo
+/// runners) and GitLab's section markers, marks error lines, and keeps the
+/// last [`LOG_TAIL`] lines.
 #[must_use]
 pub fn job_log(text: &str) -> JobLog {
     let mut lines = Vec::new();
@@ -105,12 +106,21 @@ pub fn job_log(text: &str) -> JobLog {
         if let Some(rest) = timestamped(&line).map(str::to_owned) {
             line = rest;
         }
-        if line.starts_with("##[endgroup]") || (line.is_empty() && raw.contains("section_")) {
+        if line.starts_with("##[endgroup]")
+            || line.starts_with("::endgroup::")
+            || (line.is_empty() && raw.contains("section_"))
+        {
             continue;
         }
-        let (line, marked) = if let Some(rest) = line.strip_prefix("##[group]") {
+        let (line, marked) = if let Some(rest) = line
+            .strip_prefix("##[group]")
+            .or_else(|| line.strip_prefix("::group::"))
+        {
             (format!("▸ {rest}"), false)
-        } else if let Some(rest) = line.strip_prefix("##[error]") {
+        } else if let Some(rest) = line
+            .strip_prefix("##[error]")
+            .or_else(|| line.strip_prefix("::error::"))
+        {
             (rest.to_owned(), true)
         } else if let Some(rest) = line.strip_prefix("##[warning]") {
             (rest.to_owned(), false)
@@ -271,7 +281,7 @@ impl RunsView {
         if !provider.can_list_runs() {
             self.status = Status::Unavailable(
                 format!(
-                    "Bonsai reads CI runs from GitHub Actions, GitLab pipelines and Bitbucket Pipelines, not {} yet.",
+                    "Bonsai reads CI runs from GitHub Actions, GitLab pipelines, Bitbucket Pipelines and Gitea and Forgejo Actions, not {} yet.",
                     provider.kind().name()
                 )
                 .into(),
@@ -328,7 +338,9 @@ impl RunsView {
             .repository()
             .work_dir()
             .map(std::path::Path::to_path_buf);
-        let github = provider.kind() == ProviderKind::GitHub;
+        // GitHub, Gitea and Forgejo list every workflow, not only those
+        // that can be started by hand.
+        let check_files = matches!(provider.kind(), ProviderKind::GitHub | ProviderKind::Gitea);
         self.workflows_task = Some(cx.spawn(async move |this, cx| {
             let result = provider.workflows(&api, &full_name).await;
             let _ = this.update(cx, |this, cx| {
@@ -337,7 +349,7 @@ impl RunsView {
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|w| {
-                        !github
+                        !check_files
                             || root.as_ref().is_none_or(|root| {
                                 std::fs::read_to_string(root.join(&w.path))
                                     .map_or(true, |text| text.contains("workflow_dispatch"))
@@ -1220,5 +1232,27 @@ mod tests {
         assert_eq!(log.total, LOG_TAIL + 5);
         assert_eq!(log.lines.len(), LOG_TAIL);
         assert_eq!(log.lines[0].text, "line 5");
+    }
+
+    #[test]
+    fn cleans_gitea_and_forgejo_runner_groups() {
+        let text = "2026-12-08T21:58:01.1234567Z ::group::Run pytest -q\n\
+                    2026-12-08T21:58:02.1234567Z 1 failed, 14 passed in 0.42s\n\
+                    2026-12-08T21:58:03.1234567Z ::endgroup::\n\
+                    2026-12-08T21:58:04.1234567Z ::error::Process completed with exit code 1.\n";
+        let log = job_log(text);
+        let lines: Vec<(&str, bool)> = log
+            .lines
+            .iter()
+            .map(|line| (line.text.as_str(), line.error))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("▸ Run pytest -q", false),
+                ("1 failed, 14 passed in 0.42s", false),
+                ("Process completed with exit code 1.", true),
+            ]
+        );
     }
 }

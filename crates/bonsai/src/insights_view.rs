@@ -58,6 +58,17 @@ pub enum Period {
 }
 
 impl Period {
+    const ALL: [Self; 3] = [Self::Month, Self::Year, Self::All];
+
+    /// The period's place in [`Period::ALL`].
+    fn index(self) -> usize {
+        match self {
+            Self::Month => 0,
+            Self::Year => 1,
+            Self::All => 2,
+        }
+    }
+
     fn key(self) -> &'static str {
         match self {
             Self::Month => "month",
@@ -337,7 +348,10 @@ fn bars(insights: &Insights, period: Period) -> Vec<Bar> {
 pub struct InsightsView {
     model: Entity<RepositoryModel>,
     insights: Option<Insights>,
-    summary: Summary,
+    /// Each period's numbers, in [`Period::ALL`] order. Summarizing reads
+    /// every commit, so the load works out all three in the background and
+    /// switching periods is only a lookup.
+    summaries: [Summary; 3],
     period: Period,
     status: Status,
     active: bool,
@@ -362,7 +376,7 @@ impl InsightsView {
         Self {
             model,
             insights: None,
-            summary: Summary::default(),
+            summaries: Default::default(),
             period: Period::default(),
             status: Status::Idle,
             active: false,
@@ -386,7 +400,7 @@ impl InsightsView {
 
     #[must_use]
     pub fn summary(&self) -> &Summary {
-        &self.summary
+        &self.summaries[self.period.index()]
     }
 
     #[must_use]
@@ -399,9 +413,6 @@ impl InsightsView {
             return;
         }
         self.period = period;
-        if let Some(insights) = &self.insights {
-            self.summary = summarize(insights, period);
-        }
         cx.notify();
     }
 
@@ -411,24 +422,18 @@ impl InsightsView {
             self.status = Status::Loading;
         }
         let repository = self.model.read(cx).repository().clone();
-        let period = self.period;
         let task = cx.background_spawn(async move {
             repository.insights().map(|insights| {
-                let summary = summarize(&insights, period);
-                (insights, summary)
+                let summaries = Period::ALL.map(|period| summarize(&insights, period));
+                (insights, summaries)
             })
         });
         self.load = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok((insights, summary)) => {
-                        // The period may have changed while reading.
-                        this.summary = if this.period == period {
-                            summary
-                        } else {
-                            summarize(&insights, this.period)
-                        };
+                    Ok((insights, summaries)) => {
+                        this.summaries = summaries;
                         this.insights = Some(insights);
                         this.status = Status::Ready;
                     }
@@ -612,7 +617,7 @@ impl InsightsView {
     /// The list pane: period, totals, contributors and most-changed files.
     fn render_list(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let c = &theme.colors;
-        let s = &self.summary;
+        let s = self.summary();
         let Some(insights) = &self.insights else {
             return div().into_any_element();
         };
@@ -784,7 +789,7 @@ impl InsightsView {
 
     fn render_calendar(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let c = &theme.colors;
-        let s = &self.summary;
+        let s = self.summary();
         let max = s.calendar.iter().copied().max().unwrap_or(0);
         let total: u32 = s.calendar.iter().sum();
         let gap = px(2.);
@@ -892,7 +897,7 @@ impl InsightsView {
 
     fn render_bars(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let c = &theme.colors;
-        let bars = &self.summary.bars;
+        let bars = &self.summary().bars;
         let max = bars.iter().map(|b| b.count).max().unwrap_or(0).max(1);
         let height = 120.;
         // Label every bar when they fit, otherwise every few.
@@ -965,7 +970,7 @@ impl InsightsView {
 
     fn render_punch(&self, theme: &UiTheme) -> gpui_kit::AnyElement {
         let c = &theme.colors;
-        let punch = &self.summary.punch;
+        let punch = &self.summary().punch;
         let max = punch.iter().flatten().copied().max().unwrap_or(0);
         let cell = px(14.);
         let gap = px(3.);
@@ -1188,6 +1193,10 @@ mod tests {
     #[test]
     fn summarizes_each_period() {
         let insights = sample();
+        // The view keeps one summary per period, found by `index`.
+        for (i, period) in Period::ALL.into_iter().enumerate() {
+            assert_eq!(period.index(), i);
+        }
         let month = summarize(&insights, Period::Month);
         assert_eq!(month.commits, 2);
         assert_eq!(month.contributors, 1);

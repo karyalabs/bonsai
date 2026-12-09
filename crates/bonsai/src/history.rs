@@ -388,6 +388,39 @@ pub fn unpushed(snapshot: &Snapshot, commits: &[CommitInfo]) -> HashSet<Oid> {
     out
 }
 
+/// Whether `target` is on `head`'s first-parent line among `commits` with
+/// no merge from it up to `head`: so the commits after it are exactly what
+/// a rebase of `target^..head` replays. History lists a commit before its
+/// parents, so the walk only looks ahead.
+fn on_linear_line(commits: &[CommitInfo], head: &Oid, target: &Oid) -> bool {
+    let Some(mut at) = commits.iter().position(|c| c.oid == *head) else {
+        return false;
+    };
+    loop {
+        let commit = &commits[at];
+        if commit.parents.len() > 1 {
+            return false;
+        }
+        if commit.oid == *target {
+            return true;
+        }
+        let Some(parent) = commit.parents.first() else {
+            return false;
+        };
+        let Some(next) = commits[at + 1..].iter().position(|c| c.oid == *parent) else {
+            return false;
+        };
+        at += 1 + next;
+    }
+}
+
+/// `main` for `refs/heads/main`, `origin/main` for `refs/remotes/origin/main`.
+fn short_ref(name: &str) -> &str {
+    name.strip_prefix("refs/heads/")
+        .or_else(|| name.strip_prefix("refs/remotes/"))
+        .unwrap_or(name)
+}
+
 /// The graph row for a commit. Its ref labels are drawn in the row content
 /// (see [`HistoryView::render_row`]), where they can shrink.
 fn graph_row(commit: &CommitInfo, row: &Row) -> GraphRow {
@@ -497,6 +530,9 @@ pub struct HistoryView {
     refs: Entity<RefsPanel>,
     graph: CommitGraphState,
     commits: Rc<Vec<CommitInfo>>,
+    /// Each loaded commit's index in `commits`, so the selection resolves
+    /// to commits without scanning the whole history.
+    positions: HashMap<Oid, usize>,
     layout: Layout<Oid>,
     /// The `git log` the next page comes from; taken while a page loads.
     reader: Option<LogReader>,
@@ -700,6 +736,7 @@ impl HistoryView {
             refs,
             graph,
             commits: Rc::new(Vec::new()),
+            positions: HashMap::new(),
             layout: Layout::new(),
             reader: None,
             keep: None,
@@ -929,6 +966,7 @@ impl HistoryView {
         if skip == 0 {
             self.layout = Layout::new();
             self.commits = Rc::new(Vec::new());
+            self.positions.clear();
         }
         let commits: Vec<Commit<Oid>> = page
             .iter()
@@ -956,6 +994,12 @@ impl HistoryView {
         } else {
             self.graph.append_rows(rows)
         };
+        let start = self.commits.len();
+        self.positions.extend(
+            page.iter()
+                .enumerate()
+                .map(|(i, c)| (c.oid.clone(), start + i)),
+        );
         Rc::make_mut(&mut self.commits).extend(page);
         // Start on the newest commit, so its diff shows at once.
         if skip == 0
@@ -995,11 +1039,23 @@ impl HistoryView {
     /// Selects and scrolls to the loaded commit whose hash starts with
     /// `hash`. Returns whether one was found.
     pub fn reveal_hash(&mut self, hash: &str, cx: &mut Context<Self>) -> bool {
-        let Some(commit) = self
-            .commits
-            .iter()
-            .find(|c| c.oid.as_str().starts_with(hash))
-        else {
+        // A full hash (a kept selection, a revealed commit) is a lookup, so
+        // paging back to it doesn't rescan the history on every page.
+        let commit = match self.commit(hash) {
+            Some(commit) => Some(commit),
+            None if self
+                .commits
+                .first()
+                .is_some_and(|c| c.oid.as_str().len() == hash.len()) =>
+            {
+                None
+            }
+            None => self
+                .commits
+                .iter()
+                .find(|c| c.oid.as_str().starts_with(hash)),
+        };
+        let Some(commit) = commit else {
             return false;
         };
         let id = ElementId::Name(commit.oid.as_str().to_owned().into());
@@ -1190,26 +1246,37 @@ impl HistoryView {
             .focused()
             .filter(|id| selected.contains(id))
             .or_else(|| selected.into_iter().next())?;
-        let ElementId::Name(name) = id else {
-            return None;
-        };
-        self.commits
-            .iter()
-            .find(|c| c.oid.as_str() == name.as_ref())
+        self.commit_for(&id)
     }
 
     /// Every selected commit, newest first as History lists them.
     #[must_use]
     pub fn selected_commits(&self) -> Vec<&CommitInfo> {
-        let selected = self.graph.selected();
-        self.commits
+        // The graph lists the selection in display order, which is the
+        // order of `commits`.
+        self.graph
+            .selected()
             .iter()
-            .filter(|c| {
-                selected
-                    .iter()
-                    .any(|id| matches!(id, ElementId::Name(n) if n.as_ref() == c.oid.as_str()))
-            })
+            .filter_map(|id| self.commit_for(id))
             .collect()
+    }
+
+    /// The loaded commit `oid`, a full hash.
+    fn commit(&self, oid: &str) -> Option<&CommitInfo> {
+        self.positions.get(oid).and_then(|&i| self.commits.get(i))
+    }
+
+    /// The loaded commit a graph row ID names.
+    fn commit_for(&self, id: &ElementId) -> Option<&CommitInfo> {
+        self.index_of(id).and_then(|i| self.commits.get(i))
+    }
+
+    /// The index in `commits` of the row ID `id`.
+    fn index_of(&self, id: &ElementId) -> Option<usize> {
+        let ElementId::Name(name) = id else {
+            return None;
+        };
+        self.positions.get(name.as_ref()).copied()
     }
 
     /// Tells the workspace what to show in the diff pane.
@@ -1238,9 +1305,7 @@ impl HistoryView {
 
     /// Whether the loaded commit `oid` is a merge.
     fn is_merge(&self, oid: &Oid) -> bool {
-        self.commits
-            .iter()
-            .find(|c| c.oid == *oid)
+        self.commit(oid.as_str())
             .is_some_and(|c| c.parents.len() > 1)
     }
 
@@ -1476,6 +1541,114 @@ impl HistoryView {
         });
     }
 
+    /// Moves `oid` and the commits after it on the current branch onto
+    /// `onto` (a full ref name), leaving behind what came before `oid`.
+    pub fn move_onto(&mut self, oid: Oid, onto: String, cx: &mut Context<Self>) {
+        let label = short_ref(&onto).to_owned();
+        let name = format!("Move commits from {} onto {label}", short(&oid));
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.move_commits_onto(oid.as_str(), &onto).map(drop),
+                cx,
+            );
+        });
+    }
+
+    /// Whether `oid` is on the current branch's own line with no merge
+    /// after it, so a rebase from its parent replays exactly it and the
+    /// commits after it.
+    fn on_own_line(&self, oid: &Oid, cx: &App) -> bool {
+        self.model
+            .read(cx)
+            .snapshot()
+            .and_then(|s| s.branches.iter().find(|b| b.is_head))
+            .is_some_and(|head| on_linear_line(&self.commits, &head.oid, oid))
+    }
+
+    /// Signs `oid` and the commits after it on the current branch.
+    pub fn sign_from(&mut self, oid: Oid, cx: &mut Context<Self>) {
+        let name = format!("Sign commits from {}", short(&oid));
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.sign_commits_from(oid.as_str()).map(drop),
+                cx,
+            );
+        });
+    }
+
+    /// Move Commits from Here onto: a submenu of the other local branches
+    /// and the remote branches they track, for a commit on the current
+    /// branch's own line with no merge after it.
+    fn move_onto_item(
+        &self,
+        commit: &CommitInfo,
+        base: &Oid,
+        cx: &mut Context<Self>,
+    ) -> Option<MenuItem> {
+        let snapshot = self.model.read(cx).snapshot()?;
+        let head = snapshot.branches.iter().find(|b| b.is_head)?;
+        if !self.on_own_line(&commit.oid, cx) {
+            return None;
+        }
+        let mut targets: Vec<String> = snapshot
+            .branches
+            .iter()
+            .filter(|b| !b.is_head && b.oid != *base)
+            .map(|b| format!("refs/heads/{}", b.name))
+            .collect();
+        targets.sort_unstable();
+        let mut remotes: Vec<String> = snapshot
+            .remote_branches
+            .iter()
+            .filter(|r| r.oid != *base)
+            .map(|r| format!("{}/{}", r.remote, r.name))
+            // Not the current branch's own upstream: that's what Pull does.
+            .filter(|name| head.upstream.as_ref().is_none_or(|u| u.name != *name))
+            .filter(|name| {
+                snapshot
+                    .branches
+                    .iter()
+                    .any(|b| b.upstream.as_ref().is_some_and(|u| u.name == *name))
+            })
+            .map(|name| format!("refs/remotes/{name}"))
+            .collect();
+        remotes.sort_unstable();
+        targets.extend(remotes);
+        if targets.is_empty() {
+            return None;
+        }
+        let this = cx.entity().downgrade();
+        let items: Vec<MenuItem> = targets
+            .into_iter()
+            .map(|target| {
+                let oid = commit.oid.clone();
+                let remote = target.starts_with("refs/remotes/");
+                MenuItem::new(
+                    SharedString::from(format!("history.move-onto.{target}")),
+                    short_ref(&target).to_owned(),
+                )
+                .icon(if remote {
+                    LucideIcon::Cloud
+                } else {
+                    LucideIcon::GitBranch
+                })
+                .on_click(with_this(&this, move |view, cx| {
+                    view.move_onto(oid.clone(), target.clone(), cx);
+                }))
+            })
+            .collect();
+        Some(
+            MenuItem::submenu("history.move-onto", "Move Commits from Here onto", items)
+                .icon(LucideIcon::GitPullRequestArrow)
+                .description(format!(
+                    "Replays this and later commits of {} on another branch",
+                    head.name
+                )),
+        )
+    }
+
     /// Edit Commits and its shortcuts, for a commit that isn't a merge.
     fn edit_items(&self, commit: &CommitInfo, cx: &mut Context<Self>) -> Vec<MenuItem> {
         if commit.parents.len() > 1 {
@@ -1498,9 +1671,7 @@ impl HistoryView {
         // Squashing into the parent edits from the grandparent, if the
         // parent is loaded and isn't a merge.
         let grandparent = base.as_ref().and_then(|parent| {
-            self.commits
-                .iter()
-                .find(|c| c.oid == *parent)
+            self.commit(parent.as_str())
                 .filter(|c| c.parents.len() < 2)
                 .map(|c| c.parents.first().cloned())
         });
@@ -1545,6 +1716,23 @@ impl HistoryView {
                     .on_click(edit(EditCommits {
                         base: grandparent,
                         preset: vec![(commit.oid.clone(), RebaseAction::Squash)],
+                    })),
+            );
+        }
+        if let Some(item) = base
+            .as_ref()
+            .and_then(|base| self.move_onto_item(commit, base, cx))
+        {
+            items.push(item);
+        }
+        if base.is_some() && self.on_own_line(&commit.oid, cx) {
+            items.push(
+                MenuItem::new("history.sign", "Sign Commits from Here")
+                    .icon(LucideIcon::Signature)
+                    .description("Re-creates this and later commits, signed by you")
+                    .on_click(with_this(&this, {
+                        let oid = commit.oid.clone();
+                        move |view, cx| view.sign_from(oid.clone(), cx)
                     })),
             );
         }
@@ -2025,12 +2213,7 @@ impl Render for HistoryView {
                 ) {
                     view.rebuild_menu(cx);
                     view.emit_selection(cx);
-                    let focused = view.graph.focused();
-                    let index = focused.and_then(|id| {
-                        view.commits.iter().position(
-                            |c| matches!(&id, ElementId::Name(n) if n.as_ref() == c.oid.as_str()),
-                        )
-                    });
+                    let index = view.graph.focused().and_then(|id| view.index_of(&id));
                     if index.is_some_and(|i| i + PREFETCH >= len) {
                         view.load_more(cx);
                     }
@@ -2285,6 +2468,26 @@ mod tests {
             texts(Some(&web)).last().unwrap().1,
             "https://github.com/acme/app/commit/0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn moves_only_along_a_linear_first_parent_line() {
+        // m merges s into c; t is on top of m.
+        let commits = [
+            commit("t", &["m"]),
+            commit("m", &["c", "s"]),
+            commit("s", &["a"]),
+            commit("c", &["a"]),
+            commit("a", &[]),
+        ];
+        let oid = Oid::new;
+        assert!(on_linear_line(&commits, &oid("t"), &oid("t")));
+        assert!(!on_linear_line(&commits, &oid("t"), &oid("m")));
+        assert!(!on_linear_line(&commits, &oid("t"), &oid("c")));
+        assert!(!on_linear_line(&commits, &oid("t"), &oid("s")));
+        assert!(on_linear_line(&commits, &oid("c"), &oid("a")));
+        assert!(!on_linear_line(&commits, &oid("s"), &oid("c")));
+        assert_eq!(short_ref("refs/remotes/origin/main"), "origin/main");
     }
 
     #[test]
@@ -2674,7 +2877,39 @@ mod tests {
                     view.selected().map(|c| c.summary.as_str()),
                     Some("commit 1")
                 );
+                assert_positions(view);
             });
+
+            // A multiple selection resolves through the index map, in
+            // display order whatever order it was set in.
+            history.update(cx, |view, _| {
+                let id =
+                    |i: usize| ElementId::Name(view.commits()[i].oid.as_str().to_owned().into());
+                view.graph.set_selected([id(1_100), id(3), id(600)]);
+                let summaries: Vec<&str> = view
+                    .selected_commits()
+                    .iter()
+                    .map(|c| c.summary.as_str())
+                    .collect();
+                assert_eq!(summaries, ["commit 1197", "commit 600", "commit 100"]);
+                assert!(view.index_of(&ElementId::Name("nope".into())).is_none());
+            });
+
+            // A reload starts the map again and keeps it in step.
+            history.update(cx, HistoryView::reload);
+            cx.run_until_parked();
+            history.read_with(cx, |view, _| {
+                assert_eq!(view.commits().len(), 1_200);
+                assert_positions(view);
+            });
+        }
+
+        /// Every loaded commit maps to its own index, and nothing else.
+        fn assert_positions(view: &HistoryView) {
+            assert_eq!(view.positions.len(), view.commits().len());
+            for (i, commit) in view.commits().iter().enumerate() {
+                assert_eq!(view.positions.get(commit.oid.as_str()), Some(&i));
+            }
         }
 
         #[gpui_kit::test]

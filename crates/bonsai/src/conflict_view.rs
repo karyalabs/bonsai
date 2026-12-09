@@ -692,7 +692,6 @@ impl Render for ConflictView {
             Status::Failed(error) => self.render_whole_file(Some(error.clone()), &theme, cx),
             Status::Ready(_) if conflicts == 0 => self.render_whole_file(None, &theme, cx),
             Status::Ready(segments) => {
-                let segments = segments.clone();
                 let mut list = div()
                     .id("conflict.list")
                     .size_full()
