@@ -498,6 +498,11 @@ fn stages_each_half_of_a_file_turned_into_a_symlink() {
     assert!(removal.contains("deleted file mode 100644"), "{removal}");
     let link = partial_patch(&diff, "file.txt", new(1), new(1), ApplyMode::Stage).unwrap();
     assert!(link.contains("new file mode 120000"), "{link}");
+    // A selection across both halves has no one section to stage from.
+    assert_eq!(
+        partial_patch(&diff, "file.txt", old(2), new(1), ApplyMode::Stage),
+        None
+    );
 
     check_cached(root, &removal, false);
     repository.apply_patch(&removal, ApplyMode::Stage).unwrap();

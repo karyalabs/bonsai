@@ -994,7 +994,15 @@ impl DiffPane {
             _ => return,
         };
         let Some(partial) = self.partial(range, mode) else {
-            self.error = Some("Select at least one added or removed line.".into());
+            let split = self
+                .patch
+                .as_deref()
+                .is_some_and(|patch| ends_in_two_sections(patch, range, mode));
+            self.error = Some(if split {
+                "Select lines from one file at a time.".into()
+            } else {
+                "Select at least one added or removed line.".into()
+            });
             cx.notify();
             return;
         };
@@ -1043,17 +1051,8 @@ impl DiffPane {
     }
 
     fn partial(&self, range: &DiffLineRange, mode: ApplyMode) -> Option<String> {
-        let side = |side: DiffSide| match side {
-            DiffSide::Original => LineSide::Old,
-            DiffSide::Modified => LineSide::New,
-        };
-        partial_patch(
-            self.patch.as_deref()?,
-            range.path(),
-            LinePosition::new(side(range.side()), range.start()),
-            LinePosition::new(side(range.end_side()), range.end()),
-            mode,
-        )
+        let (from, to) = selection_ends(range);
+        partial_patch(self.patch.as_deref()?, range.path(), from, to, mode)
     }
 
     fn apply(&mut self, partial: String, mode: ApplyMode, cx: &mut Context<Self>) {
@@ -2717,6 +2716,28 @@ pub fn reach_text(reach: &CommitReach) -> (Option<(String, bool)>, String) {
     (release, branches)
 }
 
+/// The selection's first and last lines, as the patch names them.
+fn selection_ends(range: &DiffLineRange) -> (LinePosition, LinePosition) {
+    let side = |side: DiffSide| match side {
+        DiffSide::Original => LineSide::Old,
+        DiffSide::Modified => LineSide::New,
+    };
+    (
+        LinePosition::new(side(range.side()), range.start()),
+        LinePosition::new(side(range.end_side()), range.end()),
+    )
+}
+
+/// Whether the selection's ends are each a changed line of `patch` but of
+/// different sections: the removal and the addition of a file whose type
+/// changed, which can't be applied as one patch.
+fn ends_in_two_sections(patch: &str, range: &DiffLineRange, mode: ApplyMode) -> bool {
+    let (from, to) = selection_ends(range);
+    [from, to]
+        .into_iter()
+        .all(|end| partial_patch(patch, range.path(), end, end, mode).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use bonsai_git::{Git, Repository};
@@ -2748,6 +2769,50 @@ mod tests {
             super::line_link(&web, &oid, Some(&parent), &both).as_deref(),
             Some(format!("{home}/{oid}/src/a.rs#L9").as_str())
         );
+    }
+
+    #[test]
+    fn tells_a_selection_across_a_type_change_apart() {
+        use bonsai_git::ApplyMode;
+        use gpui_kit::component::diff::{DiffLineRange, DiffSide};
+
+        let patch = "\
+diff --git a/f b/f
+deleted file mode 100644
+index 1111111..0000000
+--- a/f
++++ /dev/null
+@@ -1,2 +0,0 @@
+-1
+-2
+diff --git a/f b/f
+new file mode 120000
+index 0000000..2222222
+--- /dev/null
++++ b/f
+@@ -0,0 +1 @@
++target
+\\ No newline at end of file
+";
+        let across =
+            DiffLineRange::new("f", DiffSide::Original, 2, 1).with_end_side(DiffSide::Modified);
+        assert!(super::ends_in_two_sections(
+            patch,
+            &across,
+            ApplyMode::Stage
+        ));
+        let removal = DiffLineRange::new("f", DiffSide::Original, 1, 2);
+        assert!(super::ends_in_two_sections(
+            patch,
+            &removal,
+            ApplyMode::Stage
+        ));
+        let elsewhere = DiffLineRange::new("g", DiffSide::Original, 1, 2);
+        assert!(!super::ends_in_two_sections(
+            patch,
+            &elsewhere,
+            ApplyMode::Stage
+        ));
     }
 
     #[test]

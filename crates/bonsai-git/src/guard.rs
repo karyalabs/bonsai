@@ -1,6 +1,7 @@
 //! Commit guard: what a commit is about to add that it probably shouldn't,
 //! checked before committing (CONTEXT.md: Commit guard).
 
+use crate::patch::header_path;
 use crate::{Repository, Result, credentials_in, sensitive_name};
 
 /// Files at or over this size get a warning: GitHub warns at 50 MB and
@@ -78,6 +79,10 @@ impl Repository {
             "--no-ext-diff",
             "--no-renames",
             "--diff-filter=ACMR",
+            // A submodule as its commit, not the diff of its files that
+            // `diff.submodule=diff` asks for, whose paths aren't this
+            // repository's.
+            "--submodule=short",
             // `added_lines` strips `b/`, whatever `diff.noprefix` says.
             "--src-prefix=a/",
             "--dst-prefix=b/",
@@ -115,10 +120,9 @@ pub fn added_lines(diff: &str) -> Vec<(String, String)> {
     for line in diff.lines() {
         let header = previous.starts_with("--- ");
         previous = line;
-        if header && let Some(path) = line.strip_prefix("+++ ") {
-            let path = path.strip_prefix("b/").unwrap_or(path);
-            if path != "/dev/null" {
-                files.push((path.to_owned(), String::new()));
+        if header && line.starts_with("+++ ") {
+            if let Some(path) = header_path(line, "+++ ", "b/") {
+                files.push((path, String::new()));
             }
         } else if let Some(added) = line.strip_prefix('+')
             && let Some((_, text)) = files.last_mut()

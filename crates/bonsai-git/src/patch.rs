@@ -121,7 +121,7 @@ pub(crate) fn unquote(path: &str) -> String {
 /// The path a `---` or `+++` header names, without its `a/` or `b/`, or
 /// `None` for `/dev/null`. [`Repository::diff`] always asks for those
 /// prefixes, so settings like `diff.noprefix` can't change them.
-fn header_path(line: &str, marker: &str, prefix: &str) -> Option<String> {
+pub(crate) fn header_path(line: &str, marker: &str, prefix: &str) -> Option<String> {
     let rest = line.strip_prefix(marker)?.trim_end_matches(['\n', '\r']);
     let rest = rest.split('\t').next().unwrap_or(rest);
     let path = unquote(rest);
