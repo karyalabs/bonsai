@@ -1635,3 +1635,18 @@ impl Render for RunsView {
             .child(div().flex_1().min_h_0().child(body))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::trigger;
+
+    #[test]
+    fn names_what_started_a_run() {
+        assert_eq!(trigger("push"), "Push");
+        assert_eq!(trigger("pull_request"), "Pull request");
+        assert_eq!(trigger("schedule"), "Schedule");
+        assert_eq!(trigger("workflow_dispatch"), "Run by hand");
+        assert_eq!(trigger("merge_group"), "Merge group");
+        assert_eq!(trigger(""), "");
+    }
+}
