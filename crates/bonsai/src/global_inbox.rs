@@ -725,10 +725,13 @@ pub fn notification_key(notification: &Notification) -> Option<String> {
 }
 
 /// A read's failure in words, with what to do about a token that can't
-/// read notifications.
+/// read notifications. A missing scope, SSO authorization or permission
+/// the host named says so in the error's own words.
 fn explain(error: &ProviderError) -> String {
     let text = error.to_string();
-    if text.contains("not accessible by personal access token") {
+    if text.contains("not accessible by personal access token")
+        || matches!(error, ProviderError::MissingPermission { .. })
+    {
         "This token can't read notifications. GitHub needs a classic token with the notifications or repo scope; fine-grained tokens can't.".to_owned()
     } else {
         text

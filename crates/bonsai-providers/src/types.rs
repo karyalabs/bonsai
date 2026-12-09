@@ -1013,6 +1013,27 @@ pub enum Error {
         "The branch has moved since you looked: it has new commits. Review them, then merge again."
     )]
     HeadMoved,
+    /// The token lacks a scope the request needs: any one of `scopes`.
+    #[error(
+        "This token doesn't have the {} scope this needs. Add it to the token on {host}, or create a new token with it.",
+        crate::token::either(scopes)
+    )]
+    MissingScope { host: String, scopes: Vec<String> },
+    /// A GitHub fine-grained token lacks a permission the request needs:
+    /// any one of `permissions`, each in words such as "Contents (write)".
+    #[error(
+        "This fine-grained token doesn't have the {} permission this needs. Edit the token on {host} to grant it.",
+        crate::token::either(permissions)
+    )]
+    MissingPermission {
+        host: String,
+        permissions: Vec<String>,
+    },
+    /// The organization uses SAML single sign-on and the token isn't
+    /// authorized for it yet; `url` is where to authorize it, when the host
+    /// gave one.
+    #[error("{}", crate::token::sso_text(host, url.as_deref()))]
+    SsoRequired { host: String, url: Option<String> },
 }
 
 impl Error {
@@ -1036,6 +1057,13 @@ pub trait Provider: Send + Sync {
 
     /// The account the token belongs to.
     fn current_user<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Account>>;
+
+    /// What the host says about the token: its kind, scopes and expiry,
+    /// and what Bonsai can't do with it. Hosts that don't say report
+    /// [`crate::TokenInfo::unknown`].
+    fn token_info<'a>(&'a self, _token: &'a str) -> BoxFuture<'a, Result<crate::TokenInfo>> {
+        Box::pin(async { Ok(crate::TokenInfo::unknown(self.kind())) })
+    }
 
     /// Repositories the account owns, collaborates on, or sees through its
     /// organizations, most recently updated first.

@@ -245,6 +245,13 @@ _Avoid_: Host, integration, forge
 
 **Account**:
 One signed-in identity on one provider host. Tokens live in the macOS Keychain.
+Accounts shows what the host says about each token: its kind and scopes,
+when it expires (a warning from 14 days out), and what Bonsai can't do
+with those scopes and which scope to add. GitHub reports a classic or
+OAuth token's scopes and expiry, GitLab an access or OAuth token's, and
+Bitbucket a token's scopes; a fine-grained GitHub token, Gitea, Forgejo
+and Azure DevOps report none, and Bonsai doesn't guess. A request a host
+refuses for a missing scope, permission or SSO authorization says which.
 
 **Remote repository**:
 A repository listed by a provider account. It may or may not be cloned

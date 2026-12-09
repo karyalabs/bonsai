@@ -12,6 +12,7 @@ mod oauth;
 mod readiness;
 mod remote_url;
 mod search;
+mod token;
 mod types;
 mod web_links;
 
@@ -28,6 +29,7 @@ pub use oauth::{Pkce, Tokens};
 pub use readiness::{Bypass, ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
 pub use remote_url::hosted_repository;
 pub use search::ItemSearch;
+pub use token::{Expiry, Shortfall, TokenInfo, TokenKind};
 /// Azure DevOps helpers for the app: its host, an account's organization
 /// or a server's collection, where it lives,
 /// and a repository's web page.

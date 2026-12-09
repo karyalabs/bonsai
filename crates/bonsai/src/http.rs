@@ -467,9 +467,12 @@ impl HttpClient for CurlClient {
 
 /// Debug builds only: answers requests from a JSON file named by
 /// `BONSAI_HTTP_REPLAY`, `{"url substring": "body", ...}`, so screenshots
-/// and demos show hosted data with no network or account.
+/// and demos show hosted data with no network or account. An answer that
+/// needs a status or headers is an object with `$body` and either of
+/// `$status` and `$headers`, such as
+/// `{"$headers": {"X-OAuth-Scopes": "repo"}, "$body": {...}}`.
 #[cfg(debug_assertions)]
-pub struct Replay(Vec<(String, String)>);
+pub struct Replay(Vec<(String, Response)>);
 
 #[cfg(debug_assertions)]
 impl Replay {
@@ -477,10 +480,45 @@ impl Replay {
     pub fn from_env() -> Option<Self> {
         let path = std::env::var_os("BONSAI_HTTP_REPLAY")?;
         let text = std::fs::read_to_string(path).ok()?;
-        let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).ok()?;
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).ok()?;
+        let body = |v: &serde_json::Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
         Some(Self(
             map.into_iter()
-                .map(|(k, v)| (k, v.as_str().map_or_else(|| v.to_string(), str::to_owned)))
+                .map(|(k, v)| {
+                    let response = match v.get("$body") {
+                        Some(answer)
+                            if v.get("$status").is_some() || v.get("$headers").is_some() =>
+                        {
+                            Response {
+                                status: v
+                                    .get("$status")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .and_then(|s| u16::try_from(s).ok())
+                                    .unwrap_or(200),
+                                headers: v
+                                    .get("$headers")
+                                    .and_then(serde_json::Value::as_object)
+                                    .map_or_default(|headers| {
+                                        headers
+                                            .iter()
+                                            .map(|(name, value)| (name.clone(), body(value)))
+                                            .collect()
+                                    }),
+                                body: body(answer).into_bytes(),
+                            }
+                        }
+                        _ => Response {
+                            status: 200,
+                            headers: Vec::new(),
+                            body: body(&v).into_bytes(),
+                        },
+                    };
+                    (k, response)
+                })
                 .collect(),
         ))
     }
@@ -495,20 +533,13 @@ impl HttpClient for Replay {
             .filter(|(key, _)| request.url.contains(key.as_str()))
             // The most specific key wins: `/issues/7/comments` over `/issues`.
             .max_by_key(|(key, _)| key.len())
-            .map(|(_, body)| body.clone());
+            .map(|(_, response)| response.clone());
         Box::pin(async move {
-            Ok(match found {
-                Some(body) => Response {
-                    status: 200,
-                    headers: Vec::new(),
-                    body: body.into_bytes(),
-                },
-                None => Response {
-                    status: 404,
-                    headers: Vec::new(),
-                    body: b"{}".to_vec(),
-                },
-            })
+            Ok(found.unwrap_or_else(|| Response {
+                status: 404,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            }))
         })
     }
 }
@@ -537,6 +568,23 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn replays_bodies_and_answers_with_headers() {
+        let replay = Replay::parse(
+            r#"{"/user": {"$headers": {"X-OAuth-Scopes": "repo"}, "$body": {"login": "ada"}},
+                "/repos": [1],
+                "/gone": {"$status": 403, "$body": "no"}}"#,
+        )
+        .unwrap();
+        let send = |url: &str| futures::executor::block_on(replay.send(Request::get(url))).unwrap();
+        let user = send("https://api.github.com/user");
+        assert_eq!(user.header("x-oauth-scopes"), Some("repo"));
+        assert_eq!(user.body, br#"{"login":"ada"}"#);
+        assert_eq!(send("https://h/repos").body, b"[1]");
+        assert_eq!(send("https://h/gone").status, 403);
+        assert_eq!(send("https://h/else").status, 404);
+    }
 
     #[test]
     fn sends_headers_and_body_and_reads_the_response() {

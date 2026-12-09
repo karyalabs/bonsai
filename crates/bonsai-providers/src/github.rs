@@ -15,6 +15,7 @@ use crate::{
     Reaction, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
     RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
     form_encode, percent_encode,
+    token::{self, Expiry, TokenInfo, TokenKind},
 };
 
 mod readiness;
@@ -160,6 +161,28 @@ impl<C: HttpClient> GitHub<C> {
                     .header("x-ratelimit-reset")
                     .and_then(|r| r.parse().ok()),
             ),
+            403 if response.header("x-github-sso").is_some() => Error::SsoRequired {
+                host: self.host.clone(),
+                url: response.header("x-github-sso").and_then(sso_url),
+            },
+            403 if missing_scopes(response).is_some() => Error::MissingScope {
+                host: self.host.clone(),
+                scopes: missing_scopes(response).unwrap_or_default(),
+            },
+            403 if message
+                .as_ref()
+                .is_some_and(|body| body.message.starts_with("Resource not accessible"))
+                && response
+                    .header("x-accepted-github-permissions")
+                    .is_some_and(|p| !p.trim().is_empty()) =>
+            {
+                Error::MissingPermission {
+                    host: self.host.clone(),
+                    permissions: response
+                        .header("x-accepted-github-permissions")
+                        .map_or_default(permission_words),
+                }
+            }
             404 => Error::NotFound,
             403 | 422 => match message {
                 Some(body) => Error::Rejected(body.describe()),
@@ -960,6 +983,49 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 username: user.login,
                 display_name: user.name.filter(|n| !n.is_empty()),
                 avatar_url: user.avatar_url,
+            })
+        })
+    }
+
+    /// GitHub lists a classic or OAuth token's scopes in `X-OAuth-Scopes`
+    /// and its expiry in `GitHub-Authentication-Token-Expiration` on every
+    /// response. Fine-grained and GitHub App tokens have permissions
+    /// instead, which no response lists.
+    fn token_info<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<TokenInfo>> {
+        Box::pin(async move {
+            let response = self
+                .send(Request::get(format!("{}/user", self.api)), Some(token))
+                .await?;
+            let scopes = response.header("x-oauth-scopes").map(token::scope_list);
+            let kind = token_kind(token);
+            let expiry = match response
+                .header("github-authentication-token-expiration")
+                .and_then(token::parse_timestamp)
+            {
+                Some(at) => Expiry::At(at),
+                // Only a classic token is known to have no expiry date
+                // when GitHub sends none.
+                None if kind == TokenKind::Classic => Expiry::Never,
+                None => Expiry::Unknown,
+            };
+            let note = match (&scopes, kind) {
+                (Some(_), _) => None,
+                (None, TokenKind::FineGrained) => Some(
+                    "GitHub doesn't report a fine-grained token's permissions, so Bonsai can't check them."
+                        .to_owned(),
+                ),
+                (None, TokenKind::GitHubApp) => Some(
+                    "GitHub doesn't report a GitHub App token's permissions, so Bonsai can't check them."
+                        .to_owned(),
+                ),
+                (None, _) => Some("GitHub didn't report this token's scopes.".to_owned()),
+            };
+            Ok(TokenInfo {
+                kind,
+                shortfalls: scopes.as_deref().map_or_default(token::github_shortfalls),
+                scopes,
+                expiry,
+                note,
             })
         })
     }
@@ -2906,6 +2972,68 @@ struct TokenResponse {
     error: Option<String>,
     error_description: Option<String>,
     interval: Option<u64>,
+}
+
+/// The scopes a refused request would have needed, any one of them, when
+/// GitHub says which (`X-Accepted-OAuth-Scopes`) and the token, whose
+/// scopes GitHub also lists (`X-OAuth-Scopes`), has none of them. Only
+/// classic and OAuth tokens carry these.
+fn missing_scopes(response: &Response) -> Option<Vec<String>> {
+    let granted = token::scope_list(response.header("x-oauth-scopes")?);
+    let accepted = token::scope_list(response.header("x-accepted-oauth-scopes")?);
+    (!accepted.is_empty()
+        && !accepted
+            .iter()
+            .any(|scope| token::github_covers(&granted, scope)))
+    .then_some(accepted)
+}
+
+/// The URL in `X-GitHub-SSO: required; url=https://…` that authorizes the
+/// token for the organization's single sign-on.
+fn sso_url(header: &str) -> Option<String> {
+    header
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix("url="))
+        .filter(|url| url.starts_with("https://"))
+        .map(str::to_owned)
+}
+
+/// `X-Accepted-GitHub-Permissions: contents=write; pull_requests=read`
+/// in words: each `;`-separated set is one way to be allowed, such as
+/// "Contents (write)" or "Pull requests (read)".
+fn permission_words(header: &str) -> Vec<String> {
+    header
+        .split(';')
+        .map(|set| {
+            set.split(',')
+                .filter_map(|pair| {
+                    let (name, level) = pair.trim().split_once('=')?;
+                    let name = name.replace('_', " ");
+                    let mut chars = name.chars();
+                    let first = chars.next()?.to_uppercase().collect::<String>();
+                    Some(format!("{first}{} ({level})", chars.as_str()))
+                })
+                .collect::<Vec<_>>()
+                .join(" and ")
+        })
+        .filter(|words| !words.is_empty())
+        .collect()
+}
+
+/// The token's kind from its prefix, as GitHub's token formats name them.
+fn token_kind(token: &str) -> TokenKind {
+    if token.starts_with("ghp_") {
+        TokenKind::Classic
+    } else if token.starts_with("github_pat_") {
+        TokenKind::FineGrained
+    } else if token.starts_with("gho_") {
+        TokenKind::OAuth
+    } else if token.starts_with("ghu_") || token.starts_with("ghs_") {
+        TokenKind::GitHubApp
+    } else {
+        TokenKind::Unknown
+    }
 }
 
 #[derive(Deserialize)]
