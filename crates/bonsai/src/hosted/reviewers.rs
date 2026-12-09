@@ -210,10 +210,9 @@ impl HostedView {
         let Some(Teams::Loaded(teams)) = &self.teams else {
             return Vec::new();
         };
-        let asked = item
-            .pull
-            .as_ref()
-            .map_or(&[][..], |p| p.reviewers.as_slice());
+        // The row's reviewers, as for people: a list of pull requests
+        // can leave the teams asked out (Gitea before 1.23).
+        let asked = self.asked_reviewers(item);
         teams
             .iter()
             .filter(|team| !asked.iter().any(|a| a.same_as(team)))

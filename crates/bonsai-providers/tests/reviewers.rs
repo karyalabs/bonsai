@@ -350,12 +350,16 @@ fn gitlab_reads_reviewer_states_and_removes_by_id() {
                 r#"{"iid":7,"reviewers":[{"id":11,"username":"linus"},{"id":12,"username":"grace"}]}"#,
             ),
         ),
+        (Method::Put, GITLAB, json(200, r#"{"iid":7}"#)),
+        // Someone already gone: read, and nothing written back.
         (
             Method::Get,
-            "https://gitlab.com/api/v4/users?username=linus",
-            json(200, r#"[{"id":11,"username":"linus"}]"#),
+            GITLAB,
+            json(
+                200,
+                r#"{"iid":7,"reviewers":[{"id":12,"username":"grace"}]}"#,
+            ),
         ),
-        (Method::Put, GITLAB, json(200, r#"{"iid":7}"#)),
     ]);
     let gitlab = GitLab::new(&client);
     assert!(!gitlab.can_request_team_reviews());
@@ -374,8 +378,10 @@ fn gitlab_reads_reviewer_states_and_removes_by_id() {
         ]
     );
     assert_eq!(found[1].name(), "Grace Hopper");
+    // The id is the merge request's own, whatever the case of the name.
+    block_on(gitlab.remove_reviewer("t", "team/engine", 7, &"Linus".into())).unwrap();
+    assert_eq!(body(&client, 2), value!({"reviewer_ids": [12]}));
     block_on(gitlab.remove_reviewer("t", "team/engine", 7, &"linus".into())).unwrap();
-    assert_eq!(body(&client, 3), value!({"reviewer_ids": [12]}));
     assert!(client.finished());
     // GitLab asks people only.
     let error = block_on(gitlab.request_reviewers("t", "team/engine", 7, &[Reviewer::team("x")]));

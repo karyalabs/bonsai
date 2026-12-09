@@ -2178,9 +2178,26 @@ impl<C: HttpClient> Provider for GitLab<C> {
             let Reviewer::Person(username) = reviewer else {
                 return Err(no_team_reviews());
             };
-            let (url, mut ids) = self.reviewer_ids(token, full_name, number).await?;
-            let id = self.user_id(token, username).await?;
-            ids.retain(|kept| *kept != id);
+            // Their id comes from the merge request's own reviewers, so
+            // it is the one asked who goes; someone no longer among them
+            // leaves nothing to send, and the set isn't written back.
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let response = self.send(Request::get(url.clone()), Some(token)).await?;
+            let current: ReviewerIds = self.parse(&response.body)?;
+            let named = |user: &UserId| {
+                user.username
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(username))
+            };
+            if !current.reviewers.iter().any(named) {
+                return Ok(());
+            }
+            let ids: Vec<u64> = current
+                .reviewers
+                .iter()
+                .filter(|user| !named(user))
+                .map(|user| user.id)
+                .collect();
             self.set_reviewer_ids(token, url, &ids).await
         })
     }
@@ -3616,6 +3633,7 @@ struct Titled {
 #[derive(Deserialize)]
 struct UserId {
     id: u64,
+    username: Option<String>,
 }
 
 /// GitLab asks people, not groups, to review.
