@@ -658,6 +658,14 @@ type RefsAction = Box<dyn Fn(&mut RefsPanel, &mut Context<RefsPanel>)>;
 /// History and the diff pane watch for to reload.
 pub(crate) const FETCH_FULL_HISTORY: &str = "Fetch full history";
 
+/// How [`HistoryView::fetch_more_history`]'s operation names start.
+pub(crate) const FETCH_MORE_HISTORY: &str = "Fetch more history";
+
+/// Whether operation `name` brought in older history, so views reload.
+pub(crate) fn fetched_history(name: &str) -> bool {
+    name == FETCH_FULL_HISTORY || name.starts_with(FETCH_MORE_HISTORY)
+}
+
 /// Where paging through the history stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Paging {
@@ -867,10 +875,14 @@ impl HistoryView {
                 }
                 match event {
                     RepositoryEvent::SnapshotChanged => this.refresh_if_refs_moved(cx),
-                    // Unshallowing adds commits without moving a ref.
+                    // Older commits arrive without moving a branch tip, so
+                    // read them in; it's a fetch too, so CI may have news.
                     RepositoryEvent::OperationFinished {
                         name, error: None, ..
-                    } if name.as_ref() == FETCH_FULL_HISTORY => this.reload(cx),
+                    } if fetched_history(name) => {
+                        this.reload(cx);
+                        this.read_ci(true, cx);
+                    }
                     RepositoryEvent::OperationFinished {
                         name, error: None, ..
                     } if ["Push", "Fetch", "Pull", "Publish", "Force push"]
@@ -1010,6 +1022,18 @@ impl HistoryView {
             model.run_network(
                 FETCH_FULL_HISTORY,
                 |repository, _, _| repository.fetch_full_history(),
+                cx,
+            );
+        });
+    }
+
+    /// Fetches `commits` more of the history a shallow clone left out;
+    /// History reloads once they arrive.
+    pub fn fetch_more_history(&mut self, commits: u32, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("{FETCH_MORE_HISTORY} ({commits} commits)"),
+                move |repository, _, _| repository.fetch_more_history(commits),
                 cx,
             );
         });
@@ -3143,11 +3167,27 @@ impl Render for HistoryView {
                         .border_color(c.border)
                         .text_xs()
                         .text_color(c.muted_foreground)
-                        .child("This clone has only recent history.")
+                        .child("This clone has only recent history. Fetch older commits:")
+                        .child(
+                            Button::new("history.deepen.100")
+                                .variant(ButtonVariant::Ghost)
+                                .label("100")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.fetch_more_history(100, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("history.deepen.1000")
+                                .variant(ButtonVariant::Ghost)
+                                .label("1,000")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.fetch_more_history(1000, cx);
+                                })),
+                        )
                         .child(
                             Button::new("history.unshallow")
                                 .variant(ButtonVariant::Ghost)
-                                .label("Fetch Full History")
+                                .label("All")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.fetch_full_history(cx);
                                 })),
@@ -3960,7 +4000,7 @@ mod tests {
             let git = Git::locate(None).unwrap();
             let source = dir.path().join("source");
             Repository::init(&git, &source, Some("main")).unwrap();
-            for n in 1..=3 {
+            for n in 1..=4 {
                 run(
                     &source,
                     &[
@@ -3997,11 +4037,18 @@ mod tests {
                 assert_eq!(view.commits().len(), 1);
             });
 
+            history.update(cx, |view, cx| view.fetch_more_history(1, cx));
+            cx.run_until_parked();
+            history.read_with(cx, |view, _| {
+                assert!(view.is_shallow());
+                assert_eq!(view.commits().len(), 2);
+            });
+
             history.update(cx, HistoryView::fetch_full_history);
             cx.run_until_parked();
             history.read_with(cx, |view, _| {
                 assert!(!view.is_shallow());
-                assert_eq!(view.commits().len(), 3);
+                assert_eq!(view.commits().len(), 4);
             });
         }
     }

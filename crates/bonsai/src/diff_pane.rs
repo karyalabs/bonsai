@@ -419,8 +419,7 @@ impl DiffPane {
                 RepositoryEvent::OperationFinished {
                     name, error: None, ..
                 } => {
-                    (name.as_ref() == crate::history::FETCH_FULL_HISTORY
-                        || name.starts_with(NOTE_OPERATION))
+                    (crate::history::fetched_history(name) || name.starts_with(NOTE_OPERATION))
                         && this.target.is_some()
                 }
                 RepositoryEvent::OperationFinished { .. } => false,
