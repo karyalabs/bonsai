@@ -86,6 +86,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
         rerere: Some(true),
         update_refs: Some(true),
         fsmonitor: Some(true),
+        show_base: Some(true),
     };
     repository.apply_repo_settings(&edit).unwrap();
     let settings = repository.repo_settings().unwrap();
@@ -98,6 +99,8 @@ fn overrides_and_clears_identity_signing_and_pruning() {
     assert_eq!(settings.rerere.local.as_deref(), Some("true"));
     assert_eq!(settings.update_refs.local.as_deref(), Some("true"));
     assert_eq!(settings.fsmonitor.local.as_deref(), Some("true"));
+    assert_eq!(settings.shows_base(), Some(true));
+    assert!(settings.effectively_shows_base());
 
     repository
         .apply_repo_settings(&RepoSettingsEdit {
@@ -109,6 +112,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
             rerere: None,
             update_refs: None,
             fsmonitor: None,
+            show_base: None,
         })
         .unwrap();
     let settings = repository.repo_settings().unwrap();
@@ -122,6 +126,7 @@ fn overrides_and_clears_identity_signing_and_pruning() {
     assert_eq!(settings.rerere.local, None);
     assert_eq!(settings.update_refs.local, None);
     assert_eq!(settings.fsmonitor.local, None);
+    assert_eq!(settings.shows_base(), None);
 }
 
 #[test]
@@ -184,6 +189,7 @@ fn remembered_resolutions_resolve_the_same_conflict_again() {
             rerere: Some(true),
             update_refs: None,
             fsmonitor: None,
+            show_base: None,
         })
         .unwrap();
 
@@ -273,6 +279,7 @@ fn rebasing_moves_stacked_branches_when_asked() {
             rerere: None,
             update_refs: Some(true),
             fsmonitor: None,
+            show_base: None,
         })
         .unwrap();
 
@@ -285,5 +292,80 @@ fn rebasing_moves_stacked_branches_when_asked() {
     assert_eq!(
         run(root, &["rev-parse", "part-1~1"]),
         run(root, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn conflicts_show_the_original_lines_when_asked() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    std::fs::write(root.join("fruit.txt"), "apple\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "base"]);
+    run(root, &["checkout", "-qb", "pear"]);
+    std::fs::write(root.join("fruit.txt"), "pear\n").unwrap();
+    run(root, &["commit", "-qam", "pear"]);
+    run(root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("fruit.txt"), "plum\n").unwrap();
+    run(root, &["commit", "-qam", "plum"]);
+    let edit = |show_base| RepoSettingsEdit {
+        name: None,
+        email: None,
+        signing: SigningChoice::Off,
+        key: None,
+        prune: None,
+        rerere: None,
+        update_refs: None,
+        fsmonitor: None,
+        show_base,
+    };
+    let base = |repository: &bonsai_git::Repository| {
+        repository
+            .read_conflicts(Path::new("fruit.txt"))
+            .unwrap()
+            .into_iter()
+            .find_map(|segment| match segment {
+                bonsai_git::Segment::Conflict(conflict) => Some(conflict.base),
+                bonsai_git::Segment::Common(_) => None,
+            })
+            .unwrap()
+    };
+
+    repository.apply_repo_settings(&edit(Some(true))).unwrap();
+    run(root, &["merge", "-q", "pear"]);
+    assert_eq!(base(&repository), Some(vec!["apple\n".to_owned()]));
+    run(root, &["merge", "--abort"]);
+
+    repository.apply_repo_settings(&edit(Some(false))).unwrap();
+    assert_eq!(
+        repository.repo_settings().unwrap().shows_base(),
+        Some(false)
+    );
+    run(root, &["merge", "-q", "pear"]);
+    assert_eq!(base(&repository), None);
+}
+
+#[test]
+fn keeps_a_hand_set_conflict_style_on_save() {
+    let (dir, repository) = repo();
+    run(dir.path(), &["config", "merge.conflictStyle", "diff3"]);
+    let settings = repository.repo_settings().unwrap();
+    assert_eq!(settings.shows_base(), Some(true));
+    repository
+        .apply_repo_settings(&RepoSettingsEdit {
+            name: None,
+            email: None,
+            signing: SigningChoice::Inherit,
+            key: None,
+            prune: None,
+            rerere: None,
+            update_refs: None,
+            fsmonitor: None,
+            show_base: settings.shows_base(),
+        })
+        .unwrap();
+    assert_eq!(
+        config(&repository, "merge.conflictStyle").as_deref(),
+        Some("diff3")
     );
 }
