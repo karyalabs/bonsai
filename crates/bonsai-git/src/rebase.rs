@@ -398,6 +398,14 @@ impl Repository {
         Err(Error::Refused(message))
     }
 
+    /// Whether a rebase that keeps merges stopped while making a merge
+    /// again. Skipping there would drop the merge and everything it
+    /// brought in.
+    #[must_use]
+    pub fn rebase_stopped_at_merge(&self) -> bool {
+        self.git_dir().join("rebase-merge").is_dir() && self.git_dir().join("MERGE_HEAD").exists()
+    }
+
     /// Whether a rebase stopped after a command it runs between commits
     /// failed or changed files, rather than at a conflict.
     #[must_use]
