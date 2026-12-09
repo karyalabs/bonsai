@@ -1286,7 +1286,7 @@ fn diff_positions(patch: &str) -> Vec<(u32, u32)> {
 }
 
 /// One line as words: `line 12`, or `old line 4` for a removed one.
-fn line_text(old: Option<u32>, new: Option<u32>) -> Option<String> {
+fn line_label(old: Option<u32>, new: Option<u32>) -> Option<String> {
     match (new, old) {
         (Some(n), _) => Some(format!("line {n}")),
         (None, Some(n)) => Some(format!("old line {n}")),
@@ -1301,7 +1301,7 @@ fn lines_text(
     start: Option<(Option<u32>, Option<u32>)>,
     (old, new): (Option<u32>, Option<u32>),
 ) -> String {
-    let Some(end) = line_text(old, new) else {
+    let Some(end) = line_label(old, new) else {
         return "outdated".to_owned();
     };
     let Some((start_old, start_new)) = start.filter(|s| *s != (old, new)) else {
@@ -1310,7 +1310,7 @@ fn lines_text(
     match ((start_new, start_old), (new, old)) {
         ((Some(a), _), (Some(b), _)) => format!("lines {a}–{b}"),
         ((None, Some(a)), (None, Some(b))) => format!("old lines {a}–{b}"),
-        _ => match line_text(start_old, start_new) {
+        _ => match line_label(start_old, start_new) {
             Some(first) => format!("{first} to {end}"),
             None => end,
         },
@@ -3734,19 +3734,13 @@ impl HostedView {
             .as_ref()?;
         let lines: Vec<&str> = patch
             .lines()
-<<<<<<< HEAD
-            .zip(line_numbers(patch))
-            .find(|(line, (_, new))| *new == Some(new_line) && !line.starts_with('-'))
-            .map(|(line, _)| line_text(line).to_owned())
-=======
             .zip(line_numbers_iter(patch))
             .filter(|(line, (_, new))| {
                 new.is_some_and(|n| (first..=last).contains(&n)) && !line.starts_with('-')
             })
-            .map(|(line, _)| line.get(1..).unwrap_or_default())
+            .map(|(line, _)| line_text(line))
             .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
->>>>>>> 44b5d72 (Comment on several lines of a pull request's diff)
     }
 
     /// Whether the host turns a ```` ```suggestion ```` block into a change
@@ -7585,24 +7579,18 @@ impl HostedView {
                         .text_xs();
                     let total = facts.lines;
                     let numbers = facts.numbers.iter().copied();
-<<<<<<< HEAD
-                    for (n, (line, (old, new))) in
-                        patch.lines().zip(numbers).take(PATCH_LINES).enumerate()
-                    {
+                    let picked = this.selected_rows(number, &file.path);
+                    let rows = patch.lines().zip(numbers).take(PATCH_LINES).enumerate();
+                    for (row, (line, (old, new))) in rows {
                         // Hunk headers read as noise: like History's diff,
                         // a hairline between hunks stands in for them.
                         if line.starts_with("@@") {
-                            if n > 0 {
+                            if row > 0 {
                                 lines =
                                     lines.child(div().my(px(4.)).h(px(1.)).w_full().bg(c.border));
                             }
                             continue;
                         }
-=======
-                    let picked = this.selected_rows(number, &file.path);
-                    let rows = patch.lines().zip(numbers).take(PATCH_LINES).enumerate();
-                    for (row, (line, (old, new))) in rows {
->>>>>>> 44b5d72 (Comment on several lines of a pull request's diff)
                         let mut here = Vec::new();
                         for (k, comment) in comments.iter().enumerate() {
                             let matches = match (comment.line, comment.old_line) {
@@ -7633,33 +7621,23 @@ impl HostedView {
                             .when(commentable, |element| {
                                 Self::pickable_line(element, view, &file.path, row, picked, &theme)
                             });
-<<<<<<< HEAD
-                        let (bar, row) = if line.starts_with('+') {
+                        let (bar, row) = if is_picked {
+                            (
+                                None,
+                                row_element.bg(gpui_kit::Hsla::from(c.primary).opacity(0.24)),
+                            )
+                        } else if line.starts_with('+') {
                             (
                                 Some(c.success),
-                                row.bg(gpui_kit::Hsla::from(c.success).opacity(0.12)),
+                                row_element.bg(gpui_kit::Hsla::from(c.success).opacity(0.12)),
                             )
                         } else if line.starts_with('-') {
                             (
                                 Some(c.destructive),
-                                row.bg(gpui_kit::Hsla::from(c.destructive).opacity(0.12)),
+                                row_element.bg(gpui_kit::Hsla::from(c.destructive).opacity(0.12)),
                             )
                         } else {
-                            (None, row)
-=======
-                        let row = if is_picked {
-                            row_element.bg(gpui_kit::Hsla::from(c.primary).opacity(0.24))
-                        } else if line.starts_with("@@") {
-                            row_element
-                                .text_color(c.muted_foreground)
-                                .bg(gpui_kit::Hsla::from(c.muted).opacity(0.5))
-                        } else if line.starts_with('+') {
-                            row_element.bg(gpui_kit::Hsla::from(c.success).opacity(0.12))
-                        } else if line.starts_with('-') {
-                            row_element.bg(gpui_kit::Hsla::from(c.destructive).opacity(0.12))
-                        } else {
-                            row_element
->>>>>>> 44b5d72 (Comment on several lines of a pull request's diff)
+                            (None, row_element)
                         };
                         // The leading +, - or space is the bar's job now.
                         let text = line_text(line);
