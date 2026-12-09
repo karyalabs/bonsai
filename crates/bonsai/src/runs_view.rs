@@ -983,7 +983,7 @@ impl RunsView {
                                         .hover(|s| s.bg(c.accent))
                                         .tooltip(|_, cx| {
                                             crate::ui::tooltip::text_tooltip(
-                                                "Open in Browser".into(),
+                                                "Open job in browser".into(),
                                                 cx,
                                             )
                                         })
@@ -1004,13 +1004,25 @@ impl RunsView {
                                 row.cursor_pointer()
                                     .hover(|s| s.bg(c.muted))
                                     .child(
-                                        lucide(if is_open {
-                                            LucideIcon::ChevronDown
-                                        } else {
-                                            LucideIcon::ChevronRight
-                                        })
-                                        .size(px(14.))
-                                        .text_color(c.muted_foreground),
+                                        div()
+                                            .id(("runs.job.log", index))
+                                            .flex_none()
+                                            .tooltip(move |_, cx| {
+                                                crate::ui::tooltip::text_tooltip(
+                                                    if is_open { "Hide log" } else { "Show log" }
+                                                        .into(),
+                                                    cx,
+                                                )
+                                            })
+                                            .child(
+                                                lucide(if is_open {
+                                                    LucideIcon::ChevronDown
+                                                } else {
+                                                    LucideIcon::ChevronRight
+                                                })
+                                                .size(px(14.))
+                                                .text_color(c.muted_foreground),
+                                            ),
                                     )
                                     .on_click(move |_, _, cx| {
                                         let id = id.clone();
@@ -1099,7 +1111,7 @@ impl RunsView {
                                 ))
                                 .child(meta("Branch", run.branch.clone()))
                                 .child(meta("Commit", short))
-                                .child(meta("Trigger", run.event.replace('_', " ")))
+                                .child(meta("Trigger", trigger(&run.event)))
                                 .when_some(run.actor.clone(), |this, actor| {
                                     this.child(meta("Started by", actor))
                                 })
@@ -1393,6 +1405,24 @@ fn render_artifacts(
     list.into_any_element()
 }
 
+/// What started a run, in words: GitHub's and Gitea's event names, and
+/// the like from other hosts, with anything else as the host wrote it.
+fn trigger(event: &str) -> String {
+    match event {
+        "push" => "Push".to_owned(),
+        "pull_request" | "pull_request_target" | "merge_request_event" => "Pull request".to_owned(),
+        "schedule" => "Schedule".to_owned(),
+        "workflow_dispatch" | "web" | "manual" => "Run by hand".to_owned(),
+        other => {
+            let words = other.replace('_', " ");
+            let mut chars = words.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
+            })
+        }
+    }
+}
+
 fn when(text: &str) -> String {
     parse_time(text).map_or_else(|| text.get(..10).unwrap_or(text).to_owned(), ago)
 }
@@ -1435,7 +1465,7 @@ impl Render for RunsView {
                 LucideIcon::Workflow,
                 "No runs yet",
                 if self.only_branch {
-                    "Nothing has run on this branch. Turn off Only This Branch to see every branch."
+                    "Nothing has run on this branch. Turn off “Only this branch” to see every branch."
                 } else {
                     "Runs show here once a workflow or pipeline starts."
                 },
@@ -1458,7 +1488,7 @@ impl Render for RunsView {
                         details.push(run.branch.clone());
                     }
                     if !run.event.is_empty() {
-                        details.push(run.event.replace('_', " "));
+                        details.push(trigger(&run.event).to_lowercase());
                     }
                     list = list.child(
                         div()
@@ -1552,16 +1582,15 @@ impl Render for RunsView {
                         div()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("CI Runs"),
+                            .child("CI runs"),
                     )
                     .when(going > 0, |this| {
-                        this.child(div().text_xs().text_color(c.muted_foreground).child(
-                            if going == 1 {
-                                "1 running".to_owned()
-                            } else {
-                                format!("{going} running")
-                            },
-                        ))
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child(format!("· {going} running")),
+                        )
                     }),
             )
             .child(
@@ -1599,13 +1628,13 @@ impl Render for RunsView {
                                                     .size(px(12.))
                                                     .text_color(c.foreground),
                                             )
-                                            .child("Run"),
+                                            .child("Run Workflow…"),
                                     ),
                             )
                             .child(div().w(px(4.)))
                         },
                     )
-                    .child("Only This Branch")
+                    .child("Only this branch")
                     .child(
                         Switch::new("runs.only-branch")
                             .checked(self.only_branch)
@@ -1626,7 +1655,17 @@ impl Render for RunsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_TAIL, job_log};
+    use super::{LOG_TAIL, job_log, trigger};
+
+    #[test]
+    fn names_what_started_a_run() {
+        assert_eq!(trigger("push"), "Push");
+        assert_eq!(trigger("pull_request"), "Pull request");
+        assert_eq!(trigger("schedule"), "Schedule");
+        assert_eq!(trigger("workflow_dispatch"), "Run by hand");
+        assert_eq!(trigger("merge_group"), "Merge group");
+        assert_eq!(trigger(""), "");
+    }
 
     #[test]
     fn cleans_gitlab_sections_and_keeps_the_tail() {

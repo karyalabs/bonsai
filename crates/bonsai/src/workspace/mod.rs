@@ -50,7 +50,7 @@ use crate::{
     branch_pull::BranchPull,
     changes::{ChangesEvent, ChangesView},
     commands,
-    compare_view::{CompareEvent, CompareView},
+    compare_view::{CompareEvent, CompareView, SinceReview},
     conflict_view::ConflictView,
     create_pull_sheet::{CreatePullEvent, CreatePullSheet},
     diff_pane::{DiffPane, DiffPaneEvent},
@@ -3305,6 +3305,24 @@ impl Workspace {
             HostedEvent::Compare { base, head } => {
                 this.compare(base.clone(), head.clone(), cx);
             }
+            HostedEvent::CompareSinceReview {
+                number,
+                base,
+                head,
+                reviewed_at,
+            } => {
+                if let Some(compare) = this.compare_view() {
+                    let review = SinceReview {
+                        number: *number,
+                        reviewed_at: *reviewed_at,
+                    };
+                    compare.update(cx, |compare, cx| {
+                        compare.set_since_review(base.clone(), head.clone(), review, cx);
+                    });
+                }
+                this.set_section(Section::Compare, cx);
+                cx.notify();
+            }
             HostedEvent::ShowCommit(sha) => {
                 if let Some(history) = this.tabs.get(this.active).map(|tab| tab.history.clone()) {
                     let oid = Oid::new(sha.clone());
@@ -3883,10 +3901,12 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> SidebarItem {
         let theme = UiTheme::read(cx);
-        let selected = if section == Section::Tools {
-            self.section.is_tool()
-        } else {
-            self.section == section
+        // Compare opened from a pull request stays under Pull Requests.
+        let from_pull = self.compare_from_pull(cx).is_some();
+        let selected = match section {
+            Section::Tools => self.section.is_tool() && !from_pull,
+            Section::PullRequests => self.section == section || from_pull,
+            _ => self.section == section,
         };
         let color = if selected {
             theme.colors.primary
@@ -4133,13 +4153,31 @@ impl Workspace {
             )
     }
 
+    /// The pull request whose changes since your last review Compare is
+    /// showing, when it is.
+    fn compare_from_pull(&self, cx: &gpui_kit::App) -> Option<u64> {
+        if self.section != Section::Compare {
+            return None;
+        }
+        let compare = self.compare_view()?;
+        compare.read(cx).since_review().map(|review| review.number)
+    }
+
     /// The strip above a view opened from Tools: the way back, and which
-    /// tool this is.
+    /// tool this is. Compare opened from a pull request leads back to it.
     fn render_tool_bar(
         &self,
         title: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let from_pull = self.compare_from_pull(cx);
+        let (back, title): (SharedString, SharedString) = match from_pull {
+            Some(number) => (
+                format!("Pull request #{number}").into(),
+                "Changes since your review".into(),
+            ),
+            None => ("Tools".into(), title.into()),
+        };
         let theme = UiTheme::read(cx);
         let c = &theme.colors;
         div()
@@ -4164,8 +4202,14 @@ impl Workspace {
                     .cursor_pointer()
                     .text_color(c.muted_foreground)
                     .hover(|style| style.bg(c.accent).text_color(c.foreground))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_section(Section::Tools, cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // The pull request is still selected, on its Files.
+                        let back = if from_pull.is_some() {
+                            Section::PullRequests
+                        } else {
+                            Section::Tools
+                        };
+                        this.set_section(back, cx);
                         cx.notify();
                     }))
                     .child(
@@ -4173,7 +4217,7 @@ impl Workspace {
                             .size(px(14.))
                             .text_color(c.muted_foreground),
                     )
-                    .child("Tools"),
+                    .child(back),
             )
             .child(
                 lucide(LucideIcon::ChevronRight)

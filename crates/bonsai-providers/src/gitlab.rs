@@ -2882,6 +2882,7 @@ impl IssueBody {
             updated_at: self.updated_at,
             web_url: self.web_url,
             not_planned: false,
+            kinds: Vec::new(),
         }
     }
 }

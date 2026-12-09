@@ -95,6 +95,14 @@ pub enum HostedEvent {
         base: String,
         head: String,
     },
+    /// Open Compare with what changed on pull request `number` since your
+    /// last review of it, `base`.
+    CompareSinceReview {
+        number: u64,
+        base: String,
+        head: String,
+        reviewed_at: Option<SystemTime>,
+    },
 }
 
 /// The pull request or issue a link to `home`'s pages names: its number,
@@ -438,6 +446,8 @@ pub struct Item {
     pub pull: Option<PullInfo>,
     /// An issue closed as not planned rather than done.
     pub not_planned: bool,
+    /// See [`Issue::kinds`].
+    pub kinds: Vec<String>,
 }
 
 impl From<PullRequest> for Item {
@@ -464,6 +474,7 @@ impl From<PullRequest> for Item {
                 reviewers: p.reviewers,
             }),
             not_planned: false,
+            kinds: Vec::new(),
         }
     }
 }
@@ -485,6 +496,7 @@ impl From<Issue> for Item {
             web_url: i.web_url,
             pull: None,
             not_planned: i.not_planned,
+            kinds: i.kinds,
         }
     }
 }
@@ -777,6 +789,9 @@ pub struct HostedView {
     query: String,
     /// Built on first render, which has the window an input needs.
     search: Option<Entity<InputState>>,
+    /// The search field's placeholder, which names the filters this host
+    /// has.
+    search_hint: &'static str,
     /// Change these only where [`Self::relist`] follows.
     items: Vec<Item>,
     /// What the list shows of `items`: see [`ListCache`].
@@ -811,6 +826,9 @@ pub struct HostedView {
     /// What each open pull request's host says stands between it and its
     /// merge, by number, asked each time it is selected.
     readiness: std::collections::HashMap<u64, merge_blockers::Readiness>,
+    /// Asks again about the selected pull request's merge after something
+    /// here may have changed it; replaced, so a burst asks once.
+    readiness_refresh: Option<Task<()>>,
     /// The pull request whose failed checks are being started again.
     rerunning: Option<u64>,
     /// Each pull request's changed files, loaded when Files is first shown.
@@ -1095,6 +1113,17 @@ pub enum Files {
     Failed(SharedString),
 }
 
+/// A diff line's text without its leading `+`, `-` or space, which the
+/// row's bar shows instead. A `\ No newline at end of file` note has no
+/// such mark, so it stays whole.
+#[must_use]
+pub fn line_text(line: &str) -> &str {
+    if line.starts_with('\\') {
+        return line;
+    }
+    line.get(1..).unwrap_or_default()
+}
+
 /// Each line of a unified diff's hunks with its old and new line number:
 /// `None` on the side a line isn't on, and for `@@` headers.
 #[must_use]
@@ -1292,6 +1321,7 @@ impl HostedView {
             involves: Involves::Everyone,
             query: String::new(),
             search: None,
+            search_hint: "",
             items: Vec::new(),
             list: ListCache::default(),
             next: None,
@@ -1308,6 +1338,7 @@ impl HostedView {
             opening_commit: 0,
             checks: std::collections::HashMap::new(),
             readiness: std::collections::HashMap::new(),
+            readiness_refresh: None,
             checks_poll: None,
             rerunning: None,
             files: std::collections::HashMap::new(),
@@ -1443,6 +1474,9 @@ impl HostedView {
             self.started = true;
             self.selected = None;
             self.reload(cx);
+        } else if let Some(number) = self.selected {
+            // Shown again: its merge may have moved on meanwhile.
+            self.refresh_readiness(number, cx);
         }
     }
 
@@ -1588,6 +1622,11 @@ impl HostedView {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        // What the host says about the shown pull request's merge may have
+        // changed with the rest.
+        if let Some(number) = self.selected {
+            self.refresh_readiness(number, cx);
+        }
         self.items.clear();
         self.relist();
         self.next = None;
@@ -1806,8 +1845,8 @@ impl HostedView {
             } else {
                 None
             };
-            let reviewed = provider
-                .last_review_commit(
+            let review = provider
+                .last_review(
                     &api,
                     &target.full_name,
                     number,
@@ -1820,7 +1859,12 @@ impl HostedView {
                 if let Some(views) = views {
                     this.progress.set_host(number, views);
                 }
-                this.load_since_review(number, reviewed, head, cx);
+                let reviewed_at = review
+                    .as_ref()
+                    .and_then(|r| r.submitted_at.as_deref())
+                    .and_then(parse_time);
+                this.progress.set_reviewed_at(number, reviewed_at);
+                this.load_since_review(number, review.map(|r| r.commit), head, cx);
                 this.line_comments.insert(number, comments);
                 this.file_facts.insert(number, facts);
                 let files = match result {
@@ -2825,6 +2869,7 @@ impl HostedView {
                                 item.title = title;
                             }
                         }
+                        this.refresh_readiness(number, cx);
                     }
                     Err(error) => {
                         let what = if draft {
@@ -2880,6 +2925,7 @@ impl HostedView {
                         {
                             pull.reviewers.push(username);
                         }
+                        this.refresh_readiness(number, cx);
                     }
                     Err(error) => {
                         this.action_error = Some((
@@ -2907,17 +2953,17 @@ impl HostedView {
     }
 
     fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let hint = search_hint(self.kind, self.provider_kind());
         if let Some(search) = &self.search {
+            // The host is known only once the account is.
+            if self.search_hint != hint {
+                self.search_hint = hint;
+                search.update(cx, |search, cx| search.set_placeholder(hint, window, cx));
+            }
             return search.clone();
         }
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(match self.kind {
-                HostedKind::PullRequests => {
-                    "Filter by title, #number, author:, label:, milestone: or branch"
-                }
-                HostedKind::Issues => "Filter by title, #number, author:, label: or milestone:",
-            })
-        });
+        self.search_hint = hint;
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let text = search.read(cx).value().to_string();
@@ -3166,6 +3212,7 @@ impl HostedView {
                             }
                         }
                         this.expanded_threads.remove(&thread);
+                        this.refresh_readiness(number, cx);
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
                 }
@@ -3375,7 +3422,7 @@ impl HostedView {
             .lines()
             .zip(line_numbers(patch))
             .find(|(line, (_, new))| *new == Some(new_line) && !line.starts_with('-'))
-            .map(|(line, _)| line.get(1..).unwrap_or_default().to_owned())
+            .map(|(line, _)| line_text(line).to_owned())
     }
 
     /// Whether the host turns a ```` ```suggestion ```` block into a change
@@ -3506,6 +3553,7 @@ impl HostedView {
                         if let Some(verdict) = verdict {
                             this.reviewed.insert(number, verdict);
                         }
+                        this.refresh_readiness(number, cx);
                         if !drafts.is_empty() {
                             this.drafts.remove(&number);
                             // Read the line comments again, now with these.
@@ -3675,13 +3723,21 @@ impl HostedView {
         Some((base.to_owned(), head))
     }
 
-    /// Opens Compare with what changed since your last review.
-    pub fn compare_since_review(&mut self, base: String, head: String, cx: &mut Context<Self>) {
-        // Short, as Compare's pickers show them.
+    /// Opens Compare with what changed on pull request `number` since your
+    /// last review.
+    pub fn compare_since_review(
+        &mut self,
+        number: u64,
+        base: String,
+        head: String,
+        cx: &mut Context<Self>,
+    ) {
         let short = |sha: String| sha.chars().take(12).collect::<String>();
-        cx.emit(HostedEvent::Compare {
+        cx.emit(HostedEvent::CompareSinceReview {
+            number,
             base: short(base),
             head: short(head),
+            reviewed_at: self.progress.reviewed_at(number),
         });
     }
 
@@ -4257,6 +4313,9 @@ impl HostedView {
                         if this.editing.as_ref().is_some_and(|e| e.number == number) {
                             this.editing = None;
                         }
+                        // A title can make a Gitea pull request a draft,
+                        // and GitLab's rules can read it.
+                        this.refresh_readiness(number, cx);
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
                 }
@@ -4511,7 +4570,11 @@ impl HostedView {
                             );
                         });
                     }
-                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                    Err(error) => {
+                        // Refused: what stands in the way may have changed.
+                        this.refresh_readiness(number, cx);
+                        this.action_error = Some((number, error.to_string().into()));
+                    }
                 }
                 cx.notify();
             });
@@ -5128,8 +5191,14 @@ impl HostedView {
         let closes_row = Self::render_closes(view, this, &item, cx);
         let color = item_color(&item, cx);
         let web = item.web_url.clone();
+        // An Azure DevOps work item's type and state lead the line, as
+        // words rather than chips: only tags are chips.
+        let kinds: String = item.kinds.iter().fold(String::new(), |mut line, kind| {
+            let _ = write!(line, "{kind} · ");
+            line
+        });
         let mut meta = format!(
-            "{} opened {} · updated {}",
+            "{kinds}{} opened {} · updated {}",
             item.author.name(),
             when(&item.created_at),
             when(&item.updated_at)
@@ -5356,7 +5425,7 @@ impl HostedView {
                                         .label(if rerunning {
                                             "Starting…"
                                         } else {
-                                            "Re-run Failed"
+                                            "Re-run Failed Jobs"
                                         })
                                         .size(ButtonSize::Sm)
                                         .variant(ButtonVariant::Outline)
@@ -5496,6 +5565,13 @@ impl HostedView {
             .as_ref()
             .and_then(|r| r.merge_queue.as_ref())
             .is_some_and(|q| q.position.is_some());
+        let blocked_count = readiness.as_ref().map_or(0, merge_blockers::blocking_count);
+        let blocked_tip = merge_blockers::blocked_tip(blocked_count);
+        let blocked = readiness.as_ref().is_some_and(merge_blockers::blocks_merge);
+        let admin_label = readiness.as_ref().and_then(merge_blockers::admin_label);
+        let offers_auto_merge =
+            merge_blockers::offers_auto_merge(readiness.as_ref(), checks_pending);
+        let is_queue = queue_label.is_some();
         let blockers_box = merge_blockers::render(view, &item, cx);
         let updating_branch = this.updating_branch == Some(item.number);
         let can_update_branch = this.can_update_branch();
@@ -5562,11 +5638,72 @@ impl HostedView {
                     on_method.update(cx, |this, cx| this.set_merge_method(*method, cx));
                 }
             });
-            let label = MERGE_METHODS
-                .iter()
-                .find(|(m, _, _)| *m == merge_method)
-                .map_or("Merge Pull Request", |(_, _, label)| label);
+            let label = admin_label.unwrap_or_else(|| {
+                MERGE_METHODS
+                    .iter()
+                    .find(|(m, _, _)| *m == merge_method)
+                    .map_or("Merge Pull Request", |(_, _, label)| label)
+            });
             let on_merge = view.clone();
+            // Merging can't work while the box above lists anything to do,
+            // unless the host lets this viewer past it, so the button says
+            // so instead of inviting a click that fails.
+            let merge_button = match queue_label {
+                Some(queue_label) => Button::new("hosted.enqueue")
+                    .size(ButtonSize::Sm)
+                    .label(queue_label)
+                    .disabled(merging || queued),
+                None => Button::new("hosted.merge")
+                    .size(ButtonSize::Sm)
+                    .label(if merging { "Merging…" } else { label })
+                    .disabled(merging),
+            };
+            let merge_button = if blocked {
+                let theme = theme.clone();
+                merge_button
+                    .aria_label(format!("{label}, unavailable: {blocked_tip}"))
+                    .style_with(move |button| {
+                        crate::ui::inactive_primary(button, ButtonSize::Sm, &theme)
+                    })
+                    .into_any_element()
+            } else if is_queue {
+                merge_button
+                    .on_click(move |_, _, cx| on_merge.update(cx, Self::enqueue))
+                    .into_any_element()
+            } else {
+                merge_button
+                    .on_click(move |_, _, cx| on_merge.update(cx, Self::merge))
+                    .into_any_element()
+            };
+            let merge_button =
+                div()
+                    .id("hosted.merge.tip")
+                    .child(merge_button)
+                    .when(blocked, |this| {
+                        let tip = SharedString::from(blocked_tip.clone());
+                        this.tooltip(move |_, cx| crate::ui::tooltip::text_tooltip(tip.clone(), cx))
+                    });
+            // Checks or reviews still to come: the host can merge it once
+            // they do. While merging itself can't, this is the box's primary.
+            let auto_button = (can_auto_merge && (auto_merge || offers_auto_merge)).then(|| {
+                let on_auto = view.clone();
+                Button::new("hosted.auto-merge")
+                    .when(!blocked || auto_merge, |b| {
+                        b.variant(ButtonVariant::Outline)
+                    })
+                    .size(ButtonSize::Sm)
+                    .label(match (setting_auto_merge, auto_merge) {
+                        (true, _) => "Saving…",
+                        (false, true) => "Cancel Auto-Merge",
+                        (false, false) => "Merge When Checks Pass",
+                    })
+                    .disabled(setting_auto_merge)
+                    .on_click(move |_, _, cx| {
+                        on_auto.update(cx, |this, cx| this.set_auto_merge(!auto_merge, cx));
+                    })
+            });
+            // One layout for every pull request: what's going on at the
+            // left, the actions at the right, and under it when it's narrow.
             div()
                 .flex()
                 .flex_wrap()
@@ -5577,55 +5714,45 @@ impl HostedView {
                 .border_1()
                 .border_color(c.border)
                 .child(
-                    lucide(LucideIcon::GitMerge)
-                        .size(px(16.))
-                        .text_color(merge_color),
+                    div()
+                        .flex_1()
+                        .min_w(px(200.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            lucide(LucideIcon::GitMerge)
+                                .size(px(16.))
+                                .text_color(merge_color),
+                        )
+                        .child(
+                            div()
+                                .id("hosted.merge-note")
+                                .flex_1()
+                                .text_sm()
+                                .child(merge_note)
+                                .when(!conflicts.is_empty(), |this| {
+                                    let list = SharedString::from(conflicts.join("\n"));
+                                    this.tooltip(move |_, cx| {
+                                        crate::ui::tooltip::text_tooltip(list.clone(), cx)
+                                    })
+                                }),
+                        ),
                 )
                 .child(
                     div()
-                        .id("hosted.merge-note")
-                        .flex_1()
-                        .text_sm()
-                        .child(merge_note)
-                        .when(!conflicts.is_empty(), |this| {
-                            let list = SharedString::from(conflicts.join("\n"));
-                            this.tooltip(move |_, cx| {
-                                crate::ui::tooltip::text_tooltip(list.clone(), cx)
-                            })
-                        }),
+                        .ml_auto()
+                        .max_w_full()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap(px(8.))
+                        .children(auto_button)
+                        // A merge queue merges the way its branch says to.
+                        .when(!is_queue, |row| row.child(group))
+                        .child(merge_button),
                 )
-                // A merge queue merges the way its branch says to.
-                .when(queue_label.is_none(), |row| row.child(group))
-                .child(match queue_label {
-                    Some(queue_label) => Button::new("hosted.enqueue")
-                        .size(ButtonSize::Sm)
-                        .label(queue_label)
-                        .disabled(merging || queued)
-                        .on_click(move |_, _, cx| on_merge.update(cx, Self::enqueue)),
-                    None => Button::new("hosted.merge")
-                        .size(ButtonSize::Sm)
-                        .label(if merging { "Merging…" } else { label })
-                        .disabled(merging)
-                        .on_click(move |_, _, cx| on_merge.update(cx, Self::merge)),
-                })
-                // Checks still to pass: the host can merge it once they do.
-                .when(can_auto_merge && (auto_merge || checks_pending), |row| {
-                    let on_auto = view.clone();
-                    row.child(
-                        Button::new("hosted.auto-merge")
-                            .variant(ButtonVariant::Outline)
-                            .size(ButtonSize::Sm)
-                            .label(match (setting_auto_merge, auto_merge) {
-                                (true, _) => "Saving…",
-                                (false, true) => "Cancel Auto-Merge",
-                                (false, false) => "Merge When Checks Pass",
-                            })
-                            .disabled(setting_auto_merge)
-                            .on_click(move |_, _, cx| {
-                                on_auto.update(cx, |this, cx| this.set_auto_merge(!auto_merge, cx));
-                            }),
-                    )
-                })
         });
         let conversation = match this.conversation(item.number) {
             None | Some(Conversation::Loading) => div()
@@ -6006,6 +6133,45 @@ impl HostedView {
             .into_any_element()
     }
 
+    /// The display name of `username`, when the host gave one for them
+    /// anywhere Bonsai has read: the people who can be assigned, authors
+    /// and commenters. Azure DevOps names people by email address, which
+    /// reads badly beside the names it gives authors.
+    fn display_name(&self, username: &str) -> Option<String> {
+        let same = |p: &&Person| p.username.eq_ignore_ascii_case(username);
+        let candidates = match &self.candidates {
+            Some(Candidates::Loaded(people)) => people.as_slice(),
+            _ => &[],
+        };
+        let commenters = self.conversations.values().flat_map(|c| match c {
+            Conversation::Loaded(comments) => comments.as_slice(),
+            _ => &[],
+        });
+        candidates
+            .iter()
+            .chain(self.items.iter().map(|i| &i.author))
+            .chain(commenters.map(|c| &c.author))
+            .find(same)
+            .and_then(|p| p.display_name.clone())
+            .filter(|name| !name.is_empty())
+    }
+
+    /// A person's chip: their name, with the username or email in its
+    /// tooltip when the two differ.
+    fn person_tag(&self, id: (&'static str, usize), username: &str) -> AnyElement {
+        match self.display_name(username) {
+            Some(name) => {
+                let tip = SharedString::from(username.to_owned());
+                div()
+                    .id(id)
+                    .child(Tag::new(id, name))
+                    .tooltip(move |_, cx| crate::ui::tooltip::text_tooltip(tip.clone(), cx))
+                    .into_any_element()
+            }
+            None => Tag::new(id, username.to_owned()).into_any_element(),
+        }
+    }
+
     /// Who an item is assigned to, and a menu to change it.
     fn render_assignees(this: &Self, item: &Item, cx: &App) -> Option<AnyElement> {
         let theme = UiTheme::read(cx).clone();
@@ -6030,7 +6196,7 @@ impl HostedView {
             );
         }
         for (i, name) in item.assignees.iter().enumerate() {
-            row = row.child(Tag::new(("hosted.assignee", i), name.clone()));
+            row = row.child(this.person_tag(("hosted.assignee", i), name));
         }
         if this.assigning == Some(item.number) {
             row = row.child(div().text_color(c.muted_foreground).child("Saving…"));
@@ -6553,7 +6719,7 @@ impl HostedView {
             ));
         }
         for (i, name) in pull.reviewers.iter().enumerate() {
-            row = row.child(Tag::new(("hosted.reviewer", i), name.clone()));
+            row = row.child(this.person_tag(("hosted.reviewer", i), name));
         }
         if requesting {
             row = row.child(div().text_color(c.muted_foreground).child("Asking…"));
@@ -7050,7 +7216,18 @@ impl HostedView {
                         .text_xs();
                     let total = facts.lines;
                     let numbers = facts.numbers.iter().copied();
-                    for (line, (old, new)) in patch.lines().zip(numbers).take(PATCH_LINES) {
+                    for (n, (line, (old, new))) in
+                        patch.lines().zip(numbers).take(PATCH_LINES).enumerate()
+                    {
+                        // Hunk headers read as noise: like History's diff,
+                        // a hairline between hunks stands in for them.
+                        if line.starts_with("@@") {
+                            if n > 0 {
+                                lines =
+                                    lines.child(div().my(px(4.)).h(px(1.)).w_full().bg(c.border));
+                            }
+                            continue;
+                        }
                         let mut here = Vec::new();
                         for (k, comment) in comments.iter().enumerate() {
                             let matches = match (comment.line, comment.old_line) {
@@ -7095,21 +7272,48 @@ impl HostedView {
                                         });
                                     })
                             });
-                        let row = if line.starts_with("@@") {
-                            row.text_color(c.muted_foreground)
-                                .bg(gpui_kit::Hsla::from(c.muted).opacity(0.5))
-                        } else if line.starts_with('+') {
-                            row.bg(gpui_kit::Hsla::from(c.success).opacity(0.12))
+                        let (bar, row) = if line.starts_with('+') {
+                            (
+                                Some(c.success),
+                                row.bg(gpui_kit::Hsla::from(c.success).opacity(0.12)),
+                            )
                         } else if line.starts_with('-') {
-                            row.bg(gpui_kit::Hsla::from(c.destructive).opacity(0.12))
+                            (
+                                Some(c.destructive),
+                                row.bg(gpui_kit::Hsla::from(c.destructive).opacity(0.12)),
+                            )
                         } else {
-                            row
+                            (None, row)
                         };
-                        lines = lines.child(row.child(if line.is_empty() {
-                            " ".to_owned()
-                        } else {
-                            line.to_owned()
-                        }));
+                        // The leading +, - or space is the bar's job now.
+                        let text = line_text(line);
+                        let line_number = |n: Option<u32>| {
+                            div()
+                                .w(px(36.))
+                                .flex_shrink_0()
+                                .pr(px(6.))
+                                .flex()
+                                .justify_end()
+                                .text_color(c.muted_foreground)
+                                .child(n.map_or_else(String::new, |n| n.to_string()))
+                        };
+                        lines = lines.child(
+                            row.flex()
+                                .child(line_number(old))
+                                .child(line_number(new))
+                                .child(
+                                    div()
+                                        .w(px(3.))
+                                        .flex_shrink_0()
+                                        .mr(px(8.))
+                                        .when_some(bar, gpui_kit::Styled::bg),
+                                )
+                                .child(if text.is_empty() {
+                                    " ".to_owned()
+                                } else {
+                                    text.to_owned()
+                                }),
+                        );
                         lines = lines.children(Self::render_threads(view, &here, &theme, cx));
                         if old.is_some() || new.is_some() {
                             lines = lines.children(Self::render_drafts(
@@ -8055,7 +8259,7 @@ impl Render for HostedView {
                                     div()
                                         .text_xs()
                                         .text_color(c.muted_foreground)
-                                        .child(format!("{open} open")),
+                                        .child(format!("· {open} open")),
                                 )
                             }),
                     )
@@ -8216,7 +8420,10 @@ pub fn matches_query(item: &Item, query: &str) -> bool {
         if let Some(author) = word.strip_prefix("author:") {
             return has(&item.author.username, author) || has(item.author.name(), author);
         }
-        if let Some(label) = word.strip_prefix("label:") {
+        if let Some(label) = word
+            .strip_prefix("label:")
+            .or_else(|| word.strip_prefix("tag:"))
+        {
             return item.labels.iter().any(|l| has(&l.name, label));
         }
         if let Some(milestone) = word.strip_prefix("milestone:") {
@@ -8230,6 +8437,7 @@ pub fn matches_query(item: &Item, query: &str) -> bool {
             || has(&item.author.username, &word)
             || has(item.author.name(), &word)
             || item.labels.iter().any(|l| has(&l.name, &word))
+            || item.kinds.iter().any(|k| has(k, &word))
             || item
                 .milestone
                 .as_ref()
@@ -8241,8 +8449,22 @@ pub fn matches_query(item: &Item, query: &str) -> bool {
     })
 }
 
+/// The search field's placeholder: the filters [`matches_query`] knows, in
+/// the host's words. Azure DevOps has tags, not labels or milestones.
+fn search_hint(kind: HostedKind, provider: Option<ProviderKind>) -> &'static str {
+    let azure = provider == Some(ProviderKind::AzureDevOps);
+    match (kind, azure) {
+        (HostedKind::PullRequests, false) => {
+            "Filter by title, #number, author:, label:, milestone: or branch"
+        }
+        (HostedKind::Issues, false) => "Filter by title, #number, author:, label: or milestone:",
+        (HostedKind::PullRequests, true) => "Filter by title, #number, author:, tag: or branch",
+        (HostedKind::Issues, true) => "Filter by title, #number, author: or tag:",
+    }
+}
+
 /// A hosting service's name for its host, such as GitHub for github.com.
-fn host_name(host: &str) -> String {
+pub(crate) fn host_name(host: &str) -> String {
     match host {
         "github.com" => "GitHub".to_owned(),
         "gitlab.com" => "GitLab".to_owned(),
@@ -8460,6 +8682,7 @@ mod tests {
                 reviewers: Vec::new(),
             }),
             not_planned: false,
+            kinds: Vec::new(),
         };
         for query in [
             "",
@@ -8470,6 +8693,7 @@ mod tests {
             "author:grace",
             "author:hopper",
             "label:UI",
+            "tag:ui",
             "milestone:spring",
             "1.4",
             "feature/",
@@ -8487,6 +8711,18 @@ mod tests {
         ] {
             assert!(!matches_query(&item, query), "{query:?} doesn't match");
         }
+    }
+
+    #[test]
+    fn keeps_a_no_newline_note_whole() {
+        assert_eq!(line_text("+new"), "new");
+        assert_eq!(line_text(" keep"), "keep");
+        assert_eq!(line_text("-"), "");
+        assert_eq!(line_text(""), "");
+        assert_eq!(
+            line_text("\\ No newline at end of file"),
+            "\\ No newline at end of file"
+        );
     }
 
     #[test]
@@ -8704,6 +8940,7 @@ mod tests {
             web_url: String::new(),
             pull: None,
             not_planned: false,
+            kinds: Vec::new(),
         }
     }
 

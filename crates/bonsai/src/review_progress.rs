@@ -123,6 +123,9 @@ pub struct ReviewProgress {
     /// number, when it and the head are both in the local repository and
     /// differ.
     since_review: HashMap<u64, String>,
+    /// When you sent your newest review of each pull request, by number,
+    /// when the host says.
+    reviewed_at: HashMap<u64, std::time::SystemTime>,
     /// The pull request a viewed mark failed to reach the host for, and
     /// why.
     error: Option<(u64, SharedString)>,
@@ -312,6 +315,20 @@ impl ReviewProgress {
         };
     }
 
+    /// Records when you sent your last review of pull request `number`.
+    pub fn set_reviewed_at(&mut self, number: u64, at: Option<std::time::SystemTime>) {
+        match at {
+            Some(at) => self.reviewed_at.insert(number, at),
+            None => self.reviewed_at.remove(&number),
+        };
+    }
+
+    /// When you sent your last review of pull request `number`.
+    #[must_use]
+    pub fn reviewed_at(&self, number: u64) -> Option<std::time::SystemTime> {
+        self.reviewed_at.get(&number).copied()
+    }
+
     /// The commit your last review of pull request `number` was of, when
     /// there are local changes since it to compare.
     #[must_use]
@@ -372,9 +389,10 @@ pub fn render_summary(
                 .child(div().flex_1())
                 .when_some(since, |row, (base, head)| {
                     let short = base.chars().take(7).collect::<String>();
-                    let tip: SharedString =
-                        format!("Compare {short}, the commit you last reviewed, with the head")
-                            .into();
+                    let tip: SharedString = format!(
+                        "Compare {short}, the commit you last reviewed, with the latest push"
+                    )
+                    .into();
                     row.child(
                         div()
                             .id("hosted.since-review.tip")
@@ -388,11 +406,11 @@ pub fn render_summary(
                                             .size(px(13.))
                                             .text_color(c.muted_foreground),
                                     )
-                                    .label("Changes Since Your Last Review")
+                                    .label("Since Your Review")
                                     .on_click(move |_, _, cx| {
                                         let (base, head) = (base.clone(), head.clone());
                                         compare.update(cx, |this, cx| {
-                                            this.compare_since_review(base, head, cx);
+                                            this.compare_since_review(number, base, head, cx);
                                         });
                                     }),
                             ),
