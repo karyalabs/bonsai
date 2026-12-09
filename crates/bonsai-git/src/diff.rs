@@ -102,6 +102,9 @@ impl Repository {
         let push = |args: &mut Vec<OsString>, values: &[&str]| {
             args.extend(values.iter().map(OsString::from));
         };
+        // The prefixes and submodule format are fixed so the patch parsers
+        // read the same shape whatever `diff.noprefix`,
+        // `diff.mnemonicPrefix` or `diff.submodule` say.
         let common = |args: &mut Vec<OsString>| {
             push(
                 args,
@@ -111,6 +114,9 @@ impl Repository {
                     "--patch",
                     "--find-renames",
                     "--binary",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "--submodule=short",
                 ],
             );
             args.push(format!("--unified={}", options.context).into());

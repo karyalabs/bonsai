@@ -151,3 +151,57 @@ fn refuses_when_nothing_is_staged_or_owned() {
     assert!(error.contains("stay staged"), "{error}");
     assert_eq!(f.run(&["diff", "--cached", "--name-only"]), "a.txt\n");
 }
+
+#[test]
+fn absorbs_into_files_whose_names_git_quotes() {
+    let f = Fixture::new();
+    // Git ends `sp ace.txt`'s headers with a tab and quotes `qu"ote.txt`.
+    f.write("sp ace.txt", "s1\n");
+    f.write("qu\"ote.txt", "q1\n");
+    f.commit("odd names");
+    f.write("sp ace.txt", "s1 fixed\n");
+    f.write("qu\"ote.txt", "q1 fixed\n");
+    f.run(&["add", "."]);
+    let plan = f.repository.absorb_plan().unwrap();
+    assert_eq!(plan.targets.len(), 1);
+    assert_eq!(plan.targets[0].summary, "odd names");
+    assert_eq!(plan.targets[0].changes, 2);
+
+    f.repository.absorb(true).unwrap();
+    assert_eq!(f.subjects(), ["base", "edit a", "edit b", "odd names"]);
+    assert_eq!(f.run(&["show", "HEAD:sp ace.txt"]), "s1 fixed\n");
+    assert_eq!(f.run(&["show", "HEAD:qu\"ote.txt"]), "q1 fixed\n");
+}
+
+#[test]
+fn leaves_a_staged_submodule_alone_whatever_diff_submodule_says() {
+    let f = Fixture::new();
+    // A repository inside this one, added as a submodule commit.
+    let sub = f.root.join("sub");
+    Repository::init(&git(), &sub, Some("main")).unwrap();
+    let in_sub = |args: &[&str]| {
+        let g = git();
+        g.run(&g.command(args.iter().copied()).cwd(&sub)).unwrap();
+    };
+    in_sub(&["config", "user.name", "Ada Lovelace"]);
+    in_sub(&["config", "user.email", "ada@example.com"]);
+    in_sub(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(sub.join("in.txt"), "1\n").unwrap();
+    in_sub(&["add", "."]);
+    in_sub(&["commit", "-qm", "s1"]);
+    f.commit("add sub");
+    std::fs::write(sub.join("in.txt"), "2\n").unwrap();
+    in_sub(&["commit", "-qam", "s2"]);
+    // With this, a plain diff shows the submodule's files, which aren't
+    // this repository's to blame.
+    f.run(&["config", "diff.submodule", "diff"]);
+    f.write("a.txt", "a1\nA2 fixed\na3\na4\n");
+    f.run(&["add", "a.txt", "sub"]);
+
+    let plan = f.repository.absorb_plan().unwrap();
+    let summaries: Vec<_> = plan.targets.iter().map(|t| t.summary.as_str()).collect();
+    assert_eq!(summaries, ["edit a"]);
+    f.repository.absorb(false).unwrap();
+    assert_eq!(f.run(&["show", "HEAD:a.txt"]), "a1\nA2 fixed\na3\na4\n");
+    assert_eq!(f.run(&["diff", "--cached", "--name-only"]), "sub\n");
+}
