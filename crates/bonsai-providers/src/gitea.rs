@@ -6,14 +6,14 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
-    Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull,
-    Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
-    LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease,
-    NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person, Provider,
-    ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
-    RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs, StateFilter,
-    TimelineEvent, Verdict, Workflow, attachment_markdown, count_lines, draft_title,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
+    CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient,
+    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
+    LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
+    NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person,
+    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
+    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs,
+    StateFilter, TimelineEvent, Verdict, Workflow, attachment_markdown, count_lines, draft_title,
     github::next_link,
     path_on_host, percent_encode,
     types::{image_bytes, image_request},
@@ -1925,6 +1925,90 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    fn can_list_artifacts(&self) -> bool {
+        true
+    }
+
+    /// Gitea 1.24 and Forgejo 16 list a run's artifacts, like GitHub; they
+    /// list only the ones `actions/upload-artifact@v4` and later made,
+    /// which are the ones they can download.
+    fn ci_artifacts<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<CiArtifact>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/runs/{run}/artifacts?limit={PER_PAGE}",
+                self.repo_url(full_name)?
+            );
+            let list = match self.get::<ArtifactList>(token, url).await {
+                Ok(list) => list.artifacts.unwrap_or_default(),
+                Err(Error::NotFound) => return Err(no_api("list CI artifacts")),
+                Err(error) => return Err(error),
+            };
+            let mut artifacts: Vec<CiArtifact> = list
+                .into_iter()
+                .map(|artifact| CiArtifact {
+                    id: artifact.id.to_string(),
+                    file_name: format!(
+                        "{}.zip",
+                        crate::types::safe_file_name(&artifact.name, "artifact")
+                    ),
+                    name: artifact.name,
+                    size: artifact.size_in_bytes,
+                    expired: artifact.expired,
+                    expires_at: set_time(artifact.expires_at),
+                    download_url: None,
+                })
+                .collect();
+            // The ones that can still be downloaded first.
+            artifacts.sort_by(|a, b| (a.expired, &a.name).cmp(&(b.expired, &b.name)));
+            Ok(artifacts)
+        })
+    }
+
+    /// The server answers with a redirect to a signed link on itself, or
+    /// to its storage, which the client follows without the token.
+    fn download_ci_artifact<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        artifact: &'a CiArtifact,
+        dest: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/artifacts/{}/zip",
+                self.repo_url(full_name)?,
+                percent_encode(&artifact.id)
+            );
+            let request = Request::get(url)
+                .header("Accept", "*/*")
+                .header("User-Agent", "Bonsai")
+                .header("Authorization", format!("token {token}"));
+            let response = self
+                .client
+                .download(request, dest)
+                .await
+                .map_err(|message| Error::Network {
+                    host: self.host.clone(),
+                    message,
+                })?;
+            if response.is_success() {
+                Ok(())
+            } else if response.status == 404 {
+                Err(Error::Rejected(
+                    "This artifact has expired or was deleted, so the server no longer has it."
+                        .into(),
+                ))
+            } else {
+                Err(self.error(&response))
+            }
+        })
+    }
+
     fn cancel_ci_run<'a>(
         &'a self,
         token: &'a str,
@@ -2193,6 +2277,24 @@ fn runs_from_tasks(tasks: Vec<ActionTask>) -> Vec<CiRun> {
             run
         })
         .collect()
+}
+
+/// A run's artifacts, as Gitea and Forgejo list them (GitHub's shape).
+#[derive(Deserialize)]
+struct ArtifactList {
+    /// `null` when there are none.
+    artifacts: Option<Vec<ArtifactBody>>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactBody {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    size_in_bytes: Option<u64>,
+    #[serde(default)]
+    expired: bool,
+    expires_at: Option<String>,
 }
 
 #[derive(Deserialize)]

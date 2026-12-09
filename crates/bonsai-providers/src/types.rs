@@ -532,7 +532,7 @@ pub struct LineComment {
 }
 
 /// The line of a pull request's diff a new comment is on.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LineTarget {
     pub path: String,
     /// The path before a rename.
@@ -548,7 +548,7 @@ pub struct LineTarget {
 
 /// The first line of a comment on several lines of a diff, all in one
 /// hunk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RangeStart {
     /// The old file's line: set for removed and unchanged lines.
     pub old_line: Option<u32>,
@@ -564,7 +564,7 @@ pub struct RangeStart {
 }
 
 /// A line comment held back to be sent with a review.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftComment {
     pub target: LineTarget,
     pub body: String,
@@ -774,8 +774,8 @@ pub struct PendingApproval {
     pub reviewers: Vec<String>,
 }
 
-/// A file a CI run kept: a GitHub Actions artifact, or a GitLab job's
-/// artifacts archive.
+/// A file a CI run kept: a GitHub, Gitea or Forgejo Actions artifact, a
+/// GitLab job's artifacts archive or an Azure Pipelines build artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CiArtifact {
     /// The host's id for it: the artifact's on GitHub, the job's on GitLab.
@@ -789,6 +789,9 @@ pub struct CiArtifact {
     pub expires_at: Option<String>,
     /// The file name to save it as, such as `coverage.zip`.
     pub file_name: String,
+    /// Where it downloads from, when the host gives a link rather than
+    /// a call by its id: an Azure Pipelines artifact's `downloadUrl`.
+    pub download_url: Option<String>,
 }
 
 /// A host's name for something as a file name to offer: no path separators,
@@ -1852,9 +1855,10 @@ pub trait Provider: Send + Sync {
         })
     }
 
-    /// Whether a CI run's artifacts can be listed and downloaded: GitHub
-    /// Actions artifacts and GitLab job artifacts can. Bitbucket Pipelines
-    /// has no API for them.
+    /// Whether a CI run's artifacts can be listed and downloaded: GitHub,
+    /// Gitea and Forgejo Actions artifacts, GitLab job artifacts and Azure
+    /// Pipelines build artifacts can. Bitbucket Pipelines has no API for
+    /// them.
     fn can_list_artifacts(&self) -> bool {
         false
     }

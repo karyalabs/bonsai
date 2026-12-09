@@ -429,7 +429,10 @@ impl SyncBar {
             model.run_network(
                 name,
                 move |repository, progress, cancel| {
-                    repository.push(&request, Some(progress), Some(cancel))
+                    let pushing = crate::ci_notify::pushing(repository, &request);
+                    repository.push(&request, Some(progress), Some(cancel))?;
+                    crate::ci_notify::record_push(pushing);
+                    Ok(())
                 },
                 cx,
             );
@@ -593,13 +596,17 @@ impl SyncBar {
                     let mut failed = Vec::new();
                     let mut pushed = 0;
                     for request in &requests {
+                        let pushing = crate::ci_notify::pushing(repository, request);
                         let result = if cancel.is_cancelled() {
                             Err(bonsai_git::Error::Cancelled)
                         } else {
                             repository.push(request, Some(progress.clone()), Some(cancel.clone()))
                         };
                         match result {
-                            Ok(()) => pushed += 1,
+                            Ok(()) => {
+                                crate::ci_notify::record_push(pushing);
+                                pushed += 1;
+                            }
                             Err(bonsai_git::Error::Cancelled) if pushed == 0 => {
                                 return Err(bonsai_git::Error::Cancelled);
                             }
@@ -642,7 +649,13 @@ impl SyncBar {
             model.run_network(
                 name,
                 move |repository, progress, cancel| {
-                    repository.push_branches(&requests, Some(progress), Some(cancel))
+                    let pushing: Vec<_> = requests
+                        .iter()
+                        .map(|request| crate::ci_notify::pushing(repository, request))
+                        .collect();
+                    repository.push_branches(&requests, Some(progress), Some(cancel))?;
+                    pushing.into_iter().for_each(crate::ci_notify::record_push);
+                    Ok(())
                 },
                 cx,
             );

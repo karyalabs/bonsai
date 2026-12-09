@@ -7,7 +7,7 @@ use std::{
     fmt::Write as _,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bonsai_git::{CodeOwners, MergePreview, NewWorktree, Snapshot};
@@ -29,6 +29,7 @@ use gpui_kit::{
 use crate::{
     accounts::{Accounts, Connected, account_provider},
     activity_panel::ago,
+    pending_comments::{HeldComment, Unsent},
     repository::{RepositoryEvent, RepositoryModel},
     review_progress::{HostMark, ReviewProgress},
     ui::{
@@ -47,9 +48,11 @@ use crate::{
     },
 };
 
+mod fresh;
 mod merge_blockers;
 mod merge_options;
 mod search;
+mod unsent;
 
 pub use merge_options::{MergeMessage, MergedHere};
 pub use search::SearchStatus;
@@ -979,8 +982,36 @@ pub struct HostedView {
     reviewing: Option<u64>,
     /// Reviews sent from here, by pull request.
     reviewed: std::collections::HashMap<u64, Verdict>,
-    /// Line comments held back to send with a review, by pull request.
-    drafts: std::collections::HashMap<u64, Vec<DraftComment>>,
+    /// Line comments held back to send with a review, by pull request,
+    /// with the head commit each was written on.
+    drafts: std::collections::HashMap<u64, Vec<HeldComment>>,
+    /// The account and repository unsent comments are kept on this Mac
+    /// under, while one is shown: see [`crate::pending_comments`].
+    unsent_scope: Option<String>,
+    /// What was last kept on this Mac for each item, so an unchanged one
+    /// isn't written again.
+    unsent_kept: std::collections::HashMap<u64, Unsent>,
+    /// Keeps the comment being written once typing pauses.
+    keep_unsent: Option<Task<()>>,
+    /// Counts the list's reads from the host, so an item's conversation,
+    /// files, commits and checks are read again after one: see
+    /// [`fresh::Stamp`].
+    freshness: u64,
+    /// What each item's parts were last read for.
+    read_for: std::collections::HashMap<(u64, fresh::Part), fresh::Stamp>,
+    /// When the list was last read from the host, so coming back to the
+    /// window reads it again only once it may be out of date.
+    listed_at: Option<Instant>,
+    /// The head commit each pull request's shown files were read for: a
+    /// line comment held back is written on that commit's lines, which may
+    /// be older than the list's while newer files are still being read.
+    files_head: std::collections::HashMap<u64, Option<String>>,
+    /// Counts the changes made from here to a conversation or to line
+    /// comments, so an answer asked for before one doesn't undo it.
+    edits: u64,
+    /// The selected item when a reread first page no longer holds it,
+    /// kept listed so what is shown and being written stays.
+    kept_shown: Option<u64>,
     /// The title and labels being edited.
     editing: Option<Editing>,
     /// The repository's labels, loaded when an edit first starts.
@@ -1411,6 +1442,19 @@ fn comment_lines_text(comment: &LineComment) -> String {
     lines_text(start, (comment.old_line, comment.line))
 }
 
+/// What a held-back line comment's card says beside its badge.
+fn draft_note(target: &LineTarget, stale: bool) -> String {
+    let note = if stale {
+        "Written on an older commit · Not sent"
+    } else {
+        "Sent with your review"
+    };
+    match target.start {
+        Some(_) => format!("{} · {note}", capitalize(&target_lines_text(target))),
+        None => note.to_owned(),
+    }
+}
+
 /// `text` with its first letter in capitals, for the start of a label.
 fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
@@ -1541,6 +1585,15 @@ impl HostedView {
         let assignees_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let milestone_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let base_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
+        // A comment still being written is kept as the view or the app
+        // goes, without waiting for typing to pause.
+        cx.on_release(|this: &mut Self, cx| this.keep_written(cx))
+            .detach();
+        cx.on_app_quit(|this: &mut Self, cx| {
+            this.keep_written(cx);
+            async {}
+        })
+        .detach();
         let open_after: Arc<Mutex<Option<(SharedString, PathBuf)>>> = Arc::default();
         let model_events = cx.subscribe(&model, {
             let open_after = open_after.clone();
@@ -1645,6 +1698,15 @@ impl HostedView {
             reviewing: None,
             reviewed: std::collections::HashMap::new(),
             drafts: std::collections::HashMap::new(),
+            unsent_scope: None,
+            unsent_kept: std::collections::HashMap::new(),
+            keep_unsent: None,
+            freshness: 0,
+            read_for: std::collections::HashMap::new(),
+            listed_at: None,
+            files_head: std::collections::HashMap::new(),
+            edits: 0,
+            kept_shown: None,
             editing: None,
             repo_labels: None,
             saving_edit: None,
@@ -1766,7 +1828,17 @@ impl HostedView {
             self.delete_choice = None;
             self.branch_settings.clear();
             self.repository_setting = None;
-            self.reload(cx);
+            self.read_for.clear();
+            self.conversations.clear();
+            self.events.clear();
+            self.files.clear();
+            self.files_head.clear();
+            self.line_comments.clear();
+            self.file_facts.clear();
+            self.commits.clear();
+            self.checks.clear();
+            self.load_unsent(cx);
+            self.restart_list(cx);
         } else if let Some(number) = self.selected {
             // Shown again: its merge may have moved on meanwhile.
             self.refresh_readiness(number, cx);
@@ -1942,17 +2014,24 @@ impl HostedView {
     pub fn set_filter(&mut self, filter: StateFilter, cx: &mut Context<Self>) {
         if self.filter != filter {
             self.filter = filter;
-            self.reload(cx);
+            self.restart_list(cx);
         }
     }
 
+    /// Reads the list again, and the shown item's conversation, files and
+    /// commits with it, keeping what shows until the answers are in.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        // What the host says about the shown pull request's merge may have
-        // changed with the rest.
+        self.refresh(false, cx);
+    }
+
+    /// Reads the list from its start, for another filter or repository:
+    /// the rows shown no longer belong.
+    fn restart_list(&mut self, cx: &mut Context<Self>) {
         if let Some(number) = self.selected {
             self.refresh_readiness(number, cx);
         }
         self.items.clear();
+        self.kept_shown = None;
         self.relist();
         self.next = None;
         self.fetch(None, cx);
@@ -2051,7 +2130,11 @@ impl HostedView {
             return;
         };
         let number = item.number;
-        if item.pull.is_none() || self.commits.contains_key(&number) {
+        let stamp = self.stamp(item);
+        if item.pull.is_none()
+            || (self.commits.contains_key(&number)
+                && self.is_fresh(number, fresh::Part::Commits, &stamp))
+        {
             return;
         }
         let (target, api, provider) = match self.session() {
@@ -2061,10 +2144,21 @@ impl HostedView {
                 return;
             }
         };
-        self.commits.insert(number, Commits::Loading);
+        self.reading(number, fresh::Part::Commits, stamp.clone());
+        // Commits already shown stay until the new ones are in.
+        if !matches!(self.commits.get(&number), Some(Commits::Loaded(_))) {
+            self.commits.insert(number, Commits::Loading);
+        }
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.pull_commits(&api, &target.full_name, number).await;
             let _ = this.update(cx, |this, cx| {
+                if !this.is_fresh(number, fresh::Part::Commits, &stamp) {
+                    return;
+                }
+                if result.is_err() && matches!(this.commits.get(&number), Some(Commits::Loaded(_)))
+                {
+                    return;
+                }
                 this.commits.insert(
                     number,
                     match result {
@@ -2113,7 +2207,11 @@ impl HostedView {
             return;
         };
         let number = item.number;
-        if item.pull.is_none() || self.files.contains_key(&number) {
+        let stamp = self.stamp(item);
+        if item.pull.is_none()
+            || (self.files.contains_key(&number)
+                && self.is_fresh(number, fresh::Part::Files, &stamp))
+        {
             return;
         }
         let head = item.pull.as_ref().and_then(|p| p.head_sha.clone());
@@ -2146,7 +2244,12 @@ impl HostedView {
                 return;
             }
         };
-        self.files.insert(number, Files::Loading);
+        self.reading(number, fresh::Part::Files, stamp.clone());
+        // Files already shown stay until the new ones are in.
+        if !matches!(self.files.get(&number), Some(Files::Loaded(_))) {
+            self.files.insert(number, Files::Loading);
+        }
+        let edits = self.edits;
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider
                 .changed_files(&api, &target.full_name, number)
@@ -2186,6 +2289,22 @@ impl HostedView {
                 .ok()
                 .flatten();
             let _ = this.update(cx, |this, cx| {
+                if !this.is_fresh(number, fresh::Part::Files, &stamp) {
+                    return;
+                }
+                if this.edits != edits {
+                    // Asked before a line comment was sent or changed
+                    // here, so it may lack it: read again.
+                    this.invalidate(number, fresh::Part::Files);
+                    cx.notify();
+                    return;
+                }
+                if result.is_err() && matches!(this.files.get(&number), Some(Files::Loaded(_))) {
+                    return;
+                }
+                if result.is_ok() {
+                    this.files_head.insert(number, head.clone());
+                }
                 if let Some(views) = views {
                     this.progress.set_host(number, views);
                 }
@@ -2228,10 +2347,15 @@ impl HostedView {
         let Some(sha) = item.pull.as_ref().and_then(|p| p.head_sha.clone()) else {
             return;
         };
-        if self.checks.contains_key(&number) {
+        let stamp = self.stamp(item);
+        if self.checks.contains_key(&number) && self.is_fresh(number, fresh::Part::Checks, &stamp) {
             return;
         }
-        self.checks.insert(number, Checks::Loading);
+        self.reading(number, fresh::Part::Checks, stamp);
+        // Checks already shown stay until the new ones are in.
+        if !matches!(self.checks.get(&number), Some(Checks::Loaded(_))) {
+            self.checks.insert(number, Checks::Loading);
+        }
         self.fetch_checks(number, sha, cx);
     }
 
@@ -2246,6 +2370,15 @@ impl HostedView {
                 .pull_checks(&api, &target.full_name, number, &sha)
                 .await;
             let _ = this.update(cx, |this, cx| {
+                // The head moved on meanwhile: these are another commit's
+                // checks, and the new head's are read on their own.
+                if this.head_of(number).is_some_and(|head| head != sha) {
+                    return;
+                }
+                // Checks already shown stay when reading them again fails.
+                if result.is_err() && matches!(this.checks.get(&number), Some(Checks::Loaded(_))) {
+                    return;
+                }
                 let running = result
                     .as_ref()
                     .is_ok_and(|checks| checks.iter().any(|c| c.state == CheckState::Pending));
@@ -2358,7 +2491,13 @@ impl HostedView {
         let Some(number) = self.selected else {
             return;
         };
-        if self.conversations.contains_key(&number) || self.selected().is_none() {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let stamp = self.stamp(item);
+        if self.conversations.contains_key(&number)
+            && self.is_fresh(number, fresh::Part::Conversation, &stamp)
+        {
             return;
         }
         let (target, api, provider) = match self.session() {
@@ -2369,13 +2508,39 @@ impl HostedView {
                 return;
             }
         };
-        self.conversations.insert(number, Conversation::Loading);
+        self.reading(number, fresh::Part::Conversation, stamp.clone());
+        // The conversation shown stays until the new one is in.
+        if !matches!(
+            self.conversations.get(&number),
+            Some(Conversation::Loaded(_))
+        ) {
+            self.conversations.insert(number, Conversation::Loading);
+        }
         let kind = self.item_kind();
+        let edits = self.edits;
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider
                 .comments(&api, &target.full_name, kind, number)
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if !this.is_fresh(number, fresh::Part::Conversation, &stamp) {
+                    return;
+                }
+                if this.edits != edits {
+                    // Asked before a comment was sent or changed here, so
+                    // it may lack it: read again.
+                    this.invalidate(number, fresh::Part::Conversation);
+                    cx.notify();
+                    return;
+                }
+                if result.is_err()
+                    && matches!(
+                        this.conversations.get(&number),
+                        Some(Conversation::Loaded(_))
+                    )
+                {
+                    return;
+                }
                 this.conversations.insert(
                     number,
                     match result {
@@ -2411,7 +2576,7 @@ impl HostedView {
             return;
         };
         let number = item.number;
-        let stamp = item.updated_at.clone();
+        let stamp = format!("{} {}", item.updated_at, self.freshness);
         if self
             .events
             .get(&number)
@@ -2776,6 +2941,7 @@ impl HostedView {
                         } else {
                             this.my_reactions.remove(&key);
                         }
+                        this.edits += 1;
                         if let Some(Conversation::Loaded(comments)) =
                             this.conversations.get_mut(&number)
                             && let Some(comment) = comments.iter_mut().find(|c| c.id == id)
@@ -2898,6 +3064,7 @@ impl HostedView {
                 this.saving_comment = None;
                 match result {
                     Ok(()) => {
+                        this.edits += 1;
                         if let Some(Conversation::Loaded(comments)) =
                             this.conversations.get_mut(&number)
                             && let Some(comment) = comments.iter_mut().find(|c| c.id == id)
@@ -2977,11 +3144,13 @@ impl HostedView {
                 this.confirm_delete_comment = None;
                 match result {
                     Ok(()) if line => {
+                        this.edits += 1;
                         if let Some(comments) = this.line_comments.get_mut(&number) {
                             comments.retain(|c| c.comment.id != id);
                         }
                     }
                     Ok(()) => {
+                        this.edits += 1;
                         if let Some(Conversation::Loaded(comments)) =
                             this.conversations.get_mut(&number)
                         {
@@ -3342,7 +3511,12 @@ impl HostedView {
                 });
             });
             let composer = comment_box.read(cx).input().clone();
-            cx.observe(&composer, |_, _, cx| cx.notify()).detach();
+            cx.observe(&composer, |this, _, cx| {
+                // What's written is kept on this Mac once typing pauses.
+                this.keep_unsent_soon(cx);
+                cx.notify();
+            })
+            .detach();
             self.composer = Some(composer);
             self.comment_box = Some(comment_box);
         }
@@ -3454,12 +3628,18 @@ impl HostedView {
             return;
         };
         let text = composer.read(cx).value().to_string();
-        if let Some(previous) = self.composer_for {
+        let previous = self.composer_for;
+        if let Some(previous) = previous {
             if text.trim().is_empty() {
                 self.unsent.remove(&previous);
             } else {
                 self.unsent.insert(previous, text);
             }
+        }
+        self.composer_for = None;
+        if let Some(previous) = previous {
+            // Kept now: the pause after typing no longer waits for it.
+            self.keep_unsent_now(previous, cx);
         }
         let next = self
             .selected
@@ -3479,6 +3659,7 @@ impl HostedView {
         } else {
             self.unsent.remove(&number);
         }
+        self.keep_unsent_now(number, cx);
     }
 
     /// Whether item `number` has a comment written but not sent, other than
@@ -3667,6 +3848,7 @@ impl HostedView {
                 this.resolving = None;
                 match result {
                     Ok(()) => {
+                        this.edits += 1;
                         for comment in this.line_comments.entry(number).or_default() {
                             if comment.thread == thread {
                                 comment.resolved = !current;
@@ -3719,6 +3901,7 @@ impl HostedView {
                 this.posting_line = None;
                 match result {
                     Ok(comment) => {
+                        this.edits += 1;
                         let comments = this.line_comments.entry(number).or_default();
                         // After the thread's last comment.
                         let at = comments
@@ -3774,6 +3957,7 @@ impl HostedView {
                 this.posting_line = None;
                 match result {
                     Ok(comment) => {
+                        this.edits += 1;
                         this.line_comments.entry(number).or_default().push(comment);
                         this.line_target = None;
                         this.line_selection = None;
@@ -3816,6 +4000,7 @@ impl HostedView {
                 this.posting = None;
                 match result {
                     Ok(comment) => {
+                        this.edits += 1;
                         if let Some(Conversation::Loaded(comments)) =
                             this.conversations.get_mut(&number)
                         {
@@ -3941,6 +4126,7 @@ impl HostedView {
                 crate::attach::replaced(text, &finished.placeholder, &with, 0..0)
         {
             *text = next;
+            self.keep_unsent_now(number, cx);
         }
         cx.notify();
     }
@@ -3968,13 +4154,6 @@ impl HostedView {
     /// back for it.
     pub fn review(&mut self, verdict: Verdict, window: &mut Window, cx: &mut Context<Self>) {
         self.submit_review(Some(verdict), window, cx);
-    }
-
-    /// Line comments held back to send with a review of pull request
-    /// `number`.
-    #[must_use]
-    pub fn drafts(&self, number: u64) -> &[DraftComment] {
-        self.drafts.get(&number).map_or(&[], Vec::as_slice)
     }
 
     /// The text of the lines the line composer is open on, when they start
@@ -4060,10 +4239,7 @@ impl HostedView {
         if body.is_empty() {
             return;
         }
-        self.drafts
-            .entry(number)
-            .or_default()
-            .push(DraftComment { target, body });
+        self.hold_draft(number, DraftComment { target, body }, cx);
         self.line_target = None;
         self.line_selection = None;
         composer.update(cx, |input, cx| input.set_value("", window, cx));
@@ -4079,6 +4255,7 @@ impl HostedView {
             if drafts.is_empty() {
                 self.drafts.remove(&number);
             }
+            self.keep_unsent_now(number, cx);
             cx.notify();
         }
     }
@@ -4086,6 +4263,7 @@ impl HostedView {
     /// Drops every line comment held back for pull request `number`.
     pub fn discard_drafts(&mut self, number: u64, cx: &mut Context<Self>) {
         self.drafts.remove(&number);
+        self.keep_unsent_now(number, cx);
         cx.notify();
     }
 
@@ -4109,7 +4287,15 @@ impl HostedView {
             return;
         }
         let number = item.number;
-        let drafts = self.drafts(number).to_vec();
+        // Ones written on an older commit stay behind: their lines may hold
+        // something else now.
+        let sent: Vec<HeldComment> = self
+            .drafts(number)
+            .iter()
+            .filter(|d| !self.is_stale_draft(number, d))
+            .cloned()
+            .collect();
+        let drafts: Vec<DraftComment> = sent.iter().map(|d| d.draft.clone()).collect();
         if verdict == Some(Verdict::RequestChanges) && body.is_empty() {
             return;
         }
@@ -4150,14 +4336,26 @@ impl HostedView {
                         }
                         this.refresh_readiness(number, cx);
                         if !drafts.is_empty() {
-                            this.drafts.remove(&number);
+                            // Only the ones sent go: one added meanwhile
+                            // stays, whatever the head is by now.
+                            if let Some(held) = this.drafts.get_mut(&number) {
+                                for sent in &sent {
+                                    if let Some(at) = held.iter().position(|d| d == sent) {
+                                        held.remove(at);
+                                    }
+                                }
+                                if held.is_empty() {
+                                    this.drafts.remove(&number);
+                                }
+                            }
+                            this.keep_unsent_now(number, cx);
                             // Read the line comments again, now with these.
-                            this.files.remove(&number);
+                            this.invalidate(number, fresh::Part::Files);
                             this.load_files(cx);
                         }
                         if !body.is_empty() {
                             // The review's message joins the conversation.
-                            this.conversations.remove(&number);
+                            this.invalidate(number, fresh::Part::Conversation);
                             this.clear_sent(number, window, cx);
                         }
                     }
@@ -5204,6 +5402,20 @@ impl HostedView {
     }
 
     fn fetch(&mut self, cursor: Option<String>, cx: &mut Context<Self>) {
+        self.fetch_page(cursor, false, false, cx);
+    }
+
+    /// Reads a page of the list. The first page `replace`s the rows listed,
+    /// once it's in; `quiet` keeps them, rather than an error, should it
+    /// fail.
+    fn fetch_page(
+        &mut self,
+        cursor: Option<String>,
+        replace: bool,
+        quiet: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let first = cursor.is_none();
         self.generation += 1;
         let generation = self.generation;
         self.error = None;
@@ -5247,9 +5459,39 @@ impl HostedView {
                     return;
                 }
                 this.loading = false;
+                if first {
+                    this.listed(Instant::now());
+                }
                 match result {
                     Ok((items, next)) => {
+                        let items: Vec<Item> = items;
+                        // A later page, or a newer first one, holds the
+                        // item kept listed: its row there takes over.
+                        if let Some(kept) = this.kept_shown
+                            && items.iter().any(|item| item.number == kept)
+                        {
+                            this.items.retain(|item| item.number != kept);
+                            this.kept_shown = None;
+                        }
+                        let shown = if replace {
+                            let shown = this.selected.and_then(|n| this.item(n).cloned());
+                            this.keep_only_found();
+                            this.kept_shown = None;
+                            shown
+                        } else {
+                            None
+                        };
                         this.add_listed(items);
+                        // The item shown stays listed when the first page
+                        // no longer holds it (it was on a later page, or
+                        // was closed), so its detail and what is being
+                        // written there don't vanish.
+                        if let Some(shown) = shown
+                            && !this.items.iter().any(|item| item.number == shown.number)
+                        {
+                            this.kept_shown = Some(shown.number);
+                            this.add_listed(vec![shown]);
+                        }
                         this.relist();
                         this.next = next;
                         if this.selected.is_none() {
@@ -5260,6 +5502,7 @@ impl HostedView {
                     Err(bonsai_providers::Error::NotFound) if kind == HostedKind::Issues => {
                         this.error = Some("This repository has no issue tracker.".into());
                     }
+                    Err(_) if quiet && !this.items.is_empty() => {}
                     Err(error) => this.error = Some(error.to_string().into()),
                 }
                 cx.notify();
@@ -5884,7 +6127,7 @@ impl HostedView {
         let reviewing = this.reviewing == Some(item.number);
         let can_request_changes = this.can_request_changes();
         let reviewed = this.reviewed(item.number);
-        let pending = this.drafts(item.number).len();
+        let pending = this.current_drafts(item.number).len();
         let can_attach = this.can_attach();
         let attaching = this.attaching(item.number);
         let reply = this.composer.clone().map(|composer| {
@@ -8346,14 +8589,17 @@ impl HostedView {
         cx: &App,
     ) -> Vec<AnyElement> {
         let c = &theme.colors;
-        view.read(cx)
-            .drafts(number)
+        let this = view.read(cx);
+        this.drafts(number)
             .iter()
             .enumerate()
             .filter(|(_, d)| {
-                d.target.path == path && d.target.old_line == old && d.target.new_line == new
+                let target = &d.draft.target;
+                target.path == path && target.old_line == old && target.new_line == new
             })
-            .map(|(index, draft)| {
+            .map(|(index, held)| {
+                let stale = this.is_stale_draft(number, held);
+                let draft = &held.draft;
                 let remove = view.clone();
                 div()
                     .px(px(10.))
@@ -8383,17 +8629,14 @@ impl HostedView {
                                             .rounded(px(4.))
                                             .bg(gpui_kit::Hsla::from(c.warning).opacity(0.15))
                                             .text_color(c.warning)
-                                            .child("Pending"),
+                                            .child(if stale { "Older commit" } else { "Pending" }),
                                     )
-                                    .child(div().flex_1().text_color(c.muted_foreground).child(
-                                        match draft.target.start {
-                                            Some(_) => format!(
-                                                "{} · Sent with your review",
-                                                capitalize(&target_lines_text(&draft.target))
-                                            ),
-                                            None => "Sent with your review".to_owned(),
-                                        },
-                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_color(c.muted_foreground)
+                                            .child(draft_note(&draft.target, stale)),
+                                    )
                                     .child(
                                         Button::new(("hosted.draft.remove", index))
                                             .variant(ButtonVariant::Ghost)
@@ -8427,46 +8670,49 @@ impl HostedView {
         cx: &App,
     ) -> Option<AnyElement> {
         let this = view.read(cx);
-        let count = this.drafts(number).len();
-        if count == 0 {
+        let held = this.drafts(number);
+        if held.is_empty() {
             return None;
         }
+        let count = this.current_drafts(number).len();
+        let stale: Vec<(usize, HeldComment)> = held
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| this.is_stale_draft(number, d))
+            .map(|(i, d)| (i, d.clone()))
+            .collect();
         let c = &theme.colors;
         let reviewing = this.reviewing == Some(number);
         let discard = view.clone();
         let submit = view.clone();
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(gpui_kit::Hsla::from(c.warning).opacity(0.6))
-                .bg(gpui_kit::Hsla::from(c.warning).opacity(0.08))
-                .child(
-                    lucide(LucideIcon::MessageSquareMore)
-                        .size(px(14.))
-                        .text_color(c.warning),
-                )
-                .child(div().flex_1().text_sm().child(if count == 1 {
-                    "1 comment waits in your review".to_owned()
-                } else {
-                    format!("{count} comments wait in your review")
-                }))
-                .child(
-                    Button::new("hosted.review.discard")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Sm)
-                        .label("Discard")
-                        .disabled(reviewing)
-                        .on_click(move |_, _, cx| {
-                            discard.update(cx, |this, cx| this.discard_drafts(number, cx));
-                        }),
-                )
-                .child(
+        let summary = match (count, stale.len()) {
+            (0, 1) => "1 comment written on an older commit".to_owned(),
+            (0, n) => format!("{n} comments written on an older commit"),
+            (1, _) => "1 comment waits in your review".to_owned(),
+            (n, _) => format!("{n} comments wait in your review"),
+        };
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                lucide(LucideIcon::MessageSquareMore)
+                    .size(px(14.))
+                    .text_color(c.warning),
+            )
+            .child(div().flex_1().text_sm().child(summary))
+            .child(
+                Button::new("hosted.review.discard")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .label("Discard")
+                    .disabled(reviewing)
+                    .on_click(move |_, _, cx| {
+                        discard.update(cx, |this, cx| this.discard_drafts(number, cx));
+                    }),
+            )
+            .when(count > 0, |bar| {
+                bar.child(
                     Button::new("hosted.review.submit")
                         .size(ButtonSize::Sm)
                         .label(if reviewing {
@@ -8479,6 +8725,75 @@ impl HostedView {
                             submit.update(cx, |this, cx| this.submit_review(None, window, cx));
                         }),
                 )
+            });
+        // Their lines may be gone from the diff, so they're listed here too,
+        // to read and remove.
+        let older = (!stale.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .pl(px(22.))
+                .child(div().text_xs().text_color(c.muted_foreground).child(
+                    "Written on an older commit, so not sent: the lines may have changed. \
+                     Write them again on the current lines, or remove them.",
+                ))
+                .children(stale.into_iter().map(|(index, held)| {
+                    let remove = view.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(c.muted_foreground)
+                                .child(format!(
+                                    "{} {}",
+                                    held.draft.target.path,
+                                    target_lines_text(&held.draft.target)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(held.draft.body.lines().next().unwrap_or("").to_owned()),
+                        )
+                        .child(
+                            Button::new(("hosted.review.stale.remove", index))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::IconSm)
+                                .aria_label("Remove from review")
+                                .disabled(reviewing)
+                                .child(
+                                    lucide(LucideIcon::X)
+                                        .size(px(13.))
+                                        .text_color(c.muted_foreground),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    remove.update(cx, |this, cx| {
+                                        this.remove_draft(number, index, cx);
+                                    });
+                                }),
+                        )
+                }))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(gpui_kit::Hsla::from(c.warning).opacity(0.6))
+                .bg(gpui_kit::Hsla::from(c.warning).opacity(0.08))
+                .child(bar)
+                .children(older)
                 .into_any_element(),
         )
     }

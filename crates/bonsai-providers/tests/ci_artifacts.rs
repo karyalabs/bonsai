@@ -1,10 +1,12 @@
-//! CI run artifacts and annotations on GitHub Actions and GitLab pipelines,
-//! against responses shaped like their documented ones.
+//! CI run artifacts and annotations on GitHub, Gitea and Forgejo Actions,
+//! GitLab pipelines and Azure Pipelines, against responses shaped like
+//! their documented ones.
 
 mod recorded;
 
 use bonsai_providers::{
-    AnnotationLevel, Bitbucket, CiArtifact, GitHub, GitLab, Method, Provider, Response,
+    AnnotationLevel, AzureDevOps, Bitbucket, CiArtifact, GitHub, GitLab, Gitea, Method, Provider,
+    Response,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json, with_header};
@@ -75,6 +77,7 @@ fn github_lists_and_downloads_run_artifacts() {
                 expired: false,
                 expires_at: Some("2027-03-01T09:05:00Z".into()),
                 file_name: "test-results.zip".into(),
+                download_url: None,
             },
             CiArtifact {
                 id: "13".into(),
@@ -83,6 +86,7 @@ fn github_lists_and_downloads_run_artifacts() {
                 expired: true,
                 expires_at: Some("2026-11-01T09:05:00Z".into()),
                 file_name: "coverage.zip".into(),
+                download_url: None,
             },
         ]
     );
@@ -206,6 +210,7 @@ fn gitlab_lists_and_downloads_job_artifacts() {
             expired: false,
             expires_at: Some("2026-12-31T17:54:27.895Z".into()),
             file_name: "build-macos-artifacts.zip".into(),
+            download_url: None,
         }]
     );
     let dir = scratch("gitlab");
@@ -416,5 +421,263 @@ fn gitlab_follows_pipeline_job_pages_on_its_own_api_only() {
     let artifacts = block_on(GitLab::new(&client).ci_artifacts("t", "team/engine", 500)).unwrap();
     let ids: Vec<_> = artifacts.iter().map(|a| a.id.as_str()).collect();
     assert_eq!(ids, ["1", "2"]);
+    assert!(client.finished());
+}
+
+/// `_apis/build/builds/{id}/artifacts`: a file container and a pipeline
+/// artifact, shaped like Azure DevOps' answers (the container's link on the
+/// API, the pipeline artifact's on Azure Artifacts' storage).
+const AZURE_ARTIFACTS: &str = r##"{"count":3,"value":[
+  {"id":7,"name":"drop","source":"3dc8fd7e-4368-5a92-293e-d53cefc8c4c3",
+   "resource":{"type":"Container","data":"#/1234/drop",
+     "properties":{"localpath":"/home/vsts/work/1/a","artifactsize":"128201"},
+     "url":"https://dev.azure.com/fabrikam/6ce954b1-ce1f-45d1-b94d-e6bf2464ba2c/_apis/build/builds/42/artifacts?artifactName=drop&api-version=7.1",
+     "downloadUrl":"https://dev.azure.com/fabrikam/6ce954b1-ce1f-45d1-b94d-e6bf2464ba2c/_apis/build/builds/42/artifacts?artifactName=drop&api-version=7.1&%24format=zip"}},
+  {"id":8,"name":"coverage report","source":"3dc8fd7e-4368-5a92-293e-d53cefc8c4c4",
+   "resource":{"type":"PipelineArtifact","data":"982AD6B26CC4D70B8685AB6D007D98DCF70124FCF9FE7719FAAC72A8117B877701",
+     "properties":{"RootId":"982AD6B26CC4D70B8685AB6D007D98DCF70124FCF9FE7719FAAC72A8117B877701","artifactsize":"87441379","HashType":"DEDUPNODEORCHUNK","DomainId":"0"},
+     "url":"https://dev.azure.com/fabrikam/6ce954b1-ce1f-45d1-b94d-e6bf2464ba2c/_apis/build/builds/42/artifacts?artifactName=coverage%20report&api-version=7.1",
+     "downloadUrl":"https://artprodcus3.artifacts.visualstudio.com/A1b2c3/6ce954b1/_apis/artifact/cGlwZWxpbmVhcnRpZmFjdDovL2ZhYnJpa2Ft0/content?format=zip"}},
+  {"id":9,"name":"elsewhere",
+   "resource":{"type":"FilePath","data":"\\\\share\\drops\\42",
+     "downloadUrl":"https://files.example.com/drops/42.zip"}}
+]}"##;
+
+#[test]
+fn azure_lists_and_downloads_build_artifacts() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://dev.azure.com/fabrikam/Fiber/_apis/build/builds/42/artifacts?api-version=7.1",
+            json(200, AZURE_ARTIFACTS),
+        ),
+        (
+            Method::Get,
+            "https://dev.azure.com/fabrikam/6ce954b1-ce1f-45d1-b94d-e6bf2464ba2c/_apis/build/builds/42/artifacts?artifactName=drop&api-version=7.1&%24format=zip",
+            Response {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/zip".into())],
+                body: b"PK\x03\x04drop".to_vec(),
+            },
+        ),
+        (
+            Method::Get,
+            "https://artprodcus3.artifacts.visualstudio.com/A1b2c3/6ce954b1/_apis/artifact/cGlwZWxpbmVhcnRpZmFjdDovL2ZhYnJpa2Ft0/content?format=zip",
+            Response {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/zip".into())],
+                body: b"PK\x03\x04coverage".to_vec(),
+            },
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com/fabrikam");
+    assert!(azure.can_list_artifacts());
+    let artifacts = block_on(azure.ci_artifacts("t", "fabrikam/Fiber/Fiber", 42)).unwrap();
+    let names: Vec<_> = artifacts.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["coverage report", "drop", "elsewhere"]);
+    assert_eq!(
+        artifacts[1],
+        CiArtifact {
+            id: "7".into(),
+            name: "drop".into(),
+            size: Some(128_201),
+            expired: false,
+            expires_at: None,
+            file_name: "drop.zip".into(),
+            download_url: Some("https://dev.azure.com/fabrikam/6ce954b1-ce1f-45d1-b94d-e6bf2464ba2c/_apis/build/builds/42/artifacts?artifactName=drop&api-version=7.1&%24format=zip".into()),
+        }
+    );
+    assert_eq!(artifacts[0].size, Some(87_441_379));
+    assert_eq!(artifacts[0].file_name, "coverage report.zip");
+    assert_eq!(artifacts[2].size, None);
+
+    let dir = scratch("azure");
+    let dest = dir.join("drop.zip");
+    block_on(azure.download_ci_artifact("t", "fabrikam/Fiber/Fiber", &artifacts[1], &dest))
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"PK\x03\x04drop");
+    let dest = dir.join("coverage.zip");
+    block_on(azure.download_ci_artifact("t", "fabrikam/Fiber/Fiber", &artifacts[0], &dest))
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"PK\x03\x04coverage");
+    // A link off Azure DevOps never gets the token.
+    let dest = dir.join("elsewhere.zip");
+    let error =
+        block_on(azure.download_ci_artifact("t", "fabrikam/Fiber/Fiber", &artifacts[2], &dest))
+            .unwrap_err();
+    assert!(error.to_string().contains("files.example.com"), "{error}");
+    assert!(!dest.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    let requests = client.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2].header_value("Authorization"),
+        Some("Basic OnQ=")
+    );
+    assert!(client.finished());
+}
+
+#[test]
+fn azure_server_sends_its_token_only_to_itself() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://tfs.example.com/tfs/DefaultCollection/Fiber/_apis/build/builds/42/artifacts?api-version=7.1",
+            json(
+                200,
+                r#"{"count":2,"value":[
+  {"id":1,"name":"drop","resource":{"type":"Container",
+    "downloadUrl":"https://tfs.example.com/tfs/DefaultCollection/Fiber/_apis/build/builds/42/artifacts?artifactName=drop&%24format=zip"}},
+  {"id":2,"name":"cloud","resource":{"type":"PipelineArtifact",
+    "downloadUrl":"https://artprodcus3.artifacts.visualstudio.com/x/content?format=zip"}}]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://tfs.example.com/tfs/DefaultCollection/Fiber/_apis/build/builds/42/artifacts?artifactName=drop&%24format=zip",
+            Response {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/zip".into())],
+                body: b"PK".to_vec(),
+            },
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "https://tfs.example.com/tfs/DefaultCollection");
+    let artifacts = block_on(azure.ci_artifacts("t", "DefaultCollection/Fiber/Fiber", 42)).unwrap();
+    let dir = scratch("azure-server");
+    let drop = artifacts.iter().find(|a| a.name == "drop").unwrap();
+    block_on(azure.download_ci_artifact(
+        "t",
+        "DefaultCollection/Fiber/Fiber",
+        drop,
+        &dir.join("d.zip"),
+    ))
+    .unwrap();
+    let cloud = artifacts.iter().find(|a| a.name == "cloud").unwrap();
+    assert!(
+        block_on(azure.download_ci_artifact(
+            "t",
+            "DefaultCollection/Fiber/Fiber",
+            cloud,
+            &dir.join("c.zip")
+        ))
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(client.finished());
+}
+
+/// `GET /repos/{owner}/{repo}/actions/runs/{run}/artifacts`, as Gitea 1.24
+/// and Forgejo 16 send it.
+const GITEA_ARTIFACTS: &str = r#"{"total_count":2,"artifacts":[
+  {"id":31,"name":"test-results","size_in_bytes":2048,
+   "url":"https://gitea.example.com/api/v1/repos/ada/engine/actions/artifacts/31",
+   "archive_download_url":"https://gitea.example.com/api/v1/repos/ada/engine/actions/artifacts/31/zip",
+   "expired":false,"workflow_run":{"id":7,"repository_id":3,"head_sha":"def456"},
+   "created_at":"2026-12-01T09:05:00Z","updated_at":"2026-12-01T09:05:00Z","expires_at":"2027-03-01T09:05:00Z"},
+  {"id":30,"name":"binaries","size_in_bytes":10485760,
+   "url":"https://gitea.example.com/api/v1/repos/ada/engine/actions/artifacts/30",
+   "archive_download_url":"https://gitea.example.com/api/v1/repos/ada/engine/actions/artifacts/30/zip",
+   "expired":true,"workflow_run":{"id":7,"repository_id":3,"head_sha":"def456"},
+   "created_at":"2026-08-01T09:05:00Z","updated_at":"2026-08-01T09:05:00Z","expires_at":"0001-01-01T00:00:00Z"}
+]}"#;
+
+#[test]
+fn gitea_lists_and_downloads_run_artifacts() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitea.example.com/api/v1/repos/ada/engine/actions/runs/7/artifacts?limit=50",
+            json(200, GITEA_ARTIFACTS),
+        ),
+        (
+            Method::Get,
+            "https://gitea.example.com/api/v1/repos/ada/engine/actions/artifacts/31/zip",
+            Response {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/zip".into())],
+                body: b"PK\x03\x04tests".to_vec(),
+            },
+        ),
+        (
+            Method::Get,
+            "https://gitea.example.com/api/v1/repos/ada/engine/actions/artifacts/30/zip",
+            json(
+                404,
+                r#"{"message":"Artifact has expired","url":"https://gitea.example.com/api/swagger"}"#,
+            ),
+        ),
+    ]);
+    let gitea = Gitea::new(&client, "gitea.example.com");
+    assert!(gitea.can_list_artifacts());
+    let artifacts = block_on(gitea.ci_artifacts("t", "ada/engine", 7)).unwrap();
+    assert_eq!(
+        artifacts,
+        [
+            CiArtifact {
+                id: "31".into(),
+                name: "test-results".into(),
+                size: Some(2048),
+                expired: false,
+                expires_at: Some("2027-03-01T09:05:00Z".into()),
+                file_name: "test-results.zip".into(),
+                download_url: None,
+            },
+            CiArtifact {
+                id: "30".into(),
+                name: "binaries".into(),
+                size: Some(10_485_760),
+                expired: true,
+                expires_at: None,
+                file_name: "binaries.zip".into(),
+                download_url: None,
+            },
+        ]
+    );
+    let dir = scratch("gitea");
+    let dest = dir.join("tests.zip");
+    block_on(gitea.download_ci_artifact("t", "ada/engine", &artifacts[0], &dest)).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"PK\x03\x04tests");
+    let gone = dir.join("binaries.zip");
+    let error =
+        block_on(gitea.download_ci_artifact("t", "ada/engine", &artifacts[1], &gone)).unwrap_err();
+    assert!(error.to_string().contains("expired"), "{error}");
+    assert!(!gone.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        client.requests()[1].header_value("Authorization"),
+        Some("token t")
+    );
+    assert!(client.finished());
+}
+
+/// Before Gitea 1.24 and Forgejo 16 there is no artifacts API.
+#[test]
+fn older_gitea_says_it_cant_list_artifacts() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/ada/engine/actions/runs/7/artifacts?limit=50",
+            json(
+                404,
+                r#"{"errors":null,"message":"not found","url":"https://codeberg.org/api/swagger"}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/ada/engine/actions/runs/8/artifacts?limit=50",
+            json(200, r#"{"total_count":0,"artifacts":null}"#),
+        ),
+    ]);
+    let gitea = Gitea::new(&client, "codeberg.org");
+    let error = block_on(gitea.ci_artifacts("t", "ada/engine", 7)).unwrap_err();
+    assert!(
+        error.to_string().contains("Newer Gitea and Forgejo"),
+        "{error}"
+    );
+    assert_eq!(
+        block_on(gitea.ci_artifacts("t", "ada/engine", 8)).unwrap(),
+        []
+    );
     assert!(client.finished());
 }

@@ -21,13 +21,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
-    Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
-    ItemQuery, ItemState, Label, LineComment, LineTarget, MergeOptions, NewIssue, NewPullRequest,
-    NewRepository, Notification, NotificationPoll, Page, PendingApproval, Person, Provider,
-    ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, RunInputs, StateFilter, Verdict, Workflow, attachment_markdown, commit_title,
-    path_on_host, percent_encode, remote_url,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
+    CiArtifact, CiRun, Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue,
+    ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeOptions,
+    NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page, PendingApproval,
+    Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery,
+    Request, Response, Result, RunInputs, StateFilter, Verdict, Workflow, attachment_markdown,
+    commit_title, path_on_host, percent_encode, remote_url,
     types::{image_bytes, image_request},
 };
 
@@ -139,6 +139,35 @@ impl Instance {
     #[must_use]
     pub fn is_server(&self) -> bool {
         self.host != HOST
+    }
+
+    /// Whether `url` is an HTTPS address Azure DevOps answers downloads
+    /// from, so the token may go with it: the server's own host, or for
+    /// Azure DevOps Services `dev.azure.com` and `*.visualstudio.com`
+    /// (an organization's old address and Azure Artifacts' storage, such
+    /// as `artprodcus3.artifacts.visualstudio.com`).
+    fn serves_downloads(&self, url: &str) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            return false;
+        }
+        let authority = authority.to_ascii_lowercase();
+        // A host name and maybe a port, nothing else: a `\`, which some
+        // URL readers take as a `/`, would end the host earlier than here.
+        if !authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':'))
+        {
+            return false;
+        }
+        let name = authority.strip_suffix(":443").unwrap_or(&authority);
+        if self.is_server() {
+            return name == self.host;
+        }
+        name == HOST || (name.ends_with(".visualstudio.com") && !name.contains(':'))
     }
 
     /// The organization's or collection's URL, which an account stores.
@@ -1662,6 +1691,112 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         })
     }
 
+    fn can_list_artifacts(&self) -> bool {
+        true
+    }
+
+    /// A build's published artifacts: a file container (`PublishBuildArtifacts`)
+    /// downloads from the API, a pipeline artifact (`PublishPipelineArtifact`)
+    /// from Azure Artifacts' storage; each says where in `downloadUrl`.
+    /// Azure keeps them as long as the build, so none has expired.
+    fn ci_artifacts<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<CiArtifact>>> {
+        Box::pin(async move {
+            let list: List<BuildArtifact> = self
+                .get(
+                    token,
+                    format!("{}/artifacts?{VERSION}", self.build_url(full_name, run)?),
+                )
+                .await?;
+            let mut artifacts: Vec<CiArtifact> =
+                list.value
+                    .into_iter()
+                    .map(|artifact| {
+                        let resource = artifact.resource.unwrap_or_default();
+                        CiArtifact {
+                            id: artifact
+                                .id
+                                .map_or_else(|| artifact.name.clone(), |id| id.to_string()),
+                            file_name: format!(
+                                "{}.zip",
+                                crate::types::safe_file_name(&artifact.name, "artifact")
+                            ),
+                            size: resource.properties.get("artifactsize").and_then(
+                                |size| match size {
+                                    serde_json::Value::String(size) => size.parse().ok(),
+                                    size => size.as_u64(),
+                                },
+                            ),
+                            name: artifact.name,
+                            expired: false,
+                            expires_at: None,
+                            download_url: resource.download_url.filter(|url| !url.is_empty()),
+                        }
+                    })
+                    .collect();
+            artifacts.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(artifacts)
+        })
+    }
+
+    /// From the artifact's `downloadUrl`, with the token only where Azure
+    /// DevOps itself answers: the organization's host, or Azure
+    /// Artifacts' `*.artifacts.visualstudio.com` storage for Azure DevOps
+    /// Services; a server's own host.
+    fn download_ci_artifact<'a>(
+        &'a self,
+        token: &'a str,
+        _full_name: &'a str,
+        artifact: &'a CiArtifact,
+        dest: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = artifact.download_url.as_deref().ok_or_else(|| {
+                Error::Rejected(format!(
+                    "Azure DevOps gives no download link for {}.",
+                    artifact.name
+                ))
+            })?;
+            if !self.instance.serves_downloads(url) {
+                return Err(Error::Rejected(format!(
+                    "{} isn't on Azure DevOps, so Bonsai won't send your token there.",
+                    url_host(url).unwrap_or(url)
+                )));
+            }
+            let request = Request::get(url.to_owned())
+                .header("Accept", "application/zip, application/octet-stream")
+                .header("User-Agent", "Bonsai")
+                .header(
+                    "Authorization",
+                    format!("Basic {}", STANDARD.encode(format!(":{token}"))),
+                );
+            let response = self
+                .client
+                .download(request, dest)
+                .await
+                .map_err(|message| Error::Network {
+                    host: self.host(),
+                    message,
+                })?;
+            let html = response
+                .header("Content-Type")
+                .is_some_and(|kind| kind.trim_start().starts_with("text/html"));
+            if matches!(response.status, 203 | 302) || (html && response.is_success()) {
+                let _ = std::fs::remove_file(dest);
+                return Err(Error::Unauthorized(self.host()));
+            }
+            if response.is_success() {
+                Ok(())
+            } else {
+                Err(error(&response, &self.host()))
+            }
+        })
+    }
+
     fn cancel_ci_run<'a>(
         &'a self,
         token: &'a str,
@@ -2578,6 +2713,30 @@ impl Build {
     }
 }
 
+/// A build's artifact (`_apis/build/builds/{id}/artifacts`).
+#[derive(Deserialize)]
+struct BuildArtifact {
+    id: Option<u64>,
+    #[serde(default)]
+    name: String,
+    resource: Option<ArtifactResource>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactResource {
+    download_url: Option<String>,
+    /// Such as `artifactsize`, in bytes as a string.
+    #[serde(default)]
+    properties: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// The host of an address, for saying where it points.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty())
+}
+
 #[derive(Deserialize)]
 struct StatusContext {
     name: Option<String>,
@@ -2690,6 +2849,48 @@ struct Approver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_token_goes_only_to_azure_devops_hosts() {
+        let cloud = Instance::parse("dev.azure.com/fabrikam").unwrap();
+        for url in [
+            "https://dev.azure.com/fabrikam/_apis/x",
+            "https://DEV.azure.com:443/x",
+            "https://fabrikam.visualstudio.com/x",
+            "https://artprodcus3.artifacts.visualstudio.com/x?format=zip",
+        ] {
+            assert!(cloud.serves_downloads(url), "{url}");
+        }
+        for url in [
+            "http://dev.azure.com/x",
+            "https://evilvisualstudio.com/x",
+            "https://visualstudio.com.evil.example/x",
+            "https://dev.azure.com.evil.example/x",
+            "https://dev.azure.com@evil.example/x",
+            "https://evil.example\\.visualstudio.com/x",
+            "https://evil.example\\@dev.azure.com/x",
+            "https://evil.example\t.visualstudio.com/x",
+            "https://evil.example%2f.visualstudio.com/x",
+            "https://a.visualstudio.com:8443/x",
+            "https://[::1].visualstudio.com/x",
+            "//dev.azure.com/x",
+            "",
+        ] {
+            assert!(!cloud.serves_downloads(url), "{url}");
+        }
+        let server = Instance::parse("https://tfs.example.com/tfs/DefaultCollection").unwrap();
+        assert!(server.serves_downloads("https://tfs.example.com/tfs/x"));
+        assert!(server.serves_downloads("https://tfs.example.com:443/tfs/x"));
+        for url in [
+            "https://dev.azure.com/x",
+            "https://tfs.example.com:8443/x",
+            "https://tfs.example.com.evil.example/x",
+            "https://evil.example\\tfs.example.com/x",
+            "http://tfs.example.com/x",
+        ] {
+            assert!(!server.serves_downloads(url), "{url}");
+        }
+    }
 
     #[test]
     fn reads_the_organization() {

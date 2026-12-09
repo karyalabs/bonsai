@@ -826,7 +826,12 @@ pub fn get(cx: &App) -> Option<Entity<GlobalInbox>> {
 /// hand.
 pub fn set(inbox: Entity<GlobalInbox>, cx: &mut App) {
     cx.set_global(GlobalInboxHandle(inbox.clone()));
+    // The platform keeps one handler, so CI's notifications answer here
+    // too.
     cx.on_system_notification_response(move |response, cx| {
+        if crate::ci_notify::respond(&response.tag, cx) {
+            return;
+        }
         if let Some(item) = tagged_item(&response.tag) {
             cx.activate(true);
             inbox.update(cx, |inbox, cx| inbox.request_open(item, cx));
