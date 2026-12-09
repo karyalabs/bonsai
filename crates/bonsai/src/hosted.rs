@@ -24,12 +24,10 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ExternalPaths,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
-    rgb,
 };
 
 use crate::{
     accounts::{Accounts, Connected, account_provider},
-    activity_panel::ago,
     pending_comments::{HeldComment, Unsent},
     repository::{RepositoryEvent, RepositoryModel},
     review_progress::{HostMark, ReviewProgress},
@@ -49,13 +47,29 @@ use crate::{
     },
 };
 
+mod display;
 mod fresh;
+mod lines;
+mod links;
 mod merge_blockers;
 mod merge_options;
 mod reviewers;
 mod search;
 mod unsent;
 
+pub(crate) use display::label_color;
+use display::{
+    branch_chip, comment_count, item_color, item_icon, item_state_label, label_color_for,
+    state_icon, when,
+};
+pub use display::{due_text, parse_time, pull_state_color, pull_state_icon, pull_state_label};
+use lines::{
+    FileFacts, PATCH_LINES, capitalize, comment_lines_text, draft_note, line_numbers_iter,
+    split_suggestion, suggested_change, target_lines_text,
+};
+pub use lines::{SuggestedChange, line_numbers, line_text, range_target};
+use links::WORK_ITEMS;
+pub use links::{closing_issues, link_references, link_work_items, reference_in};
 pub use merge_options::{MergeMessage, MergedHere};
 pub use search::SearchStatus;
 
@@ -117,161 +131,6 @@ pub enum HostedEvent {
     /// Open Clean Up Branches, after switching away from a branch that
     /// merged.
     CleanUpBranches,
-}
-
-/// The pull request or issue a link to `home`'s pages names: its number,
-/// and whether the link says it is a pull request.
-#[must_use]
-pub fn reference_in(url: &str, home: &str) -> Option<(u64, bool)> {
-    let rest = url.strip_prefix(home)?.strip_prefix('/')?;
-    // An Azure Boards work item, under the project's page.
-    if let Some(number) = rest.strip_prefix(WORK_ITEMS) {
-        let number = number.split(['#', '?', '/']).next()?.parse::<u64>().ok()?;
-        return Some((number, false));
-    }
-    let rest = rest.strip_prefix("-/").unwrap_or(rest);
-    let (page, number) = rest.split_once('/')?;
-    let number = number.split(['#', '?', '/']).next()?.parse::<u64>().ok()?;
-    match page {
-        "issues" => Some((number, false)),
-        "pull" | "pulls" | "merge_requests" | "pull-requests" => Some((number, true)),
-        _ => None,
-    }
-}
-
-/// `body` with its `#12` references (and GitLab's `!12`) made into links
-/// to their pages under `home`, the repository's page, outside code.
-#[must_use]
-pub fn link_references(body: &str, home: &str, gitlab: bool) -> String {
-    let issues = if gitlab { "-/issues" } else { "issues" };
-    link_with(body, home, issues, gitlab)
-}
-
-/// Where Azure DevOps keeps a work item, after the project's page.
-const WORK_ITEMS: &str = "_workitems/edit/";
-
-/// `body` with its `#12` references made into links to Azure Boards work
-/// items under `project`, the project's page, outside code.
-#[must_use]
-pub fn link_work_items(body: &str, project: &str) -> String {
-    link_with(body, project, WORK_ITEMS.trim_end_matches('/'), false)
-}
-
-/// Links `#12` to `{home}/{issues}/12`, and GitLab's `!12` to its merge
-/// request.
-fn link_with(body: &str, home: &str, issues: &str, gitlab: bool) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut fenced = false;
-    for (i, line) in body.split('\n').enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            out.push_str(line);
-            continue;
-        }
-        if fenced || line.starts_with("    ") || line.starts_with('\t') {
-            out.push_str(line);
-            continue;
-        }
-        // Odd pieces between backticks are inline code.
-        for (k, piece) in line.split('`').enumerate() {
-            if k > 0 {
-                out.push('`');
-            }
-            if k % 2 == 1 {
-                out.push_str(piece);
-            } else {
-                link_piece(piece, home, issues, gitlab, &mut out);
-            }
-        }
-    }
-    out
-}
-
-fn link_piece(text: &str, home: &str, issues: &str, gitlab: bool, out: &mut String) {
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let sign = chars[i];
-        let starts = sign == '#' || (gitlab && sign == '!');
-        let before_ok = i == 0 || chars[i - 1].is_whitespace() || "([,;:".contains(chars[i - 1]);
-        if starts && before_ok {
-            let mut end = i + 1;
-            while end < chars.len() && chars[end].is_ascii_digit() {
-                end += 1;
-            }
-            let after_ok =
-                end == chars.len() || !(chars[end].is_alphanumeric() || chars[end] == '_');
-            // `[#12](…)` is already a link.
-            let in_link = i > 0 && chars[i - 1] == '[';
-            if end > i + 1 && after_ok && !in_link {
-                let digits: String = chars[i + 1..end].iter().collect();
-                let page = if sign == '!' {
-                    "-/merge_requests"
-                } else {
-                    issues
-                };
-                let _ = write!(out, "[{sign}{digits}]({home}/{page}/{digits})");
-                i = end;
-                continue;
-            }
-        }
-        out.push(sign);
-        i += 1;
-    }
-}
-
-/// The issues of `full_name` that a pull request's description says it
-/// closes, in the order it names them: `Closes #12`, `fixes owner/repo#3`,
-/// or `Resolves https://host/owner/repo/issues/4`, as GitHub, GitLab and
-/// Gitea read them.
-#[must_use]
-pub fn closing_issues(body: &str, full_name: &str) -> Vec<u64> {
-    const KEYWORDS: [&str; 9] = [
-        "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
-    ];
-    let words: Vec<&str> = body
-        .split(|ch: char| ch.is_whitespace() || ch == ',')
-        .filter(|w| !w.is_empty())
-        .collect();
-    let mut found = Vec::new();
-    for pair in words.windows(2) {
-        let keyword = pair[0]
-            .trim_end_matches(':')
-            .trim_start_matches(['(', '[', '*', '_'])
-            .to_ascii_lowercase();
-        if !KEYWORDS.contains(&keyword.as_str()) {
-            continue;
-        }
-        let reference = pair[1].trim_end_matches(['.', ')', ']', ';', '!', '*', '_']);
-        let number = if let Some(n) = reference.strip_prefix('#') {
-            n.parse::<u64>().ok()
-        } else if let Some((repo, n)) = reference.split_once('#') {
-            repo.eq_ignore_ascii_case(full_name)
-                .then(|| n.parse::<u64>().ok())
-                .flatten()
-        } else if let Some((before, n)) = reference
-            .split_once("/-/issues/")
-            .or_else(|| reference.split_once("/issues/"))
-        {
-            before
-                .to_ascii_lowercase()
-                .ends_with(&format!("/{}", full_name.to_ascii_lowercase()))
-                .then(|| n.trim_end_matches('/').parse::<u64>().ok())
-                .flatten()
-        } else {
-            None
-        };
-        if let Some(number) = number
-            && !found.contains(&number)
-        {
-            found.push(number);
-        }
-    }
-    found
 }
 
 /// A merged pull request's branch still on the remote.
@@ -542,135 +401,6 @@ impl From<Issue> for Item {
             kinds: i.kinds,
         }
     }
-}
-
-/// Days since 1970-01-01 of a proleptic Gregorian date.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Reads an RFC 3339 time such as `2026-11-12T09:00:00Z` or
-/// `2026-11-02T09:00:00.000000+00:00`.
-#[must_use]
-pub fn parse_time(text: &str) -> Option<SystemTime> {
-    let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
-    let days = days_from_civil(number(0..4)?, number(5..7)?, number(8..10)?);
-    let mut seconds = days * 86_400 + number(11..13)? * 3_600 + number(14..16)? * 60;
-    seconds += number(17..19)?;
-    // The offset follows the seconds and any fraction.
-    let rest = text
-        .get(19..)?
-        .trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
-    if let Some(sign @ ('+' | '-')) = rest.chars().next() {
-        let hours: i64 = rest.get(1..3)?.parse().ok()?;
-        let minutes: i64 = rest.get(4..6)?.parse().ok()?;
-        let offset = hours * 3_600 + minutes * 60;
-        seconds -= if sign == '+' { offset } else { -offset };
-    }
-    let seconds = u64::try_from(seconds).ok()?;
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
-}
-
-fn when(text: &str) -> String {
-    parse_time(text).map_or_else(|| text.get(..10).unwrap_or(text).to_owned(), ago)
-}
-
-fn comment_count(n: u32) -> String {
-    if n == 1 {
-        "1 comment".to_owned()
-    } else {
-        format!("{n} comments")
-    }
-}
-
-/// An item's state in words: "Not Planned" for an issue closed that way.
-fn item_state_label(item: &Item) -> &'static str {
-    if item.not_planned && item.state == ItemState::Closed {
-        "Not Planned"
-    } else {
-        state_label(item.state)
-    }
-}
-
-fn item_icon(kind: HostedKind, item: &Item) -> LucideIcon {
-    if item.not_planned && item.state == ItemState::Closed {
-        LucideIcon::CircleSlash
-    } else {
-        state_icon(kind, item.state)
-    }
-}
-
-fn item_color(item: &Item, cx: &App) -> gpui_kit::Hsla {
-    if item.not_planned && item.state == ItemState::Closed {
-        UiTheme::read(cx).colors.muted_foreground.into()
-    } else {
-        state_color(item.state, cx)
-    }
-}
-
-fn state_label(state: ItemState) -> &'static str {
-    match state {
-        ItemState::Open => "Open",
-        ItemState::Draft => "Draft",
-        ItemState::Merged => "Merged",
-        ItemState::Closed => "Closed",
-    }
-}
-
-/// How a pull request's state reads, such as "Merged".
-#[must_use]
-pub fn pull_state_label(state: ItemState) -> &'static str {
-    state_label(state)
-}
-
-/// The icon Pull Requests marks a pull request in `state` with.
-#[must_use]
-pub fn pull_state_icon(state: ItemState) -> LucideIcon {
-    state_icon(HostedKind::PullRequests, state)
-}
-
-/// The color Pull Requests marks a pull request in `state` with.
-#[must_use]
-pub fn pull_state_color(state: ItemState, cx: &App) -> gpui_kit::Hsla {
-    state_color(state, cx)
-}
-
-fn state_icon(kind: HostedKind, state: ItemState) -> LucideIcon {
-    match (kind, state) {
-        (HostedKind::Issues, ItemState::Closed) => LucideIcon::CircleCheck,
-        (HostedKind::Issues, _) => LucideIcon::CircleDot,
-        (_, ItemState::Open) => LucideIcon::GitPullRequest,
-        (_, ItemState::Draft) => LucideIcon::GitPullRequestDraft,
-        (_, ItemState::Merged) => LucideIcon::GitMerge,
-        (_, ItemState::Closed) => LucideIcon::GitPullRequestClosed,
-    }
-}
-
-/// A color for a new label, picked from its name so the same name always
-/// gets the same one.
-fn label_color_for(name: &str) -> &'static str {
-    const COLORS: [&str; 10] = [
-        "d73a4a", "e99695", "f9d0c4", "fbca04", "0e8a16", "c2e0c6", "1d76db", "bfdadc", "5319e7",
-        "d4c5f9",
-    ];
-    let sum = name.bytes().fold(0usize, |sum, byte| {
-        sum.wrapping_mul(31).wrapping_add(usize::from(byte))
-    });
-    COLORS[sum % COLORS.len()]
-}
-
-pub(crate) fn label_color(label: &Label) -> Option<gpui_kit::Rgba> {
-    let hex = label.color.as_deref()?.trim_start_matches('#');
-    (hex.len() == 6)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
-        .map(rgb)
 }
 
 /// Whose pull requests or issues the list shows.
@@ -1173,21 +903,6 @@ pub fn count_reaction(reactions: &mut Vec<Reaction>, content: &str, added: bool)
     }
 }
 
-/// How a milestone's due date reads: "Due Dec 10, 2026".
-#[must_use]
-pub fn due_text(due_on: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let mut parts = due_on.splitn(3, '-').map(str::parse::<usize>);
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(Ok(year)), Some(Ok(month @ 1..=12)), Some(Ok(day))) => {
-            format!("Due {} {day}, {year}", MONTHS[month - 1])
-        }
-        _ => format!("Due {due_on}"),
-    }
-}
-
 /// An item's title, description and labels while they are edited.
 pub struct Editing {
     pub number: u64,
@@ -1256,60 +971,6 @@ pub enum Files {
     Failed(SharedString),
 }
 
-/// A diff line's text without its leading `+`, `-` or space, which the
-/// row's bar shows instead. A `\ No newline at end of file` note has no
-/// such mark, so it stays whole.
-#[must_use]
-pub fn line_text(line: &str) -> &str {
-    if line.starts_with('\\') {
-        return line;
-    }
-    line.get(1..).unwrap_or_default()
-}
-
-/// Each line of a unified diff's hunks with its old and new line number:
-/// `None` on the side a line isn't on, and for `@@` headers.
-#[must_use]
-pub fn line_numbers(patch: &str) -> Vec<(Option<u32>, Option<u32>)> {
-    line_numbers_iter(patch).collect()
-}
-
-/// [`line_numbers`] a line at a time, so a caller can stop early.
-fn line_numbers_iter(patch: &str) -> impl Iterator<Item = (Option<u32>, Option<u32>)> + '_ {
-    let (mut old, mut new) = (0u32, 0u32);
-    patch.lines().map(move |line| {
-        if let Some(header) = line.strip_prefix("@@ ") {
-            // @@ -12,3 +14,5 @@
-            let mut parts = header.split_whitespace();
-            let start = |part: Option<&str>, sign: char| {
-                part.and_then(|p| p.strip_prefix(sign))
-                    .and_then(|p| p.split(',').next())
-                    .and_then(|n| n.parse::<u32>().ok())
-                    .unwrap_or(1)
-            };
-            old = start(parts.next(), '-');
-            new = start(parts.next(), '+');
-            (None, None)
-        } else if line.starts_with('+') {
-            new += 1;
-            (None, Some(new - 1))
-        } else if line.starts_with('-') {
-            old += 1;
-            (Some(old - 1), None)
-        } else if line.starts_with('\\') {
-            // "\ No newline at end of file"
-            (None, None)
-        } else {
-            old += 1;
-            new += 1;
-            (Some(old - 1), Some(new - 1))
-        }
-    })
-}
-
-/// Lines of one file's diff shown before pointing to the browser.
-const PATCH_LINES: usize = 400;
-
 /// Lines of a file's diff picked with the pointer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LineSelection {
@@ -1319,191 +980,6 @@ struct LineSelection {
     anchor: usize,
     /// The first and last rows picked.
     rows: (usize, usize),
-}
-
-/// The comment target for rows `anchor` to `head` of a file's diff, in
-/// either order, and the first and last rows it covers. The rows stay in
-/// the anchor's hunk, and lines that aren't in the file (`@@` headers)
-/// are left off the ends. `None` when no row there is a line.
-#[must_use]
-pub fn range_target(
-    file: &ChangedFile,
-    anchor: usize,
-    head: usize,
-) -> Option<((usize, usize), LineTarget)> {
-    let patch = file.patch.as_deref()?;
-    let lines: Vec<&str> = patch.lines().take(PATCH_LINES).collect();
-    let numbers: Vec<_> = line_numbers_iter(patch).take(lines.len()).collect();
-    let positions = diff_positions(patch);
-    let hunk = |row: usize| lines[..=row].iter().filter(|l| l.starts_with("@@")).count();
-    let anchor = anchor.min(lines.len().checked_sub(1)?);
-    let head = head.min(lines.len() - 1);
-    // Up to the edge of the anchor's hunk.
-    let head = if head >= anchor {
-        (anchor..=head)
-            .take_while(|r| *r == anchor || hunk(*r) == hunk(anchor))
-            .last()?
-    } else {
-        (head..=anchor)
-            .rev()
-            .take_while(|r| *r == anchor || hunk(*r) == hunk(anchor))
-            .last()?
-    };
-    let (low, high) = (anchor.min(head), anchor.max(head));
-    let is_line = |r: &usize| numbers[*r] != (None, None);
-    let first = (low..=high).find(is_line)?;
-    let last = (low..=high).rev().find(is_line)?;
-    let (old_line, new_line) = numbers[last];
-    let start = (first != last).then(|| {
-        let (old, new) = numbers[first];
-        bonsai_providers::RangeStart {
-            old_line: old,
-            new_line: new,
-            start_position: positions[first],
-            end_position: positions[last],
-        }
-    });
-    Some((
-        (first, last),
-        LineTarget {
-            path: file.path.clone(),
-            old_path: file.old_path.clone(),
-            old_line,
-            new_line,
-            start,
-        },
-    ))
-}
-
-/// Where each row of a diff sits on both sides, as `(old, new)`: an added
-/// line counts as the old line after it, and a removed line as the new
-/// line after it (`RangeStart::start_position`).
-fn diff_positions(patch: &str) -> Vec<(u32, u32)> {
-    let (mut old, mut new) = (0u32, 0u32);
-    patch
-        .lines()
-        .take(PATCH_LINES)
-        .map(|line| {
-            let at = (old, new);
-            if let Some(header) = line.strip_prefix("@@ ") {
-                let mut parts = header.split_whitespace();
-                let start = |part: Option<&str>, sign: char| {
-                    part.and_then(|p| p.strip_prefix(sign))
-                        .and_then(|p| p.split(',').next())
-                        .and_then(|n| n.parse::<u32>().ok())
-                        .unwrap_or(1)
-                };
-                old = start(parts.next(), '-');
-                new = start(parts.next(), '+');
-                return (0, 0);
-            }
-            if line.starts_with('+') {
-                new += 1;
-            } else if line.starts_with('-') {
-                old += 1;
-            } else if !line.starts_with('\\') {
-                old += 1;
-                new += 1;
-            }
-            at
-        })
-        .collect()
-}
-
-/// One line as words: `line 12`, or `old line 4` for a removed one.
-fn line_label(old: Option<u32>, new: Option<u32>) -> Option<String> {
-    match (new, old) {
-        (Some(n), _) => Some(format!("line {n}")),
-        (None, Some(n)) => Some(format!("old line {n}")),
-        (None, None) => None,
-    }
-}
-
-/// The lines a comment covers, from `start` (when it has several) to
-/// `end`, each as `(old, new)`: `line 12`, `lines 12–18`, `old lines 3–5`,
-/// or `old line 11 to line 12` across sides.
-fn lines_text(
-    start: Option<(Option<u32>, Option<u32>)>,
-    (old, new): (Option<u32>, Option<u32>),
-) -> String {
-    let Some(end) = line_label(old, new) else {
-        return "outdated".to_owned();
-    };
-    let Some((start_old, start_new)) = start.filter(|s| *s != (old, new)) else {
-        return end;
-    };
-    match ((start_new, start_old), (new, old)) {
-        ((Some(a), _), (Some(b), _)) => format!("lines {a}–{b}"),
-        ((None, Some(a)), (None, Some(b))) => format!("old lines {a}–{b}"),
-        _ => match line_label(start_old, start_new) {
-            Some(first) => format!("{first} to {end}"),
-            None => end,
-        },
-    }
-}
-
-/// The lines a new comment is on, as [`lines_text`] puts them.
-fn target_lines_text(target: &LineTarget) -> String {
-    lines_text(
-        target.start.map(|s| (s.old_line, s.new_line)),
-        (target.old_line, target.new_line),
-    )
-}
-
-/// The lines a line comment is on, as [`lines_text`] puts them.
-fn comment_lines_text(comment: &LineComment) -> String {
-    let start = match (comment.start_line, comment.old_start_line) {
-        (Some(n), _) => Some((None, Some(n))),
-        (None, Some(n)) => Some((Some(n), None)),
-        (None, None) => None,
-    };
-    lines_text(start, (comment.old_line, comment.line))
-}
-
-/// What a held-back line comment's card says beside its badge.
-fn draft_note(target: &LineTarget, stale: bool) -> String {
-    let note = if stale {
-        "Written on an older commit · Not sent"
-    } else {
-        "Sent with your review"
-    };
-    match target.start {
-        Some(_) => format!("{} · {note}", capitalize(&target_lines_text(target))),
-        None => note.to_owned(),
-    }
-}
-
-/// `text` with its first letter in capitals, for the start of a label.
-fn capitalize(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
-/// What the Files tab needs of a changed file that would otherwise be
-/// worked out again on every frame, from its whole diff: worked out once
-/// when the files load.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileFacts {
-    /// The file's viewed mark: see [`ReviewProgress::mark`].
-    mark: String,
-    /// Lines in its diff.
-    lines: usize,
-    /// The old and new line numbers of the diff lines shown, up to
-    /// [`PATCH_LINES`].
-    numbers: Vec<(Option<u32>, Option<u32>)>,
-}
-
-impl FileFacts {
-    fn new(file: &ChangedFile) -> Self {
-        let patch = file.patch.as_deref().unwrap_or_default();
-        Self {
-            mark: ReviewProgress::mark(file),
-            lines: patch.lines().count(),
-            numbers: line_numbers_iter(patch).take(PATCH_LINES).collect(),
-        }
-    }
 }
 
 /// How often running checks are read again.
@@ -9061,106 +8537,6 @@ fn line_comment_card(
     )
 }
 
-/// A comment's text around its ```` ```suggestion ```` block, and the
-/// suggested code: `None` when it has none.
-fn split_suggestion(body: &str) -> Option<(String, String, String)> {
-    let lines: Vec<&str> = body.lines().collect();
-    let open = lines
-        .iter()
-        .position(|l| l.trim_start().starts_with("```suggestion"))?;
-    let close = open
-        + 1
-        + lines[open + 1..]
-            .iter()
-            .position(|l| l.trim_start().starts_with("```"))?;
-    Some((
-        lines[..open].join("\n").trim().to_owned(),
-        lines[open + 1..close].join("\n"),
-        lines[close + 1..].join("\n").trim().to_owned(),
-    ))
-}
-
-fn state_color(state: ItemState, cx: &App) -> gpui_kit::Hsla {
-    let c = &UiTheme::read(cx).colors;
-    match state {
-        ItemState::Open => c.success,
-        ItemState::Draft => c.muted_foreground,
-        ItemState::Merged => c.info,
-        ItemState::Closed => c.destructive,
-    }
-    .into()
-}
-
-fn branch_chip(name: String, cx: &App) -> impl IntoElement {
-    let c = &UiTheme::read(cx).colors;
-    div()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(4.))
-        .bg(c.muted)
-        .text_color(c.foreground)
-        .child(name)
-}
-
-/// A change a reviewer suggested in a line comment: lines `start` to `end`
-/// of `path` become `text`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SuggestedChange {
-    pub path: String,
-    pub start: u32,
-    pub end: u32,
-    pub text: String,
-}
-
-/// The change a line comment suggests, from its ```` ```suggestion ````
-/// block. GitHub marks the lines with the comment's range; GitLab's
-/// ```` ```suggestion:-1+2 ```` reaches lines above and below the
-/// comment's.
-fn suggested_change(comment: &LineComment) -> Option<SuggestedChange> {
-    let line = comment.line?;
-    let mut lines = comment.comment.body.lines();
-    let fence = lines.find(|l| l.trim_start().starts_with("```suggestion"))?;
-    let spec = fence.trim().trim_start_matches("```suggestion");
-    // GitLab's offsets count from the comment's last line, whatever lines
-    // the comment covers; GitHub's block replaces the comment's lines.
-    let (start, below) = match spec.strip_prefix(':') {
-        Some(range) => {
-            let range = range.trim().strip_prefix('-')?;
-            let (above, below) = range.split_once('+')?;
-            (
-                line.checked_sub(above.parse::<u32>().ok()?)?,
-                below.parse::<u32>().ok()?,
-            )
-        }
-        // A range that starts on a removed line has no lines of the new
-        // file to replace from: GitHub offers no change to apply there.
-        None if spec.trim().is_empty() && comment.old_start_line.is_some() => return None,
-        None if spec.trim().is_empty() => (comment.start_line.unwrap_or(line).min(line), 0),
-        None => return None,
-    };
-    let mut text = Vec::new();
-    let mut closed = false;
-    for l in lines {
-        if l.trim_start().starts_with("```") {
-            closed = true;
-            break;
-        }
-        text.push(l);
-    }
-    if !closed {
-        return None;
-    }
-    if start == 0 {
-        return None;
-    }
-    Some(SuggestedChange {
-        path: comment.path.clone(),
-        start,
-        end: line + below,
-        text: text.join("\n"),
-    })
-}
-
 /// A branch name for work on an issue, such as `42-crash-on-empty-repo`:
 /// its number, then its title's first few words in lowercase.
 fn issue_branch(number: u64, title: &str) -> String {
@@ -9700,80 +9076,6 @@ mod tests {
     }
 
     #[test]
-    fn links_references_outside_code() {
-        let home = "https://github.com/ada/engine";
-        assert_eq!(
-            link_references("Fixes #12, see (#3).", home, false),
-            "Fixes [#12](https://github.com/ada/engine/issues/12), see \
-             ([#3](https://github.com/ada/engine/issues/3))."
-        );
-        assert_eq!(
-            link_references("`#12` and\n```\n#13\n```\n#14", home, false),
-            "`#12` and\n```\n#13\n```\n[#14](https://github.com/ada/engine/issues/14)"
-        );
-        assert_eq!(
-            link_references("a#1 #2b [#3](x) # 4 #", home, false),
-            "a#1 #2b [#3](x) # 4 #"
-        );
-        let lab = "https://gitlab.com/ada/engine";
-        assert_eq!(
-            link_references("Needs !7 and #2!", lab, true),
-            "Needs [!7](https://gitlab.com/ada/engine/-/merge_requests/7) and \
-             [#2](https://gitlab.com/ada/engine/-/issues/2)!"
-        );
-        assert_eq!(link_references("Needs !7", home, false), "Needs !7");
-    }
-
-    #[test]
-    fn reads_references_from_links() {
-        let home = "https://github.com/ada/engine";
-        assert_eq!(
-            reference_in(&format!("{home}/issues/12"), home),
-            Some((12, false))
-        );
-        assert_eq!(
-            reference_in(&format!("{home}/pull/7#discussion"), home),
-            Some((7, true))
-        );
-        assert_eq!(
-            reference_in(
-                "https://gitlab.com/ada/engine/-/merge_requests/3",
-                "https://gitlab.com/ada/engine"
-            ),
-            Some((3, true))
-        );
-        assert_eq!(
-            reference_in("https://github.com/ada/other/issues/1", home),
-            None
-        );
-        assert_eq!(reference_in(&format!("{home}/blob/main/a.rs"), home), None);
-        let project = "https://dev.azure.com/fabrikam/Fiber%20Cloud";
-        let linked = link_work_items("Fixes #12 and `#13`", project);
-        assert_eq!(
-            linked,
-            format!("Fixes [#12]({project}/_workitems/edit/12) and `#13`")
-        );
-        assert_eq!(
-            reference_in(&format!("{project}/_workitems/edit/12"), project),
-            Some((12, false))
-        );
-    }
-
-    #[test]
-    fn finds_the_issues_a_description_closes() {
-        let body = "Adds the bar.\n\nFixes #12, closes ada/engine#15 and resolves \
-                    https://github.com/ada/engine/issues/7.\n\
-                    Fixes: #12\nCloses grace/other#3\nSee #40, fixed-width #41\n\
-                    Resolves https://gitlab.com/ada/engine/-/issues/9";
-        assert_eq!(closing_issues(body, "ada/engine"), vec![12, 15, 7, 9]);
-        assert_eq!(closing_issues("**Closes #5**", "ada/engine"), vec![5]);
-        assert_eq!(
-            closing_issues("Closes nothing", "ada/engine"),
-            Vec::<u64>::new()
-        );
-    }
-
-    #[test]
     fn filters_items_by_words_and_fields() {
         let item = Item {
             number: 142,
@@ -9840,51 +9142,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_no_newline_note_whole() {
-        assert_eq!(line_text("+new"), "new");
-        assert_eq!(line_text(" keep"), "keep");
-        assert_eq!(line_text("-"), "");
-        assert_eq!(line_text(""), "");
-        assert_eq!(
-            line_text("\\ No newline at end of file"),
-            "\\ No newline at end of file"
-        );
-    }
-
-    #[test]
-    fn numbers_diff_lines() {
-        let patch = "@@ -10,3 +10,4 @@ fn x\n keep\n-old\n+new\n+more\n keep2\n\\ No newline at end of file";
-        assert_eq!(
-            line_numbers(patch),
-            [
-                (None, None),
-                (Some(10), Some(10)),
-                (Some(11), None),
-                (None, Some(11)),
-                (None, Some(12)),
-                (Some(12), Some(13)),
-                (None, None),
-            ]
-        );
-    }
-
-    #[test]
-    fn reads_rfc3339_times() {
-        let at = |s| {
-            parse_time(s)
-                .unwrap()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        };
-        assert_eq!(at("1970-01-01T00:00:00Z"), 0);
-        assert_eq!(at("2026-11-12T09:00:00Z"), 1_794_474_000);
-        assert_eq!(at("2026-11-02T09:00:00.000000+00:00"), 1_793_610_000);
-        assert_eq!(at("2026-11-12T10:30:00+01:30"), 1_794_474_000);
-        assert_eq!(parse_time("yesterday"), None);
-    }
-
-    #[test]
     fn says_what_a_merge_would_meet() {
         assert_eq!(
             conflict_note(&["a.rs".into()], "main"),
@@ -9921,25 +9178,6 @@ mod tests {
         assert_eq!(issue_branch(3, "???"), "3");
     }
 
-    fn line_comment(body: &str, line: u32, start_line: Option<u32>) -> LineComment {
-        LineComment {
-            path: "src/lib.rs".into(),
-            line: Some(line),
-            old_line: None,
-            start_line,
-            old_start_line: None,
-            comment: Comment {
-                id: String::new(),
-                author: Person::default(),
-                body: body.into(),
-                created_at: String::new(),
-                reactions: Vec::new(),
-            },
-            thread: "1".into(),
-            resolved: false,
-        }
-    }
-
     #[test]
     fn counts_reactions_in_order() {
         let mut reactions = Vec::new();
@@ -9957,175 +9195,6 @@ mod tests {
         count_reaction(&mut reactions, "heart", false);
         count_reaction(&mut reactions, "eyes", false);
         assert_eq!(shown(&reactions), ["+11", "rocket1"]);
-    }
-
-    #[test]
-    fn reads_due_dates() {
-        assert_eq!(due_text("2026-12-10"), "Due Dec 10, 2026");
-        assert_eq!(due_text("2027-01-05"), "Due Jan 5, 2027");
-        assert_eq!(due_text("soon"), "Due soon");
-    }
-
-    #[test]
-    fn reads_suggested_changes() {
-        let github = line_comment(
-            "Shorter:\n```suggestion\nlet a = 1;\nlet b = 2;\n```\nThanks",
-            12,
-            Some(10),
-        );
-        assert_eq!(
-            suggested_change(&github),
-            Some(SuggestedChange {
-                path: "src/lib.rs".into(),
-                start: 10,
-                end: 12,
-                text: "let a = 1;\nlet b = 2;".into(),
-            })
-        );
-        let gitlab = line_comment("```suggestion:-1+2\nx\n```", 5, None);
-        let change = suggested_change(&gitlab).unwrap();
-        assert_eq!((change.start, change.end), (4, 7));
-        // Deleting the line.
-        let delete = line_comment("```suggestion\n```", 3, None);
-        assert_eq!(suggested_change(&delete).unwrap().text, "");
-        for body in [
-            "No code here",
-            "```suggestion\nnever closed",
-            "```rust\nx\n```",
-        ] {
-            assert_eq!(suggested_change(&line_comment(body, 3, None)), None);
-        }
-    }
-
-    /// `ReviewProgress::mark` as it was first written: saved marks must keep
-    /// matching.
-    #[test]
-    fn reads_a_suggestion_on_a_range_of_lines() {
-        // GitHub: the block replaces the comment's lines.
-        let github = line_comment("```suggestion\na\nb\n```", 12, Some(10));
-        let change = suggested_change(&github).unwrap();
-        assert_eq!((change.start, change.end), (10, 12));
-        // GitLab: the offsets count from the last line, whatever the range.
-        let gitlab = line_comment("```suggestion:-2+0\na\n```", 12, Some(10));
-        let change = suggested_change(&gitlab).unwrap();
-        assert_eq!((change.start, change.end), (10, 12));
-        // A range from a removed line has no first new line to replace from.
-        let mut across = line_comment("```suggestion\na\n```", 12, None);
-        across.old_start_line = Some(11);
-        assert_eq!(suggested_change(&across), None);
-    }
-
-    fn range_file() -> ChangedFile {
-        // Rows: 0 @@, 1 keep (10/10), 2 -gone (11/-), 3 +first (-/11),
-        // 4 +second (-/12), 5 keep (12/13), 6 @@, 7 +late (-/40).
-        changed_file(
-            "src/sync.rs",
-            Some(
-                "@@ -10,3 +10,4 @@\n keep\n-gone\n+first\n+second\n keep\n@@ -30,0 +40,1 @@\n+late"
-                    .into(),
-            ),
-        )
-    }
-
-    #[test]
-    fn picks_a_range_of_diff_lines_in_one_hunk() {
-        let file = range_file();
-        let ((first, last), target) = range_target(&file, 4, 2).unwrap();
-        assert_eq!((first, last), (2, 4));
-        assert_eq!((target.old_line, target.new_line), (None, Some(12)));
-        let start = target.start.unwrap();
-        assert_eq!((start.old_line, start.new_line), (Some(11), None));
-        // GitLab's positions: the removed line sits before new 11, the
-        // added one after old 11.
-        assert_eq!(start.start_position, (11, 11));
-        assert_eq!(start.end_position, (12, 12));
-        assert_eq!(target_lines_text(&target), "old line 11 to line 12");
-
-        // A drag past the hunk stops at its edge, and the header is left off.
-        let ((first, last), target) = range_target(&file, 3, 7).unwrap();
-        assert_eq!((first, last), (3, 5));
-        assert_eq!(target_lines_text(&target), "lines 11–13");
-        let ((first, _), _) = range_target(&file, 3, 0).unwrap();
-        assert_eq!(first, 1);
-
-        // One row is a comment on one line.
-        let (_, target) = range_target(&file, 7, 7).unwrap();
-        assert_eq!(target.start, None);
-        assert_eq!(target.new_line, Some(40));
-        assert!(range_target(&file, 0, 0).is_none(), "a header is no line");
-    }
-
-    #[test]
-    fn names_the_lines_a_comment_covers() {
-        assert_eq!(lines_text(None, (None, Some(7))), "line 7");
-        assert_eq!(lines_text(None, (Some(4), None)), "old line 4");
-        assert_eq!(lines_text(None, (None, None)), "outdated");
-        assert_eq!(
-            lines_text(Some((None, Some(12))), (None, Some(18))),
-            "lines 12–18"
-        );
-        assert_eq!(
-            lines_text(Some((Some(3), None)), (Some(5), None)),
-            "old lines 3–5"
-        );
-        assert_eq!(
-            lines_text(Some((None, Some(7))), (None, Some(7))),
-            "line 7",
-            "a range of one line"
-        );
-        let mut comment = line_comment("Hm", 18, Some(12));
-        assert_eq!(capitalize(&comment_lines_text(&comment)), "Lines 12–18");
-        comment.start_line = None;
-        comment.old_start_line = Some(11);
-        assert_eq!(comment_lines_text(&comment), "old line 11 to line 18");
-    }
-
-    fn first_mark(file: &ChangedFile) -> String {
-        let text = file.patch.as_deref().map_or_else(
-            || format!("{}+{}-{}", file.path, file.additions, file.deletions),
-            str::to_owned,
-        );
-        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-        format!("{}\u{0}{hash:016x}", file.path)
-    }
-
-    fn changed_file(name: &str, patch: Option<String>) -> ChangedFile {
-        ChangedFile {
-            path: name.into(),
-            old_path: None,
-            change: FileChange::Modified,
-            additions: 3,
-            deletions: 1,
-            patch,
-        }
-    }
-
-    #[test]
-    fn works_out_a_files_facts_once() {
-        let long: String = std::iter::once("@@ -1,600 +1,601 @@\n".to_owned())
-            .chain((0..600).map(|n| format!("+line {n}\n")))
-            .collect();
-        for file in [
-            changed_file("src/sync.rs", Some("@@ -1 +1 @@\n-a\n+b\n".into())),
-            changed_file("big.rs", Some(long)),
-            changed_file("empty.rs", Some(String::new())),
-            changed_file("image.png", None),
-        ] {
-            let facts = FileFacts::new(&file);
-            assert_eq!(facts.mark, first_mark(&file), "{}", file.path);
-            assert_eq!(facts.mark, ReviewProgress::mark(&file));
-            let patch = file.patch.as_deref().unwrap_or_default();
-            assert_eq!(facts.lines, patch.lines().count());
-            let mut numbers = line_numbers(patch);
-            numbers.truncate(PATCH_LINES);
-            assert_eq!(facts.numbers, numbers);
-        }
-        assert_eq!(
-            ReviewProgress::mark(&changed_file("a.rs", Some(String::new()))),
-            "a.rs\u{0}cbf29ce484222325"
-        );
     }
 
     fn list_item(number: u64, author: &str, state: ItemState) -> Item {
