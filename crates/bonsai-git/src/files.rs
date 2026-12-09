@@ -1,6 +1,6 @@
 //! The files Git tracks, for the Files explorer.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{Error, Repository, Result};
 
@@ -118,6 +118,92 @@ impl Repository {
                 .cwd(self.root()),
         )?;
         Ok(output.status.success().then(|| output.stdout_lossy()))
+    }
+
+    /// The ID Git gives this version of a file: as `revision` has it, or
+    /// as the work tree has it now, cleaned as `git add` would store it
+    /// (line endings, LFS and other filters), so it matches the version a
+    /// commit holds. For [`crate::LogFilter::object`].
+    ///
+    /// # Errors
+    /// When the revision lacks the file, or the file can't be read.
+    pub fn file_version_id(&self, revision: Option<&str>, path: &Path) -> Result<String> {
+        let git = self.git();
+        let relative = path.to_string_lossy();
+        let output = if let Some(revision) = revision {
+            git.run(
+                &git.command([
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{revision}:{relative}"),
+                ])
+                .cwd(self.root()),
+            )?
+        } else {
+            return self.work_tree_version_id(path);
+        };
+        Ok(output.stdout_lossy().trim().to_owned())
+    }
+
+    /// The work tree's version of `path`, as `git add` would store it.
+    /// A tracked file with no changes, or one deleted, is the index's
+    /// version: Git keeps that even where cleaning it again would differ
+    /// (such as CRLF committed before autocrlf). A symlink is its target
+    /// text, as Git stores links.
+    fn work_tree_version_id(&self, path: &Path) -> Result<String> {
+        let git = self.git();
+        let text = |args: Vec<std::ffi::OsString>, stdin: Option<Vec<u8>>| -> Result<String> {
+            let mut command = git.command(args).cwd(self.root());
+            if let Some(stdin) = stdin {
+                command = command.stdin(stdin);
+            }
+            Ok(git.run(&command)?.stdout_lossy().trim().to_owned())
+        };
+        let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+        let mut staged = os(&["ls-files", "--stage", "--"]);
+        staged.push(path.as_os_str().to_owned());
+        let staged = text(staged, None)?;
+        let absolute = self.root().join(path);
+        let on_disk = std::fs::symlink_metadata(&absolute).ok();
+        if !staged.is_empty() {
+            let mut unchanged = os(&["diff", "--quiet", "--"]);
+            unchanged.push(path.as_os_str().to_owned());
+            let unchanged = git.run(&git.command(unchanged).cwd(self.root())).is_ok();
+            if unchanged || on_disk.is_none() {
+                let mut index = std::ffi::OsString::from(":");
+                index.push(path.as_os_str());
+                let mut args = os(&["rev-parse", "--verify", "--end-of-options"]);
+                args.push(index);
+                return text(args, None);
+            }
+        }
+        let Some(meta) = on_disk else {
+            return Err(Error::Refused(format!(
+                "{} isn't in the work tree.",
+                path.display()
+            )));
+        };
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&absolute).map_err(|source| Error::Io {
+                path: absolute.clone(),
+                source,
+            })?;
+            return text(
+                os(&["hash-object", "-t", "blob", "--no-filters", "--stdin"]),
+                Some(target.into_os_string().into_encoded_bytes()),
+            );
+        }
+        if meta.is_dir() {
+            return Err(Error::Refused(format!("{} is a folder.", path.display())));
+        }
+        let mut flag = std::ffi::OsString::from("--path=");
+        flag.push(path.as_os_str());
+        let mut args = vec![std::ffi::OsString::from("hash-object"), flag, "--".into()];
+        args.push(absolute.into_os_string());
+        text(args, None)
     }
 
     /// Every path in the index, sorted as Git sorts them. Paths deleted in

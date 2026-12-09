@@ -168,8 +168,9 @@ pub struct Search {
 /// rest of the text, `changed:` those whose changed lines match the rest
 /// as a regular expression, and `lines:path:10-20` (or `lines:path:10-20@revision`)
 /// follows those lines. Otherwise these narrow the search and combine:
-/// `author:`, `committer:`, `path:`, `since:` (or `after:`) and `until:`
-/// (or `before:`),
+/// `author:`, `committer:`, `path:`, `object:` (a file version's ID, as
+/// Find Commits with This Version fills in), `since:` (or `after:`) and
+/// `until:` (or `before:`),
 /// taking a word or a "quoted phrase", and dates such as `2w` or
 /// `2026-01-31`. A hexadecimal word of 7 or more characters jumps to that
 /// commit, and any other words search commit messages.
@@ -202,7 +203,7 @@ pub fn parse_search(text: &str) -> Search {
         let Some((key, value)) = token.split_once(':').filter(|(key, _)| {
             matches!(
                 *key,
-                "author" | "committer" | "path" | "since" | "after" | "until" | "before"
+                "author" | "committer" | "path" | "since" | "after" | "until" | "before" | "object"
             )
         }) else {
             words.push(token);
@@ -221,6 +222,7 @@ pub fn parse_search(text: &str) -> Search {
             "author" => search.filter.author = Some(value),
             "committer" => search.filter.committer = Some(value),
             "path" => search.filter.path = Some(PathBuf::from(value)),
+            "object" => search.filter.object = Some(value.to_ascii_lowercase()),
             "since" | "after" | "until" | "before" => {
                 // `since:2 weeks` reads the unit after the number.
                 let value = match tokens.peek() {
@@ -1479,6 +1481,19 @@ impl HistoryView {
     pub fn search_for(&mut self, text: &str, cx: &mut Context<Self>) {
         self.started = true;
         self.search_field_text = Some(text.to_owned());
+        // A file version may be on any branch, and an outline would name
+        // the nearest tip instead of the commit itself.
+        if parse_search(text).filter.object.is_some()
+            && (self.scope != HistoryScope::All || self.decorated_only)
+        {
+            self.scope = HistoryScope::All;
+            self.decorated_only = false;
+            self.search = parse_search(text);
+            self.paging = Paging::More;
+            self.load(0, PAGE, cx);
+            cx.notify();
+            return;
+        }
         self.set_search(text, cx);
     }
 
@@ -3210,6 +3225,8 @@ impl Render for HistoryView {
             "Reading the history…"
         } else if self.search.filter.is_empty() && !self.no_merges && !self.decorated_only {
             "No commits yet."
+        } else if self.search.filter.object.is_some() {
+            "No commit has this version. It may not be committed yet."
         } else {
             "No commits match."
         };
@@ -3809,6 +3826,14 @@ mod tests {
         assert_eq!(
             parse_search("author: Grace").filter.author.as_deref(),
             Some("Grace")
+        );
+        assert_eq!(
+            parse_search("object:ABC1234 path:src").filter,
+            LogFilter {
+                object: Some("abc1234".into()),
+                path: Some(PathBuf::from("src")),
+                ..LogFilter::default()
+            }
         );
         assert_eq!(
             parse_search("until:3 months crash").filter,

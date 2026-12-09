@@ -695,3 +695,104 @@ fn filters_by_committer_and_leaves_out_merges() {
     let page = reader.next_page(1).unwrap();
     assert_eq!(page[0].parents, outline[0].parents);
 }
+
+#[test]
+fn finds_the_commits_that_added_or_removed_a_file_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    std::fs::write(root.join("config.txt"), "v1\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "Add config"]);
+    std::fs::write(root.join("config.txt"), "v2\n").unwrap();
+    run(root, &["commit", "-qam", "Change config"]);
+    run(root, &["mv", "config.txt", "settings.txt"]);
+    run(root, &["commit", "-qm", "Rename config"]);
+    std::fs::write(root.join("settings.txt"), "v3\n").unwrap();
+    run(root, &["commit", "-qam", "Change settings"]);
+    // The work tree goes back to the second version.
+    std::fs::write(root.join("settings.txt"), "v2\n").unwrap();
+
+    let summaries = |object: String| -> Vec<String> {
+        repository
+            .log_filtered(
+                &LogScope::All,
+                &LogFilter {
+                    object: Some(object),
+                    ..LogFilter::default()
+                },
+                0,
+                100,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|c| c.summary)
+            .collect()
+    };
+    let now = repository
+        .file_version_id(None, Path::new("settings.txt"))
+        .unwrap();
+    assert_eq!(
+        summaries(now),
+        ["Change settings", "Rename config", "Change config"]
+    );
+    let first = repository
+        .file_version_id(Some("main~3"), Path::new("config.txt"))
+        .unwrap();
+    assert_eq!(summaries(first), ["Change config", "Add config"]);
+    assert!(
+        repository
+            .file_version_id(Some("main"), Path::new("config.txt"))
+            .is_err()
+    );
+    assert!(
+        repository
+            .log_filtered(
+                &LogScope::All,
+                &LogFilter {
+                    object: Some("--all".into()),
+                    ..LogFilter::default()
+                },
+                0,
+                10,
+            )
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn names_a_symlink_and_a_deleted_file_as_git_stores_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    std::fs::write(root.join("target.txt"), "hello\n").unwrap();
+    std::os::unix::fs::symlink("target.txt", root.join("link")).unwrap();
+    std::fs::write(root.join("gone.txt"), "bye\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "Add files"]);
+    std::fs::remove_file(root.join("gone.txt")).unwrap();
+
+    let stored = |path: &str| run(root, &["rev-parse", &format!("HEAD:{path}")]);
+    let id = |path: &str| repository.file_version_id(None, Path::new(path)).unwrap();
+    assert_eq!(id("link"), stored("link").trim());
+    assert_eq!(id("gone.txt"), stored("gone.txt").trim());
+    // A changed symlink is its new target's text, not the file it points at.
+    std::fs::remove_file(root.join("link")).unwrap();
+    std::os::unix::fs::symlink("elsewhere.txt", root.join("link")).unwrap();
+    let expected = git()
+        .run(
+            &git()
+                .command(["hash-object", "--stdin"])
+                .cwd(root)
+                .stdin(b"elsewhere.txt".to_vec()),
+        )
+        .unwrap()
+        .stdout_lossy();
+    assert_eq!(id("link"), expected.trim());
+    assert!(
+        repository
+            .file_version_id(None, Path::new("missing"))
+            .is_err()
+    );
+}
