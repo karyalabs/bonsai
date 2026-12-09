@@ -312,3 +312,28 @@ fn a_skipped_commit_leaves_the_one_before_it_alone() {
         ["six|Ada Lovelace", "five|Ada Lovelace"]
     );
 }
+
+#[test]
+fn tests_each_commit_and_stops_where_the_command_fails() {
+    let f = Fixture::new();
+    let head = f.run(&["rev-parse", "HEAD"]);
+    let base = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    let steps = f.repository.rebase_steps(Some(&base)).unwrap();
+
+    let result = f
+        .repository
+        .rebase_interactive_running(Some(&base), &steps, Some("test -f three.txt"))
+        .unwrap();
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(f.run(&["rev-parse", "HEAD"]), head, "nothing was rewritten");
+
+    let error = f
+        .repository
+        .rebase_interactive_running(Some(&base), &steps, Some("test ! -f four.txt"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("four"), "{error}");
+    assert_eq!(f.repository.in_progress(), Some(InProgress::Rebase));
+    f.run(&["rebase", "--abort"]);
+    assert_eq!(f.run(&["rev-parse", "HEAD"]), head);
+}
