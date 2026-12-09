@@ -486,6 +486,8 @@ impl HostedView {
         }
         div()
             .id(("hosted.row", item.number))
+            // A row of the list is as wide as the pane, not its text.
+            .w_full()
             .flex()
             .items_start()
             .gap(px(10.))
