@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use bonsai_git::{
-    ChangeKind, Git, InProgress, Integration, MergeMode, OperationAction, Repository, ResetMode,
-    Side,
+    ChangeKind, CherryPick, Git, InProgress, Integration, MergeMode, OperationAction, Repository,
+    ResetMode, Side,
 };
 
 fn git() -> Git {
@@ -443,4 +443,81 @@ fn a_signing_failure_changes_nothing() {
         std::fs::read_to_string(root.join("a.txt")).unwrap(),
         "dirty\n"
     );
+}
+
+#[test]
+fn cherry_picks_with_a_note_or_without_committing() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-qc", "topic"]);
+    commit(root, "b.txt", "b\n", "add b");
+    commit(root, "c.txt", "c\n", "add c");
+    let b = run(root, &["rev-parse", "HEAD~1"]).trim().to_owned();
+    let c = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    run(root, &["switch", "-q", "main"]);
+
+    let noted = CherryPick {
+        record_origin: true,
+        ..CherryPick::default()
+    };
+    assert_eq!(
+        repository.cherry_pick_with(&[&b], noted).unwrap(),
+        Integration::Completed
+    );
+    let message = run(root, &["log", "-1", "--format=%B"]);
+    assert!(
+        message.contains(&format!("(cherry picked from commit {b})")),
+        "{message}"
+    );
+
+    let staged = CherryPick {
+        no_commit: true,
+        ..CherryPick::default()
+    };
+    let head = run(root, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        repository.cherry_pick_with(&[&c], staged).unwrap(),
+        Integration::Completed
+    );
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), head, "no commit is made");
+    assert_eq!(run(root, &["diff", "--cached", "--name-only"]), "c.txt\n");
+    assert_eq!(repository.in_progress(), None);
+
+    // Applying again finds nothing new, and staged work is kept apart.
+    assert!(repository.cherry_pick_with(&[&c], staged).is_err());
+    run(root, &["reset", "-q", "--hard"]);
+    assert!(repository.cherry_pick_with(&[&c], staged).is_ok());
+    assert!(
+        repository.cherry_pick_with(&[&b], staged).is_err(),
+        "c is staged"
+    );
+    // A conflict leaves the conflicted file to resolve, not an error.
+    run(root, &["reset", "-q", "--hard"]);
+    run(root, &["switch", "-q", "topic"]);
+    commit(root, "a.txt", "topic\n", "topic a");
+    let a = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "a.txt", "main\n", "main a");
+    assert_eq!(
+        repository.cherry_pick_with(&[&a], staged).unwrap(),
+        Integration::Conflicts
+    );
+    assert_eq!(
+        run(root, &["diff", "--name-only", "--diff-filter=U"]),
+        "a.txt\n"
+    );
+    assert!(
+        repository.cherry_pick_with(&[&c], staged).is_err(),
+        "refused while conflicts remain"
+    );
+
+    // Several commits stop at the first conflict with nothing in progress.
+    run(root, &["reset", "-q", "--hard"]);
+    let error = repository
+        .cherry_pick_with(&[&a, &c], staged)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("1 commit after it"), "{error}");
+    assert!(!root.join(".git/sequencer").exists());
+    assert_eq!(repository.in_progress(), None);
 }
