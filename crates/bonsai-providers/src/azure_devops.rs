@@ -155,10 +155,18 @@ impl Instance {
             return false;
         }
         let authority = authority.to_ascii_lowercase();
-        if self.is_server() {
-            return authority == self.host;
+        // A host name and maybe a port, nothing else: a `\`, which some
+        // URL readers take as a `/`, would end the host earlier than here.
+        if !authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':'))
+        {
+            return false;
         }
         let name = authority.strip_suffix(":443").unwrap_or(&authority);
+        if self.is_server() {
+            return name == self.host;
+        }
         name == HOST || (name.ends_with(".visualstudio.com") && !name.contains(':'))
     }
 
@@ -2841,6 +2849,48 @@ struct Approver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_token_goes_only_to_azure_devops_hosts() {
+        let cloud = Instance::parse("dev.azure.com/fabrikam").unwrap();
+        for url in [
+            "https://dev.azure.com/fabrikam/_apis/x",
+            "https://DEV.azure.com:443/x",
+            "https://fabrikam.visualstudio.com/x",
+            "https://artprodcus3.artifacts.visualstudio.com/x?format=zip",
+        ] {
+            assert!(cloud.serves_downloads(url), "{url}");
+        }
+        for url in [
+            "http://dev.azure.com/x",
+            "https://evilvisualstudio.com/x",
+            "https://visualstudio.com.evil.example/x",
+            "https://dev.azure.com.evil.example/x",
+            "https://dev.azure.com@evil.example/x",
+            "https://evil.example\\.visualstudio.com/x",
+            "https://evil.example\\@dev.azure.com/x",
+            "https://evil.example\t.visualstudio.com/x",
+            "https://evil.example%2f.visualstudio.com/x",
+            "https://a.visualstudio.com:8443/x",
+            "https://[::1].visualstudio.com/x",
+            "//dev.azure.com/x",
+            "",
+        ] {
+            assert!(!cloud.serves_downloads(url), "{url}");
+        }
+        let server = Instance::parse("https://tfs.example.com/tfs/DefaultCollection").unwrap();
+        assert!(server.serves_downloads("https://tfs.example.com/tfs/x"));
+        assert!(server.serves_downloads("https://tfs.example.com:443/tfs/x"));
+        for url in [
+            "https://dev.azure.com/x",
+            "https://tfs.example.com:8443/x",
+            "https://tfs.example.com.evil.example/x",
+            "https://evil.example\\tfs.example.com/x",
+            "http://tfs.example.com/x",
+        ] {
+            assert!(!server.serves_downloads(url), "{url}");
+        }
+    }
 
     #[test]
     fn reads_the_organization() {

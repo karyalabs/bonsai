@@ -290,7 +290,7 @@ fn download_config(request: &Request, dest: &Path) -> Result<String, String> {
         "silent".to_owned(),
         "show-error".to_owned(),
         format!("output = {}", quote(dest)),
-        "write-out = \"%{http_code}\"".to_owned(),
+        "write-out = \"%{http_code} %{content_type}\"".to_owned(),
         "connect-timeout = 30".to_owned(),
         // Give up when under 1 byte a second for a minute.
         "speed-limit = 1".to_owned(),
@@ -352,6 +352,22 @@ fn parse(output: &[u8]) -> Result<Response, String> {
     }
 }
 
+/// What curl printed after a download (`write-out`): the final answer's
+/// status, and its `Content-Type` when it has one, which tells a sign-in
+/// page from the file asked for.
+fn download_outcome(printed: &str) -> Option<(u16, Vec<(String, String)>)> {
+    let printed = printed.trim();
+    let (status, kind) = printed.split_once(' ').unwrap_or((printed, ""));
+    let status = status.parse().ok()?;
+    let kind = kind.trim();
+    let headers = if kind.is_empty() {
+        Vec::new()
+    } else {
+        vec![("Content-Type".to_owned(), kind.to_owned())]
+    };
+    Some((status, headers))
+}
+
 /// Where a download is written until it finishes: next to `dest`, so the
 /// rename that puts it in place doesn't cross volumes.
 fn partial(dest: &Path) -> PathBuf {
@@ -368,13 +384,11 @@ impl CurlClient {
         let result = self
             .run(&download_config(request, &part)?, None)
             .and_then(|stdout| {
-                String::from_utf8_lossy(&stdout)
-                    .trim()
-                    .parse::<u16>()
-                    .map_err(|_| "The response had no status.".to_owned())
+                download_outcome(&String::from_utf8_lossy(&stdout))
+                    .ok_or_else(|| "The response had no status.".to_owned())
             });
-        let status = match result {
-            Ok(status) => status,
+        let (status, headers) = match result {
+            Ok(outcome) => outcome,
             Err(error) => {
                 let _ = std::fs::remove_file(&part);
                 return Err(error);
@@ -387,7 +401,7 @@ impl CurlClient {
             })?;
             return Ok(Response {
                 status,
-                headers: Vec::new(),
+                headers,
                 body: Vec::new(),
             });
         }
@@ -399,7 +413,7 @@ impl CurlClient {
         let _ = std::fs::remove_file(&part);
         Ok(Response {
             status,
-            headers: Vec::new(),
+            headers,
             body,
         })
     }
@@ -866,7 +880,7 @@ mod tests {
         );
         let storage_seen = serve_once(
             storage,
-            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nPK\x03\x04zip".to_owned(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 7\r\n\r\nPK\x03\x04zip".to_owned(),
         );
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("coverage.zip");
@@ -877,6 +891,7 @@ mod tests {
         let response =
             futures::executor::block_on(CurlClient::default().download(request, &dest)).unwrap();
         assert_eq!(response.status, 200);
+        assert_eq!(response.header("Content-Type"), Some("application/zip"));
         assert_eq!(std::fs::read(&dest).unwrap(), b"PK\x03\x04zip");
         assert!(!partial(&dest).exists());
         let api_seen = api_seen.join().unwrap();
@@ -893,6 +908,20 @@ mod tests {
                 .any(|h| h.to_ascii_lowercase().starts_with("authorization")),
             "{storage_seen:?}"
         );
+    }
+
+    #[test]
+    fn a_download_says_its_status_and_what_kind_of_file_came() {
+        assert_eq!(download_outcome("404\n"), Some((404, Vec::new())));
+        assert_eq!(download_outcome("204 "), Some((204, Vec::new())));
+        assert_eq!(
+            download_outcome("200 text/html; charset=utf-8"),
+            Some((
+                200,
+                vec![("Content-Type".into(), "text/html; charset=utf-8".into())]
+            ))
+        );
+        assert_eq!(download_outcome(""), None);
     }
 
     #[test]
