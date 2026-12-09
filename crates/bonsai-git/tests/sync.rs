@@ -729,3 +729,100 @@ fn pulls_from_the_upstream_and_pushes_to_a_fork() {
     s.a.set_push_default(None).unwrap();
     assert_eq!(head(&s.a).1, None);
 }
+
+#[test]
+fn force_push_without_a_remote_tracking_branch_asks_the_remote() {
+    let s = setup();
+    // A second remote that was pushed to but never fetched from.
+    let backup_dir = tempfile::tempdir().unwrap();
+    let backup = backup_dir.path().to_path_buf();
+    run(&backup, &["init", "-q", "--bare", "-b", "main"]);
+    run(
+        s.a.root(),
+        &["remote", "add", "backup", backup.to_str().unwrap()],
+    );
+    run(s.a.root(), &["push", "-q", "backup", "main"]);
+    run(
+        s.a.root(),
+        &["update-ref", "-d", "refs/remotes/backup/main"],
+    );
+    run(s.a.root(), &["commit", "-q", "--amend", "-m", "rewritten"]);
+
+    s.a.push(
+        &PushRequest::new("backup", "main").force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&backup, &["log", "-1", "--format=%s", "main"]).trim(),
+        "rewritten"
+    );
+
+    // Someone else's commit there, which this branch never took in.
+    commit(s.b.root(), "elsewhere.txt", "x");
+    run(
+        s.b.root(),
+        &["push", "-q", "-f", backup.to_str().unwrap(), "main:main"],
+    );
+    run(
+        s.a.root(),
+        &["update-ref", "-d", "refs/remotes/backup/main"],
+    );
+    run(s.a.root(), &["commit", "-q", "--amend", "-m", "again"]);
+    let error =
+        s.a.push(
+            &PushRequest::new("backup", "main").force_with_lease(),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.sync_failure(), Some(SyncFailure::NotIncluded));
+
+    // A branch the remote doesn't have yet goes up.
+    s.a.push(
+        &PushRequest::new("backup", "main")
+            .to_branch("fresh")
+            .force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
+fn force_push_without_a_tracking_branch_asks_the_push_url() {
+    let s = setup();
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (fetch_from, push_to) = (dirs.0.path(), dirs.1.path());
+    run(fetch_from, &["init", "-q", "--bare", "-b", "main"]);
+    run(push_to, &["init", "-q", "--bare", "-b", "main"]);
+    run(
+        s.a.root(),
+        &["remote", "add", "split", fetch_from.to_str().unwrap()],
+    );
+    run(
+        s.a.root(),
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "split",
+            push_to.to_str().unwrap(),
+        ],
+    );
+    run(s.a.root(), &["push", "-q", "split", "main"]);
+    run(s.a.root(), &["update-ref", "-d", "refs/remotes/split/main"]);
+    run(s.a.root(), &["commit", "-q", "--amend", "-m", "rewritten"]);
+
+    s.a.push(
+        &PushRequest::new("split", "main").force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        run(push_to, &["log", "-1", "--format=%s", "main"]).trim(),
+        "rewritten"
+    );
+}

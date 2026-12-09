@@ -248,7 +248,12 @@ impl Repository {
     /// cleared reflogs, so Bonsai checks itself: the remote commit must be
     /// in the branch or in an earlier version of it from its reflog. With no
     /// reflog to tell, the lease alone protects unfetched work.
-    fn lease(&self, request: &PushRequest, target: &str) -> Result<OsString> {
+    fn lease(
+        &self,
+        request: &PushRequest,
+        target: &str,
+        cancel: Option<CancelToken>,
+    ) -> Result<OsString> {
         if let Some(oid) = &request.overwrite {
             return Ok(format!("--force-with-lease=refs/heads/{target}:{oid}").into());
         }
@@ -263,10 +268,112 @@ impl Repository {
             ])
             .cwd(self.root()),
         ) else {
-            return Ok(format!("--force-with-lease=refs/heads/{target}").into());
+            return self.lease_without_tracking(request, target, cancel);
         };
         let theirs = found.stdout_lossy().trim().to_owned();
+        self.require_included(&request.branch, &theirs)?;
+        Ok(format!("--force-with-lease=refs/heads/{target}:{theirs}").into())
+    }
+
+    /// The lease when there is no remote-tracking branch to pin it to, as
+    /// for a remote whose fetch leaves this branch out: Git's own lease
+    /// would then always call the push stale. Asks the remote where the
+    /// branch is now, and pins the lease there once the branch took it in;
+    /// a branch that isn't there yet must still be missing when the push
+    /// lands.
+    fn lease_without_tracking(
+        &self,
+        request: &PushRequest,
+        target: &str,
+        cancel: Option<CancelToken>,
+    ) -> Result<OsString> {
+        let git = self.git();
+        let refname = format!("refs/heads/{target}");
+        // Ask where the push goes: a remote's push URL, when it has one.
+        let destination = git
+            .run(
+                &git.command(["remote", "get-url", "--push", "--", request.remote.as_str()])
+                    .cwd(self.root()),
+            )
+            .ok()
+            .and_then(|out| out.stdout_lossy().lines().next().map(str::to_owned))
+            .unwrap_or_else(|| request.remote.clone());
+        let network = |args: Vec<&str>| {
+            git.run(&with_progress(
+                git.command(args).cwd(self.root()),
+                None,
+                cancel.clone(),
+            ))
+        };
+        let listed = network(vec![
+            "ls-remote",
+            "--",
+            destination.as_str(),
+            refname.as_str(),
+        ])?
+        .stdout_lossy();
+        let theirs = listed.lines().find_map(|line| {
+            let (oid, name) = line.split_once('\t')?;
+            (name == refname).then(|| oid.to_owned())
+        });
+        let Some(theirs) = theirs else {
+            return Ok(format!("--force-with-lease={refname}:").into());
+        };
+        let known = |git: &crate::Git| {
+            git.run(
+                &git.command(["cat-file", "-e", &format!("{theirs}^{{commit}}")])
+                    .cwd(self.root()),
+            )
+            .is_ok()
+        };
+        if !known(git) {
+            // Bring its commits in (into FETCH_HEAD only), so the check
+            // below can tell whether the branch already has them.
+            let _ = network(vec![
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                destination.as_str(),
+                refname.as_str(),
+            ]);
+        }
+        if !known(git) {
+            return Err(Error::Refused(
+                SyncFailure::NotIncluded.message().to_owned(),
+            ));
+        }
+        // The lease is pinned to what was just read, so it can't stand in
+        // for a missing reflog here: the branch itself must have it.
         let local = format!("refs/heads/{}", request.branch);
+        let has_reflog = git
+            .run(
+                &git.command(["log", "-g", "-1", "--format=%H", &local])
+                    .cwd(self.root()),
+            )
+            .is_ok_and(|out| !out.stdout_lossy().trim().is_empty());
+        if has_reflog {
+            self.require_included(&request.branch, &theirs)?;
+        } else if git
+            .run(
+                &git.command(["merge-base", "--is-ancestor", &theirs, &local])
+                    .cwd(self.root()),
+            )
+            .is_err()
+        {
+            return Err(Error::Refused(
+                SyncFailure::NotIncluded.message().to_owned(),
+            ));
+        }
+        Ok(format!("--force-with-lease={refname}:{theirs}").into())
+    }
+
+    /// Refuses unless `theirs` is in `branch` or in an earlier version of
+    /// it from its reflog. With no reflog to tell, the lease alone guards.
+    fn require_included(&self, branch: &str, theirs: &str) -> Result<()> {
+        let git = self.git();
+        let local = format!("refs/heads/{branch}");
         let versions = git
             .run(
                 &git.command(["log", "-g", "--format=%H", &local])
@@ -294,7 +401,7 @@ impl Repository {
                 ));
             }
         }
-        Ok(format!("--force-with-lease=refs/heads/{target}:{theirs}").into())
+        Ok(())
     }
 
     fn network(
@@ -534,7 +641,7 @@ impl Repository {
             args.push("--set-upstream".into());
         }
         if request.force {
-            args.push(self.lease(request, target)?);
+            args.push(self.lease(request, target, cancel.clone())?);
         }
         if request.skip_submodule_check {
             args.push("--recurse-submodules=no".into());
@@ -843,7 +950,7 @@ impl Repository {
         for request in requests {
             if request.force {
                 let target = request.remote_branch.as_deref().unwrap_or(&request.branch);
-                args.push(self.lease(request, target)?);
+                args.push(self.lease(request, target, cancel.clone())?);
             }
         }
         args.push("--".into());
