@@ -2289,6 +2289,15 @@ impl HistoryView {
                 ],
             )
             .icon(LucideIcon::FileDown),
+            MenuItem::new("history.skip-blame", "Skip in Blame")
+                .icon(LucideIcon::EyeOff)
+                .description("Look past it in blame, as for reformatting")
+                .on_click(with_this(&this, {
+                    let oid = oid.clone();
+                    move |view, cx| {
+                        crate::blame_view::skip_in_blame(&view.model, oid.clone(), cx);
+                    }
+                })),
             MenuItem::separator(),
             MenuItem::new("history.checkout", "Check Out (Detached)")
                 .icon(LucideIcon::GitCommitHorizontal)
