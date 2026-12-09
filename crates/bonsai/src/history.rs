@@ -2302,6 +2302,21 @@ impl HistoryView {
         });
     }
 
+    /// Adds your Signed-off-by to `oid` and the commits after it.
+    pub fn sign_off_from(&mut self, oid: Oid, cx: &mut Context<Self>) {
+        let name = match self.line_from(&oid, cx) {
+            Some((branch, count)) => format!("Sign off {} on {branch}", commit_count(count)),
+            None => format!("Sign off commits from {}", short(&oid)),
+        };
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.sign_off_commits_from(oid.as_str()).map(drop),
+                cx,
+            );
+        });
+    }
+
     /// Move Commits from Here onto: a submenu of the other local branches
     /// and the remote branches they track, for a commit on the current
     /// branch's own line with no merge after it.
@@ -2484,6 +2499,15 @@ impl HistoryView {
                     .on_click(with_this(&this, {
                         let oid = commit.oid.clone();
                         move |view, cx| view.sign_from(oid.clone(), cx)
+                    })),
+            );
+            items.push(
+                MenuItem::new("history.sign-off", "Sign Off Commits from Here")
+                    .icon(LucideIcon::Stamp)
+                    .description("Re-creates this and later commits with your Signed-off-by")
+                    .on_click(with_this(&this, {
+                        let oid = commit.oid.clone();
+                        move |view, cx| view.sign_off_from(oid.clone(), cx)
                     })),
             );
         }

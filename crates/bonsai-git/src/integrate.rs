@@ -7,7 +7,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Error, InProgress, Repository, Result};
+use crate::{Error, GitVersion, InProgress, Repository, Result};
+
+/// Since when `git rebase --update-refs` moves branches stacked on the
+/// commits it replays.
+pub const UPDATE_REFS_SINCE: GitVersion = GitVersion::new(2, 38, 0);
 
 /// How a merge may combine histories.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -504,14 +508,17 @@ impl Repository {
         if let Err(error) = probe {
             return Err(Error::Refused(format!("Git couldn't sign: {error}")));
         }
-        let result = self.integrate(vec![
+        let mut args: Vec<OsString> = vec![
             "rebase".into(),
             "--autostash".into(),
             "--force-rebase".into(),
-            "--update-refs".into(),
             "--gpg-sign".into(),
-            parent.into(),
-        ]);
+        ];
+        if self.git().version() >= UPDATE_REFS_SINCE {
+            args.push("--update-refs".into());
+        }
+        args.push(parent.into());
+        let result = self.integrate(args);
         // Re-signing onto the same parent can't conflict, so any stop is a
         // signing failure: put everything back as it was.
         let stopped = matches!(
@@ -526,6 +533,51 @@ impl Repository {
                 return Err(Error::Refused(format!("Git couldn't sign: {error}")));
             }
             return Err(Error::Refused("Git couldn't sign every commit.".to_owned()));
+        }
+        result
+    }
+
+    /// Adds a `Signed-off-by` trailer with your identity to `first` and
+    /// the commits after it on the current branch, as projects that ask
+    /// for a Developer Certificate of Origin need, recreating them. One
+    /// whose last trailer is already yours keeps just that one.
+    /// Uncommitted changes are stashed and put back; branches stacked on
+    /// these commits move with them on Git 2.38 and later.
+    ///
+    /// # Errors
+    /// As [`Repository::move_commits_onto`].
+    pub fn sign_off_commits_from(&self, first: &str) -> Result<Integration> {
+        if self.in_progress().is_some() {
+            return Err(Error::Refused(
+                "Finish or abort the operation in progress first.".to_owned(),
+            ));
+        }
+        let parent = self.linear_parent(first, "signed off")?;
+        let mut args: Vec<OsString> = vec![
+            "rebase".into(),
+            "--autostash".into(),
+            "--force-rebase".into(),
+            "--signoff".into(),
+        ];
+        if self.git().version() >= UPDATE_REFS_SINCE {
+            args.push("--update-refs".into());
+        }
+        args.push(parent.into());
+        let result = self.integrate(args);
+        // On the same parent nothing conflicts, so a stop is a signer or
+        // hook failing: put everything back as it was.
+        let stopped = matches!(
+            result,
+            Ok(Integration::Conflicts) | Err(Error::Failed { .. })
+        );
+        if stopped && self.in_progress() == Some(InProgress::Rebase) {
+            let _ = self
+                .git()
+                .run(&self.git().command(["rebase", "--abort"]).cwd(self.root()));
+            return Err(Error::Refused(match result {
+                Err(error) => format!("Git couldn't sign off every commit: {error}"),
+                _ => "Git couldn't sign off every commit.".to_owned(),
+            }));
         }
         result
     }
