@@ -557,6 +557,89 @@ impl Repository {
         )
     }
 
+    /// How this repository's tags and `remote`'s differ. Asks the remote,
+    /// so it needs the network.
+    ///
+    /// # Errors
+    /// When the remote can't be reached.
+    pub fn tag_sync(&self, remote: &str) -> Result<TagSync> {
+        let git = self.git();
+        let theirs = git.run(
+            &git.command(["ls-remote", "--tags", "--refs", "--", remote])
+                .cwd(self.root()),
+        )?;
+        let ours = git.run(
+            &git.command([
+                "for-each-ref",
+                "--format=%(objectname) %(refname)",
+                "refs/tags/",
+            ])
+            .cwd(self.root()),
+        )?;
+        let parse = |text: &str| -> std::collections::BTreeMap<String, String> {
+            text.lines()
+                .filter_map(|line| {
+                    let (oid, name) = line.split_once(char::is_whitespace)?;
+                    let name = name.trim().strip_prefix("refs/tags/")?;
+                    Some((name.to_owned(), oid.to_owned()))
+                })
+                .collect()
+        };
+        let theirs = parse(&theirs.stdout_lossy());
+        let ours = parse(&ours.stdout_lossy());
+        let mut sync = TagSync::default();
+        for (name, oid) in &ours {
+            match theirs.get(name) {
+                None => sync.only_here.push(name.clone()),
+                Some(other) if other != oid => sync.different.push(name.clone()),
+                Some(_) => {}
+            }
+        }
+        sync.only_there = theirs
+            .keys()
+            .filter(|name| !ours.contains_key(*name))
+            .cloned()
+            .collect();
+        Ok(sync)
+    }
+
+    /// Pushes `push` to `remote` and fetches `fetch` from it, all tags by
+    /// name. Tags that exist on both sides with different commits are never
+    /// touched: that would move a tag someone may rely on.
+    ///
+    /// # Errors
+    /// When the remote refuses or can't be reached.
+    pub fn sync_tags(&self, remote: &str, push: &[String], fetch: &[String]) -> Result<()> {
+        let refs = |names: &[String], fetching: bool| -> Vec<OsString> {
+            names
+                .iter()
+                .map(|name| {
+                    if fetching {
+                        format!("refs/tags/{name}:refs/tags/{name}").into()
+                    } else {
+                        format!("refs/tags/{name}").into()
+                    }
+                })
+                .collect()
+        };
+        if !push.is_empty() {
+            let mut args: Vec<OsString> = vec!["push".into(), "--".into(), remote.into()];
+            args.extend(refs(push, false));
+            self.network(args, None, None)?;
+        }
+        if !fetch.is_empty() {
+            let mut args: Vec<OsString> = vec![
+                "fetch".into(),
+                "--no-tags".into(),
+                "--".into(),
+                remote.into(),
+            ];
+            args.extend(refs(fetch, true));
+            self.network(args, None, None)?;
+        }
+        Ok(())
+    }
+
     /// Deletes a tag on a remote; the local tag stays.
     pub fn delete_remote_tag(&self, remote: &str, name: &str) -> Result<()> {
         self.network(
@@ -600,4 +683,16 @@ impl Repository {
     pub fn remove_remote(&self, name: &str) -> Result<()> {
         self.config_remote(&["remote", "remove", "--", name])
     }
+}
+
+/// How a repository's tags and a remote's differ: see
+/// [`Repository::tag_sync`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TagSync {
+    /// Tags only in this repository, by name.
+    pub only_here: Vec<String>,
+    /// Tags only on the remote.
+    pub only_there: Vec<String>,
+    /// Tags on both that point at different things.
+    pub different: Vec<String>,
 }

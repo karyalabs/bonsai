@@ -1321,6 +1321,43 @@ impl Workspace {
         self.set_section(Section::History, cx);
     }
 
+    /// Opens Sync Tags for the current branch's remote, else origin, else
+    /// the first remote.
+    fn on_sync_tags(&mut self, _: &commands::SyncTags, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active).filter(|_| !self.welcome) else {
+            return;
+        };
+        let Some(snapshot) = tab.model.read(cx).snapshot() else {
+            return;
+        };
+        let upstream = match &snapshot.head {
+            bonsai_git::Head::Branch { name, .. } => snapshot
+                .branches
+                .iter()
+                .find(|b| b.name == *name)
+                .and_then(|b| b.upstream.as_ref())
+                .and_then(|u| u.name.split_once('/').map(|(remote, _)| remote.to_owned())),
+            bonsai_git::Head::Detached { .. } => None,
+        };
+        let remote = upstream
+            .filter(|remote| snapshot.remotes.iter().any(|r| r.name == *remote))
+            .or_else(|| {
+                snapshot
+                    .remotes
+                    .iter()
+                    .find(|r| r.name == "origin")
+                    .or_else(|| snapshot.remotes.first())
+                    .map(|r| r.name.clone())
+            });
+        let Some(remote) = remote else {
+            self.message = Some("This repository has no remote to sync tags with.".into());
+            cx.notify();
+            return;
+        };
+        tab.refs
+            .update(cx, |refs, cx| refs.show(RefDialog::SyncTags { remote }, cx));
+    }
+
     fn on_add_submodule(
         &mut self,
         _: &commands::AddSubmodule,
@@ -5116,6 +5153,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_save_bundle))
             .on_action(cx.listener(Self::on_split_folder))
             .on_action(cx.listener(Self::on_show_last_pull))
+            .on_action(cx.listener(Self::on_sync_tags))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_commit_and_push))

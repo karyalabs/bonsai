@@ -324,3 +324,32 @@ fn force_pushes_a_rebased_stack_in_one_go() {
         run(&s.remote, &["rev-parse", "main"])
     );
 }
+
+#[test]
+fn syncs_tags_both_ways_and_leaves_different_ones_alone() {
+    let setup = setup();
+    let (a, b) = (setup.a.root().to_path_buf(), setup.b.root().to_path_buf());
+    run(&a, &["tag", "v1"]);
+    run(&a, &["tag", "-a", "v2", "-m", "Two"]);
+    run(&a, &["push", "-q", "origin", "v2"]);
+    run(&b, &["fetch", "-q", "--no-tags"]);
+    run(&b, &["tag", "from-b"]);
+    run(&b, &["push", "-q", "origin", "from-b"]);
+    commit(&a, "two.txt", "2");
+    run(&a, &["tag", "clash"]);
+    run(&b, &["tag", "clash", "HEAD"]);
+    run(&b, &["push", "-q", "origin", "clash"]);
+
+    let sync = setup.a.tag_sync("origin").unwrap();
+    assert_eq!(sync.only_here, ["v1"]);
+    assert_eq!(sync.only_there, ["from-b"]);
+    assert_eq!(sync.different, ["clash"]);
+
+    setup
+        .a
+        .sync_tags("origin", &sync.only_here, &sync.only_there)
+        .unwrap();
+    let after = setup.a.tag_sync("origin").unwrap();
+    assert!(after.only_here.is_empty() && after.only_there.is_empty());
+    assert_eq!(after.different, ["clash"], "left alone");
+}
