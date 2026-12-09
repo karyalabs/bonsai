@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use bonsai_git::{
-    ChangeKind, CherryPick, Git, InProgress, Integration, MergeMode, OperationAction, Repository,
-    ResetMode, Side,
+    ChangeKind, CherryPick, Git, InProgress, Integration, MergeMode, MergeOptions, OperationAction,
+    Repository, ResetMode, Side,
 };
 
 fn git() -> Git {
@@ -795,4 +795,112 @@ fn leaves_nothing_half_done_when_several_branches_stop() {
         .merge_all(&["docs", "late"], MergeMode::Default, false)
         .unwrap_err();
     assert_ne!(error.to_string(), bonsai_git::OCTOPUS_CONFLICT);
+}
+
+#[test]
+fn settles_clashing_lines_with_a_side() {
+    for (side, kept) in [(Side::Ours, "main\n"), (Side::Theirs, "topic\n")] {
+        let (dir, repository) = diverged();
+        let root = dir.path();
+        commit(root, "b.txt", "from main\n", "main only");
+        let options = MergeOptions {
+            prefer: Some(side),
+            ..MergeOptions::default()
+        };
+        assert_eq!(
+            repository
+                .merge_with(&["topic"], MergeMode::Default, false, options)
+                .unwrap(),
+            Integration::Completed
+        );
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), kept);
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "from main\n"
+        );
+        assert_eq!(subjects(root)[0], "Merge branch 'topic'");
+    }
+}
+
+#[test]
+fn ignores_reindented_lines_when_asked() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    commit(root, "a.txt", "fn x() {\n  one();\n  two();\n}\n", "code");
+    run(root, &["switch", "-qc", "topic"]);
+    commit(
+        root,
+        "a.txt",
+        "fn x() {\n    one();\n    two();\n}\n",
+        "reindent",
+    );
+    run(root, &["switch", "-q", "main"]);
+    commit(
+        root,
+        "a.txt",
+        "fn x() {\n  one();\n  three();\n}\n",
+        "change",
+    );
+
+    assert_eq!(
+        repository.merge("topic", MergeMode::Default).unwrap(),
+        Integration::Conflicts
+    );
+    run(root, &["merge", "--abort"]);
+
+    let options = MergeOptions {
+        ignore_space: true,
+        ..MergeOptions::default()
+    };
+    assert_eq!(
+        repository
+            .merge_with(&["topic"], MergeMode::Default, false, options)
+            .unwrap(),
+        Integration::Completed
+    );
+    assert!(
+        std::fs::read_to_string(root.join("a.txt"))
+            .unwrap()
+            .contains("three();")
+    );
+}
+
+#[test]
+fn stops_before_committing_even_when_it_could_fast_forward() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-qc", "topic"]);
+    commit(root, "b.txt", "new\n", "topic work");
+    run(root, &["switch", "-q", "main"]);
+    let before = run(root, &["rev-parse", "HEAD"]);
+
+    let options = MergeOptions {
+        no_commit: true,
+        ..MergeOptions::default()
+    };
+    assert_eq!(
+        repository
+            .merge_with(&["topic"], MergeMode::Default, false, options)
+            .unwrap(),
+        Integration::Completed
+    );
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), before);
+    assert_eq!(repository.in_progress(), Some(InProgress::Merge));
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "new\n"
+    );
+    assert_eq!(
+        repository
+            .resolve_operation(OperationAction::Continue)
+            .unwrap(),
+        Integration::Completed
+    );
+    assert_eq!(subjects(root)[0], "Merge branch 'topic'");
+
+    assert!(
+        repository
+            .merge_with(&["topic"], MergeMode::Squash, false, options)
+            .is_err()
+    );
 }

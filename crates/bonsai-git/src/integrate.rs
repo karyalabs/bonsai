@@ -19,6 +19,22 @@ pub enum MergeMode {
     Squash,
 }
 
+/// How a merge settles lines both sides changed, and whether it commits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MergeOptions {
+    /// Settles lines both sides changed with this side's version instead
+    /// of stopping with a conflict (`-X ours` or `-X theirs`). Changes
+    /// that don't clash still come in from both sides.
+    pub prefer: Option<Side>,
+    /// Treats lines that differ only in spaces and tabs as unchanged
+    /// (`-X ignore-space-change`), so reindenting doesn't conflict.
+    pub ignore_space: bool,
+    /// Stops with the merge staged and in progress, to look over or
+    /// adjust before committing. Forces a merge commit, since a
+    /// fast-forward has nothing to stop before.
+    pub no_commit: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetMode {
     /// Move the branch only; changes stay staged.
@@ -194,8 +210,41 @@ impl Repository {
         mode: MergeMode,
         unrelated: bool,
     ) -> Result<Integration> {
+        self.merge_with(revisions, mode, unrelated, MergeOptions::default())
+    }
+
+    /// [`Self::merge_all`] with `options` on how to settle clashing lines
+    /// and whether to commit.
+    ///
+    /// With `no_commit`, a merge that went through returns
+    /// [`Integration::Completed`] though it is still in progress, staged
+    /// and waiting for its commit (or [`OperationAction::Continue`]). It
+    /// forces a merge commit even where `merge.ff=only` is set.
+    ///
+    /// # Errors
+    /// As [`Self::merge_all`]; also refuses `no_commit` with a squash or
+    /// fast-forward-only merge, which never commit a merge anyway, and any
+    /// option with several revisions, where Git's octopus merge ignores
+    /// them.
+    pub fn merge_with(
+        &self,
+        revisions: &[&str],
+        mode: MergeMode,
+        unrelated: bool,
+        options: MergeOptions,
+    ) -> Result<Integration> {
+        if options.no_commit && matches!(mode, MergeMode::FastForwardOnly | MergeMode::Squash) {
+            return Err(Error::Refused(
+                "Only a merge with a merge commit can stop before committing.".to_owned(),
+            ));
+        }
         if revisions.is_empty() {
             return Err(Error::Refused("Choose a branch to merge.".to_owned()));
+        }
+        if revisions.len() > 1 && options != MergeOptions::default() {
+            return Err(Error::Refused(
+                "Merge options apply to merging one branch at a time.".to_owned(),
+            ));
         }
         let several = revisions.len() > 1;
         if several && matches!(mode, MergeMode::FastForwardOnly | MergeMode::Squash) {
@@ -216,6 +265,20 @@ impl Repository {
             MergeMode::FastForwardOnly => args.push("--ff-only".into()),
             MergeMode::NoFastForward => args.push("--no-ff".into()),
             MergeMode::Squash => args.push("--squash".into()),
+        }
+        if options.no_commit {
+            args.push("--no-commit".into());
+            if mode == MergeMode::Default {
+                args.push("--no-ff".into());
+            }
+        }
+        match options.prefer {
+            Some(Side::Ours) => args.extend(["-X".into(), "ours".into()]),
+            Some(Side::Theirs) => args.extend(["-X".into(), "theirs".into()]),
+            None => {}
+        }
+        if options.ignore_space {
+            args.extend(["-X".into(), "ignore-space-change".into()]);
         }
         if unrelated {
             args.push("--allow-unrelated-histories".into());

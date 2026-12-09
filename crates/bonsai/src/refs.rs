@@ -422,8 +422,30 @@ impl Default for SubtreeChoice {
     }
 }
 
+/// The Integrate dialog's chosen merge options in a few words, for the
+/// folded Options line; empty when none is set.
+fn merge_options_summary(options: bonsai_git::MergeOptions, merging: bool) -> String {
+    let mut parts = Vec::new();
+    match options.prefer {
+        Some(bonsai_git::Side::Ours) => parts.push("keep mine"),
+        Some(bonsai_git::Side::Theirs) => parts.push("take theirs"),
+        None => {}
+    }
+    if options.ignore_space {
+        parts.push("ignore whitespace");
+    }
+    if options.no_commit && merging {
+        parts.push("stop before committing");
+    }
+    let mut summary = parts.join(", ");
+    if let Some(first) = summary.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    summary
+}
+
 /// A merge to try again: the revisions and how to merge them.
-type RefusedMerge = (Vec<String>, MergeMode);
+type RefusedMerge = (Vec<String>, MergeMode, bonsai_git::MergeOptions);
 
 /// A merge preview being worked out, or worked out, for one revision.
 struct MergePreviewState {
@@ -557,6 +579,7 @@ fn file_list(files: &[String]) -> String {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct RefsPanel {
     model: Entity<RepositoryModel>,
     menu: Entity<MenuState>,
@@ -602,6 +625,12 @@ pub struct RefsPanel {
     /// was closed and opened again can't replace the fresh one.
     tag_sync_load: u64,
     keep_merges: bool,
+    /// How the Integrate dialog's merge settles clashing lines, and
+    /// whether it commits. Reset each time a dialog opens: taking one
+    /// side's lines is a choice for one merge, not a preference.
+    merge_options: bonsai_git::MergeOptions,
+    /// Whether the Integrate dialog shows its merge options.
+    merge_options_open: bool,
     /// The revision merges are being counted against, so a second count
     /// doesn't start or overwrite the user's choice.
     counting_merges: Option<String>,
@@ -758,6 +787,8 @@ impl RefsPanel {
             tag_sync: None,
             tag_sync_load: 0,
             keep_merges: false,
+            merge_options: bonsai_git::MergeOptions::default(),
+            merge_options_open: false,
             counting_merges: None,
             stash_options: bonsai_git::StashOptions {
                 include_untracked: true,
@@ -797,6 +828,8 @@ impl RefsPanel {
         self.stash_paths.clear();
         // A way to stash once, not a preference.
         self.stash_options.only_staged = false;
+        self.merge_options = bonsai_git::MergeOptions::default();
+        self.merge_options_open = false;
         self.dialog = Some(dialog);
         self.open_requested = true;
         self.new_history = NewHistory::Continue;
@@ -1033,6 +1066,15 @@ impl RefsPanel {
             self.load_merge_preview(revision.clone(), revision.clone(), cx);
             self.show(RefDialog::Integrate { revision }, cx);
         }
+    }
+
+    /// Opens the Integrate dialog for merging `revision`, its options
+    /// unfolded.
+    pub fn merge_with_options(&mut self, revision: String, cx: &mut Context<Self>) {
+        self.integrate_mode = IntegrateMode::Merge;
+        self.load_merge_preview(revision.clone(), revision.clone(), cx);
+        self.show(RefDialog::Integrate { revision }, cx);
+        self.merge_options_open = true;
     }
 
     /// The branch a drop of `dragged` onto `target` brings into the current
@@ -1477,6 +1519,13 @@ impl RefsPanel {
         self.merge_revisions(vec![revision], MergeMode::Default, false, cx);
     }
 
+    /// Merges `revision` as the Integrate dialog's options say.
+    fn merge_as_chosen(&mut self, revision: String, mode: MergeMode, cx: &mut Context<Self>) {
+        let mut options = self.merge_options;
+        options.no_commit &= mode == MergeMode::Default;
+        self.merge_revisions_with(vec![revision], mode, false, options, cx);
+    }
+
     /// Stages everything `revision` would merge in as one change, ready to
     /// commit, without recording a merge.
     pub fn squash_merge(&mut self, revision: String, cx: &mut Context<Self>) {
@@ -1492,6 +1541,20 @@ impl RefsPanel {
         unrelated: bool,
         cx: &mut Context<Self>,
     ) {
+        let options = bonsai_git::MergeOptions::default();
+        self.merge_revisions_with(revisions, mode, unrelated, options, cx);
+    }
+
+    /// [`Self::merge_revisions`] with `options` on clashing lines and
+    /// committing.
+    fn merge_revisions_with(
+        &mut self,
+        revisions: Vec<String>,
+        mode: MergeMode,
+        unrelated: bool,
+        options: bonsai_git::MergeOptions,
+        cx: &mut Context<Self>,
+    ) {
         let name = match (mode, revisions.as_slice()) {
             (MergeMode::Squash, [one]) => format!("Squash merge {one}"),
             (_, [one]) => format!("Merge {one}"),
@@ -1505,12 +1568,14 @@ impl RefsPanel {
             name,
             move |repository| {
                 let names: Vec<&str> = revisions.iter().map(String::as_str).collect();
-                let result = repository.merge_all(&names, mode, unrelated).map(|_| ());
+                let result = repository
+                    .merge_with(&names, mode, unrelated, options)
+                    .map(|_| ());
                 if let Err(bonsai_git::Error::Refused(message)) = &result
                     && message == bonsai_git::UNRELATED_HISTORIES
                     && let Ok(mut slot) = refused.lock()
                 {
-                    *slot = Some((revisions, mode));
+                    *slot = Some((revisions, mode, options));
                 }
                 result
             },
@@ -1528,8 +1593,8 @@ impl RefsPanel {
     /// Tries the last merge again, joining histories that share no commit.
     pub fn merge_anyway(&mut self, cx: &mut Context<Self>) {
         let retry = self.unrelated.lock().ok().and_then(|mut slot| slot.take());
-        if let Some((revisions, mode)) = retry {
-            self.merge_revisions(revisions, mode, true, cx);
+        if let Some((revisions, mode, options)) = retry {
+            self.merge_revisions_with(revisions, mode, true, options, cx);
         }
     }
 
@@ -1688,6 +1753,13 @@ impl RefsPanel {
                 let rev = rev.clone();
                 move |view, _, cx| view.squash_merge(rev.clone(), cx)
             })),
+            MenuItem::new("refs.merge-options", "Merge with Options…")
+                .icon(LucideIcon::SlidersHorizontal)
+                .description("Take one side's lines, ignore spacing, or review first")
+                .on_click(with(&this, {
+                    let rev = rev.clone();
+                    move |view, _, cx| view.merge_with_options(rev.clone(), cx)
+                })),
             MenuItem::new(
                 "refs.merge-several",
                 format!("Merge with Other Branches into {current}…"),
@@ -2128,8 +2200,10 @@ impl RefsPanel {
                 self.merge_revisions(chosen, MergeMode::Default, false, cx);
             }
             RefDialog::Integrate { revision } => match self.integrate_mode {
-                IntegrateMode::Merge => self.merge(revision, cx),
-                IntegrateMode::SquashMerge => self.squash_merge(revision, cx),
+                IntegrateMode::Merge => self.merge_as_chosen(revision, MergeMode::Default, cx),
+                IntegrateMode::SquashMerge => {
+                    self.merge_as_chosen(revision, MergeMode::Squash, cx);
+                }
                 IntegrateMode::Rebase => {
                     let keep = self.keep_merges_for(&revision);
                     self.rebase(revision, keep, cx);
@@ -3010,7 +3084,47 @@ impl RefsPanel {
         let RefDialog::Integrate { revision } = open else {
             return None;
         };
-        self.merge_outlook(revision)?.note(self.integrate_mode)
+        let outlook = self.merge_outlook(revision)?;
+        let mode = self.integrate_mode;
+        if mode != IntegrateMode::Rebase {
+            let options = self.merge_options;
+            match (&outlook, options.prefer) {
+                (MergeOutlook::Conflicts(files), Some(side)) => {
+                    // -X settles clashing edits, not a file deleted or
+                    // renamed on one side and changed on the other.
+                    let who = match side {
+                        bonsai_git::Side::Ours => "yours",
+                        bonsai_git::Side::Theirs => "theirs",
+                    };
+                    return Some((
+                        format!(
+                            "Conflicts in {}: clashing edits take {who}, though a deleted or renamed file can still stop the merge",
+                            file_list(files)
+                        ),
+                        true,
+                    ));
+                }
+                (MergeOutlook::FastForward, _)
+                    if options.no_commit && mode == IntegrateMode::Merge =>
+                {
+                    return Some((
+                        "Merges without conflicts, stopping before the merge commit".to_owned(),
+                        false,
+                    ));
+                }
+                (MergeOutlook::Conflicts(files), None) if options.ignore_space => {
+                    return Some((
+                        format!(
+                            "Conflicts in {}, unless they're only in spacing",
+                            file_list(files)
+                        ),
+                        true,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        outlook.note(mode)
     }
 
     /// What the merge preview says about `revision`: `None` when it wasn't
@@ -3066,6 +3180,189 @@ impl RefsPanel {
                 .to_owned()
         };
         Some((hint, self.keep_merges))
+    }
+
+    /// The Integrate dialog's options for a merge or squash merge: how to
+    /// settle lines both sides changed, whitespace, and stopping before
+    /// the commit. Folded away under one line until asked for.
+    fn render_merge_options(
+        &self,
+        open: &RefDialog,
+        current: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let RefDialog::Integrate { revision } = open else {
+            return None;
+        };
+        if self.integrate_mode == IntegrateMode::Rebase {
+            return None;
+        }
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let options = self.merge_options;
+        let merging = self.integrate_mode == IntegrateMode::Merge;
+        let summary = merge_options_summary(options, merging);
+        let toggle = div()
+            .id("refs.dialog.merge-options")
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_sm()
+            .text_color(c.muted_foreground)
+            .cursor_pointer()
+            .child(
+                lucide(if self.merge_options_open {
+                    LucideIcon::ChevronDown
+                } else {
+                    LucideIcon::ChevronRight
+                })
+                .size(px(14.))
+                .text_color(c.muted_foreground),
+            )
+            .child("Options")
+            .when(!self.merge_options_open && !summary.is_empty(), |this| {
+                this.child(div().text_color(c.foreground).child(format!("· {summary}")))
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.merge_options_open = !this.merge_options_open;
+                cx.notify();
+            }));
+        if !self.merge_options_open {
+            return Some(toggle.into_any_element());
+        }
+        let sides: [(Option<bonsai_git::Side>, &str); 3] = [
+            (None, "Stop to Resolve"),
+            (Some(bonsai_git::Side::Ours), "Keep Mine"),
+            (Some(bonsai_git::Side::Theirs), "Take Theirs"),
+        ];
+        let selected = sides
+            .iter()
+            .position(|(side, _)| *side == options.prefer)
+            .map(|i| SharedString::from(i.to_string()));
+        let mut group = ToggleGroup::new("refs.dialog.merge-prefer")
+            .aria_label("Lines both branches changed")
+            .segmented(true)
+            .value(selected);
+        for (i, (_, label)) in sides.iter().enumerate() {
+            group = group.item(
+                ToggleGroupItem::new(
+                    SharedString::from(format!("refs.dialog.merge-prefer.{i}")),
+                    i.to_string(),
+                )
+                .aria_label(*label)
+                .child(div().text_xs().child(*label)),
+            );
+        }
+        let view = cx.entity().downgrade();
+        let group = group.on_change(move |next, _, cx| {
+            if let Some((side, _)) = next
+                .first()
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| sides.get(i))
+            {
+                let side = *side;
+                let _ = view.update(cx, |view, cx| {
+                    view.merge_options.prefer = side;
+                    cx.notify();
+                });
+            }
+        });
+        let prefer_hint = match options.prefer {
+            None => {
+                "Where both branches changed the same lines, the merge stops so you can choose."
+                    .to_owned()
+            }
+            Some(bonsai_git::Side::Ours) => format!(
+                "Where both changed the same lines, {current}'s lines win. Everything else from {revision} still comes in."
+            ),
+            Some(bonsai_git::Side::Theirs) => format!(
+                "Where both changed the same lines, {revision}'s lines win. Everything else on {current} stays."
+            ),
+        };
+        let hint = |text: String| div().text_xs().text_color(c.muted_foreground).child(text);
+        let check = |id: &'static str,
+                     label: &'static str,
+                     checked: bool,
+                     set: fn(&mut bonsai_git::MergeOptions, bool),
+                     cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_sm()
+                .child(
+                    Checkbox::new(id)
+                        .checked(checked)
+                        .aria_label(label)
+                        .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                            set(&mut this.merge_options, *checked);
+                            cx.notify();
+                        })),
+                )
+                .child(label)
+        };
+        let panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .pl(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child("Lines both branches changed"),
+                    )
+                    .child(div().flex().child(group))
+                    .child(hint(prefer_hint)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(check(
+                        "refs.dialog.merge-ignore-space",
+                        "Ignore whitespace changes",
+                        options.ignore_space,
+                        |o, on| o.ignore_space = on,
+                        cx,
+                    ))
+                    .child(hint(
+                        format!("Lines that differ only in spaces or tabs count as unchanged, so reindenting doesn't conflict. {revision}'s spacing-only changes are left out."),
+                    )),
+            )
+            .when(merging, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(check(
+                            "refs.dialog.merge-no-commit",
+                            "Stop before committing",
+                            options.no_commit,
+                            |o, on| o.no_commit = on,
+                            cx,
+                        ))
+                        .child(hint(
+                            "The merge waits in Changes, staged, for you to look over and commit."
+                                .to_owned(),
+                        )),
+                )
+            });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(toggle)
+                .child(panel)
+                .into_any_element(),
+        )
     }
 
     /// New Branch's choice of history: the start's, or none.
@@ -3982,11 +4279,20 @@ impl RefsPanel {
                                 LucideIcon::GitMerge
                             })
                             .size(px(14.))
-                            .flex_none(),
+                            .flex_none()
+                            .text_color(if conflicts {
+                                c.warning
+                            } else {
+                                c.muted_foreground
+                            }),
                         )
-                        .child(note),
+                        .child(div().flex_1().min_w_0().child(note)),
                 )
             })
+            .when_some(
+                self.render_merge_options(&open, &current, cx),
+                gpui_kit::ParentElement::child,
+            )
             .when_some(
                 self.keep_merges_choice(&open, &current),
                 |this, (hint, kept)| {
@@ -5369,6 +5675,67 @@ mod tests {
         cx.run_until_parked();
         model.read_with(cx, |model, _| {
             assert_eq!(model.snapshot().unwrap().changes.len(), 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn merges_taking_their_lines_when_chosen(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["switch", "-qc", "clash"]);
+        std::fs::write(root.join("a.txt"), "theirs\n").unwrap();
+        git(root, &["commit", "-qam", "clash"]);
+        git(root, &["switch", "-q", "main"]);
+        std::fs::write(root.join("a.txt"), "mine\n").unwrap();
+        git(root, &["commit", "-qam", "mine"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| panel.drop_branch("clash", "main", cx));
+        cx.run_until_parked();
+        panel.update(cx, |panel, _| {
+            panel.merge_options.prefer = Some(bonsai_git::Side::Theirs);
+            let open = panel.dialog().unwrap().clone();
+            assert_eq!(
+                panel.integrate_note(&open),
+                Some((
+                    "Conflicts in a.txt: clashing edits take theirs, though a deleted or renamed file can still stop the merge".to_owned(),
+                    true
+                ))
+            );
+            assert_eq!(
+                merge_options_summary(panel.merge_options, true),
+                "Take theirs"
+            );
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "theirs\n"
+        );
+        model.read_with(cx, |model, _| {
+            assert_eq!(model.snapshot().unwrap().changes.len(), 0);
+        });
+
+        // A choice for one merge: the next dialog starts afresh.
+        panel.update(cx, |panel, cx| panel.drop_branch("clash", "main", cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.merge_options, bonsai_git::MergeOptions::default());
         });
     }
 
