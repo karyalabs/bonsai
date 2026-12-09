@@ -10,8 +10,8 @@ use std::{
 };
 
 use bonsai_git::{
-    BisectVerdict, CommitInfo, Head, LineRange, LogFilter, LogReader, LogScope, Oid, RebaseAction,
-    ResetMode, Snapshot,
+    BisectVerdict, CherryPick, CommitInfo, Head, LineRange, LogFilter, LogReader, LogScope, Oid,
+    RebaseAction, ResetMode, Snapshot,
 };
 use bonsai_graph::{Commit, Layout, Row};
 use bonsai_providers::CheckState;
@@ -117,8 +117,7 @@ impl HistoryScope {
                     _ => None,
                 };
                 let hidden: Vec<String> = snapshot
-                    .map(|s| s.hidden.as_slice())
-                    .unwrap_or_default()
+                    .map_or_default(|s| s.hidden.as_slice())
                     .iter()
                     .filter(|r| Some(*r) != current.as_ref())
                     .cloned()
@@ -989,7 +988,7 @@ impl HistoryView {
         let snapshot = self.model.read(cx).snapshot();
         self.refs_key = snapshot.map(refs_key);
         if skip == 0 {
-            self.labels = Rc::new(snapshot.map(labels).unwrap_or_default());
+            self.labels = Rc::new(snapshot.map_or_default(labels));
         }
         let repository = self.model.read(cx).repository().clone();
         let mut filter = self.search.filter.clone();
@@ -1256,8 +1255,7 @@ impl HistoryView {
             .model
             .read(cx)
             .snapshot()
-            .map(|s| s.branches.iter().map(|b| b.name.clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.branches.iter().map(|b| b.name.clone()).collect());
         if !branches.is_empty() {
             items.push(MenuItem::separator());
             items.push(MenuItem::label("history.scope.branches", "Branches"));
@@ -1428,12 +1426,11 @@ impl HistoryView {
     /// the diff pane follows the keyboard.
     #[must_use]
     pub fn selected(&self) -> Option<&CommitInfo> {
-        let selected = self.graph.selected();
         let id = self
             .graph
             .focused()
-            .filter(|id| selected.contains(id))
-            .or_else(|| selected.into_iter().next())?;
+            .filter(|id| self.graph.is_selected(id))
+            .or_else(|| self.graph.selected().into_iter().next())?;
         self.commit_for(&id)
     }
 
@@ -1500,36 +1497,93 @@ impl HistoryView {
     /// Cherry-picks the commit onto the current branch. A merge brings the
     /// changes it merged in, as one commit.
     pub fn cherry_pick(&mut self, oid: Oid, cx: &mut Context<Self>) {
-        let name = format!("Cherry-pick {}", short(&oid));
-        let merge = self.is_merge(&oid);
+        self.cherry_pick_with(vec![oid], CherryPick::default(), cx);
+    }
+
+    /// Cherry-picks `oids` onto the current branch, oldest first.
+    pub fn cherry_pick_all(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
+        self.cherry_pick_with(oids, CherryPick::default(), cx);
+    }
+
+    /// Cherry-picks `oids` (newest first, as History lists them) onto the
+    /// current branch, oldest first, as `options` say. A single merge
+    /// brings in what it merged, as one commit.
+    pub fn cherry_pick_with(
+        &mut self,
+        oids: Vec<Oid>,
+        mut options: CherryPick,
+        cx: &mut Context<Self>,
+    ) {
+        let what = match oids.as_slice() {
+            [oid] => short(oid),
+            _ => format!("{} commits", oids.len()),
+        };
+        let name = if options.no_commit {
+            format!("Apply the changes of {what}")
+        } else if options.record_origin {
+            format!("Cherry-pick {what}, noting the original")
+        } else {
+            format!("Cherry-pick {what}")
+        };
+        options.mainline = matches!(oids.as_slice(), [oid] if self.is_merge(oid));
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
                 move |repository| {
-                    if merge {
-                        repository.cherry_pick_merge(oid.as_str()).map(drop)
-                    } else {
-                        repository.cherry_pick(&[oid.as_str()]).map(drop)
-                    }
+                    let hashes: Vec<&str> = oids.iter().rev().map(Oid::as_str).collect();
+                    repository.cherry_pick_with(&hashes, options).map(drop)
                 },
                 cx,
             );
         });
     }
 
-    /// Cherry-picks `oids` onto the current branch, oldest first.
-    pub fn cherry_pick_all(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
-        let name = format!("Cherry-pick {} commits", oids.len());
-        self.model.update(cx, |model, cx| {
-            model.run(
-                name,
-                move |repository| {
-                    let hashes: Vec<&str> = oids.iter().rev().map(Oid::as_str).collect();
-                    repository.cherry_pick(&hashes).map(drop)
-                },
-                cx,
-            );
-        });
+    /// Cherry-pick's other ways, for `oids`: note the original in the
+    /// message, or apply the changes without committing.
+    fn cherry_pick_options(
+        &self,
+        id: &'static str,
+        oids: &[Oid],
+        disabled: bool,
+        cx: &Context<Self>,
+    ) -> MenuItem {
+        let this = cx.entity().downgrade();
+        let option = |id: &'static str, label: &'static str, text: &'static str, options| {
+            let this = this.clone();
+            let oids = oids.to_vec();
+            MenuItem::new(id, label)
+                .description(text)
+                .on_click(move |_, _, cx| {
+                    let oids = oids.clone();
+                    let _ = this.update(cx, |view, cx| view.cherry_pick_with(oids, options, cx));
+                })
+        };
+        MenuItem::submenu(
+            id,
+            "Cherry-pick with Options",
+            vec![
+                option(
+                    "history.cherry-pick.record",
+                    "Note the Original in the Message",
+                    "Adds \u{201c}cherry picked from commit\u{201d} and its hash",
+                    CherryPick {
+                        record_origin: true,
+                        ..CherryPick::default()
+                    },
+                ),
+                option(
+                    "history.cherry-pick.no-commit",
+                    "Apply Changes without Committing",
+                    "Stages them in Changes, to edit before you commit",
+                    CherryPick {
+                        no_commit: true,
+                        ..CherryPick::default()
+                    },
+                ),
+            ],
+        )
+        .icon(LucideIcon::Cherry)
+        .disabled(disabled)
     }
 
     /// Reverts `oids`, newest first.
@@ -1593,6 +1647,7 @@ impl HistoryView {
                     let oids = oids.clone();
                     move |view, cx| view.cherry_pick_all(oids.clone(), cx)
                 })),
+                self.cherry_pick_options("history.cherry-pick-all.options", &oids, has_merge, cx),
                 MenuItem::new("history.squash-all", format!("Squash {count} Commits…"))
                     .icon(LucideIcon::Combine)
                     .disabled(squash.is_none())
@@ -1927,7 +1982,7 @@ impl HistoryView {
         }
         items.push(
             MenuItem::new("history.drop", "Drop…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .on_click(edit(preset(RebaseAction::Drop))),
         );
         items
@@ -2112,6 +2167,12 @@ impl HistoryView {
                     let oid = oid.clone();
                     Box::new(move |view, cx| view.cherry_pick(oid.clone(), cx))
                 })),
+                self.cherry_pick_options(
+                    "history.cherry-pick.options",
+                    std::slice::from_ref(&oid),
+                    false,
+                    cx,
+                ),
                 for_merge(
                     MenuItem::new(
                         "history.revert",
@@ -2217,8 +2278,7 @@ impl HistoryView {
         let when = u64::try_from(commit.author_time)
             .ok()
             .map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s))
-            .map(|at| short_ago(&ago(at)))
-            .unwrap_or_default();
+            .map_or_default(|at| short_ago(&ago(at)));
         let dark = theme.mode == crate::ui::theme::ThemeMode::Dark;
         let hidden = labels.len().saturating_sub(MAX_LABELS);
         div()
@@ -2339,8 +2399,7 @@ impl HistoryView {
             self.model
                 .read(cx)
                 .snapshot()
-                .map(|snapshot| unpushed(snapshot, &self.commits))
-                .unwrap_or_default(),
+                .map_or_default(|snapshot| unpushed(snapshot, &self.commits)),
         );
         self.unpushed = Some((len, key, set.clone()));
         set
@@ -3067,6 +3126,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let git = Git::locate(None).unwrap();
             let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+            // Bonsai's own commits (cherry-pick, revert) need an identity
+            // even where Git has no global one, as on CI. It differs from
+            // `run`'s, or a pick made in the same second as the original
+            // would be the very same commit.
+            run(dir.path(), &["config", "user.name", "Grace"]);
+            run(dir.path(), &["config", "user.email", "grace@example.com"]);
             std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
             run(dir.path(), &["add", "."]);
             run(dir.path(), &["commit", "-qm", "base"]);
@@ -3135,6 +3200,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let git = Git::locate(None).unwrap();
             let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+            // Bonsai's own commits (cherry-pick, revert) need an identity
+            // even where Git has no global one, as on CI. It differs from
+            // `run`'s, or a pick made in the same second as the original
+            // would be the very same commit.
+            run(dir.path(), &["config", "user.name", "Grace"]);
+            run(dir.path(), &["config", "user.email", "grace@example.com"]);
             std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
             run(dir.path(), &["add", "."]);
             run(dir.path(), &["commit", "-qm", "base"]);

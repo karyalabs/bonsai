@@ -5,6 +5,7 @@
 //! account remembers one organization, in its API URL, for listing
 //! repositories; everything else reads the organization from the full name.
 
+mod readiness;
 mod work_items;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -911,6 +912,15 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         })
     }
 
+    fn merge_readiness<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
+        Box::pin(self.readiness(token, full_name, number))
+    }
+
     fn can_list_runs(&self) -> bool {
         true
     }
@@ -1222,6 +1232,8 @@ impl Repo {
             web_url: self.web_url.unwrap_or(home),
             updated_at: None,
             description: None,
+            stars: None,
+            language: None,
             name: self.name,
             full_name,
         }
@@ -1592,11 +1604,7 @@ impl Build {
                 .filter(|m| !m.is_empty())
                 .or(self.number)
                 .unwrap_or_default(),
-            branch: self
-                .source_branch
-                .as_deref()
-                .map(strip_heads)
-                .unwrap_or_default(),
+            branch: self.source_branch.as_deref().map_or_default(strip_heads),
             sha: self.source_version.unwrap_or_default(),
             event: self.reason.unwrap_or_default(),
             state: build_state(&self.status, self.result.as_deref()),

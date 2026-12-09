@@ -272,3 +272,149 @@ fn artifact_file_names_stay_in_the_chosen_folder() {
     }
     assert!(client.finished());
 }
+
+/// A page of `GITHUB_ARTIFACTS`-shaped JSON holding one artifact.
+fn github_artifact_page(id: u64, name: &str) -> String {
+    format!(
+        r#"{{"total_count":250,"artifacts":[{{"id":{id},"name":"{name}","size_in_bytes":1,"expired":false,"expires_at":null}}]}}"#
+    )
+}
+
+#[test]
+fn github_follows_artifact_pages_on_its_own_api_only() {
+    let first = "https://api.github.com/repos/ada/engine/actions/runs/10/artifacts?per_page=100";
+    let second =
+        "https://api.github.com/repositories/1296269/actions/runs/10/artifacts?per_page=100&page=2";
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            first,
+            with_header(
+                json(200, &github_artifact_page(1, "b")),
+                "Link",
+                &format!(r#"<{second}>; rel="next", <{second}>; rel="last""#),
+            ),
+        ),
+        (
+            Method::Get,
+            second,
+            // A next page on another host is never asked for, so the token
+            // stays on the API.
+            with_header(
+                json(200, &github_artifact_page(2, "a")),
+                "Link",
+                r#"<https://evil.example/artifacts?page=3>; rel="next""#,
+            ),
+        ),
+    ]);
+    let artifacts = block_on(GitHub::new(&client).ci_artifacts("t", "ada/engine", 10)).unwrap();
+    let names: Vec<_> = artifacts.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert!(client.finished());
+}
+
+#[test]
+fn github_reads_at_most_ten_pages_of_a_list() {
+    let page = |n: u32| {
+        format!(
+            "https://api.github.com/repos/ada/engine/actions/runs/10/artifacts?per_page=100&page={n}"
+        )
+    };
+    let mut script = Vec::new();
+    let urls: Vec<String> = std::iter::once(
+        "https://api.github.com/repos/ada/engine/actions/runs/10/artifacts?per_page=100".to_owned(),
+    )
+    .chain((2..=10).map(page))
+    .collect();
+    for (n, url) in urls.iter().enumerate() {
+        let next = page(u32::try_from(n).unwrap() + 2);
+        script.push((
+            Method::Get,
+            url.as_str(),
+            with_header(
+                json(200, &github_artifact_page(n as u64, &format!("a{n:02}"))),
+                "Link",
+                &format!(r#"<{next}>; rel="next""#),
+            ),
+        ));
+    }
+    let client = Recorded::new(script);
+    let artifacts = block_on(GitHub::new(&client).ci_artifacts("t", "ada/engine", 10)).unwrap();
+    assert_eq!(artifacts.len(), 10);
+    // The eleventh page, which the tenth links to, is never asked for.
+    assert!(client.finished());
+    assert_eq!(client.requests().len(), 10);
+}
+
+#[test]
+fn github_follows_annotation_pages() {
+    let annotation = |line: u32| {
+        format!(
+            r#"[{{"path":"src/a.rs","start_line":{line},"end_line":{line},"annotation_level":"failure","title":"","message":"m{line}"}}]"#
+        )
+    };
+    let first = "https://api.github.com/repos/ada/engine/check-runs/7/annotations?per_page=100";
+    let second =
+        "https://api.github.com/repos/ada/engine/check-runs/7/annotations?per_page=100&page=2";
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/actions/runs/10/jobs?per_page=100",
+            json(
+                200,
+                r#"{"total_count":1,"jobs":[{"id":7,"run_id":10,"name":"test","status":"completed","conclusion":"failure",
+   "check_run_url":"https://api.github.com/repos/ada/engine/check-runs/7"}]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            first,
+            with_header(
+                json(200, &annotation(1)),
+                "Link",
+                &format!(r#"<{second}>; rel="next""#),
+            ),
+        ),
+        (Method::Get, second, json(200, &annotation(2))),
+    ]);
+    let annotations = block_on(GitHub::new(&client).ci_annotations("t", "ada/engine", 10)).unwrap();
+    let lines: Vec<_> = annotations.iter().map(|a| a.start_line).collect();
+    assert_eq!(lines, [1, 2]);
+    assert!(client.finished());
+}
+
+#[test]
+fn gitlab_follows_pipeline_job_pages_on_its_own_api_only() {
+    let job = |id: u64| {
+        format!(
+            r#"[{{"id":{id},"name":"build {id}","status":"success","artifacts_file":{{"filename":"artifacts.zip","size":1}},"artifacts_expire_at":null}}]"#
+        )
+    };
+    let first = "https://gitlab.com/api/v4/projects/team%2Fengine/pipelines/500/jobs?per_page=100";
+    let second =
+        "https://gitlab.com/api/v4/projects/team%2Fengine/pipelines/500/jobs?page=2&per_page=100";
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            first,
+            with_header(
+                json(200, &job(1)),
+                "Link",
+                &format!(r#"<{second}>; rel="next", <{second}>; rel="last""#),
+            ),
+        ),
+        (
+            Method::Get,
+            second,
+            with_header(
+                json(200, &job(2)),
+                "Link",
+                r#"<https://gitlab.example.com/api/v4/projects/1/pipelines/500/jobs?page=3>; rel="next""#,
+            ),
+        ),
+    ]);
+    let artifacts = block_on(GitLab::new(&client).ci_artifacts("t", "team/engine", 500)).unwrap();
+    let ids: Vec<_> = artifacts.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["1", "2"]);
+    assert!(client.finished());
+}

@@ -255,6 +255,9 @@ pub struct Workspace {
     recent_summaries_at: Option<Instant>,
     /// A path to open Purge from History for on the next render.
     purge_requested: Option<PathBuf>,
+    /// Repositories to open once the named operation in the given tab's
+    /// repository succeeds.
+    open_after: Vec<(gpui_kit::EntityId, SharedString, PathBuf)>,
     /// A tag a release was asked for, opened on the next render.
     release_requested: Option<String>,
     /// A release the Releases view asked to edit.
@@ -368,6 +371,7 @@ impl Workspace {
             recent_summaries_task: None,
             recent_summaries_at: None,
             purge_requested: None,
+            open_after: Vec::new(),
             release_requested: None,
             release_edit_requested: None,
             release_handle: DialogHandle::new(false),
@@ -477,10 +481,14 @@ impl Workspace {
             let events = cx.subscribe(&model, |this, model, event: &RepositoryEvent, cx| {
                 match event {
                     RepositoryEvent::OperationFinished {
+                        name,
                         error: Some(error),
                         quiet: false,
                         ..
                     } => {
+                        let id = model.entity_id();
+                        this.open_after
+                            .retain(|(waiting, operation, _)| *waiting != id || operation != name);
                         this.message = Some(error.clone());
                         this.message_details = Some(error.clone());
                     }
@@ -493,6 +501,17 @@ impl Workspace {
                         // A later success makes an earlier failure moot.
                         if this.message.is_some() && this.message == this.message_details {
                             this.message = None;
+                        }
+                        let id = model.entity_id();
+                        if let Some(index) = this
+                            .open_after
+                            .iter()
+                            .position(|(waiting, operation, _)| *waiting == id && operation == name)
+                        {
+                            let (_, _, path) = this.open_after.remove(index);
+                            if let Err(error) = this.open_path(&path, true, cx) {
+                                this.message = Some(error);
+                            }
                         }
                         if let Some(notice) = finished_notice(name, undo, &model, cx) {
                             this.toasts.update(cx, |toasts, cx| {
@@ -694,6 +713,7 @@ impl Workspace {
             let files_events = cx.subscribe(&files, move |this, _, event: &FilesEvent, cx| {
                 match event {
                     FilesEvent::Purge(path) => this.purge_requested = Some(path.clone()),
+                    FilesEvent::Split(folder) => this.split_folder(folder.clone(), cx),
                     FilesEvent::History(path) => {
                         let search = crate::history::path_search(path);
                         let _ =
@@ -1855,6 +1875,90 @@ impl Workspace {
         .detach();
     }
 
+    fn on_split_folder(
+        &mut self,
+        _: &commands::SplitFolder,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let root = model.read(cx).repository().root().to_path_buf();
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Split".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let inside = canonical(&chosen)
+                    .strip_prefix(canonical(&root))
+                    .ok()
+                    .filter(|folder| !folder.as_os_str().is_empty())
+                    .map(Path::to_path_buf);
+                if let Some(folder) = inside {
+                    this.split_folder(folder, cx);
+                } else {
+                    this.message = Some("Choose a folder inside this repository.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where the new repository goes, then splits `folder` (relative
+    /// to the root) into it and opens it.
+    fn split_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let root = model.read(cx).repository().root().to_path_buf();
+        let directory = root
+            .parent()
+            .map_or_else(|| root.clone(), Path::to_path_buf);
+        let suggested = folder
+            .file_name()
+            .map_or_else(|| "split".to_owned(), |n| n.to_string_lossy().into_owned());
+        let path = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(destination))) = path.await else {
+                return;
+            };
+            let name: SharedString = format!(
+                "Split {} into {}",
+                folder.display(),
+                destination.file_name().map_or_else(
+                    || destination.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
+            )
+            .into();
+            let _ = this.update(cx, |this, cx| {
+                this.open_after
+                    .push((model.entity_id(), name.clone(), destination.clone()));
+                model.update(cx, |model, cx| {
+                    model.run_read_only(
+                        name,
+                        move |repository| {
+                            repository.split_folder(&folder, &destination).map(|_| ())
+                        },
+                        cx,
+                    );
+                });
+            });
+        })
+        .detach();
+    }
+
     fn on_apply_patch(&mut self, _: &commands::ApplyPatch, _: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
             return;
@@ -1874,8 +1978,7 @@ impl Workspace {
             };
             let name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|n| n.to_string_lossy().into_owned());
             model.update(cx, |model, cx| {
                 model.run(
                     format!("Apply {name}"),
@@ -2950,10 +3053,7 @@ impl Workspace {
             })
         });
         self.palette_suggestions = palette::suggestions(snapshot.as_ref(), hosted);
-        self.palette_hidden = snapshot
-            .as_ref()
-            .map(|s| hidden_commands(s, cx))
-            .unwrap_or_default();
+        self.palette_hidden = snapshot.as_ref().map_or_default(|s| hidden_commands(s, cx));
         self.palette_generation += 1;
         self.palette.open(window, cx);
         cx.notify();
@@ -3106,6 +3206,9 @@ impl Workspace {
             }
             HostedEvent::ShowIssue(number) => {
                 this.show_hosted_item(Section::Issues, *number, cx);
+            }
+            HostedEvent::Compare { base, head } => {
+                this.compare(base.clone(), head.clone(), cx);
             }
             HostedEvent::ShowCommit(sha) => {
                 if let Some(history) = this.tabs.get(this.active).map(|tab| tab.history.clone()) {
@@ -3605,8 +3708,7 @@ impl Workspace {
             .tabs
             .get(self.active)
             .filter(|_| !self.welcome)
-            .map(|tab| SharedString::from(tab.id.to_string()))
-            .unwrap_or_default();
+            .map_or_default(|tab| SharedString::from(tab.id.to_string()));
         let mut tabs = Tabs::new("workspace.tabs")
             .aria_label("Open repositories")
             .selected(selected)
@@ -3835,10 +3937,7 @@ impl Workspace {
             let accounts = Accounts::load(path, store);
             *cache = Some((Instant::now(), accounts.list().to_vec()));
         }
-        let connected = cache
-            .as_ref()
-            .map(|(_, list)| list.as_slice())
-            .unwrap_or_default();
+        let connected = cache.as_ref().map_or_default(|(_, list)| list.as_slice());
         if crate::http::replaying() {
             return None;
         }
@@ -3990,7 +4089,7 @@ impl Workspace {
         let c = &theme.colors;
         let body = match (self.section, snapshot, error) {
             (_, None, Some(error)) => message_panel(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read this repository",
                 error.clone(),
                 cx,
@@ -4052,8 +4151,7 @@ impl Workspace {
                 let name = self
                     .tabs
                     .get(self.active)
-                    .map(|tab| tab.title.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|tab| tab.title.clone());
                 let hidden = hidden_commands(snapshot, cx);
                 tools_hub::render(name, hosted, &hidden, cx).into_any_element()
             }
@@ -4659,8 +4757,9 @@ fn commit_notice(
 /// small, frequent ones (staging) show nothing.
 #[must_use]
 pub fn success_title(operation: &str) -> Option<String> {
-    const CONFIRMED: [&str; 14] = [
+    const CONFIRMED: [&str; 15] = [
         "Export",
+        "Split",
         "Save",
         "Fetch",
         "Pull",
@@ -4688,6 +4787,7 @@ pub fn past_tense(operation: &str) -> String {
     const VERBS: &[(&str, &str)] = &[
         ("Export", "Exported"),
         ("Save", "Saved"),
+        ("Split", "Split"),
         ("Create", "Created"),
         ("Delete", "Deleted"),
         ("Rename", "Renamed"),
@@ -4933,6 +5033,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_git_flow))
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_save_bundle))
+            .on_action(cx.listener(Self::on_split_folder))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_commit_and_push))
@@ -5098,7 +5199,7 @@ fn welcome_highlights(c: &UiColors, os: OperatingSystem) -> impl IntoElement + u
                     "Undo a commit, a branch switch, a discard or a deleted branch.",
                 ))
                 .child(card(
-                    LucideIcon::ShieldAlert,
+                    LucideIcon::ShieldExclamationPoint,
                     "Purge a leaked secret".into(),
                     "Find .env files and credentials in history and remove them from every commit.",
                 ))

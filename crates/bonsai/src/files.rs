@@ -102,6 +102,8 @@ fn match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
 pub enum FilesEvent {
     /// Purge from History was chosen for this path.
     Purge(PathBuf),
+    /// Split into New Repository was chosen for this folder.
+    Split(PathBuf),
     /// Show the commits that changed this path.
     History(PathBuf),
     /// Blame asked to show this commit in History.
@@ -175,6 +177,8 @@ pub struct FilesView {
     content: Option<Content>,
     syntax: Option<Arc<Syntax>>,
     blame: Option<(Entity<BlameView>, Subscription)>,
+    /// The folder the context menu is for, when a folder row has focus.
+    menu_folder: Option<PathBuf>,
     menu: Entity<MenuState>,
     scroll: UniformListScrollHandle,
     generation: u64,
@@ -334,8 +338,7 @@ pub struct Syntax {
 pub fn language(path: &Path) -> &'static str {
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().to_lowercase());
     match name.as_str() {
         "makefile" | "gnumakefile" => return "make",
         "cmakelists.txt" => return "cmake",
@@ -434,6 +437,7 @@ impl FilesView {
             content: None,
             syntax: None,
             blame: None,
+            menu_folder: None,
             menu: cx.new(|cx| MenuState::new(Vec::new(), cx)),
             scroll: UniformListScrollHandle::new(),
             generation: 0,
@@ -615,8 +619,7 @@ impl FilesView {
     fn query(&self, cx: &gpui_kit::App) -> String {
         self.filter
             .as_ref()
-            .map(|(input, _)| input.read(cx).value().to_string())
-            .unwrap_or_default()
+            .map_or_default(|(input, _)| input.read(cx).value().to_string())
     }
 
     /// Searches the files' contents for the text in the box.
@@ -784,6 +787,37 @@ impl FilesView {
         (!id.ends_with('/')).then(|| PathBuf::from(id.as_ref()))
     }
 
+    /// The focused folder row, as a path without its trailing `/`.
+    fn focused_folder(&self) -> Option<PathBuf> {
+        let id = self.tree.focused()?;
+        id.strip_suffix('/').map(PathBuf::from)
+    }
+
+    /// The context menu for a folder row.
+    fn folder_actions(&self, folder: &Path, cx: &Context<Self>) -> Vec<MenuItem> {
+        let this = cx.entity().downgrade();
+        let copy = folder.to_string_lossy().into_owned();
+        let reveal = self.model.read(cx).repository().root().join(folder);
+        let split = folder.to_path_buf();
+        vec![
+            MenuItem::new("files.folder.copy-path", "Copy Path")
+                .icon(LucideIcon::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                }),
+            MenuItem::new("files.folder.reveal", "Reveal in Finder")
+                .icon(LucideIcon::FolderOpen)
+                .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
+            MenuItem::new("files.folder.split", "Split into New Repository…")
+                .icon(LucideIcon::FolderOutput)
+                .description("A repository with just this folder's history")
+                .on_click(move |_, _, cx| {
+                    let path = split.clone();
+                    let _ = this.update(cx, |_, cx| cx.emit(FilesEvent::Split(path)));
+                }),
+        ]
+    }
+
     /// Opens Blame for the shown file, or closes it.
     pub fn toggle_blame(&mut self, cx: &mut Context<Self>) {
         if self.blame.take().is_some() {
@@ -809,6 +843,9 @@ impl FilesView {
     }
 
     fn actions(&self, cx: &Context<Self>) -> Vec<MenuItem> {
+        if let Some(folder) = &self.menu_folder {
+            return self.folder_actions(folder, cx);
+        }
         let Some(path) = self.selected.clone() else {
             return Vec::new();
         };
@@ -955,7 +992,7 @@ impl FilesView {
             let restore = path.clone();
             items.push(
                 MenuItem::new("files.restore", "Restore This Version")
-                    .icon(LucideIcon::ArchiveRestore)
+                    .icon(LucideIcon::ArchiveArrowUp)
                     .on_click({
                         let this = this.clone();
                         move |_, _, cx| {
@@ -1185,8 +1222,7 @@ impl FilesView {
                         );
                         let folder = path
                             .parent()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
+                            .map_or_default(|p| p.to_string_lossy().into_owned());
                         div()
                             .id(("files.result", index))
                             .h(px(HIT_ROW))
@@ -1328,6 +1364,11 @@ impl FilesView {
         .on_event(move |event, _, cx| {
             let _ = view.update(cx, |view, cx| match event {
                 TreeEvent::SelectionChanged | TreeEvent::FocusChanged => {
+                    let folder = view.focused_folder();
+                    if folder != view.menu_folder {
+                        view.menu_folder = folder;
+                        view.rebuild_menu(cx);
+                    }
                     if let Some(path) = view.focused_path() {
                         view.select(Some(path), cx);
                     }
@@ -1422,7 +1463,7 @@ impl FilesView {
                 &theme,
             ),
             Some(Content::Failed(error)) => message(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read this file",
                 &error,
                 &theme,

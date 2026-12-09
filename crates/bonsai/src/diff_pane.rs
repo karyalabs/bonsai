@@ -962,7 +962,7 @@ impl DiffPane {
                 let model = self.model.clone();
                 items.push(
                     MenuItem::new("diff.more.diff-tool", "Open in Diff Tool")
-                        .icon(LucideIcon::SquareArrowOutUpRight)
+                        .icon(LucideIcon::SquareArrowUpRightExit)
                         .on_click(move |_, _, cx| {
                             open_diff_tool(&model, path.clone(), staged, cx);
                         }),
@@ -1251,15 +1251,16 @@ impl DiffPane {
             u64::try_from(time)
                 .ok()
                 .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
-                .map(crate::activity_panel::ago)
-                .unwrap_or_default()
+                .map_or_default(crate::activity_panel::ago)
         };
         let (signature, signature_color, signature_icon) = match details.signature {
             SignatureStatus::Unsigned => (None, c.muted_foreground, LucideIcon::Shield),
             SignatureStatus::Good => (Some("Verified"), c.success, LucideIcon::ShieldCheck),
-            SignatureStatus::GoodUntrusted => {
-                (Some("Untrusted key"), c.warning, LucideIcon::ShieldAlert)
-            }
+            SignatureStatus::GoodUntrusted => (
+                Some("Untrusted key"),
+                c.warning,
+                LucideIcon::ShieldExclamationPoint,
+            ),
             SignatureStatus::Bad => (Some("Bad signature"), c.destructive, LucideIcon::ShieldX),
             SignatureStatus::Unknown => {
                 (Some("Unverified"), c.muted_foreground, LucideIcon::Shield)
@@ -2041,9 +2042,9 @@ impl DiffPane {
                     tool_button(
                         "diff.full-file",
                         if self.full_file {
-                            LucideIcon::FoldVertical
+                            LucideIcon::ArrowsToAxisDashedHorizontal
                         } else {
-                            LucideIcon::UnfoldVertical
+                            LucideIcon::ArrowsFromAxisDashedHorizontal
                         },
                         if self.full_file {
                             "Show Changes Only"
@@ -2285,11 +2286,7 @@ impl DiffPane {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let c = &theme.colors;
         let mono = theme.fonts.mono.clone();
-        let short = |oid: &Option<Oid>| {
-            oid.as_ref()
-                .map(|o| o.short().to_string())
-                .unwrap_or_default()
-        };
+        let short = |oid: &Option<Oid>| oid.as_ref().map_or_default(|o| o.short().to_string());
         let headline = match (&moved.from, &moved.to) {
             (Some(_), Some(_)) => {
                 format!("Moved from {} to {}", short(&moved.from), short(&moved.to))
@@ -2670,7 +2667,7 @@ impl Render for DiffPane {
             )
             .into_any_element(),
             PaneStatus::TooLarge { bytes } => Self::render_message(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "This diff is large",
                 Some(format!(
                     "It is {} MB. Showing it may take a moment.",
@@ -2686,7 +2683,7 @@ impl Render for DiffPane {
             )
             .into_any_element(),
             PaneStatus::Failed(error) => Self::render_message(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not load this diff",
                 Some(error.to_string()),
                 &theme,

@@ -1177,7 +1177,7 @@ impl CommitComposer {
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .child(
-                        lucide(LucideIcon::ShieldAlert)
+                        lucide(LucideIcon::ShieldExclamationPoint)
                             .size(px(14.))
                             .text_color(c.warning),
                     )
@@ -1227,8 +1227,7 @@ impl Render for CommitComposer {
             // A long name would push the button's menu out of the pane; the
             // title bar shows the branch anyway.
             .filter(|name| name.chars().count() <= 16)
-            .map(|name| format!(" to {name}"))
-            .unwrap_or_default();
+            .map_or_default(|name| format!(" to {name}"));
         let all = if self.commits_all(cx) {
             self.tracked_count(cx)
         } else {
@@ -1253,8 +1252,7 @@ impl Render for CommitComposer {
                 let summary = self
                     .prepared
                     .as_deref()
-                    .map(|prepared| split_message(&strip_comments(prepared)).0)
-                    .unwrap_or_default();
+                    .map_or_default(|prepared| split_message(&strip_comments(prepared)).0);
                 this.child(
                     div()
                         .flex()

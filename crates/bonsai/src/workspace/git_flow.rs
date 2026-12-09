@@ -175,24 +175,20 @@ impl GitFlowDialog {
         let GitFlowStatus::Ready(config) = &self.status else {
             return Vec::new();
         };
-        self.model
-            .read(cx)
-            .snapshot()
-            .map(|snapshot| {
-                let mut open: Vec<FlowBranch> = snapshot
-                    .branches
-                    .iter()
-                    .filter_map(|branch| config.branch(&branch.name))
-                    .collect();
-                open.sort_by_key(|b| {
-                    (
-                        FlowKind::ALL.iter().position(|k| *k == b.kind),
-                        b.name.clone(),
-                    )
-                });
-                open
-            })
-            .unwrap_or_default()
+        self.model.read(cx).snapshot().map_or_default(|snapshot| {
+            let mut open: Vec<FlowBranch> = snapshot
+                .branches
+                .iter()
+                .filter_map(|branch| config.branch(&branch.name))
+                .collect();
+            open.sort_by_key(|b| {
+                (
+                    FlowKind::ALL.iter().position(|k| *k == b.kind),
+                    b.name.clone(),
+                )
+            });
+            open
+        })
     }
 
     fn run(

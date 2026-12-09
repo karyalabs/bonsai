@@ -1,7 +1,11 @@
 //! The HTTP seam: providers build [`Request`]s and the app sends them, so
 //! this crate needs no HTTP stack and tests replay recorded responses.
 
-use std::{future::Future, pin::Pin};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -20,6 +24,36 @@ pub struct Request {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// A body read from a file on disk instead of `body`, such as a release
+    /// asset, so a client that can stream it never holds it in memory.
+    /// Send it with [`HttpClient::upload`].
+    pub file: Option<FileBody>,
+}
+
+/// A request body that is a file on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileBody {
+    /// The file's bytes are the whole body; the request's `Content-Type`
+    /// header says what they are.
+    Raw(PathBuf),
+    /// A `multipart/form-data` body with one file field. The client sets
+    /// the `Content-Type` header, which names the boundary.
+    Multipart {
+        field: String,
+        /// The name the file is sent under.
+        file_name: String,
+        content_type: String,
+        path: PathBuf,
+    },
+}
+
+impl FileBody {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Raw(path) | Self::Multipart { path, .. } => path,
+        }
+    }
 }
 
 impl Request {
@@ -30,6 +64,7 @@ impl Request {
             url: url.into(),
             headers: Vec::new(),
             body: Vec::new(),
+            file: None,
         }
     }
 
@@ -40,6 +75,7 @@ impl Request {
             url: url.into(),
             headers: Vec::new(),
             body: body.into(),
+            file: None,
         }
     }
 
@@ -49,6 +85,7 @@ impl Request {
             url: url.into(),
             headers: Vec::new(),
             body: body.into(),
+            file: None,
         }
     }
 
@@ -59,6 +96,7 @@ impl Request {
             url: url.into(),
             headers: Vec::new(),
             body: Vec::new(),
+            file: None,
         }
     }
 
@@ -68,6 +106,7 @@ impl Request {
             url: url.into(),
             headers: Vec::new(),
             body: body.into(),
+            file: None,
         }
     }
 
@@ -75,6 +114,42 @@ impl Request {
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self
+    }
+
+    /// The body is `file`, read from disk as it is sent.
+    #[must_use]
+    pub fn file(mut self, file: FileBody) -> Self {
+        self.body.clear();
+        self.file = Some(file);
+        self
+    }
+
+    /// The request with a file body read into `body`, for clients that
+    /// hold bodies in memory. A multipart body gets its `Content-Type`.
+    ///
+    /// # Errors
+    /// When the file can't be read.
+    pub fn read_file(mut self) -> Result<Self, String> {
+        let Some(file) = self.file.take() else {
+            return Ok(self);
+        };
+        let bytes = std::fs::read(file.path()).map_err(|e| e.to_string())?;
+        match file {
+            FileBody::Raw(_) => self.body = bytes,
+            FileBody::Multipart {
+                field,
+                file_name,
+                content_type,
+                ..
+            } => {
+                let (header, body) = multipart_file(&field, &file_name, &content_type, &bytes);
+                self.headers
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("Content-Type"));
+                self.headers.push(("Content-Type".to_owned(), header));
+                self.body = body;
+            }
+        }
+        Ok(self)
     }
 
     /// The value of a header, by case-insensitive name.
@@ -133,6 +208,16 @@ pub trait HttpClient: Send + Sync {
             Ok(response)
         })
     }
+
+    /// Sends a request whose body may be a [`FileBody`]. A client that can
+    /// stream the file from disk should, rather than read it into memory as
+    /// this one does.
+    fn upload(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        match request.read_file() {
+            Ok(request) => self.send(request),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
 }
 
 impl<T: HttpClient + ?Sized> HttpClient for std::sync::Arc<T> {
@@ -146,6 +231,10 @@ impl<T: HttpClient + ?Sized> HttpClient for std::sync::Arc<T> {
         dest: &'a std::path::Path,
     ) -> BoxFuture<'a, Result<Response, String>> {
         (**self).download(request, dest)
+    }
+
+    fn upload(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        (**self).upload(request)
     }
 }
 
@@ -190,18 +279,7 @@ pub fn multipart_file(
         .map(|n| format!("BonsaiFormBoundary{n}"))
         .find(|b| !bytes.windows(b.len()).any(|w| w == b.as_bytes()))
         .unwrap_or_default();
-    // Quotes and line breaks can't appear in a quoted header value, and a
-    // backslash would escape the closing quote.
-    let file_name: String = file_name
-        .chars()
-        .map(|c| {
-            if matches!(c, '"' | '\\' | '\r' | '\n') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
+    let file_name = form_file_name(file_name);
     let mut body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
     )
@@ -211,9 +289,63 @@ pub fn multipart_file(
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
+/// A file name that is safe in a multipart part's quoted `filename`:
+/// quotes and line breaks can't appear in a quoted header value, and a
+/// backslash would escape the closing quote.
+#[must_use]
+pub fn form_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if matches!(c, '"' | '\\') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::multipart_file;
+    use super::{FileBody, Request, multipart_file};
+
+    #[test]
+    fn reads_a_file_body_into_memory_for_clients_that_cannot_stream() {
+        let path = std::env::temp_dir().join(format!("bonsai-read-file-{}", std::process::id()));
+        std::fs::write(&path, b"PK\0\x01").unwrap();
+        let raw = Request::post("https://h/a", Vec::new())
+            .header("Content-Type", "application/zip")
+            .file(FileBody::Raw(path.clone()))
+            .read_file()
+            .unwrap();
+        assert_eq!(raw.body, b"PK\0\x01");
+        assert_eq!(raw.file, None);
+        let form = Request::post("https://h/a", Vec::new())
+            .header("Content-Type", "application/json")
+            .file(FileBody::Multipart {
+                field: "attachment".to_owned(),
+                file_name: "a.zip".to_owned(),
+                content_type: "application/zip".to_owned(),
+                path: path.clone(),
+            })
+            .read_file()
+            .unwrap();
+        assert_eq!(
+            form.body,
+            multipart_file("attachment", "a.zip", "application/zip", b"PK\0\x01").1
+        );
+        // Its own Content-Type, naming the boundary, replaces any other.
+        assert_eq!(
+            form.headers,
+            [(
+                "Content-Type".to_owned(),
+                "multipart/form-data; boundary=BonsaiFormBoundary0".to_owned()
+            )]
+        );
+        std::fs::remove_file(&path).unwrap();
+        let gone = Request::post("https://h/a", Vec::new()).file(FileBody::Raw(path));
+        assert!(gone.read_file().is_err());
+    }
 
     #[test]
     fn builds_a_multipart_file_body() {

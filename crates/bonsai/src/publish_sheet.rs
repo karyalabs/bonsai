@@ -85,8 +85,7 @@ impl PublishSheet {
             .repository()
             .root()
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().into_owned());
         let name = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("Repository name");
             input.set_value(default_name(&folder), window, cx);
@@ -202,8 +201,7 @@ impl PublishSheet {
         let snapshot = self.model.read(cx).snapshot().cloned();
         let taken: Vec<String> = snapshot
             .as_ref()
-            .map(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.remotes.iter().map(|r| r.name.clone()).collect());
         let remote = if taken.iter().any(|r| r == "origin") {
             provider.to_ascii_lowercase()
         } else {

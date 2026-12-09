@@ -7,18 +7,24 @@ use serde_json::json;
 
 use crate::{
     Account, AnnotationLevel, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
-    CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
-    HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
-    Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
-    NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
-    PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent,
-    Verdict, Workflow, form_encode, percent_encode,
+    CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
+    FileViews, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
+    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
+    NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
+    Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset,
+    ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result,
+    StateFilter, TimelineEvent, Verdict, Workflow, form_encode, percent_encode,
 };
+
+mod readiness;
 
 const PER_PAGE: u32 = 50;
 /// The most failed jobs of one run whose annotations are read.
 const MAX_ANNOTATED_JOBS: usize = 20;
+/// How many starred pages of 100 one search reads before showing none.
+const STARRED_PAGES: u32 = 10;
+/// The most pages of one long list that are read, at 100 a page.
+const MAX_PAGES: usize = 10;
 /// The scopes Bonsai asks for: private repositories and organization lists.
 pub const SCOPES: &str = "repo read:org";
 
@@ -82,19 +88,42 @@ impl<C: HttpClient> GitHub<C> {
     }
 
     async fn send(&self, request: Request, token: Option<&str>) -> Result<Response> {
-        let response = self
-            .client
-            .send(Self::authorize(request, token))
-            .await
-            .map_err(|message| Error::Network {
-                host: self.host.clone(),
-                message,
-            })?;
+        let request = Self::authorize(request, token);
+        // A file body, such as a release asset, streams from disk.
+        let sent = if request.file.is_some() {
+            self.client.upload(request)
+        } else {
+            self.client.send(request)
+        };
+        let response = sent.await.map_err(|message| Error::Network {
+            host: self.host.clone(),
+            message,
+        })?;
         if response.is_success() {
             Ok(response)
         } else {
             Err(self.error(&response))
         }
+    }
+
+    /// Every page of a list from `first`, following `Link: rel="next"` for
+    /// up to [`MAX_PAGES`] pages, and only while it stays on this account's
+    /// API, so the token never goes to another host.
+    async fn pages(&self, token: &str, first: String) -> Result<Vec<Response>> {
+        let mut pages = Vec::new();
+        let mut url = Some(first);
+        while let Some(next) = url.take() {
+            let response = self.send(Request::get(next), Some(token)).await?;
+            url = response
+                .header("link")
+                .and_then(next_link)
+                .filter(|next| next.starts_with(&format!("{}/", self.api)));
+            pages.push(response);
+            if pages.len() == MAX_PAGES {
+                break;
+            }
+        }
+        Ok(pages)
     }
 
     fn error(&self, response: &Response) -> Error {
@@ -178,18 +207,12 @@ impl<C: HttpClient> GitHub<C> {
         })
     }
 
-    async fn organizations(&self, token: &str) -> Result<Vec<String>> {
-        let response = self
-            .send(
-                Request::get(format!("{}/user/orgs?per_page=100", self.api)),
-                Some(token),
-            )
-            .await?;
-        let orgs: Vec<Login> = self.parse(&response.body)?;
-        Ok(orgs.into_iter().map(|o| o.login).collect())
-    }
-
-    async fn list(&self, token: &str, query: &RepositoryQuery) -> Result<Page<RemoteRepository>> {
+    async fn list(
+        &self,
+        token: &str,
+        scope: &RepositoryScope,
+        query: &RepositoryQuery,
+    ) -> Result<Page<RemoteRepository>> {
         let search = query.search.trim();
         let url = if let Some(cursor) = &query.cursor {
             // Cursors are the API's own next-page links, on this host only.
@@ -199,38 +222,97 @@ impl<C: HttpClient> GitHub<C> {
                 ));
             }
             cursor.clone()
-        } else if search.is_empty() {
-            format!(
-                "{}/user/repos?per_page={PER_PAGE}&sort=updated&affiliation=owner,collaborator,organization_member",
-                self.api
-            )
         } else {
-            // Search the account's repositories and its organizations'.
-            let user = self.current_user(token).await?;
-            let mut q = format!(
-                "{search} in:name,description fork:true user:{}",
-                user.username
-            );
-            for org in self.organizations(token).await? {
-                let _ = write!(q, " org:{org}");
+            match scope {
+                RepositoryScope::Mine if search.is_empty() => format!(
+                    "{}/user/repos?per_page={PER_PAGE}&sort=updated&affiliation=owner,collaborator,organization_member",
+                    self.api
+                ),
+                RepositoryScope::Mine => {
+                    // Search the account's repositories and its organizations'.
+                    let user = self.current_user(token).await?;
+                    let mut q = format!(
+                        "{search} in:name,description fork:true user:{}",
+                        user.username
+                    );
+                    for org in self.organizations(token).await? {
+                        let _ = write!(q, " org:{org}");
+                    }
+                    self.search_url(&q, "&sort=updated")
+                }
+                // The starred list can't be searched: each page is filtered
+                // below instead, so ask for full pages.
+                RepositoryScope::Starred => format!("{}/user/starred?per_page=100", self.api),
+                RepositoryScope::Everywhere if search.is_empty() => {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next: None,
+                    });
+                }
+                // Best match first, as github.com's own search sorts.
+                RepositoryScope::Everywhere => self.search_url(search, ""),
+                RepositoryScope::Organization(org) if search.is_empty() => format!(
+                    "{}/orgs/{}/repos?per_page={PER_PAGE}&sort=updated",
+                    self.api,
+                    percent_encode(org)
+                ),
+                RepositoryScope::Organization(org) => self.search_url(
+                    &format!("{search} in:name,description fork:true org:{org}"),
+                    "&sort=updated",
+                ),
             }
-            format!(
-                "{}/search/repositories?per_page={PER_PAGE}&sort=updated&q={}",
-                self.api,
-                percent_encode(&q)
-            )
         };
         let is_search = url.starts_with(&format!("{}/search/", self.api));
-        let response = self.send(Request::get(url), Some(token)).await?;
-        let items: Vec<Repo> = if is_search {
-            self.parse::<SearchResults>(&response.body)?.items
-        } else {
-            self.parse(&response.body)?
-        };
-        Ok(Page {
-            items: items.into_iter().map(Repo::into_remote).collect(),
-            next: response.header("link").and_then(next_link),
-        })
+        let filter = (url.starts_with(&format!("{}/user/starred", self.api)) && !search.is_empty())
+            .then(|| search.to_lowercase());
+        let mut url = url;
+        let mut pages = 0;
+        loop {
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let mut items: Vec<Repo> = if is_search {
+                self.parse::<SearchResults>(&response.body)?.items
+            } else {
+                self.parse(&response.body)?
+            };
+            if let Some(filter) = &filter {
+                items.retain(|repo| {
+                    repo.full_name.to_lowercase().contains(filter)
+                        || repo
+                            .description
+                            .as_deref()
+                            .is_some_and(|d| d.to_lowercase().contains(filter))
+                });
+            }
+            let next = response.header("link").and_then(next_link);
+            pages += 1;
+            // A starred page with no match isn't worth showing: read on, a
+            // bounded way, while the link stays on this host.
+            match next {
+                Some(next)
+                    if filter.is_some()
+                        && items.is_empty()
+                        && pages < STARRED_PAGES
+                        && next.starts_with(&format!("{}/", self.api)) =>
+                {
+                    url = next;
+                }
+                next => {
+                    return Ok(Page {
+                        items: items.into_iter().map(Repo::into_remote).collect(),
+                        next,
+                    });
+                }
+            }
+        }
+    }
+
+    /// `/search/repositories` for `q`, with `sort` (empty for best match).
+    fn search_url(&self, q: &str, sort: &str) -> String {
+        format!(
+            "{}/search/repositories?per_page={PER_PAGE}{sort}&q={}",
+            self.api,
+            percent_encode(q)
+        )
     }
 }
 
@@ -290,8 +372,7 @@ impl<C: HttpClient> GitHub<C> {
         Ok(data
             .repository
             .and_then(|r| r.pull_request)
-            .map(|p| p.review_threads.nodes)
-            .unwrap_or_default()
+            .map_or_default(|p| p.review_threads.nodes)
             .into_iter()
             .map(|t| ThreadInfo {
                 first_comment: t.comments.nodes.first().and_then(|c| c.database_id),
@@ -637,31 +718,25 @@ impl CommentBody {
     fn into_comment(self) -> Comment {
         Comment {
             id: crate::types::comment_id(self.id),
-            author: self
-                .user
-                .map(|u| Person {
-                    username: u.login,
-                    display_name: None,
-                    avatar_url: u.avatar_url,
-                })
-                .unwrap_or_default(),
+            author: self.user.map_or_default(|u| Person {
+                username: u.login,
+                display_name: None,
+                avatar_url: u.avatar_url,
+            }),
             body: self.body.unwrap_or_default(),
             created_at: self.created_at,
-            reactions: self
-                .reactions
-                .map(|counts| {
-                    REACTIONS
-                        .iter()
-                        .filter_map(|content| {
-                            let count = counts.get(*content)?.as_u64()?;
-                            Some(Reaction {
-                                content: (*content).to_owned(),
-                                count: u32::try_from(count).ok().filter(|n| *n > 0)?,
-                            })
+            reactions: self.reactions.map_or_default(|counts| {
+                REACTIONS
+                    .iter()
+                    .filter_map(|content| {
+                        let count = counts.get(*content)?.as_u64()?;
+                        Some(Reaction {
+                            content: (*content).to_owned(),
+                            count: u32::try_from(count).ok().filter(|n| *n > 0)?,
                         })
-                        .collect()
-                })
-                .unwrap_or_default(),
+                    })
+                    .collect()
+            }),
         }
     }
 }
@@ -710,7 +785,33 @@ impl<C: HttpClient> Provider for GitHub<C> {
         token: &'a str,
         query: &'a RepositoryQuery,
     ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
-        Box::pin(self.list(token, query))
+        Box::pin(self.list(token, &RepositoryScope::Mine, query))
+    }
+
+    fn can_discover(&self) -> bool {
+        true
+    }
+
+    fn organizations<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    Request::get(format!("{}/user/orgs?per_page=100", self.api)),
+                    Some(token),
+                )
+                .await?;
+            let orgs: Vec<Login> = self.parse(&response.body)?;
+            Ok(orgs.into_iter().map(|o| o.login).collect())
+        })
+    }
+
+    fn discover_repositories<'a>(
+        &'a self,
+        token: &'a str,
+        scope: &'a RepositoryScope,
+        query: &'a RepositoryQuery,
+    ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
+        Box::pin(self.list(token, scope, query))
     }
 
     fn repository<'a>(
@@ -963,7 +1064,9 @@ impl<C: HttpClient> Provider for GitHub<C> {
             );
             let response = self
                 .send(
-                    Request::post(url, file.bytes).header("Content-Type", file.content_type),
+                    Request::post(url, Vec::new())
+                        .file(FileBody::Raw(file.path))
+                        .header("Content-Type", file.content_type),
                     Some(token),
                 )
                 .await?;
@@ -1226,12 +1329,21 @@ impl<C: HttpClient> Provider for GitHub<C> {
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
         Box::pin(async move {
-            let url = format!(
+            let mut url = format!(
                 "{}/pulls/{number}/files?per_page=100",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let files: Vec<PullFile> = self.parse(&response.body)?;
+            let mut files: Vec<PullFile> = Vec::new();
+            // GitHub lists at most 3,000 files, 100 a page.
+            for _ in 0..30 {
+                let response = self.send(Request::get(url), Some(token)).await?;
+                let page: Vec<PullFile> = self.parse(&response.body)?;
+                files.extend(page);
+                match response.header("link").and_then(next_link) {
+                    Some(next) => url = next,
+                    None => break,
+                }
+            }
             Ok(files
                 .into_iter()
                 .map(|file| ChangedFile {
@@ -1613,10 +1725,11 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 "{}/actions/runs/{run}/artifacts?per_page=100",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let list: ArtifactList = self.parse(&response.body)?;
+            let mut list = Vec::new();
+            for page in self.pages(token, url).await? {
+                list.extend(self.parse::<ArtifactList>(&page.body)?.artifacts);
+            }
             let mut artifacts: Vec<CiArtifact> = list
-                .artifacts
                 .into_iter()
                 .map(|artifact| CiArtifact {
                     id: artifact.id.to_string(),
@@ -1692,8 +1805,10 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     .and_then(|id| id.parse::<u64>().ok())
                     .unwrap_or(id);
                 let url = format!("{repo}/check-runs/{check_run}/annotations?per_page=100");
-                let response = self.send(Request::get(url), Some(token)).await?;
-                let list: Vec<AnnotationBody> = self.parse(&response.body)?;
+                let mut list = Vec::new();
+                for page in self.pages(token, url).await? {
+                    list.extend(self.parse::<Vec<AnnotationBody>>(&page.body)?);
+                }
                 annotations.extend(list.into_iter().map(|a| CiAnnotation {
                     job: id.to_string(),
                     path: a.path,
@@ -1835,6 +1950,24 @@ impl<C: HttpClient> Provider for GitHub<C> {
             .await?;
             Ok(())
         })
+    }
+
+    fn merge_readiness<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
+        Box::pin(self.readiness(token, full_name, number))
+    }
+
+    fn enqueue_pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.enqueue(token, full_name, number))
     }
 
     fn can_set_draft(&self) -> bool {
@@ -2315,6 +2448,113 @@ impl<C: HttpClient> Provider for GitHub<C> {
     fn pull_request_ref(&self, number: u64) -> Option<String> {
         Some(format!("pull/{number}/head"))
     }
+
+    fn can_sync_viewed(&self) -> bool {
+        true
+    }
+
+    fn viewed_files<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<FileViews>> {
+        Box::pin(async move {
+            let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
+            let query = "query($owner: String!, $name: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id files(first: 100, after: $after) { nodes { path viewerViewedState } pageInfo { hasNextPage endCursor } } } } }";
+            let mut views = FileViews::default();
+            let mut after: Option<String> = None;
+            // As many files as the REST list gives: 3,000.
+            for _ in 0..30 {
+                let data: ViewedData = self
+                    .graphql(
+                        token,
+                        query,
+                        json!({ "owner": owner, "name": name, "number": number, "after": after }),
+                    )
+                    .await?;
+                let pull = data
+                    .repository
+                    .and_then(|r| r.pull_request)
+                    .ok_or(Error::NotFound)?;
+                views.pull_id = pull.id;
+                let Some(files) = pull.files else {
+                    break;
+                };
+                for file in files.nodes {
+                    match file.viewer_viewed_state.as_str() {
+                        "VIEWED" => views.viewed.push(file.path),
+                        "DISMISSED" => views.changed.push(file.path),
+                        _ => {}
+                    }
+                }
+                match files.page_info {
+                    Some(PageInfo {
+                        has_next_page: true,
+                        end_cursor: Some(cursor),
+                    }) => after = Some(cursor),
+                    _ => break,
+                }
+            }
+            Ok(views)
+        })
+    }
+
+    fn set_file_viewed<'a>(
+        &'a self,
+        token: &'a str,
+        pull_id: &'a str,
+        path: &'a str,
+        viewed: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let query = if viewed {
+                "mutation($id: ID!, $path: String!) { markFileAsViewed(input: {pullRequestId: $id, path: $path}) { clientMutationId } }"
+            } else {
+                "mutation($id: ID!, $path: String!) { unmarkFileAsViewed(input: {pullRequestId: $id, path: $path}) { clientMutationId } }"
+            };
+            let _: serde_json::Value = self
+                .graphql(token, query, json!({ "id": pull_id, "path": path }))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn last_review_commit<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        username: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let mut url = format!(
+                "{}/pulls/{number}/reviews?per_page=100",
+                self.repo_url(full_name)?
+            );
+            let mut last = None;
+            // Oldest first; the newest review is on the last page.
+            for _ in 0..10 {
+                let response = self.send(Request::get(url), Some(token)).await?;
+                let reviews: Vec<ReviewSummary> = self.parse(&response.body)?;
+                for review in reviews {
+                    let mine = review
+                        .user
+                        .as_ref()
+                        .is_some_and(|u| u.login.eq_ignore_ascii_case(username));
+                    // A pending review hasn't been sent yet.
+                    if mine && review.state != "PENDING" && review.commit_id.is_some() {
+                        last = review.commit_id;
+                    }
+                }
+                match response.header("link").and_then(next_link) {
+                    Some(next) => url = next,
+                    None => break,
+                }
+            }
+            Ok(last)
+        })
+    }
 }
 
 /// The URL marked `rel="next"` in a `Link` header.
@@ -2538,11 +2778,7 @@ struct HostCommitUser {
 
 impl HostCommit {
     fn into_commit(self) -> PullCommit {
-        let (name, date) = self
-            .commit
-            .author
-            .map(|a| (a.name, a.date))
-            .unwrap_or_default();
+        let (name, date) = self.commit.author.map_or_default(|a| (a.name, a.date));
         PullCommit {
             title: crate::commit_title(&self.commit.message),
             author: self.author.map_or(name, |user| user.login),
@@ -2551,6 +2787,54 @@ impl HostCommit {
             sha: self.sha,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ViewedData {
+    repository: Option<ViewedRepository>,
+}
+
+#[derive(Deserialize)]
+struct ViewedRepository {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<ViewedPull>,
+}
+
+#[derive(Deserialize)]
+struct ViewedPull {
+    id: String,
+    files: Option<ViewedFiles>,
+}
+
+#[derive(Deserialize)]
+struct ViewedFiles {
+    nodes: Vec<ViewedFile>,
+    #[serde(rename = "pageInfo")]
+    page_info: Option<PageInfo>,
+}
+
+#[derive(Deserialize)]
+struct ViewedFile {
+    path: String,
+    /// `VIEWED`, `UNVIEWED`, or `DISMISSED` when it changed since.
+    #[serde(rename = "viewerViewedState")]
+    viewer_viewed_state: String,
+}
+
+#[derive(Deserialize)]
+struct PageInfo {
+    #[serde(rename = "hasNextPage")]
+    has_next_page: bool,
+    #[serde(rename = "endCursor")]
+    end_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReviewSummary {
+    user: Option<Login>,
+    #[serde(default)]
+    state: String,
+    commit_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2757,7 +3041,7 @@ impl Pull {
             number: self.number,
             title: self.title,
             body: self.body.unwrap_or_default(),
-            author: self.user.map(Author::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(Author::into_person),
             state,
             head_fork: self
                 .head
@@ -2810,7 +3094,7 @@ impl IssueBody {
             number: self.number,
             title: self.title,
             body: self.body.unwrap_or_default(),
-            author: self.user.map(Author::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(Author::into_person),
             state: if self.state == "closed" {
                 ItemState::Closed
             } else {
@@ -2905,6 +3189,8 @@ struct Repo {
     ssh_url: Option<String>,
     html_url: String,
     updated_at: Option<String>,
+    stargazers_count: Option<u64>,
+    language: Option<String>,
 }
 
 impl Repo {
@@ -2922,6 +3208,8 @@ impl Repo {
             clone_ssh: self.ssh_url,
             web_url: self.html_url,
             updated_at: self.updated_at,
+            stars: self.stargazers_count,
+            language: self.language.filter(|l| !l.is_empty()),
         }
     }
 }
@@ -2992,7 +3280,7 @@ struct Rename {
 
 impl IssueEvent {
     fn into_event(self) -> Option<TimelineEvent> {
-        let login = |who: Option<Login>| who.map(|w| w.login).unwrap_or_default();
+        let login = |who: Option<Login>| who.map_or_default(|w| w.login);
         let kind = match self.event.as_str() {
             "labeled" => EventKind::Labeled(self.label?.name),
             "unlabeled" => EventKind::Unlabeled(self.label?.name),

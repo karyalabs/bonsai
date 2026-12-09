@@ -123,8 +123,7 @@ impl Global for GlobalSettings {}
 #[must_use]
 pub fn get(cx: &App) -> Settings {
     cx.try_global::<GlobalSettings>()
-        .map(|g| g.settings.clone())
-        .unwrap_or_default()
+        .map_or_default(|g| g.settings.clone())
 }
 
 /// Makes `settings` current and applies the appearance.

@@ -225,8 +225,8 @@ impl ReleasesView {
                     this.uploading = Some(name.clone());
                     cx.notify();
                 });
-                // Off the main thread: the file is read whole and its
-                // request body built from it.
+                // Off the main thread: the client streams the file from
+                // disk as it sends it.
                 let sent = cx
                     .background_spawn({
                         let (provider, api, full_name, release, name) = (
@@ -237,13 +237,13 @@ impl ReleasesView {
                             name.clone(),
                         );
                         async move {
-                            let bytes = read_asset(&path).map_err(|error| {
+                            let path = check_asset(&path).map_err(|error| {
                                 format!("Bonsai could not read {name}. {error}")
                             })?;
                             let file = AssetUpload {
                                 content_type: content_type(&name).to_owned(),
                                 name: name.clone(),
-                                bytes,
+                                path,
                             };
                             provider
                                 .upload_release_asset(&api, &full_name, &release, file)
@@ -666,20 +666,25 @@ fn badges(release: &Release, latest: bool, cx: &App) -> Vec<AnyElement> {
     badges
 }
 
-/// The largest file a release takes (GitHub's limit). The file is held in
-/// memory while it is sent.
+/// The largest file a release takes (GitHub's limit). The file is sent
+/// from disk, not held in memory.
 const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// A file's bytes, unless it is too large to attach.
-fn read_asset(path: &Path) -> Result<Vec<u8>, String> {
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > MAX_ASSET_BYTES {
+/// The file's absolute path, once it is checked it can be attached: it is
+/// a file Bonsai can open, and not too large.
+fn check_asset(path: &Path) -> Result<PathBuf, String> {
+    let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("It is not a file.".to_owned());
+    }
+    if metadata.len() > MAX_ASSET_BYTES {
         return Err(format!(
             "It is {}, and a release file can be 2 GB at most.",
-            file_size(size)
+            file_size(metadata.len())
         ));
     }
-    std::fs::read(path).map_err(|e| e.to_string())
+    std::fs::File::open(path).map_err(|e| e.to_string())?;
+    std::path::absolute(path).map_err(|e| e.to_string())
 }
 
 /// A path's file name, as the host will show it.
@@ -695,8 +700,7 @@ fn file_name(path: &Path) -> String {
 pub fn content_type(name: &str) -> &'static str {
     let extension = Path::new(name)
         .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|e| e.to_string_lossy().to_ascii_lowercase());
     match extension.as_str() {
         "zip" => "application/zip",
         "gz" | "tgz" => "application/gzip",
@@ -752,7 +756,7 @@ impl Render for ReleasesView {
                 Self::placeholder(LucideIcon::Package, "No releases here", why, cx)
             }
             Status::Failed(why) => Self::placeholder(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read releases",
                 why,
                 cx,
@@ -893,7 +897,18 @@ impl Render for ReleasesView {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_type, file_size};
+    use super::{check_asset, content_type, file_size};
+
+    #[test]
+    fn checks_a_file_can_be_attached_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.zip");
+        std::fs::write(&file, b"PK").unwrap();
+        assert_eq!(check_asset(&file).unwrap(), file);
+        assert!(check_asset(&file).unwrap().is_absolute());
+        assert!(check_asset(dir.path()).is_err());
+        assert!(check_asset(&dir.path().join("gone.zip")).is_err());
+    }
 
     #[test]
     fn picks_media_types_by_extension() {

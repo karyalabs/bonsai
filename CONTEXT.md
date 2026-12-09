@@ -241,7 +241,10 @@ One signed-in identity on one provider host. Tokens live in the macOS Keychain.
 
 **Remote repository**:
 A repository listed by a provider account. It may or may not be cloned
-locally.
+locally. The browser on Welcome lists the account's own (Mine) and, on
+GitHub, GitLab and Gitea, its starred ones, a search of every repository
+on the host the account can see (Everywhere), or one organization's
+(a group's on GitLab, subgroups included).
 _Avoid_: Cloud repo, online repo
 
 **Pull request**:
@@ -253,6 +256,25 @@ repository: Review Requests (waiting for its review) and Your Pull Requests
 (ones it opened), on GitHub, GitLab and Gitea; Open goes to one in a local
 clone.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
+
+**Merge blocker**:
+One reason the host gives that a pull request can't be merged yet:
+conflicts, a branch behind a base that must be up to date, required checks
+failing or still running, approvals missing, changes requested,
+unresolved conversations, a draft, or a rule or policy in the host's own
+words. The merge box lists them with what to do about each. A base branch
+with a merge queue (GitHub) takes Add to Merge Queue in place of Merge.
+_Avoid_: Merge check (Bitbucket's term), merge status
+
+**Viewed file**:
+A file of a pull request the reviewer has ticked Viewed in its Files tab,
+which folds its diff; the tab counts them ("12 of 40 files viewed"). On
+GitHub the marks are GitHub's own, so they match its website; elsewhere
+Bonsai keeps them on this Mac. A file that changes after it was viewed
+reads as not viewed again ("Changed since you viewed it"). On GitHub,
+Changes Since Your Last Review opens Compare from the commit your last
+review was of to the head, when both are in the local repository.
+_Avoid_: Read, reviewed (that's a review's verdict)
 
 **SSH key**:
 A key pair in `~/.ssh` that Git uses for remotes like

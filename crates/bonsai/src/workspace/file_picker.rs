@@ -28,8 +28,7 @@ pub fn file_items(files: &[PathBuf], changed: &[PathBuf]) -> Vec<CommandItem> {
             .map_or_else(|| text.clone(), |n| n.to_string_lossy().into_owned());
         let folder = path
             .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|p| p.to_string_lossy().into_owned());
         let mut item = CommandItem::new(text.clone(), name)
             .icon(file_icon(path))
             .group(group)
@@ -60,17 +59,14 @@ impl Workspace {
             return;
         };
         let model = tab.model.read(cx);
-        let changed: Vec<PathBuf> = model
-            .snapshot()
-            .map(|snapshot| {
-                snapshot
-                    .changes
-                    .iter()
-                    .filter(|c| c.kind != bonsai_git::ChangeKind::Ignored)
-                    .map(|c| c.path.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let changed: Vec<PathBuf> = model.snapshot().map_or_default(|snapshot| {
+            snapshot
+                .changes
+                .iter()
+                .filter(|c| c.kind != bonsai_git::ChangeKind::Ignored)
+                .map(|c| c.path.clone())
+                .collect()
+        });
         let repository = model.repository().clone();
         let files = tab.files.clone();
         let state = cx.new(|cx| {

@@ -1,25 +1,34 @@
 //! The Clone Repository dialog: a URL, a destination, progress and cancel.
+//! A typed URL is checked with `git ls-remote`, which works with any Git
+//! server, to show whether it's reachable and offer its branches and tags.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use bonsai_git::{
-    CancelToken, CloneOptions, CloneProgress, Git, Repository, clone_name, is_empty_or_missing,
+    CancelToken, CloneOptions, CloneProgress, Error, Git, RemoteRefs, Repository, clone_name,
+    is_empty_or_missing,
 };
 use futures::{StreamExt as _, channel::mpsc};
+use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    Styled, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::ui::{
     button::{Button, ButtonVariant},
     checkbox::Checkbox,
+    combobox::combobox,
     dialog::{dialog_description, dialog_footer, dialog_title},
     input::{Input, InputEvent, InputState},
     progress::Progress,
+    select::{SelectItem, SelectState},
     theme::UiTheme,
 };
+
+/// How long the URL must stay unchanged before it's checked.
+const CHECK_DELAY: Duration = Duration::from_millis(500);
 
 /// What the dialog tells its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +50,15 @@ enum Phase {
     Failed(SharedString),
 }
 
+/// What checking the typed URL found.
+enum Check {
+    /// No URL, or not checked yet.
+    Idle,
+    Checking,
+    Found(RemoteRefs),
+    Failed(SharedString),
+}
+
 enum Message {
     Progress(CloneProgress),
     Done(Result<PathBuf, String>),
@@ -55,7 +73,21 @@ pub struct CloneDialog {
     name_edited: bool,
     options: CloneOptions,
     phase: Phase,
+    check: Check,
+    /// Stops the running `ls-remote` when the URL changes.
+    check_cancel: Option<CancelToken>,
+    check_task: Option<Task<()>>,
+    /// The branch or tag to check out, offered once the URL is checked.
+    branch: Entity<SelectState>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for CloneDialog {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.check_cancel {
+            cancel.cancel();
+        }
+    }
 }
 
 impl EventEmitter<CloneEvent> for CloneDialog {}
@@ -76,6 +108,7 @@ impl CloneDialog {
                             .update(cx, |name, cx| name.set_value(derived, window, cx));
                     }
                     this.clear_failure();
+                    this.check_later(window, cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.start(cx),
@@ -92,6 +125,7 @@ impl CloneDialog {
             }),
         ];
         url.update(cx, |url, cx| url.focus(window, cx));
+        let branch = cx.new(|cx| SelectState::new([], window, cx));
         Self {
             git,
             url,
@@ -100,6 +134,10 @@ impl CloneDialog {
             name_edited: false,
             options: CloneOptions::default(),
             phase: Phase::Editing,
+            check: Check::Idle,
+            check_cancel: None,
+            check_task: None,
+            branch,
             _subscriptions: subscriptions,
         }
     }
@@ -124,7 +162,117 @@ impl CloneDialog {
             self.name
                 .update(cx, |name, cx| name.set_value(derived, window, cx));
         }
+        self.check_later(window, cx);
         cx.notify();
+    }
+
+    /// Checks the URL with `git ls-remote` once it stops changing, stopping
+    /// any check of an earlier URL.
+    fn check_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.check_cancel.take() {
+            cancel.cancel();
+        }
+        self.check = Check::Idle;
+        let url = self.url.read(cx).value().trim().to_owned();
+        if url.is_empty() {
+            self.check_task = None;
+            return;
+        }
+        let cancel = CancelToken::new();
+        self.check_cancel = Some(cancel.clone());
+        let git = self.git.clone();
+        self.check_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(CHECK_DELAY).await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.check = Check::Checking;
+                cx.notify();
+            });
+            let result = cx
+                .background_spawn({
+                    let cancel = cancel.clone();
+                    async move { RemoteRefs::list(&git, &url, Some(cancel)) }
+                })
+                .await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.check = match result {
+                    Ok(refs) => {
+                        this.offer_branches(&refs, window, cx);
+                        Check::Found(refs)
+                    }
+                    Err(error) => Check::Failed(check_failure(&error).into()),
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Lists the checked URL's default branch, its other branches, then its
+    /// tags, with the default branch chosen.
+    fn offer_branches(&mut self, refs: &RemoteRefs, window: &mut Window, cx: &mut Context<Self>) {
+        let mut branches: Vec<&String> = refs.branches.iter().collect();
+        branches.sort_by_key(|branch| refs.default_branch.as_ref() != Some(*branch));
+        let branches = branches.into_iter().map(|branch| {
+            let label = if refs.default_branch.as_ref() == Some(branch) {
+                format!("{branch} (default)")
+            } else {
+                branch.clone()
+            };
+            SelectItem::new(branch.clone(), label)
+        });
+        // `--branch` prefers a branch over a tag with the same name.
+        let tags = refs
+            .tags
+            .iter()
+            .filter(|tag| !refs.branches.contains(tag))
+            .map(|tag| SelectItem::new(tag.clone(), format!("{tag} (tag)")));
+        let items: Vec<_> = branches.chain(tags).collect();
+        // With no default branch reported (a detached `HEAD`), nothing is
+        // chosen, and the clone checks out what the remote's `HEAD` is.
+        let chosen = refs.default_branch.clone().map(SharedString::from);
+        self.branch.update(cx, |state, cx| {
+            state.set_items(items, cx);
+            state.set_value(chosen, window, cx);
+        });
+    }
+
+    /// The checked URL's branches and tags, once found.
+    #[must_use]
+    pub fn remote_refs(&self) -> Option<&RemoteRefs> {
+        match &self.check {
+            Check::Found(refs) => Some(refs),
+            _ => None,
+        }
+    }
+
+    /// Why the URL couldn't be checked, if it couldn't.
+    #[must_use]
+    pub fn check_error(&self) -> Option<&SharedString> {
+        match &self.check {
+            Check::Failed(message) => Some(message),
+            _ => None,
+        }
+    }
+
+    /// Chooses the branch or tag to check out, as the picker does.
+    pub fn choose_branch(&mut self, branch: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let branch = SharedString::from(branch.to_owned());
+        self.branch
+            .update(cx, |state, cx| state.set_value(Some(branch), window, cx));
+    }
+
+    /// The branch or tag to pass to `--branch`: none for the default branch.
+    fn chosen_branch(&self, cx: &gpui_kit::App) -> Option<String> {
+        let Check::Found(refs) = &self.check else {
+            return None;
+        };
+        let chosen = self.branch.read(cx).value()?;
+        (refs.default_branch.as_deref() != Some(chosen.as_ref())).then(|| chosen.to_string())
     }
 
     /// Clone only recent history, and whether to bring submodules.
@@ -180,7 +328,10 @@ impl CloneDialog {
 
         let (sender, mut receiver) = mpsc::unbounded();
         let git = self.git.clone();
-        let options = self.options;
+        let options = CloneOptions {
+            branch: self.chosen_branch(cx),
+            ..self.options.clone()
+        };
         cx.background_spawn(async move {
             let progress = sender.clone();
             let result = Repository::clone_with(
@@ -368,7 +519,26 @@ impl Render for CloneDialog {
                                         this.choose_bundle(window, cx);
                                     })),
                             ),
-                    ),
+                    )
+                    .when_some(self.check_status(&theme), gpui_kit::ParentElement::child),
+            )
+            .when(
+                matches!(&self.check, Check::Found(refs) if !refs.branches.is_empty() || !refs.tags.is_empty()),
+                |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(field_label("Branch"))
+                            .child(
+                                combobox(&self.branch)
+                                    .aria_label("Branch or tag to check out")
+                                    .placeholder("Search branches and tags…")
+                                    .disabled(running),
+                            ),
+                    )
+                },
             )
             .child(
                 div()
@@ -417,6 +587,19 @@ impl Render for CloneDialog {
                             })),
                         "Recent history only",
                         "Faster for big repositories. History can fetch the rest later.",
+                        c.muted_foreground,
+                    ))
+                    .child(option_row(
+                        Checkbox::new("clone.single-branch")
+                            .checked(self.options.single_branch)
+                            .disabled(running)
+                            .aria_label("This branch only")
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.options.single_branch = *checked;
+                                cx.notify();
+                            })),
+                        "This branch only",
+                        "Skips the other branches, for a smaller clone.",
                         c.muted_foreground,
                     ))
                     .child(option_row(
@@ -484,6 +667,90 @@ impl Render for CloneDialog {
                             .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
                     ),
             )
+    }
+}
+
+impl CloneDialog {
+    /// The line under the URL: checking, what was found, or why it failed.
+    fn check_status(&self, theme: &UiTheme) -> Option<gpui_kit::AnyElement> {
+        let c = &theme.colors;
+        let (icon, color, text): (LucideIcon, gpui_kit::Rgba, SharedString) = match &self.check {
+            Check::Idle => return None,
+            Check::Checking => (
+                LucideIcon::LoaderCircle,
+                c.muted_foreground,
+                "Checking the repository…".into(),
+            ),
+            Check::Found(refs) => (
+                LucideIcon::CircleCheck,
+                c.success,
+                found_summary(refs).into(),
+            ),
+            Check::Failed(message) => (LucideIcon::CircleAlert, c.destructive, message.clone()),
+        };
+        Some(
+            div()
+                .id("clone.check")
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .text_xs()
+                .text_color(if matches!(self.check, Check::Failed(_)) {
+                    c.destructive
+                } else {
+                    c.muted_foreground
+                })
+                .child(
+                    div()
+                        .pt(px(1.))
+                        .child(lucide(icon).size(px(13.)).text_color(color)),
+                )
+                .child(div().flex_1().min_w_0().child(text))
+                .into_any_element(),
+        )
+    }
+}
+
+/// "Found. Default branch main · 4 branches, 2 tags."
+fn found_summary(refs: &RemoteRefs) -> String {
+    if refs.branches.is_empty() && refs.tags.is_empty() {
+        return "Found. The repository is empty.".to_owned();
+    }
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut counts = count(refs.branches.len(), "branch", "branches");
+    if !refs.tags.is_empty() {
+        counts = format!("{counts}, {}", count(refs.tags.len(), "tag", "tags"));
+    }
+    match &refs.default_branch {
+        Some(branch) => format!("Found. Default branch {branch} · {counts}."),
+        None => format!("Found. {counts}."),
+    }
+}
+
+/// One sentence on why the URL couldn't be checked; Git's own message when
+/// the cause isn't recognized.
+fn check_failure(error: &Error) -> String {
+    if let Some(failure) = error.remote_failure() {
+        return failure.message().to_owned();
+    }
+    match error {
+        Error::TimedOut(_) => format!(
+            "The server didn't answer within {} seconds. Check the URL and your connection.",
+            RemoteRefs::TIMEOUT.as_secs()
+        ),
+        Error::Failed { record } => record
+            .stderr
+            .lines()
+            .map(|line| {
+                let line = line.trim();
+                line.strip_prefix("fatal: ")
+                    .or_else(|| line.strip_prefix("error: "))
+                    .unwrap_or(line)
+            })
+            .find(|line| !line.is_empty())
+            .map_or_else(|| error.to_string(), str::to_owned),
+        _ => error.to_string(),
     }
 }
 

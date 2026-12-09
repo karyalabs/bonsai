@@ -1,0 +1,406 @@
+//! Why a GitHub pull request can't be merged yet: its GraphQL merge state,
+//! review decision, required checks and merge queue, with the base
+//! branch's rules for how many approvals it needs.
+
+use std::collections::BTreeSet;
+
+use serde::Deserialize;
+use serde_json::json;
+
+use super::GitHub;
+use crate::{
+    Error, HttpClient, MergeBlocker, MergeQueue, MergeReadiness, Request, Result, percent_encode,
+};
+
+/// One query for everything GitHub knows about the merge. Branch rules
+/// that non-admins may read come from `refUpdateRule`; which checks are
+/// required from each check's `isRequired`.
+const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { isDraft mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
+
+impl<C: HttpClient> GitHub<C> {
+    pub(super) async fn readiness(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<Option<MergeReadiness>> {
+        let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
+        let data: Data = self
+            .graphql(
+                token,
+                QUERY,
+                json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await?;
+        let repository = data.repository.ok_or(Error::NotFound)?;
+        // Without write access GitHub reports every pull request blocked.
+        let can_write = !matches!(
+            repository.viewer_permission.as_deref(),
+            Some("READ" | "TRIAGE")
+        );
+        let pull = repository.pull_request.ok_or(Error::NotFound)?;
+        // Rulesets aren't in `refUpdateRule`; a host without them, or a
+        // token that can't read them, leaves the classic rules alone.
+        let rules = match self
+            .branch_rules(token, full_name, &pull.base_ref_name)
+            .await
+        {
+            Ok(rules) => rules,
+            Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
+            Err(_) => Vec::new(),
+        };
+        Ok(Some(readiness(pull, &rules, can_write)))
+    }
+
+    /// The rules from rulesets that apply to `branch`.
+    async fn branch_rules(&self, token: &str, full_name: &str, branch: &str) -> Result<Vec<Rule>> {
+        let branch = branch
+            .split('/')
+            .map(percent_encode)
+            .collect::<Vec<_>>()
+            .join("/");
+        let url = format!(
+            "{}/rules/branches/{branch}?per_page=100",
+            self.repo_url(full_name)?
+        );
+        let response = self.send(Request::get(url), Some(token)).await?;
+        self.parse(&response.body)
+    }
+
+    pub(super) async fn enqueue(&self, token: &str, full_name: &str, number: u64) -> Result<()> {
+        let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
+        let found: serde_json::Value = self
+            .graphql(
+                token,
+                "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }",
+                json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await?;
+        let id = found["repository"]["pullRequest"]["id"]
+            .as_str()
+            .ok_or(Error::NotFound)?
+            .to_owned();
+        let _: serde_json::Value = self
+            .graphql(
+                token,
+                "mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { position } } }",
+                json!({ "id": id }),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+/// Puts GitHub's answers together into blockers, in the order a person
+/// would deal with them.
+fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
+    let mut blockers = Vec::new();
+    let classic = pull.base_ref.and_then(|r| r.ref_update_rule);
+    if pull.is_draft {
+        blockers.push(MergeBlocker::Draft);
+    }
+    let state = pull.merge_state_status.as_deref().unwrap_or("UNKNOWN");
+    if pull.mergeable.as_deref() == Some("CONFLICTING") || state == "DIRTY" {
+        blockers.push(MergeBlocker::Conflicts);
+    }
+    if state == "BEHIND" {
+        blockers.push(MergeBlocker::Behind);
+    }
+
+    // Required checks: the ones GitHub marks required on this pull
+    // request, and those the rules name that haven't reported at all.
+    let mut required: BTreeSet<String> = classic
+        .as_ref()
+        .map(|r| r.required_status_check_contexts.iter().flatten().cloned())
+        .into_iter()
+        .flatten()
+        .collect();
+    for rule in rules {
+        if let Some(checks) = rule
+            .parameters
+            .as_ref()
+            .and_then(|p| p.status_checks.as_ref())
+        {
+            required.extend(checks.iter().map(|c| c.context.clone()));
+        }
+    }
+    let contexts = pull
+        .commits
+        .nodes
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.commit.status_check_rollup)
+        .flat_map(|r| r.contexts.nodes.into_iter().flatten());
+    let (mut failing, mut pending) = (Vec::new(), Vec::new());
+    let mut reported = BTreeSet::new();
+    for context in contexts {
+        let Some(name) = context.name.or(context.context) else {
+            continue;
+        };
+        reported.insert(name.clone());
+        if !context.is_required {
+            continue;
+        }
+        let failed = match (&context.state, &context.status) {
+            (Some(state), _) => match state.as_str() {
+                "ERROR" | "FAILURE" => Some(true),
+                "PENDING" | "EXPECTED" => Some(false),
+                _ => None,
+            },
+            (None, Some(status)) if status != "COMPLETED" => Some(false),
+            (None, _) => match context.conclusion.as_deref() {
+                Some(
+                    "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+                    | "STALE",
+                ) => Some(true),
+                _ => None,
+            },
+        };
+        match failed {
+            Some(true) => failing.push(name),
+            Some(false) => pending.push(name),
+            None => {}
+        }
+    }
+    pending.extend(required.into_iter().filter(|name| !reported.contains(name)));
+    for names in [&mut failing, &mut pending] {
+        names.sort();
+        names.dedup();
+    }
+    if !failing.is_empty() {
+        blockers.push(MergeBlocker::ChecksFailing(failing));
+    }
+    if !pending.is_empty() {
+        blockers.push(MergeBlocker::ChecksPending(pending));
+    }
+
+    let reviews = pull
+        .latest_opinionated_reviews
+        .map_or_default(|r| r.nodes.into_iter().flatten().collect::<Vec<_>>());
+    let by = |state: &str| -> Vec<String> {
+        reviews
+            .iter()
+            .filter(|r| r.state == state)
+            .filter_map(|r| r.author.as_ref().map(|a| a.login.clone()))
+            .collect()
+    };
+    match pull.review_decision.as_deref() {
+        Some("CHANGES_REQUESTED") => {
+            blockers.push(MergeBlocker::ChangesRequested(by("CHANGES_REQUESTED")));
+        }
+        Some("REVIEW_REQUIRED") => {
+            let needed = rules
+                .iter()
+                .filter_map(|r| r.parameters.as_ref()?.approving_review_count)
+                .chain(
+                    classic
+                        .as_ref()
+                        .and_then(|r| r.required_approving_review_count),
+                )
+                .max()
+                .filter(|n| *n > 0);
+            let requested = pull
+                .review_requests
+                .map_or_default(|r| r.nodes.into_iter().flatten().collect::<Vec<_>>())
+                .into_iter()
+                .filter_map(|r| r.requested_reviewer)
+                .filter_map(|r| r.login.or(r.slug))
+                .collect();
+            blockers.push(MergeBlocker::Approvals {
+                approved: u32::try_from(by("APPROVED").len()).unwrap_or(u32::MAX),
+                required: needed,
+                requested,
+            });
+        }
+        _ => {}
+    }
+
+    let resolve = classic
+        .as_ref()
+        .is_some_and(|r| r.requires_conversation_resolution)
+        || rules.iter().any(|r| {
+            r.parameters
+                .as_ref()
+                .is_some_and(|p| p.thread_resolution == Some(true))
+        });
+    let unresolved = pull.review_threads.map_or_default(|t| {
+        t.nodes
+            .into_iter()
+            .flatten()
+            .filter(|t| !t.is_resolved)
+            .count()
+    });
+    if resolve && unresolved > 0 {
+        blockers.push(MergeBlocker::UnresolvedConversations(
+            u32::try_from(unresolved).ok(),
+        ));
+    }
+
+    if blockers.is_empty() {
+        match state {
+            // Blocked by a rule Bonsai doesn't name. A merge queue holds
+            // pull requests back from merging on their own.
+            "BLOCKED" if !can_write => blockers.push(MergeBlocker::Other(
+                "You need write access to this repository to merge it.".to_owned(),
+            )),
+            "BLOCKED" if !pull.is_merge_queue_enabled => blockers.push(MergeBlocker::Other(
+                format!("A rule on {} blocks merging.", pull.base_ref_name),
+            )),
+            "UNKNOWN" => blockers.push(MergeBlocker::Checking),
+            _ => {}
+        }
+    }
+    let merge_queue = pull.is_merge_queue_enabled.then(|| MergeQueue {
+        position: pull
+            .is_in_merge_queue
+            .then(|| pull.merge_queue_entry.map(|e| e.position))
+            .flatten(),
+    });
+    MergeReadiness {
+        blockers,
+        merge_queue,
+    }
+}
+
+#[derive(Deserialize)]
+struct Data {
+    repository: Option<Repository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Repository {
+    viewer_permission: Option<String>,
+    pull_request: Option<Pull>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pull {
+    #[serde(default)]
+    is_draft: bool,
+    mergeable: Option<String>,
+    merge_state_status: Option<String>,
+    review_decision: Option<String>,
+    #[serde(default)]
+    is_merge_queue_enabled: bool,
+    #[serde(default)]
+    is_in_merge_queue: bool,
+    merge_queue_entry: Option<QueueEntry>,
+    base_ref_name: String,
+    base_ref: Option<BaseRef>,
+    review_requests: Option<Nodes<ReviewRequest>>,
+    latest_opinionated_reviews: Option<Nodes<Review>>,
+    review_threads: Option<Nodes<Thread>>,
+    commits: Nodes<CommitNode>,
+}
+
+#[derive(Deserialize)]
+struct Nodes<T> {
+    #[serde(default = "Vec::new")]
+    nodes: Vec<Option<T>>,
+}
+
+#[derive(Deserialize)]
+struct QueueEntry {
+    position: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BaseRef {
+    ref_update_rule: Option<RefUpdateRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefUpdateRule {
+    required_approving_review_count: Option<u32>,
+    #[serde(default)]
+    required_status_check_contexts: Option<Vec<String>>,
+    #[serde(default)]
+    requires_conversation_resolution: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewRequest {
+    requested_reviewer: Option<Reviewer>,
+}
+
+/// A user, bot or mannequin has a login; a team has a slug.
+#[derive(Deserialize)]
+struct Reviewer {
+    login: Option<String>,
+    slug: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Review {
+    state: String,
+    author: Option<Login>,
+}
+
+#[derive(Deserialize)]
+struct Login {
+    login: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Thread {
+    is_resolved: bool,
+}
+
+#[derive(Deserialize)]
+struct CommitNode {
+    commit: Commit,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Commit {
+    status_check_rollup: Option<Rollup>,
+}
+
+#[derive(Deserialize)]
+struct Rollup {
+    contexts: Nodes<RollupEntry>,
+}
+
+/// A check run (`name`, `status`, `conclusion`) or a commit status
+/// (`context`, `state`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RollupEntry {
+    name: Option<String>,
+    status: Option<String>,
+    conclusion: Option<String>,
+    context: Option<String>,
+    state: Option<String>,
+    #[serde(default)]
+    is_required: bool,
+}
+
+/// One rule from `GET /repos/{owner}/{repo}/rules/branches/{branch}`.
+#[derive(Deserialize)]
+struct Rule {
+    parameters: Option<RuleParameters>,
+}
+
+#[derive(Deserialize)]
+struct RuleParameters {
+    /// `pull_request` rules.
+    #[serde(rename = "required_approving_review_count")]
+    approving_review_count: Option<u32>,
+    #[serde(rename = "required_review_thread_resolution")]
+    thread_resolution: Option<bool>,
+    /// `required_status_checks` rules.
+    #[serde(rename = "required_status_checks")]
+    status_checks: Option<Vec<RequiredCheck>>,
+}
+
+#[derive(Deserialize)]
+struct RequiredCheck {
+    context: String,
+}

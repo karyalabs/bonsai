@@ -502,8 +502,7 @@ impl ChangesView {
                 let path = row
                     .change
                     .as_ref()
-                    .map(|c| c.path.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|c| c.path.to_string_lossy().into_owned());
                 (
                     row.diff_target(),
                     format!("{path} · {}", row.group.title()).into(),
@@ -652,7 +651,7 @@ impl ChangesView {
             .model
             .read(cx)
             .snapshot()
-            .map(|snapshot: &Snapshot| {
+            .map_or_default(|snapshot: &Snapshot| {
                 if filter.is_empty() {
                     group_rows(&snapshot.changes)
                 } else {
@@ -664,8 +663,7 @@ impl ChangesView {
                         .collect();
                     group_rows(&matching)
                 }
-            })
-            .unwrap_or_default();
+            });
         let items = rows
             .iter()
             .map(|row| {
@@ -731,30 +729,18 @@ impl ChangesView {
     /// The selected change rows; in the tree, a selected folder stands for
     /// every change under it.
     fn selected_rows(&self) -> impl Iterator<Item = &ChangeRow> {
-        let selected: Vec<SharedString> = if self.tree_mode {
-            self.tree.selected()
-        } else {
-            self.list
-                .selected()
-                .into_iter()
-                .filter_map(|id| match id {
-                    ElementId::Name(name) => Some(name),
-                    _ => None,
-                })
-                .collect()
-        };
-        // A set, so selecting all 10,000 changes isn't 10,000 × 10,000
-        // comparisons: each row looks up itself and its folders instead.
-        let folders = selected
-            .iter()
-            .any(|id| id.ends_with('/') || id.ends_with(':'));
-        let selected: HashSet<SharedString> = selected.into_iter().collect();
+        // The list holds no folders, so each row asks it about itself rather
+        // than reading and sorting the whole selection. The tree's selection
+        // goes in a set, so selecting all 10,000 changes isn't 10,000 ×
+        // 10,000 comparisons: each row looks up itself and its folders.
+        let tree: Option<HashSet<SharedString>> = self
+            .tree_mode
+            .then(|| self.tree.selected().into_iter().collect());
         self.rows.iter().filter(move |row| {
             row.change.is_some()
-                && if folders {
-                    is_covered(&selected, &row.id)
-                } else {
-                    selected.contains(&row.id)
+                && match &tree {
+                    Some(selected) => is_covered(selected, &row.id),
+                    None => self.list.is_selected(&ElementId::Name(row.id.clone())),
                 }
         })
     }
@@ -892,8 +878,7 @@ impl ChangesView {
             .model
             .read(cx)
             .snapshot()
-            .map(|s| s.skipped.clone())
-            .unwrap_or_default();
+            .map_or_default(|s| s.skipped.clone());
         let this = cx.entity().downgrade();
         let track = |id: SharedString, label: String, paths: Vec<PathBuf>| {
             let this = this.clone();
@@ -1627,7 +1612,7 @@ impl ChangesView {
                         move |_, cx| text_tooltip(secret_tip(group).into(), cx)
                     })
                     .child(
-                        lucide(LucideIcon::ShieldAlert)
+                        lucide(LucideIcon::ShieldExclamationPoint)
                             .size(px(15.))
                             .text_color(c.warning),
                     )

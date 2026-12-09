@@ -202,6 +202,26 @@ impl Repository {
             .is_ok_and(|output| output.status.success())
     }
 
+    /// Whether the commit `ancestor` is in the history of the commit
+    /// `descendant` (or is it). False when either is missing.
+    #[must_use]
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
+        let commit = |sha: &str| format!("{sha}^{{commit}}");
+        self.git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command([
+                        "merge-base",
+                        "--is-ancestor",
+                        commit(ancestor).as_str(),
+                        commit(descendant).as_str(),
+                    ])
+                    .cwd(self.root()),
+            )
+            .is_ok_and(|output| output.status.success())
+    }
+
     /// Whether `path` names a file, in the work tree or at HEAD (a deleted
     /// file's history is still a file's).
     fn is_file(&self, path: &std::path::Path) -> bool {

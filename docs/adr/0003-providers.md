@@ -55,3 +55,8 @@ API features.
   a credential. An Azure DevOps organization's older address,
   `{org}.visualstudio.com`, is answered with the token of the
   `dev.azure.com` account for that organization, and no other. Credential helpers run before askpass, as Git orders them.
+- Large request bodies, such as release assets, are a `FileBody` (a path)
+  sent with `HttpClient::upload`. The app's curl client streams the file
+  from disk (`upload-file` for a raw body, `form` for multipart); a client
+  that can't stream reads it into memory. Long lists that follow
+  `Link: rel="next"` stop at ten pages and never leave the account's API.

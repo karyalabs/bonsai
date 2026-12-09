@@ -63,7 +63,7 @@ pub use blame::{
     Blame, BlameCommit, BlameLine, IGNORE_REVS_FILE, count_ignored_revs, parse_porcelain,
 };
 pub use branch::{CheckoutBlocker, StaleBranch, StaleReason, is_valid_ref_name};
-pub use clone::{CloneOptions, CloneProgress, clone_name};
+pub use clone::{CloneOptions, CloneProgress, RemoteRefs, clone_name};
 pub use codeowners::{CODEOWNERS_PATHS, CodeOwners};
 pub use commit::{CommitOptions, Signing};
 pub use compare::Comparison;
@@ -84,7 +84,7 @@ pub use insights::{
     CHURN_LIMIT, ChurnCommit, Insights, InsightsAuthor, InsightsCommit, civil_from_days,
     days_from_civil,
 };
-pub use integrate::{Integration, MergeMode, OperationAction, ResetMode, Side};
+pub use integrate::{CherryPick, Integration, MergeMode, OperationAction, ResetMode, Side};
 pub use lfs::{
     LfsLock, LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_locks, parse_lfs_patch,
     parse_lfs_pointer,
@@ -98,7 +98,7 @@ pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, par
 pub use purge::{
     AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, HistoryScan, Identity, PurgeBlocker,
     PurgeReport, PurgeScan, PurgeStep, PurgeTarget, RefChange, ScanFinding, ScanOptions,
-    ScanReason, credentials_in, format_bytes, sensitive_name,
+    ScanReason, SplitReport, credentials_in, format_bytes, sensitive_name,
 };
 pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
 pub use reach::CommitReach;

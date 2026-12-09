@@ -9,6 +9,7 @@
 mod authors;
 mod pattern;
 mod scan;
+mod split;
 mod stream;
 
 use std::{
@@ -24,6 +25,7 @@ use pattern::bytes_to_os;
 pub use scan::{
     HistoryScan, ScanFinding, ScanOptions, ScanReason, credentials_in, format_bytes, sensitive_name,
 };
+pub use split::SplitReport;
 
 /// A path from Git's raw bytes.
 pub(crate) fn bytes_to_path(bytes: &[u8]) -> PathBuf {
@@ -384,8 +386,7 @@ impl Repository {
         let name: String = self
             .root()
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|n| n.to_string_lossy().into_owned())
             .trim_end_matches(".git")
             .chars()
             .map(|c| {

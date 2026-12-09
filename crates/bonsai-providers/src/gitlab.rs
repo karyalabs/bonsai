@@ -10,11 +10,16 @@ use crate::{
     ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent,
-    Verdict, Workflow, draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, StateFilter,
+    TimelineEvent, Verdict, Workflow, draft_title, form_encode, github::next_link, oauth::Tokens,
+    percent_encode,
 };
 
+mod readiness;
+
 const PER_PAGE: u32 = 50;
+/// The most pages of one long list that are read, at 100 a page.
+const MAX_PAGES: usize = 10;
 /// The scopes Bonsai asks for: the API (projects, create) and Git over HTTPS.
 pub const SCOPES: &str = "api read_user write_repository";
 
@@ -147,6 +152,26 @@ impl<C: HttpClient> GitLab<C> {
         }
     }
 
+    /// Every page of a list from `first`, following `Link: rel="next"` for
+    /// up to [`MAX_PAGES`] pages, and only while it stays on this account's
+    /// API, so the token never goes to another host.
+    async fn pages(&self, token: &str, first: String) -> Result<Vec<Response>> {
+        let mut pages = Vec::new();
+        let mut url = Some(first);
+        while let Some(next) = url.take() {
+            let response = self.send(Request::get(next), Some(token)).await?;
+            url = response
+                .header("link")
+                .and_then(next_link)
+                .filter(|next| next.starts_with(&format!("{}/", self.api)));
+            pages.push(response);
+            if pages.len() == MAX_PAGES {
+                break;
+            }
+        }
+        Ok(pages)
+    }
+
     fn error(&self, response: &Response) -> Error {
         match response.status {
             401 => Error::Unauthorized(self.host.clone()),
@@ -179,7 +204,13 @@ impl<C: HttpClient> GitLab<C> {
         })
     }
 
-    async fn list(&self, token: &str, query: &RepositoryQuery) -> Result<Page<RemoteRepository>> {
+    async fn list(
+        &self,
+        token: &str,
+        scope: &RepositoryScope,
+        query: &RepositoryQuery,
+    ) -> Result<Page<RemoteRepository>> {
+        let search = query.search.trim();
         let url = if let Some(cursor) = &query.cursor {
             if !cursor.starts_with(&format!("{}/", self.api)) {
                 return Err(Error::Rejected(
@@ -188,13 +219,33 @@ impl<C: HttpClient> GitLab<C> {
             }
             cursor.clone()
         } else {
-            let mut url = format!(
-                "{}/projects?membership=true&order_by=last_activity_at&sort=desc&per_page={PER_PAGE}",
-                self.api
-            );
-            let search = query.search.trim();
+            let recent = format!("order_by=last_activity_at&sort=desc&per_page={PER_PAGE}");
+            let mut url = match scope {
+                RepositoryScope::Mine => format!("{}/projects?membership=true&{recent}", self.api),
+                RepositoryScope::Starred => format!("{}/projects?starred=true&{recent}", self.api),
+                RepositoryScope::Everywhere if search.is_empty() => {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next: None,
+                    });
+                }
+                // Every project the account can see, most starred first:
+                // `similarity` would keep to the account's own projects.
+                RepositoryScope::Everywhere => format!(
+                    "{}/projects?order_by=star_count&sort=desc&per_page={PER_PAGE}",
+                    self.api
+                ),
+                RepositoryScope::Organization(group) => format!(
+                    "{}/groups/{}/projects?include_subgroups=true&{recent}",
+                    self.api,
+                    percent_encode(group)
+                ),
+            };
             if !search.is_empty() {
-                url.push_str("&search_namespaces=true&search=");
+                if *scope == RepositoryScope::Mine {
+                    url.push_str("&search_namespaces=true");
+                }
+                url.push_str("&search=");
                 url.push_str(&percent_encode(search));
             }
             url
@@ -284,7 +335,36 @@ impl<C: HttpClient> Provider for GitLab<C> {
         token: &'a str,
         query: &'a RepositoryQuery,
     ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
-        Box::pin(self.list(token, query))
+        Box::pin(self.list(token, &RepositoryScope::Mine, query))
+    }
+
+    fn can_discover(&self) -> bool {
+        true
+    }
+
+    fn organizations<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    Request::get(format!(
+                        "{}/groups?min_access_level=10&order_by=path&per_page=100",
+                        self.api
+                    )),
+                    Some(token),
+                )
+                .await?;
+            let groups: Vec<ProjectNamespace> = self.parse(&response.body)?;
+            Ok(groups.into_iter().map(|g| g.full_path).collect())
+        })
+    }
+
+    fn discover_repositories<'a>(
+        &'a self,
+        token: &'a str,
+        scope: &'a RepositoryScope,
+        query: &'a RepositoryQuery,
+    ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
+        Box::pin(self.list(token, scope, query))
     }
 
     fn repository<'a>(
@@ -678,7 +758,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         resolved: note.resolved,
                         comment: Comment {
                             id: crate::types::comment_id(note.id),
-                            author: note.author.map(User::into_person).unwrap_or_default(),
+                            author: note.author.map_or_default(User::into_person),
                             body: note.body,
                             created_at: note.created_at,
                             reactions: Vec::new(),
@@ -750,7 +830,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 resolved: false,
                 comment: Comment {
                     id: crate::types::comment_id(note.id),
-                    author: note.author.map(User::into_person).unwrap_or_default(),
+                    author: note.author.map_or_default(User::into_person),
                     body: note.body,
                     created_at: note.created_at,
                     reactions: Vec::new(),
@@ -873,7 +953,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
             events.extend(labels.into_iter().filter_map(|e| {
                 let label = e.label?.name;
                 Some(TimelineEvent {
-                    actor: e.user.map(|u| u.username).unwrap_or_default(),
+                    actor: e.user.map_or_default(|u| u.username),
                     created_at: e.created_at,
                     kind: if e.action == "remove" {
                         EventKind::Unlabeled(label)
@@ -892,7 +972,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
             events.extend(milestones.into_iter().filter_map(|e| {
                 let title = e.milestone?.title;
                 Some(TimelineEvent {
-                    actor: e.user.map(|u| u.username).unwrap_or_default(),
+                    actor: e.user.map_or_default(|u| u.username),
                     created_at: e.created_at,
                     kind: if e.action == "remove" {
                         EventKind::Demilestoned(title)
@@ -916,7 +996,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     _ => return None,
                 };
                 Some(TimelineEvent {
-                    actor: e.user.map(|u| u.username).unwrap_or_default(),
+                    actor: e.user.map_or_default(|u| u.username),
                     created_at: e.created_at,
                     kind,
                 })
@@ -1177,8 +1257,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         .references
                         .as_ref()
                         .and_then(|r| r.full.rsplit_once('!'))
-                        .map(|(project, _)| project.to_owned())
-                        .unwrap_or_default();
+                        .map_or_default(|(project, _)| project.to_owned());
                     InvolvedPull {
                         repository,
                         pull: request.into_pull_request(),
@@ -1340,8 +1419,10 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 "{}/pipelines/{run}/jobs?per_page=100",
                 self.project_url(full_name)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let jobs: Vec<PipelineJob> = self.parse(&response.body)?;
+            let mut jobs = Vec::new();
+            for page in self.pages(token, url).await? {
+                jobs.extend(self.parse::<Vec<PipelineJob>>(&page.body)?);
+            }
             Ok(jobs
                 .into_iter()
                 .filter_map(|job| {
@@ -1502,6 +1583,15 @@ impl<C: HttpClient> Provider for GitLab<C> {
             .await?;
             Ok(())
         })
+    }
+
+    fn merge_readiness<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
+        Box::pin(self.readiness(token, full_name, number))
     }
 
     fn can_set_draft(&self) -> bool {
@@ -1879,8 +1969,7 @@ impl<C: HttpClient> GitLab<C> {
             author: release.author.map(|author| author.username),
             assets: release
                 .assets
-                .map(|assets| assets.links)
-                .unwrap_or_default()
+                .map_or_default(|assets| assets.links)
                 .into_iter()
                 .map(|link| ReleaseAsset {
                     name: link.name,
@@ -1998,7 +2087,7 @@ impl Note {
     fn into_comment(self) -> Comment {
         Comment {
             id: crate::types::comment_id(self.id),
-            author: self.author.map(User::into_person).unwrap_or_default(),
+            author: self.author.map_or_default(User::into_person),
             body: self.body,
             created_at: self.created_at,
             reactions: Vec::new(),
@@ -2239,7 +2328,7 @@ impl MergeRequest {
             number: self.iid,
             title: self.title,
             body: self.description.unwrap_or_default(),
-            author: self.author.map(User::into_person).unwrap_or_default(),
+            author: self.author.map_or_default(User::into_person),
             state,
             head: self.source_branch,
             head_sha: self.sha,
@@ -2287,7 +2376,7 @@ impl IssueBody {
             number: self.iid,
             title: self.title,
             body: self.description.unwrap_or_default(),
-            author: self.author.map(User::into_person).unwrap_or_default(),
+            author: self.author.map_or_default(User::into_person),
             state: if self.state == "closed" {
                 ItemState::Closed
             } else {
@@ -2359,6 +2448,7 @@ struct Project {
     ssh_url_to_repo: Option<String>,
     web_url: String,
     last_activity_at: Option<String>,
+    star_count: Option<u64>,
 }
 
 impl Project {
@@ -2378,6 +2468,9 @@ impl Project {
             clone_ssh: self.ssh_url_to_repo,
             web_url: self.web_url,
             updated_at: self.last_activity_at,
+            stars: self.star_count,
+            // GitLab lists languages per project only, one request each.
+            language: None,
         }
     }
 }

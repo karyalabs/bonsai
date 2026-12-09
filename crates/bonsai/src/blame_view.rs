@@ -668,7 +668,7 @@ impl Render for BlameView {
                 .text_sm()
                 .text_color(c.destructive)
                 .child(
-                    lucide(LucideIcon::TriangleAlert)
+                    lucide(LucideIcon::TriangleExclamationPoint)
                         .size(px(14.))
                         .flex_none()
                         .text_color(c.destructive),

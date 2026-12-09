@@ -6,14 +6,16 @@ use serde_json::json;
 
 use crate::{
     Account, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment,
-    DraftComment, Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue,
-    ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod,
-    Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification,
+    DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull, Involvement,
+    Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget,
+    MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification,
     NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
-    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, Request, Response, Result,
-    StateFilter, TimelineEvent, Verdict, Workflow, count_lines, draft_title, github::next_link,
-    multipart_file, percent_encode,
+    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
+    Response, Result, StateFilter, TimelineEvent, Verdict, Workflow, count_lines, draft_title,
+    github::next_link, percent_encode,
 };
+
+mod readiness;
 
 const PER_PAGE: u32 = 50;
 
@@ -42,14 +44,16 @@ impl<C: HttpClient> Gitea<C> {
         if let Some(token) = token {
             request = request.header("Authorization", format!("token {token}"));
         }
-        let response = self
-            .client
-            .send(request)
-            .await
-            .map_err(|message| Error::Network {
-                host: self.host.clone(),
-                message,
-            })?;
+        // A file body, such as a release asset, streams from disk.
+        let sent = if request.file.is_some() {
+            self.client.upload(request)
+        } else {
+            self.client.send(request)
+        };
+        let response = sent.await.map_err(|message| Error::Network {
+            host: self.host.clone(),
+            message,
+        })?;
         if response.is_success() {
             Ok(response)
         } else {
@@ -133,19 +137,52 @@ impl<C: HttpClient> Gitea<C> {
         self.get(token, format!("{}/user", self.api)).await
     }
 
-    async fn list(&self, token: &str, query: &RepositoryQuery) -> Result<Page<RemoteRepository>> {
+    async fn list(
+        &self,
+        token: &str,
+        scope: &RepositoryScope,
+        query: &RepositoryQuery,
+    ) -> Result<Page<RemoteRepository>> {
         let search = query.search.trim();
-        let first = if search.is_empty() {
-            format!("{}/user/repos?limit={PER_PAGE}", self.api)
+        let first = if query.cursor.is_some() {
+            String::new()
         } else {
-            // Repositories the account owns or can write to, by name.
-            let user = self.user(token).await?;
-            format!(
-                "{}/repos/search?q={}&uid={}&sort=updated&order=desc&limit={PER_PAGE}",
-                self.api,
-                percent_encode(search),
-                user.id
-            )
+            match scope {
+                RepositoryScope::Mine if search.is_empty() => {
+                    format!("{}/user/repos?limit={PER_PAGE}", self.api)
+                }
+                // Repositories the account owns or can write to, by name.
+                RepositoryScope::Mine => {
+                    let user = self.user(token).await?;
+                    self.search_url(search, &format!("&uid={}", user.id))
+                }
+                RepositoryScope::Starred if search.is_empty() => {
+                    format!("{}/user/starred?limit={PER_PAGE}", self.api)
+                }
+                RepositoryScope::Starred => {
+                    let user = self.user(token).await?;
+                    self.search_url(search, &format!("&starredBy={}", user.id))
+                }
+                RepositoryScope::Everywhere if search.is_empty() => {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next: None,
+                    });
+                }
+                // Every repository the account can see, descriptions too.
+                RepositoryScope::Everywhere => self.search_url(search, "&includeDesc=true"),
+                RepositoryScope::Organization(org) if search.is_empty() => format!(
+                    "{}/orgs/{}/repos?limit={PER_PAGE}",
+                    self.api,
+                    percent_encode(org)
+                ),
+                RepositoryScope::Organization(org) => {
+                    let org: Organization = self
+                        .get(token, format!("{}/orgs/{}", self.api, percent_encode(org)))
+                        .await?;
+                    self.search_url(search, &format!("&uid={}&exclusive=true", org.id))
+                }
+            }
         };
         let url = self.page_url(first, query.cursor.as_ref())?;
         let is_search = url.starts_with(&format!("{}/repos/search", self.api));
@@ -159,6 +196,15 @@ impl<C: HttpClient> Gitea<C> {
             items: items.into_iter().map(Repo::into_remote).collect(),
             next: response.header("link").and_then(next_link),
         })
+    }
+
+    /// `/repos/search` for `q` with `filter`, most recently updated first.
+    fn search_url(&self, q: &str, filter: &str) -> String {
+        format!(
+            "{}/repos/search?q={}{filter}&sort=updated&order=desc&limit={PER_PAGE}",
+            self.api,
+            percent_encode(q),
+        )
     }
 
     async fn list_pulls(
@@ -281,8 +327,7 @@ fn split_diff(diff: &str) -> Vec<(String, String)> {
         };
         let hunks = rest
             .find("@@")
-            .map(|start| rest[start..].trim_end().to_owned())
-            .unwrap_or_default();
+            .map_or_default(|start| rest[start..].trim_end().to_owned());
         files.push((path.to_owned(), hunks));
     }
     files
@@ -321,7 +366,32 @@ impl<C: HttpClient> Provider for Gitea<C> {
         token: &'a str,
         query: &'a RepositoryQuery,
     ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
-        Box::pin(self.list(token, query))
+        Box::pin(self.list(token, &RepositoryScope::Mine, query))
+    }
+
+    fn can_discover(&self) -> bool {
+        true
+    }
+
+    fn organizations<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let orgs: Vec<Organization> = self
+                .get(token, format!("{}/user/orgs?limit={PER_PAGE}", self.api))
+                .await?;
+            Ok(orgs
+                .into_iter()
+                .filter_map(Organization::into_path)
+                .collect())
+        })
+    }
+
+    fn discover_repositories<'a>(
+        &'a self,
+        token: &'a str,
+        scope: &'a RepositoryScope,
+        query: &'a RepositoryQuery,
+    ) -> BoxFuture<'a, Result<Page<RemoteRepository>>> {
+        Box::pin(self.list(token, scope, query))
     }
 
     fn repository<'a>(
@@ -642,13 +712,14 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 self.repo_url(full_name)?,
                 percent_encode(&file.name)
             );
-            let (content_type, body) =
-                multipart_file("attachment", &file.name, &file.content_type, &file.bytes);
+            let body = FileBody::Multipart {
+                field: "attachment".to_owned(),
+                file_name: file.name,
+                content_type: file.content_type,
+                path: file.path,
+            };
             let response = self
-                .send(
-                    Request::post(url, body).header("Content-Type", content_type),
-                    Some(token),
-                )
+                .send(Request::post(url, Vec::new()).file(body), Some(token))
                 .await?;
             Ok(self.parse::<ReleaseAssetBody>(&response.body)?.into())
         })
@@ -843,8 +914,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
                     Some(token),
                 )
                 .await
-                .map(|response| String::from_utf8_lossy(&response.body).into_owned())
-                .unwrap_or_default();
+                .map_or_default(|response| String::from_utf8_lossy(&response.body).into_owned());
             let hunks = split_diff(&diff);
             Ok(files
                 .into_iter()
@@ -1111,6 +1181,15 @@ impl<C: HttpClient> Provider for Gitea<C> {
             }
             Ok(())
         })
+    }
+
+    fn merge_readiness<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::MergeReadiness>>> {
+        Box::pin(self.readiness(token, full_name, number))
     }
 
     fn can_update_branch(&self) -> bool {
@@ -2060,7 +2139,7 @@ impl CommentBody {
     fn into_comment(self) -> Comment {
         Comment {
             id: crate::types::comment_id(self.id),
-            author: self.user.map(User::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(User::into_person),
             body: self.body.unwrap_or_default(),
             created_at: self.created_at,
             reactions: Vec::new(),
@@ -2144,11 +2223,7 @@ struct HostCommitUser {
 
 impl HostCommit {
     fn into_commit(self) -> PullCommit {
-        let (name, date) = self
-            .commit
-            .author
-            .map(|a| (a.name, a.date))
-            .unwrap_or_default();
+        let (name, date) = self.commit.author.map_or_default(|a| (a.name, a.date));
         PullCommit {
             title: crate::commit_title(&self.commit.message),
             author: self.author.map_or(name, |user| user.login),
@@ -2325,7 +2400,7 @@ impl Pull {
             number: self.number,
             title: self.title,
             body: self.body.unwrap_or_default(),
-            author: self.user.map(User::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(User::into_person),
             state,
             head_fork: self
                 .head
@@ -2376,7 +2451,7 @@ impl SearchedIssue {
             .unwrap_or(false);
         let issue = self.issue.into_issue();
         InvolvedPull {
-            repository: self.repository.map(|r| r.full_name).unwrap_or_default(),
+            repository: self.repository.map_or_default(|r| r.full_name),
             pull: PullRequest {
                 number: issue.number,
                 title: issue.title,
@@ -2430,7 +2505,7 @@ impl IssueBody {
             number: self.number,
             title: self.title,
             body: self.body.unwrap_or_default(),
-            author: self.user.map(User::into_person).unwrap_or_default(),
+            author: self.user.map_or_default(User::into_person),
             state: if self.state == "closed" {
                 ItemState::Closed
             } else {
@@ -2471,6 +2546,24 @@ struct Repo {
     ssh_url: Option<String>,
     html_url: String,
     updated_at: Option<String>,
+    stars_count: Option<u64>,
+    language: Option<String>,
+}
+
+/// An organization: `username` is its path, called `name` too on newer
+/// servers.
+#[derive(Deserialize)]
+struct Organization {
+    #[serde(default)]
+    id: u64,
+    username: Option<String>,
+    name: Option<String>,
+}
+
+impl Organization {
+    fn into_path(self) -> Option<String> {
+        self.username.or(self.name).filter(|path| !path.is_empty())
+    }
 }
 
 impl Repo {
@@ -2488,6 +2581,8 @@ impl Repo {
             clone_ssh: self.ssh_url.filter(|s| !s.is_empty()),
             web_url: self.html_url,
             updated_at: self.updated_at,
+            stars: self.stars_count,
+            language: self.language.filter(|l| !l.is_empty()),
         }
     }
 }
@@ -2591,7 +2686,7 @@ impl TimelineEntry {
             _ => return None,
         };
         Some(TimelineEvent {
-            actor: self.user.map(|u| u.login).unwrap_or_default(),
+            actor: self.user.map_or_default(|u| u.login),
             created_at: self.created_at,
             kind,
         })

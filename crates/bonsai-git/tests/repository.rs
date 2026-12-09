@@ -177,3 +177,18 @@ fn a_cancelled_command_stops() {
     assert!(matches!(result, Err(Error::Cancelled)));
     assert!(started.elapsed() < Duration::from_secs(10));
 }
+
+#[test]
+fn a_command_past_its_timeout_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    Repository::init(&git(), dir.path(), None).unwrap();
+    let started = Instant::now();
+    let result = git().run(
+        &git()
+            .command(["-c", "alias.wait=!sleep 30", "wait"])
+            .cwd(dir.path())
+            .timeout(Duration::from_millis(200)),
+    );
+    assert!(matches!(result, Err(Error::TimedOut(_))), "{result:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}

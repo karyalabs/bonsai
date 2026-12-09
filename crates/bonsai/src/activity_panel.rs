@@ -60,8 +60,7 @@ pub fn describe(args: &[String]) -> String {
             let mut chars = other.chars();
             return chars
                 .next()
-                .map(|first| first.to_uppercase().chain(chars).collect())
-                .unwrap_or_default();
+                .map_or_default(|first| first.to_uppercase().chain(chars).collect());
         }
     };
     name.to_owned()
