@@ -943,6 +943,27 @@ impl DiffPane {
                             }),
                     )
                 })
+                .when_some(reach.merged_in.clone(), |this, merged| {
+                    let text =
+                        format!("Merged into {} via {}", merged.branch, merged.merge.short());
+                    let tooltip = if merged.summary.is_empty() {
+                        "Show the merge in History".to_owned()
+                    } else {
+                        format!("{}\nShow the merge in History", merged.summary)
+                    };
+                    this.child(
+                        div()
+                            .id("diff.commit.merged-in")
+                            .flex_none()
+                            .cursor_pointer()
+                            .hover(gpui_kit::Styled::underline)
+                            .tooltip(move |_, cx| text_tooltip(tooltip.clone().into(), cx))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(DiffPaneEvent::ShowInHistory(merged.merge.clone()));
+                            }))
+                            .child(item(LucideIcon::GitMerge, text, c.foreground)),
+                    )
+                })
                 .child(
                     div()
                         .id("diff.commit.reach")
@@ -4178,6 +4199,7 @@ index 0000000..2222222
             has_tags,
             branches: local.iter().map(|b| (*b).to_owned()).collect(),
             remote_branches: remote.iter().map(|b| (*b).to_owned()).collect(),
+            merged_in: None,
         };
         assert_eq!(
             reach_text(&reach(Some("v1.2.0"), true, &["main"], &["origin/main"])),
