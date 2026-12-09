@@ -7409,6 +7409,7 @@ impl HostedView {
                 .push(comment);
         }
         let release = view.clone();
+        let release_out = view.clone();
         let mut list = div()
             .id("hosted.files")
             .flex()
@@ -7416,6 +7417,16 @@ impl HostedView {
             .gap(px(10.))
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                 release.update(cx, |this, cx| {
+                    if this.picking_lines {
+                        this.picking_lines = false;
+                        cx.notify();
+                    }
+                });
+            })
+            // A drag let go of outside the files ends the picking too, or
+            // the comment box would stay hidden.
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                release_out.update(cx, |this, cx| {
                     if this.picking_lines {
                         this.picking_lines = false;
                         cx.notify();
@@ -7790,7 +7801,16 @@ impl HostedView {
                 });
             })
             .on_mouse_move(move |event, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left) && drag.read(cx).picking_lines {
+                // A drag stays in the file it started in.
+                let picking = event.pressed_button == Some(MouseButton::Left) && {
+                    let this = drag.read(cx);
+                    this.picking_lines
+                        && this
+                            .line_selection
+                            .as_ref()
+                            .is_some_and(|s| s.path == drag_path)
+                };
+                if picking {
                     drag.update(cx, |this, cx| this.pick_line(&drag_path, row, true, cx));
                 }
             })
@@ -8448,6 +8468,9 @@ fn suggested_change(comment: &LineComment) -> Option<SuggestedChange> {
                 below.parse::<u32>().ok()?,
             )
         }
+        // A range that starts on a removed line has no lines of the new
+        // file to replace from: GitHub offers no change to apply there.
+        None if spec.trim().is_empty() && comment.old_start_line.is_some() => return None,
         None if spec.trim().is_empty() => (comment.start_line.unwrap_or(line).min(line), 0),
         None => return None,
     };
@@ -9326,6 +9349,10 @@ mod tests {
         let gitlab = line_comment("```suggestion:-2+0\na\n```", 12, Some(10));
         let change = suggested_change(&gitlab).unwrap();
         assert_eq!((change.start, change.end), (10, 12));
+        // A range from a removed line has no first new line to replace from.
+        let mut across = line_comment("```suggestion\na\n```", 12, None);
+        across.old_start_line = Some(11);
+        assert_eq!(suggested_change(&across), None);
     }
 
     fn range_file() -> ChangedFile {

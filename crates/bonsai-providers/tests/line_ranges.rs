@@ -131,6 +131,44 @@ fn github_sends_a_range_in_a_review() {
 }
 
 #[test]
+fn github_keeps_a_range_that_ends_on_a_removed_line_on_the_old_side() {
+    let client = Recorded::new(vec![(
+        Method::Post,
+        "https://api.github.com/repos/ada/engine/pulls/7/reviews",
+        json(200, r#"{"id":1}"#),
+    )]);
+    // From the unchanged line 10 to the removed line 11.
+    let drafts = [DraftComment {
+        target: LineTarget {
+            path: "src/sync.rs".into(),
+            old_path: None,
+            old_line: Some(11),
+            new_line: None,
+            start: Some(RangeStart {
+                old_line: Some(10),
+                new_line: Some(10),
+                start_position: (10, 10),
+                end_position: (11, 11),
+            }),
+        },
+        body: "Why drop this?".into(),
+    }];
+    block_on(GitHub::new(&client).submit_review("t", "ada/engine", 7, "abc7", None, "", &drafts))
+        .unwrap();
+    assert_eq!(
+        body(&client.requests()[0].body)["comments"][0],
+        serde_json::json!({
+            "path": "src/sync.rs",
+            "start_line": 10,
+            "start_side": "LEFT",
+            "line": 11,
+            "side": "LEFT",
+            "body": "Why drop this?",
+        })
+    );
+}
+
+#[test]
 fn github_reads_ranges_on_either_side() {
     let client = Recorded::new(vec![
         (

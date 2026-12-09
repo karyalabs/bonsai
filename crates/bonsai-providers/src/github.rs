@@ -2897,7 +2897,12 @@ fn line_fields(target: &LineTarget) -> Result<serde_json::Value> {
     let mut fields = json!({ "line": line, "side": end_side });
     if let Some((start, start_side)) = target
         .start
-        .and_then(|start| side(start.new_line, start.old_line))
+        .and_then(|start| match (end_side, start.old_line) {
+            // An unchanged first line is on both sides: it takes the last
+            // line's, so the range stays on one side where it can.
+            ("LEFT", Some(old)) => Some((old, "LEFT")),
+            _ => side(start.new_line, start.old_line),
+        })
         .filter(|start| *start != (line, end_side))
     {
         fields["start_line"] = json!(start);

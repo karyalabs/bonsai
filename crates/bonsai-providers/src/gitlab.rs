@@ -1031,10 +1031,10 @@ impl<C: HttpClient> Provider for GitLab<C> {
                             (start.old_line, start.new_line)
                                 != (position.old_line, position.new_line)
                         });
-                    let start_line = start.and_then(|s| s.new_line);
-                    let old_start_line = start
-                        .filter(|s| s.new_line.is_none())
-                        .and_then(|s| s.old_line);
+                    let (start_line, old_start_line) = range_start(
+                        start.map(|s| (s.old_line, s.new_line)),
+                        position.new_line.is_none(),
+                    );
                     Some(LineComment {
                         start_line,
                         old_start_line,
@@ -1093,12 +1093,13 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     host: self.host.clone(),
                     message: "a discussion without notes".to_owned(),
                 })?;
-            let start = target.start;
+            let (start_line, old_start_line) = range_start(
+                target.start.map(|s| (s.old_line, s.new_line)),
+                target.new_line.is_none(),
+            );
             Ok(LineComment {
-                start_line: start.and_then(|s| s.new_line),
-                old_start_line: start
-                    .filter(|s| s.new_line.is_none())
-                    .and_then(|s| s.old_line),
+                start_line,
+                old_start_line,
                 path: target.path.clone(),
                 line: target.new_line,
                 old_line: target
@@ -2829,6 +2830,22 @@ fn position(refs: &DiffRefs, target: &LineTarget) -> Value {
         });
     }
     position
+}
+
+/// A range's first line as a [`LineComment`] has it, `(start_line,
+/// old_start_line)`, from its `(old, new)` numbers. An unchanged first
+/// line is on both sides: it takes the old one when the comment's last
+/// line is a removed one (`ends_old`), so the range reads as one side's.
+fn range_start(
+    start: Option<(Option<u32>, Option<u32>)>,
+    ends_old: bool,
+) -> (Option<u32>, Option<u32>) {
+    match start {
+        Some((Some(old), _)) if ends_old => (None, Some(old)),
+        Some((_, Some(new))) => (Some(new), None),
+        Some((old, None)) => (None, old),
+        None => (None, None),
+    }
 }
 
 /// One end of a comment's range of lines: its line code, which names the
