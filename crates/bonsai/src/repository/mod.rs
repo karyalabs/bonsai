@@ -551,6 +551,20 @@ impl RepositoryModel {
                 // are written back once it's done.
                 let mut steps = plan_undo(&before, &after, worktree_changed, reset);
                 if let Some(files) = files.filter(|files| !files.is_empty()) {
+                    // The saved files bring back what a new stash took, as
+                    // Stash Lines does; popping it as well would apply it
+                    // twice, so the stash is just dropped.
+                    for step in &mut steps {
+                        if let UndoStep::PopStash { oid } = step
+                            && let Some((_, message)) =
+                                after.stashes.iter().find(|(stash, _)| stash == oid)
+                        {
+                            *step = UndoStep::DropStash {
+                                oid: oid.clone(),
+                                message: message.clone(),
+                            };
+                        }
+                    }
                     steps.push(UndoStep::RestoreFiles { files });
                 }
                 if steps.is_empty() {

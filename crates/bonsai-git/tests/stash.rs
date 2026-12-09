@@ -270,3 +270,105 @@ fn a_failed_staged_only_stash_leaves_nothing_behind() {
             .is_err()
     );
 }
+
+#[test]
+fn stashes_chosen_lines_and_brings_back_only_them() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    let lines = |changed: &[usize]| -> String {
+        (1..=12)
+            .map(|n| {
+                if changed.contains(&n) {
+                    format!("L{n}\n")
+                } else {
+                    format!("l{n}\n")
+                }
+            })
+            .collect()
+    };
+    commit(root, "long.txt", &lines(&[]), "long");
+    // Line 11 staged, lines 2 and 11 in the work tree.
+    std::fs::write(root.join("long.txt"), lines(&[11])).unwrap();
+    run(root, &["add", "long.txt"]);
+    std::fs::write(root.join("long.txt"), lines(&[2, 11])).unwrap();
+    let unstaged = run(root, &["diff", "--", "long.txt"]);
+    assert!(
+        !unstaged.contains("@@ -8"),
+        "only line 2 is unstaged: {unstaged}"
+    );
+
+    repository
+        .stash_lines("just line 2", &unstaged, &unstaged)
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(root.join("long.txt")).unwrap(),
+        lines(&[11])
+    );
+    assert_eq!(
+        status(root),
+        "M  long.txt\n",
+        "the staged line stays staged"
+    );
+    assert_eq!(
+        run(root, &["stash", "list", "--format=%gs"]),
+        "On main: just line 2\n"
+    );
+    let stashed = run(root, &["stash", "show", "-p", "stash@{0}"]);
+    assert!(
+        stashed.contains("+L2") && !stashed.contains("L11"),
+        "{stashed}"
+    );
+
+    run(root, &["commit", "-qm", "line 11"]);
+    run(root, &["stash", "pop", "-q"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("long.txt")).unwrap(),
+        lines(&[2, 11])
+    );
+}
+
+#[test]
+fn stashes_lines_next_to_a_staged_change_on_the_staged_version() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    commit(root, "f.txt", "a\nb\nc\nd\n", "f");
+    std::fs::write(root.join("f.txt"), "a\nB\nc\nd\n").unwrap();
+    run(root, &["add", "f.txt"]);
+    std::fs::write(root.join("f.txt"), "a\nB\nC\nd\n").unwrap();
+    let unstaged = run(root, &["diff", "--", "f.txt"]);
+
+    repository.stash_lines("c", &unstaged, &unstaged).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(root.join("f.txt")).unwrap(),
+        "a\nB\nc\nd\n"
+    );
+    let stashed = run(root, &["stash", "show", "-p", "stash@{0}"]);
+    assert!(
+        stashed.contains("+C") && !stashed.contains("+B"),
+        "{stashed}"
+    );
+    // Popping right away puts back exactly what was there.
+    run(root, &["stash", "pop", "-q", "--index"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("f.txt")).unwrap(),
+        "a\nB\nC\nd\n"
+    );
+    assert_eq!(status(root), "MM f.txt\n");
+}
+
+#[test]
+fn refuses_lines_of_a_new_file() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    std::fs::write(root.join("n.txt"), "x\ny\n").unwrap();
+    run(root, &["add", "-N", "n.txt"]);
+    let unstaged = run(root, &["diff", "--", "n.txt"]);
+    assert!(repository.stash_lines("", &unstaged, &unstaged).is_err());
+    assert_eq!(run(root, &["stash", "list"]), "");
+    assert_eq!(
+        std::fs::read_to_string(root.join("n.txt")).unwrap(),
+        "x\ny\n"
+    );
+}
