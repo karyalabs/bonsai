@@ -258,6 +258,7 @@ fn force_push_with_lease_refuses_unseen_commits() {
 #[test]
 fn publishes_branches_and_manages_remotes() {
     let s = setup();
+    let root = s.a.root();
     s.a.create_branch("topic", None, true).unwrap();
     assert_eq!(upstream(&s.a, "topic"), None);
     let error = s.a.pull(PullMode::Merge, None, None).unwrap_err();
@@ -281,6 +282,32 @@ fn publishes_branches_and_manages_remotes() {
     assert_eq!(
         remotes[0].fetch_url.as_deref(),
         Some("https://example.com/owner/repo.git")
+    );
+    assert_eq!(remotes[0].push_url, None);
+    // Every push URL is replaced, including a second one for a mirror.
+    run(
+        root,
+        &["config", "--add", "remote.upstream.pushurl", "ssh://one"],
+    );
+    run(
+        root,
+        &["config", "--add", "remote.upstream.pushurl", "ssh://two"],
+    );
+    s.a.set_remote_push_url("upstream", Some("git@example.com:owner/repo.git"))
+        .unwrap();
+    assert_eq!(
+        run(root, &["config", "--get-all", "remote.upstream.pushurl"]).trim(),
+        "git@example.com:owner/repo.git"
+    );
+    s.a.set_remote_push_url("upstream", None).unwrap();
+    assert_eq!(s.a.snapshot().unwrap().remotes[0].push_url, None);
+    // Clearing one that isn't set is fine too.
+    s.a.set_remote_push_url("upstream", None).unwrap();
+    // A URL that looks like an option is still taken as the URL.
+    s.a.set_remote_push_url("upstream", Some("-weird")).unwrap();
+    assert_eq!(
+        run(root, &["config", "--get-all", "remote.upstream.pushurl"]).trim(),
+        "-weird"
     );
     s.a.remove_remote("upstream").unwrap();
     assert_eq!(s.a.snapshot().unwrap().remotes.len(), 0);
