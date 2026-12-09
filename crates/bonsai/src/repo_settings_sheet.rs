@@ -972,9 +972,19 @@ impl Render for RepoSettingsSheet {
                     SettingsSheet::row(
                         "Remembered resolutions",
                         format!(
-                            "Git remembers {} resolved conflict{} and resolves them the same way when they come back. Forget them all if one was resolved wrongly; this can't be undone.",
-                            self.remembered,
-                            if self.remembered == 1 { "" } else { "s" }
+                            "Git remembers how {} resolved, and resolves {} the same way if {} back. Forget {} resolved wrongly; this can't be undone.",
+                            if self.remembered == 1 {
+                                "1 conflict was".to_owned()
+                            } else {
+                                format!("{} conflicts were", self.remembered)
+                            },
+                            if self.remembered == 1 { "it" } else { "them" },
+                            if self.remembered == 1 { "it comes" } else { "they come" },
+                            if self.remembered == 1 {
+                                "it if it was"
+                            } else {
+                                "them all if one was"
+                            },
                         ),
                         None,
                         Button::new("repo-settings.forget-resolutions")

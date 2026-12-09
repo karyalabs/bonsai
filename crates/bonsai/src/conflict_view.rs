@@ -1126,6 +1126,8 @@ impl ConflictView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .justify_center()
                     .gap(px(8.))
                     .child(
                         Button::new("conflict.take-ours")
