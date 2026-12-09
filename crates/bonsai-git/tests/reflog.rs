@@ -115,3 +115,65 @@ fn finds_what_the_last_pull_brought_in() {
         before
     );
 }
+
+#[test]
+fn finds_a_pull_finished_by_hand_and_a_merge_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = dir.path().join("upstream");
+    drop(Repository::init(&git(), &upstream, Some("main")).unwrap());
+    for args in [
+        &["config", "user.name", "Ada Lovelace"][..],
+        &["config", "user.email", "ada@example.com"],
+    ] {
+        run(&upstream, args);
+    }
+    std::fs::write(upstream.join("a.txt"), "base\n").unwrap();
+    run(&upstream, &["add", "."]);
+    run(&upstream, &["commit", "-qm", "One"]);
+    run(
+        dir.path(),
+        &["clone", "-q", upstream.to_str().unwrap(), "local"],
+    );
+    let local = dir.path().join("local");
+    for args in [
+        &["config", "user.name", "Ada Lovelace"][..],
+        &["config", "user.email", "ada@example.com"],
+    ] {
+        run(&local, args);
+    }
+    let repository = Repository::open(&git(), &local).unwrap();
+
+    // A merge pull: what came in is the merged side, not the merge.
+    std::fs::write(upstream.join("b.txt"), "b\n").unwrap();
+    run(&upstream, &["add", "."]);
+    run(&upstream, &["commit", "-qm", "Two"]);
+    std::fs::write(local.join("c.txt"), "c\n").unwrap();
+    run(&local, &["add", "."]);
+    run(&local, &["commit", "-qm", "Mine"]);
+    run(&local, &["pull", "-q", "--no-rebase", "--no-edit"]);
+    let pull = repository.last_pull().unwrap().unwrap();
+    assert_eq!(pull.after.as_str(), run(&upstream, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        pull.since.as_str(),
+        run(&upstream, &["rev-parse", "HEAD~1"])
+    );
+
+    // A rebasing pull that stopped on a conflict and was continued.
+    std::fs::write(upstream.join("a.txt"), "upstream\n").unwrap();
+    run(&upstream, &["commit", "-qam", "Three"]);
+    std::fs::write(local.join("a.txt"), "local\n").unwrap();
+    run(&local, &["commit", "-qam", "Clash"]);
+    let _ = git().run(&git().command(["pull", "-q", "--rebase"]).cwd(&local));
+    std::fs::write(local.join("a.txt"), "both\n").unwrap();
+    run(&local, &["add", "a.txt"]);
+    git()
+        .run(
+            &git()
+                .command(["rebase", "--continue"])
+                .cwd(&local)
+                .env("GIT_EDITOR", "true"),
+        )
+        .unwrap();
+    let pull = repository.last_pull().unwrap().unwrap();
+    assert_eq!(pull.after.as_str(), run(&upstream, &["rev-parse", "HEAD"]));
+}

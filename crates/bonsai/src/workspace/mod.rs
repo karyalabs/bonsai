@@ -1894,9 +1894,13 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let pull = pull.await;
             let _ = this.update(cx, |this, cx| {
+                // Only into the tab it was asked in.
+                if this.active_model() != Some(&model) {
+                    return;
+                }
                 match pull {
                     Ok(Some(pull)) => {
-                        this.compare(pull.since.short().to_owned(), pull.after.short().to_owned(), cx);
+                        this.compare(pull.since.as_str().to_owned(), pull.after.as_str().to_owned(), cx);
                     }
                     Ok(None) => {
                         this.message = Some(
