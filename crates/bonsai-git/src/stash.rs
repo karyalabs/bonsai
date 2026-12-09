@@ -329,13 +329,40 @@ impl Repository {
     /// Applies a stash to the work tree; `pop` also drops it when it applied
     /// cleanly. Conflicts leave markers in the files and keep the stash.
     pub fn stash_apply(&self, index: usize, oid: &Oid, pop: bool) -> Result<Integration> {
+        self.stash_apply_with(index, oid, pop, false)
+    }
+
+    /// Like [`Self::stash_apply`], and when `keep_staged`, stages again
+    /// what was staged when the stash was made (`--index`). When the staged
+    /// part no longer applies, nothing changes and this says to apply
+    /// without it.
+    pub fn stash_apply_with(
+        &self,
+        index: usize,
+        oid: &Oid,
+        pop: bool,
+        keep_staged: bool,
+    ) -> Result<Integration> {
         let name = self.stash_ref(index, oid)?;
         let verb = if pop { "pop" } else { "apply" };
-        match self
-            .git()
-            .run(&self.git().command(["stash", verb, &name]).cwd(self.root()))
-        {
+        let mut args = vec!["stash", verb];
+        if keep_staged {
+            args.push("--index");
+        }
+        args.push(&name);
+        match self.git().run(&self.git().command(args).cwd(self.root())) {
             Ok(_) => Ok(Integration::Completed),
+            Err(Error::Failed { record })
+                if keep_staged
+                    && record
+                        .stderr
+                        .to_ascii_lowercase()
+                        .contains("conflicts in index") =>
+            {
+                Err(Error::Refused(
+                    "What was staged in this stash no longer applies on its own, so nothing changed. Apply it without keeping the staging instead.".into(),
+                ))
+            }
             Err(error @ Error::Failed { .. }) => {
                 let conflicts = self.git().run(
                     &self

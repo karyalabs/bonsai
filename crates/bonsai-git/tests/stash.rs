@@ -372,3 +372,51 @@ fn refuses_lines_of_a_new_file() {
         "x\ny\n"
     );
 }
+
+#[test]
+fn applies_a_stash_with_what_was_staged_staged_again() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "staged\n").unwrap();
+    repository.stage(&[PathBuf::from("a.txt")]).unwrap();
+    std::fs::write(root.join("b.txt"), "unstaged\n").unwrap();
+    repository.stage(&[PathBuf::from("b.txt")]).unwrap();
+    std::fs::write(root.join("b.txt"), "unstaged, edited\n").unwrap();
+    repository.stash_save("mixed", false).unwrap();
+    assert_eq!(status(root), "");
+
+    let stash = repository.snapshot().unwrap().stashes[0].clone();
+    // Plain apply leaves everything unstaged.
+    assert_eq!(
+        repository.stash_apply(0, &stash.oid, false).unwrap(),
+        Integration::Completed
+    );
+    let plain = status(root);
+    run(root, &["reset", "-q", "--hard"]);
+    run(root, &["clean", "-qfd"]);
+
+    assert_eq!(
+        repository
+            .stash_apply_with(0, &stash.oid, false, true)
+            .unwrap(),
+        Integration::Completed
+    );
+    let kept = status(root);
+    assert_eq!(kept, "M  a.txt\nAM b.txt\n", "plain apply gave {plain:?}");
+    assert_ne!(plain, kept);
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "unstaged, edited\n"
+    );
+    run(root, &["reset", "-q", "--hard"]);
+    run(root, &["clean", "-qfd"]);
+
+    // When the staged part no longer applies, nothing changes.
+    commit(root, "a.txt", "committed meanwhile\n", "Change a");
+    let error = repository
+        .stash_apply_with(0, &stash.oid, false, true)
+        .unwrap_err();
+    assert!(error.to_string().contains("no longer applies"), "{error}");
+    assert_eq!(status(root), "");
+    assert_eq!(repository.snapshot().unwrap().stashes.len(), 1);
+}
