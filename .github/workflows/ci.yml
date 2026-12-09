@@ -68,16 +68,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: karyalabs/.github/actions/gpui-deps@v1
       # The tests run Git in temporary repositories. Keep the runner's own
-      # Git settings (signing, hooks, identity) out of them.
+      # Git settings (signing, hooks, rebase options) out of them;
+      # each test sets the identity it needs.
       - run: git --version
       - run: cargo test --locked -p bonsai --features bonsai/runtime_shaders
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: "1"
-          GIT_AUTHOR_NAME: Bonsai CI
-          GIT_AUTHOR_EMAIL: ci@bonsai.invalid
-          GIT_COMMITTER_NAME: Bonsai CI
-          GIT_COMMITTER_EMAIL: ci@bonsai.invalid
 
   core:
     # The GPUI-free crates also build and test on Linux, which is quicker.
