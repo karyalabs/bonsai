@@ -1939,7 +1939,7 @@ impl Render for RunsView {
         let going = self
             .runs
             .iter()
-            .filter(|run| run.state == CheckState::Pending)
+            .filter(|run| run.state == CheckState::Pending && !run.awaiting_approval)
             .count();
         let body = match &self.status {
             Status::Loading if self.runs.is_empty() => Self::placeholder(
