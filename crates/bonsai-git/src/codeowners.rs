@@ -62,6 +62,33 @@ impl CodeOwners {
             .map_or(&[], |rule| &rule.owners)
     }
 
+    /// The people who own any of `paths`, by username, in the order they
+    /// are first named: not teams (`@org/team`) or email addresses, and not
+    /// `author`.
+    #[must_use]
+    pub fn people<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+        author: &str,
+    ) -> Vec<String> {
+        let mut people: Vec<String> = Vec::new();
+        for path in paths {
+            for owner in self.owners(path) {
+                let Some(name) = owner.strip_prefix('@') else {
+                    continue;
+                };
+                if name.contains('/')
+                    || name.eq_ignore_ascii_case(author)
+                    || people.iter().any(|p| p.eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                people.push(name.to_owned());
+            }
+        }
+        people
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
@@ -183,6 +210,16 @@ src/**/test_*.py @qa
     #[test]
     fn a_rule_with_no_owners_leaves_files_unowned() {
         assert_eq!(owners("server/generated/api.go"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn people_are_the_owners_of_the_files_without_teams_or_the_author() {
+        let rules = CodeOwners::parse(FILE);
+        assert_eq!(
+            rules.people(["server/main.go", "README.md", "web/app.js", "x.md"], "Ada"),
+            ["grace", "web-team"]
+        );
+        assert_eq!(rules.people(["README.md"], "grace"), ["ada"]);
     }
 
     #[test]

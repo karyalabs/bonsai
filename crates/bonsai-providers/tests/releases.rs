@@ -416,7 +416,7 @@ fn github_never_sends_the_token_to_another_upload_host() {
 }
 
 #[test]
-fn gitea_uploads_assets_as_multipart_and_gitlab_does_not() {
+fn gitea_uploads_assets_as_multipart() {
     let client = Recorded::new(vec![(
         Method::Post,
         "https://codeberg.org/api/v1/repos/ada/engine/releases/71/assets?name=Bonsai%201.2.dmg",
@@ -437,12 +437,68 @@ fn gitea_uploads_assets_as_multipart_and_gitlab_does_not() {
     assert!(sent.body.windows(4).any(|w| w == [0, 159, 146, 150]));
     let head = String::from_utf8_lossy(&sent.body[..200.min(sent.body.len())]).into_owned();
     assert!(head.contains(r#"name="attachment"; filename="Bonsai 1.2.dmg""#));
+}
 
-    let none = Recorded::new(Vec::new());
-    let gitlab = GitLab::new(&none);
-    assert!(!gitlab.can_upload_release_assets());
-    assert!(
-        block_on(gitlab.upload_release_asset("t", "a/b", &published(None), upload("gitlab")))
-            .is_err()
+#[test]
+fn gitlab_uploads_assets_to_the_package_registry_and_links_them() {
+    let package = "https://gitlab.com/api/v4/projects/team%2Fengine/packages/generic/engine/v1.2.0/Bonsai-1.2.dmg";
+    let client = Recorded::new(vec![
+        (
+            Method::Put,
+            package,
+            json(201, r#"{"message":"201 Created"}"#),
+        ),
+        (
+            Method::Post,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/releases/v1.2.0/assets/links",
+            json(
+                201,
+                &format!(
+                    r#"{{"id":2,"name":"Bonsai 1.2.dmg","url":"{package}","direct_asset_url":"https://gitlab.com/team/engine/-/releases/v1.2.0/downloads/Bonsai-1.2.dmg","link_type":"package"}}"#
+                ),
+            ),
+        ),
+    ]);
+    let gitlab = GitLab::new(&client);
+    assert!(gitlab.can_upload_release_assets());
+    let file = upload("gitlab");
+    // GitLab releases have no id; the tag names them.
+    let asset =
+        block_on(gitlab.upload_release_asset("t", "team/engine", &published(None), file.clone()))
+            .unwrap();
+    assert_eq!(asset.name, "Bonsai 1.2.dmg");
+    assert_eq!(asset.url, package);
+    let sent = client.requests();
+    assert_eq!(sent[0].body, ASSET_BYTES.to_vec());
+    assert_eq!(
+        sent[0].header_value("Content-Type"),
+        Some("application/x-apple-diskimage")
     );
+    let link: serde_json::Value = serde_json::from_slice(&sent[1].body).unwrap();
+    assert_eq!(
+        link,
+        serde_json::json!({"name": "Bonsai 1.2.dmg", "url": package, "link_type": "package"})
+    );
+    assert!(client.finished());
+    let _ = std::fs::remove_dir_all(file.path.parent().unwrap());
+}
+
+#[test]
+fn gitlab_streams_assets_from_disk() {
+    let client = Streaming::default();
+    let file = upload("gitlab-stream");
+    // Only the package upload is a file; the link after it is not streamed,
+    // so this client fails it.
+    let _ = block_on(GitLab::new(&client).upload_release_asset(
+        "t",
+        "team/engine",
+        &published(None),
+        file.clone(),
+    ));
+    let _ = std::fs::remove_dir_all(file.path.parent().unwrap());
+    let sent = client.0.lock().unwrap().clone();
+    assert_eq!(sent[0].method, Method::Put);
+    assert_eq!(sent[0].body.len(), 0);
+    assert!(matches!(sent[0].file, Some(FileBody::Raw(_))));
+    assert_eq!(sent[0].header_value("Authorization"), Some("Bearer t"));
 }

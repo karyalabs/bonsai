@@ -258,7 +258,10 @@ first remote, `origin` first, on a host with a signed-in account. The
 Welcome screen also lists an account's open pull requests across every
 repository: Review Requests (waiting for its review) and Your Pull Requests
 (ones it opened), on GitHub, GitLab and Gitea; Open goes to one in a local
-clone.
+clone. New Pull Request can also ask for reviewers (the code owners of the
+files the branch changes first), assign it, label it and put it in a
+milestone, as far as the provider allows; they are set right after it
+opens, and any that don't apply are named with Try Again.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
 
 **Merge blocker**:

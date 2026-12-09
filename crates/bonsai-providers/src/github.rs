@@ -2044,6 +2044,8 @@ impl<C: HttpClient> Provider for GitHub<C> {
         &'a self,
         token: &'a str,
         full_name: &'a str,
+        _: ItemKind,
+        _: u64,
         id: &'a str,
         content: &'a str,
         me: &'a str,
