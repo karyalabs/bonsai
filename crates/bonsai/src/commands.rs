@@ -188,7 +188,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     command!(ShowFiles, "view.files", "Show Files", "View", keys: ["secondary-6"], menu: Some(MenuPlacement::View), palette: true, keywords: ["explorer", "browse", "tree", "tracked"]),
     command!(GoToFile, "view.go-to-file", "Go to File…", "View", keys: ["secondary-p"], menu: Some(MenuPlacement::View), palette: true, keywords: ["open", "find", "quick open", "jump", "path"]),
     command!(ShowCompare, "view.compare", "Compare Branches", "View", keys: ["secondary-8"], menu: Some(MenuPlacement::View), palette: true, keywords: ["diff", "ahead", "behind", "branches", "range"]),
-    command!(ShowReflog, "view.reflog", "Recover Lost Commits (Reflog)", "View", keys: ["secondary-7"], menu: Some(MenuPlacement::View), palette: true, keywords: ["recover", "lost commits", "undo", "restore", "reset"]),
+    command!(ShowReflog, "view.reflog", "Recover Lost Commits", "View", keys: ["secondary-7"], menu: Some(MenuPlacement::View), palette: true, keywords: ["reflog", "recover", "lost commits", "undo", "restore", "reset"]),
     command!(ShowInsights, "view.insights", "Show Insights", "View", keys: ["secondary-9"], menu: Some(MenuPlacement::View), palette: true, keywords: ["stats", "statistics", "contributors", "authors", "activity", "heatmap", "churn"]),
     command!(ShowTools, "view.tools", "Show All Tools", "View", keys: ["secondary-shift-k"], menu: Some(MenuPlacement::View), palette: true, keywords: ["features", "everything", "more", "utilities", "advanced", "what can"]),
     command!(ShowActivity, "view.activity", "Show Command Log", "View", keys: ["secondary-3"], menu: Some(MenuPlacement::View), palette: true, keywords: ["log", "commands", "output", "errors"]),

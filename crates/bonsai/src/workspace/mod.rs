@@ -670,8 +670,14 @@ impl Workspace {
                     cx.notify();
                 });
             let history_target = history.downgrade();
+            let stash_refs = refs.downgrade();
             let diff_events = cx.subscribe(&diff, move |this, _, event: &DiffPaneEvent, cx| {
                 match event {
+                    DiffPaneEvent::ApplyStash { stash, drop } => {
+                        let _ =
+                            stash_refs.update(cx, |refs, cx| refs.apply_stash(stash, *drop, cx));
+                        return;
+                    }
                     DiffPaneEvent::ShowInHistory(oid) => {
                         let _ = history_target.update(cx, |history, cx| history.reveal(oid, cx));
                     }
@@ -726,8 +732,14 @@ impl Workspace {
                                     .map_or((None, SharedString::default()), |(oid, summary)| {
                                         (Some(DiffTarget::Commit(oid)), summary)
                                     });
-                                let _ =
-                                    reflog_diff.update(cx, |diff, cx| diff.show(target, title, cx));
+                                let _ = reflog_diff.update(cx, |diff, cx| {
+                                    diff.show_with(
+                                        target,
+                                        title,
+                                        Some(crate::diff_pane::NOTHING_IN_REFLOG),
+                                        cx,
+                                    );
+                                });
                             }
                         }
                         ReflogEvent::ShowInHistory(oid) => {
@@ -4122,7 +4134,7 @@ impl Workspace {
                 .bg(c.background)
                 .when(available, |this| {
                     this.cursor_pointer()
-                        .hover(|this| this.bg(c.accent).border_color(c.ring))
+                        .hover(|this| this.bg(c.muted).border_color(c.input))
                 })
                 .when(!available, |this| this.opacity(0.5))
                 .child(

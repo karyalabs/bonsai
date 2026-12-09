@@ -30,6 +30,11 @@ const SUMMARY_HARD_LIMIT: usize = 72;
 const RECENT_MESSAGES: usize = 10;
 const RECENT_AUTHORS: usize = 12;
 
+/// Why Commit can't act yet; shown as its tooltip.
+const NEEDS_STAGED: &str = "Stage a file to commit";
+const NEEDS_SUMMARY: &str = "Write a summary to commit";
+const NEEDS_TEMPLATE: &str = "Fill in the commit template to commit";
+
 /// A message with Git's comment lines removed and spacing trimmed, as
 /// `--cleanup=strip` leaves it.
 #[must_use]
@@ -803,14 +808,27 @@ impl CommitComposer {
             Some("Committing…")
         } else if self.checking.is_some() {
             Some("Checking the changes…")
-        } else if self.summary.read(cx).value().trim().is_empty() {
-            Some("Write a summary to commit.")
-        } else if self.is_template(cx) {
-            Some("Fill in the commit template to commit.")
         } else if !self.amend && self.staged_count(cx) == 0 && self.tracked_count(cx) == 0 {
-            Some("Stage the new files to commit them.")
+            Some(NEEDS_STAGED)
+        } else if self.summary.read(cx).value().trim().is_empty() {
+            Some(NEEDS_SUMMARY)
+        } else if self.is_template(cx) {
+            Some(NEEDS_TEMPLATE)
         } else {
             None
+        }
+    }
+
+    /// What a click on Commit does: commits when it can; when only the
+    /// message is missing, puts the cursor in the summary; otherwise
+    /// nothing. Never commits while anything blocks it.
+    fn commit_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.blocker(cx) {
+            None => self.commit(cx),
+            Some(NEEDS_SUMMARY | NEEDS_TEMPLATE) => {
+                self.summary.update(cx, |input, cx| input.focus(window, cx));
+            }
+            Some(_) => {}
         }
     }
 
@@ -1533,14 +1551,32 @@ impl Render for CommitComposer {
                             .child(
                                 div()
                                     .id("composer.commit.tip")
-                                    .child(
+                                    .debug_selector(|| "composer.commit".into())
+                                    .child({
+                                        let theme = theme.clone();
                                         Button::new("composer.commit")
+                                            // Not `disabled`: a click on the
+                                            // inactive button still focuses
+                                            // the summary. The name says
+                                            // it's unavailable instead.
+                                            .when_some(blocker, |button, blocker| {
+                                                button
+                                                    .aria_label(format!(
+                                                        "{label}, unavailable: {blocker}"
+                                                    ))
+                                                    .style_with(move |button| {
+                                                        crate::ui::inactive_primary(
+                                                            button,
+                                                            ButtonSize::Default,
+                                                            &theme,
+                                                        )
+                                                    })
+                                            })
                                             .label(label)
-                                            .disabled(blocker.is_some())
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.commit(cx)),
-                                            ),
-                                    )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.commit_clicked(window, cx);
+                                            }))
+                                    })
                                     .tooltip(move |_, cx| {
                                         text_tooltip(
                                             blocker
@@ -1556,24 +1592,34 @@ impl Render for CommitComposer {
                             )
                             .child({
                                 let theme = theme.clone();
-                                let disabled = blocker.is_some();
+                                let inactive = blocker.is_some();
                                 Menu::new(&self.commit_menu, "More commit options")
-                                    .disabled(disabled)
+                                    .disabled(inactive)
                                     .trigger_style_with(move |button| {
-                                        style_button(
-                                            button,
-                                            disabled,
-                                            ButtonVariant::Default,
-                                            ButtonSize::IconSm,
-                                            &theme,
-                                        )
+                                        if inactive {
+                                            crate::ui::inactive_primary(
+                                                button,
+                                                ButtonSize::IconSm,
+                                                &theme,
+                                            )
+                                        } else {
+                                            style_button(
+                                                button,
+                                                false,
+                                                ButtonVariant::Default,
+                                                ButtonSize::IconSm,
+                                                &theme,
+                                            )
+                                        }
                                         .ml(px(1.))
                                     })
-                                    .trigger(
-                                        lucide(LucideIcon::ChevronDown)
-                                            .size(px(14.))
-                                            .text_color(c.primary_foreground),
-                                    )
+                                    .trigger(lucide(LucideIcon::ChevronDown).size(px(14.)).text_color(
+                                        if inactive {
+                                            c.accent_foreground
+                                        } else {
+                                            c.primary_foreground
+                                        },
+                                    ))
                             }),
                     ),
             )
@@ -1775,6 +1821,88 @@ mod tests {
         assert!(last(dir.path()).starts_with("Add a"));
     }
 
+    /// Clicks the Commit button where it's drawn, as a pointer would.
+    fn click_commit(cx: &mut gpui_kit::VisualTestContext) {
+        let bounds = cx
+            .debug_bounds("composer.commit")
+            .expect("the Commit button is drawn");
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn the_inactive_commit_button_never_commits(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let repository =
+            Repository::init(&Git::locate(None).unwrap(), dir.path(), Some("main")).unwrap();
+        git(dir.path(), &["config", "user.name", "Ada Lovelace"]);
+        git(dir.path(), &["config", "user.email", "ada@example.com"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        // Only a new file: nothing staged, nothing tracked to commit.
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository.clone(), false, cx));
+        let (composer, cx) =
+            cx.add_window_view(|window, cx| CommitComposer::new(model.clone(), window, cx));
+        cx.run_until_parked();
+        let summary_focused = |composer: &Entity<CommitComposer>,
+                               cx: &mut gpui_kit::VisualTestContext| {
+            composer.update_in(cx, |composer, window, cx| {
+                composer
+                    .summary
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
+        };
+        let committed = || {
+            let g = Git::locate(None).unwrap();
+            g.run(
+                &g.command(["rev-parse", "--verify", "-q", "HEAD"])
+                    .cwd(dir.path()),
+            )
+            .is_ok_and(|output| !output.stdout_lossy().trim().is_empty())
+        };
+
+        // Nothing staged: the click does nothing, even with a summary.
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_message("Add a", window, cx);
+            window.blur(cx);
+            assert_eq!(composer.blocker(cx), Some(NEEDS_STAGED));
+        });
+        click_commit(cx);
+        assert!(!committed());
+        assert!(!summary_focused(&composer, cx));
+        composer.read_with(cx, |composer, cx| {
+            assert_eq!(composer.message(cx), "Add a");
+            assert!(composer.checking.is_none() && composer.pending.is_none());
+        });
+
+        // Staged but no summary: the click puts the cursor in the summary.
+        git(dir.path(), &["add", "a.txt"]);
+        model.update(cx, RepositoryModel::refresh);
+        cx.run_until_parked();
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_message("", window, cx);
+            window.blur(cx);
+            assert_eq!(composer.blocker(cx), Some(NEEDS_SUMMARY));
+        });
+        click_commit(cx);
+        assert!(!committed());
+        assert!(summary_focused(&composer, cx));
+
+        // Ready: the same button commits.
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_message("Add a", window, cx);
+            assert_eq!(composer.blocker(cx), None);
+        });
+        click_commit(cx);
+        assert!(committed());
+        assert_eq!(repository.recent_messages(1).unwrap(), ["Add a"]);
+    }
+
     #[gpui_kit::test]
     fn undoing_a_commit_brings_its_message_back(cx: &mut TestAppContext) {
         cx.update(crate::ui::theme::init);
@@ -1845,10 +1973,7 @@ mod tests {
         assert_eq!(snapshot.changes[0].path, std::path::PathBuf::from(".env"));
         composer.update_in(cx, |composer, window, cx| {
             composer.set_message("Again", window, cx);
-            assert_eq!(
-                composer.blocker(cx),
-                Some("Stage the new files to commit them.")
-            );
+            assert_eq!(composer.blocker(cx), Some(NEEDS_STAGED));
         });
     }
 
@@ -2062,10 +2187,7 @@ mod tests {
 
         composer.read_with(cx, |composer, cx| {
             assert_eq!(composer.message(cx), "Area:\n\n# Why?");
-            assert_eq!(
-                composer.blocker(cx),
-                Some("Fill in the commit template to commit.")
-            );
+            assert_eq!(composer.blocker(cx), Some(NEEDS_TEMPLATE));
         });
         composer.update_in(cx, |composer, window, cx| {
             composer.set_message("Mill: add a\n\n# Why?\nIt grinds.", window, cx);
