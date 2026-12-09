@@ -145,7 +145,14 @@ impl RebaseSheet {
             .detach();
         }
         let repository = model.read(cx).repository().clone();
-        let me = cx.background_spawn(async move { repository.author_identity().ok() });
+        // Only an identity the sheet would take, so Use Mine never fills
+        // in one it then refuses.
+        let me = cx.background_spawn(async move {
+            repository
+                .author_identity()
+                .ok()
+                .filter(|me| is_identity(me))
+        });
         cx.spawn(async move |this, cx| {
             let me = me.await;
             let _ = this.update(cx, |this, cx| {

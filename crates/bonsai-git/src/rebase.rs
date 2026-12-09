@@ -75,7 +75,8 @@ impl RebaseStep {
 /// Whether `text` is a date Git reads the same everywhere:
 /// `YYYY-MM-DD HH:MM`, optional `:SS`, then an optional zone such as
 /// `+0100`, `-05:00` or `Z` (none means this Mac's zone). A `T` may stand
-/// for the space, as in ISO 8601.
+/// for the space, as in ISO 8601. The day must exist, and the year be
+/// from 1971 to 2099, which Git can store.
 #[must_use]
 pub fn is_commit_date(text: &str) -> bool {
     fn number(text: &str, digits: usize, max: u32) -> bool {
@@ -93,13 +94,22 @@ pub fn is_commit_date(text: &str) -> bool {
     else {
         return false;
     };
-    if !number(year, 4, 9999)
-        || year < "1970"
-        || !number(month, 2, 12)
-        || month == "00"
-        || !number(date, 2, 31)
-        || date == "00"
-    {
+    // Git's dates run from after the epoch (in any zone) to 2099.
+    if !number(year, 4, 2099) || year < "1971" || !number(month, 2, 12) || month == "00" {
+        return false;
+    }
+    let (Ok(y), Ok(m)) = (year.parse::<u32>(), month.parse::<u32>()) else {
+        return false;
+    };
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    // Git rolls 30 February over into March rather than refusing it.
+    if !number(date, 2, days) || date == "00" {
         return false;
     }
     let rest = rest.trim_start();
@@ -122,8 +132,12 @@ pub fn is_commit_date(text: &str) -> bool {
     let Some(offset) = zone.strip_prefix(['+', '-']) else {
         return false;
     };
-    let offset = offset.replace(':', "");
-    offset.len() == 4 && number(&offset[..2], 2, 14) && number(&offset[2..], 2, 59)
+    let (hours, minutes) = match offset.split_once(':') {
+        Some(parts) => parts,
+        None if offset.len() == 4 => offset.split_at(2),
+        None => return false,
+    };
+    number(hours, 2, 14) && number(minutes, 2, 59)
 }
 
 /// Lines up `fixup! …` and `squash! …` commits under the commits they
