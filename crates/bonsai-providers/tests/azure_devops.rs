@@ -1,0 +1,908 @@
+//! Azure DevOps Services against recorded API answers, shaped like the
+//! samples in Microsoft's REST 7.1 reference.
+
+mod recorded;
+
+use bonsai_providers::{
+    AzureDevOps, CheckState, Error, FileChange, ItemEdit, ItemKind, ItemQuery, ItemState,
+    LineTarget, MergeMethod, Method, NewIssue, NewPullRequest, Provider, ProviderKind,
+    RepositoryQuery, StateFilter, Verdict,
+};
+use futures::executor::block_on;
+use recorded::{Recorded, json};
+
+const REPO: &str = "fabrikam/Fiber%20Cloud/_apis/git/repositories/app";
+const FULL: &str = "fabrikam/Fiber Cloud/app";
+
+fn api(path: &str) -> String {
+    format!("https://dev.azure.com/{REPO}{path}")
+}
+
+const ME: &str = r#"{"authenticatedUser":{"id":"d6245f20-2af8-44f4-9451-8107cb2767db","descriptor":"Microsoft.IdentityModel.Claims.ClaimsIdentity;ada@fabrikam.com","providerDisplayName":"Ada Lovelace","isActive":true,"properties":{"Account":{"$type":"System.String","$value":"ada@fabrikam.com"}}},"instanceId":"e22ddea7-989e-455d-b46a-67e991b04714","deploymentType":"hosted"}"#;
+
+fn pull(id: u64, title: &str, status: &str, draft: bool) -> String {
+    format!(
+        r#"{{"repository":{{"id":"3411ebc1-d5aa-464f-9615-0b527bc66719","name":"app","project":{{"id":"a7573007","name":"Fiber Cloud"}}}},"pullRequestId":{id},"codeReviewId":{id},"status":"{status}","isDraft":{draft},"createdBy":{{"id":"d6245f20","displayName":"Normal Paulk","uniqueName":"paulk@fabrikam.com","imageUrl":"https://dev.azure.com/fabrikam/_api/_common/identityImage?id=d6245f20"}},"creationDate":"2026-11-01T16:28:08.8900118Z","title":"{title}","description":"Adding a new feature","sourceRefName":"refs/heads/npaulk/my_work","targetRefName":"refs/heads/main","mergeStatus":"succeeded","lastMergeSourceCommit":{{"commitId":"ae875f124fe5c625664fae12af26cc294ed1575f"}},"reviewers":[{{"vote":10,"id":"d6245f20","displayName":"Normal Paulk","uniqueName":"paulk@fabrikam.com"}},{{"vote":0,"id":"19d9411e","displayName":"Johnnie McLeod","uniqueName":"mcleod@fabrikam.com"}}],"labels":[{{"id":"1","name":"backend","active":true}}],"url":"https://dev.azure.com/fabrikam/_apis/git/repositories/3411ebc1/pullRequests/{id}","supportsIterations":true}}"#
+    )
+}
+
+#[test]
+fn signs_in_and_lists_the_organizations_repositories() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://dev.azure.com/fabrikam/_apis/connectionData",
+            json(200, ME),
+        ),
+        (
+            Method::Get,
+            "https://dev.azure.com/fabrikam/_apis/git/repositories?api-version=7.1",
+            json(
+                200,
+                r#"{"count":3,"value":[{"id":"5febef5a","name":"AnotherRepository","project":{"id":"6ce954b1","name":"Fabrikam-Fiber-Git","state":"wellFormed","visibility":"private"},"remoteUrl":"https://fabrikam@dev.azure.com/fabrikam/Fabrikam-Fiber-Git/_git/AnotherRepository","sshUrl":"git@ssh.dev.azure.com:v3/fabrikam/Fabrikam-Fiber-Git/AnotherRepository","webUrl":"https://dev.azure.com/fabrikam/Fabrikam-Fiber-Git/_git/AnotherRepository"},{"id":"278d5cd2","name":"Fabrikam-Fiber-Git","project":{"id":"6ce954b1","name":"Fabrikam-Fiber-Git","state":"wellFormed","visibility":"public"},"defaultBranch":"refs/heads/master","remoteUrl":"https://dev.azure.com/fabrikam/_git/Fabrikam-Fiber-Git"},{"id":"66efb083","name":"Old","project":{"id":"281f9a5b","name":"TestGit"},"isDisabled":true}]}"#,
+            ),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com/Fabrikam");
+    let account = block_on(azure.current_user("pat")).unwrap();
+    assert_eq!(account.kind, ProviderKind::AzureDevOps);
+    assert_eq!(account.host, "dev.azure.com");
+    assert_eq!(account.api_url, "https://dev.azure.com/fabrikam");
+    assert_eq!(account.username, "ada@fabrikam.com");
+    assert_eq!(account.display_name.as_deref(), Some("Ada Lovelace"));
+    assert_eq!(azure.git_username(&account), "fabrikam");
+    // Basic auth with an empty user name: base64(":pat").
+    assert_eq!(
+        client.requests()[0].header_value("Authorization"),
+        Some("Basic OnBhdA==")
+    );
+
+    let page = block_on(azure.repositories(
+        "pat",
+        &RepositoryQuery {
+            search: "fiber".into(),
+            cursor: None,
+        },
+    ))
+    .unwrap();
+    let names: Vec<_> = page.items.iter().map(|r| r.full_name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "fabrikam/Fabrikam-Fiber-Git/AnotherRepository",
+            "fabrikam/Fabrikam-Fiber-Git/Fabrikam-Fiber-Git"
+        ]
+    );
+    assert!(page.items[0].private);
+    assert!(!page.items[1].private);
+    assert_eq!(page.items[1].default_branch.as_deref(), Some("master"));
+    assert_eq!(
+        page.items[1].web_url,
+        "https://dev.azure.com/fabrikam/Fabrikam-Fiber-Git/_git/Fabrikam-Fiber-Git"
+    );
+    assert_eq!(page.next, None);
+    assert!(client.finished());
+}
+
+#[test]
+fn needs_an_organization_and_a_token_it_takes() {
+    let client = Recorded::new(vec![(
+        Method::Get,
+        "https://dev.azure.com/fabrikam/_apis/connectionData",
+        json(203, "<html>Sign in</html>"),
+    )]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com/fabrikam");
+    assert!(matches!(
+        block_on(azure.current_user("bad")),
+        Err(Error::Unauthorized(_))
+    ));
+    // Azure DevOps answers a request it can't place as Anonymous.
+    let client = Recorded::new(vec![(
+        Method::Get,
+        "https://dev.azure.com/fabrikam/_apis/connectionData",
+        json(
+            200,
+            r#"{"authenticatedUser":{"id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","providerDisplayName":"Anonymous","properties":{"Account":{"$type":"System.String","$value":"Anonymous"}}}}"#,
+        ),
+    )]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com/fabrikam");
+    assert!(matches!(
+        block_on(azure.current_user("bad")),
+        Err(Error::Unauthorized(_))
+    ));
+    let bare = AzureDevOps::new(&client, "dev.azure.com");
+    assert!(matches!(
+        block_on(bare.repositories("pat", &RepositoryQuery::default())),
+        Err(Error::Rejected(_))
+    ));
+}
+
+#[test]
+fn lists_pull_requests_by_state() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &api("/pullrequests?searchCriteria.status=active&$top=50&$skip=0&api-version=7.1"),
+            json(
+                200,
+                &format!(
+                    r#"{{"value":[{},{}],"count":2}}"#,
+                    pull(22, "A new feature", "active", false),
+                    pull(21, "Tabs", "active", true)
+                ),
+            ),
+        ),
+        (
+            Method::Get,
+            &api("/pullrequests?searchCriteria.status=all&$top=50&$skip=0&api-version=7.1"),
+            json(
+                200,
+                &format!(
+                    r#"{{"value":[{},{},{}],"count":3}}"#,
+                    pull(22, "A new feature", "active", false),
+                    pull(20, "Done", "completed", false),
+                    pull(19, "Dropped", "abandoned", false)
+                ),
+            ),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let open = block_on(azure.pull_requests("pat", FULL, &ItemQuery::default())).unwrap();
+    let first = &open.items[0];
+    assert_eq!(first.number, 22);
+    assert_eq!(first.state, ItemState::Open);
+    assert_eq!(open.items[1].state, ItemState::Draft);
+    assert_eq!(first.head, "npaulk/my_work");
+    assert_eq!(first.base, "main");
+    assert_eq!(
+        first.head_sha.as_deref(),
+        Some("ae875f124fe5c625664fae12af26cc294ed1575f")
+    );
+    assert_eq!(first.author.name(), "Normal Paulk");
+    assert_eq!(first.reviewers, ["mcleod@fabrikam.com"]);
+    assert_eq!(first.labels[0].name, "backend");
+    assert_eq!(
+        first.web_url,
+        "https://dev.azure.com/fabrikam/Fiber%20Cloud/_git/app/pullrequest/22"
+    );
+    assert_eq!(open.next, None);
+
+    let closed = block_on(azure.pull_requests(
+        "pat",
+        FULL,
+        &ItemQuery {
+            state: StateFilter::Closed,
+            cursor: None,
+        },
+    ))
+    .unwrap();
+    let states: Vec<_> = closed.items.iter().map(|p| p.state).collect();
+    assert_eq!(states, [ItemState::Merged, ItemState::Closed]);
+    assert!(client.finished());
+}
+
+const THREADS: &str = r#"{"value":[
+ {"id":146,"publishedDate":"2026-11-01T16:30:41.123Z","comments":[{"id":1,"parentCommentId":0,"author":{"id":"41113706","displayName":"[DefaultCollection]\\Project Collection Service Accounts","isContainer":true},"content":"The pull request is mergable.","publishedDate":"2026-11-01T16:30:41.123Z","commentType":"system"}],"threadContext":null,"properties":{},"isDeleted":false},
+ {"id":147,"publishedDate":"2026-11-01T16:30:48.91Z","comments":[{"id":1,"parentCommentId":0,"author":{"id":"d6245f20","displayName":"Normal Paulk","uniqueName":"paulk@fabrikam.com"},"content":"This new feature looks good!","publishedDate":"2026-11-01T16:30:48.91Z","commentType":"text","usersLiked":[]}],"status":"active","threadContext":null,"isDeleted":false},
+ {"id":148,"publishedDate":"2026-11-01T16:30:50.083Z","comments":[{"id":1,"parentCommentId":0,"author":{"id":"d6245f20","displayName":"Normal Paulk","uniqueName":"paulk@fabrikam.com"},"content":"Should we add a comment about what this value means?","publishedDate":"2026-11-01T16:30:50.083Z","commentType":"text"},{"id":2,"parentCommentId":1,"author":{"id":"d6245f20","displayName":"Normal Paulk"},"publishedDate":"2026-11-01T16:30:51.383Z","isDeleted":true,"commentType":"text"}],"status":"fixed","threadContext":{"filePath":"/src/new_feature.cpp","rightFileStart":{"line":5,"offset":1},"rightFileEnd":{"line":5,"offset":13}},"isDeleted":false}
+],"count":3}"#;
+
+#[test]
+fn reads_the_conversation_and_line_comments_from_threads() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &api("/pullRequests/22/threads?api-version=7.1"),
+            json(200, THREADS),
+        ),
+        (
+            Method::Get,
+            &api("/pullRequests/22/threads?api-version=7.1"),
+            json(200, THREADS),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let comments = block_on(azure.comments("pat", FULL, ItemKind::PullRequest, 22)).unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].body, "This new feature looks good!");
+    assert_eq!(comments[0].author.username, "paulk@fabrikam.com");
+    assert_eq!(comments[0].id, "147/1");
+
+    let lines = block_on(azure.line_comments("pat", FULL, 22)).unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].path, "src/new_feature.cpp");
+    assert_eq!(lines[0].line, Some(5));
+    assert_eq!(lines[0].start_line, None);
+    assert_eq!(lines[0].thread, "148");
+    assert!(lines[0].resolved);
+    assert!(client.finished());
+}
+
+#[test]
+fn comments_reviews_and_resolves() {
+    let thread = r#"{"id":149,"publishedDate":"2026-11-02T10:00:00Z","comments":[{"id":1,"parentCommentId":0,"author":{"displayName":"Ada Lovelace","uniqueName":"ada@fabrikam.com"},"content":"Rename this?","publishedDate":"2026-11-02T10:00:00Z","commentType":"text"}],"status":"active","threadContext":{"filePath":"/src/a.rs","rightFileStart":{"line":7,"offset":1},"rightFileEnd":{"line":7,"offset":1}},"isDeleted":false}"#;
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            &api("/pullRequests/22/threads?api-version=7.1"),
+            json(200, thread),
+        ),
+        (
+            Method::Post,
+            &api("/pullRequests/22/threads/149/comments?api-version=7.1"),
+            json(
+                200,
+                r#"{"id":2,"parentCommentId":1,"author":{"displayName":"Ada Lovelace"},"content":"Good idea","publishedDate":"2026-11-02T10:01:00Z","commentType":"text"}"#,
+            ),
+        ),
+        (
+            Method::Patch,
+            &api("/pullRequests/22/threads/149?api-version=7.1"),
+            json(200, thread),
+        ),
+        (
+            Method::Get,
+            "https://dev.azure.com/fabrikam/_apis/connectionData",
+            json(200, ME),
+        ),
+        (
+            Method::Put,
+            &api("/pullRequests/22/reviewers/d6245f20-2af8-44f4-9451-8107cb2767db?api-version=7.1"),
+            json(
+                200,
+                r#"{"vote":-5,"id":"d6245f20-2af8-44f4-9451-8107cb2767db"}"#,
+            ),
+        ),
+        (
+            Method::Post,
+            &api("/pullRequests/22/threads?api-version=7.1"),
+            json(200, thread),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let target = LineTarget {
+        path: "src/a.rs".into(),
+        old_path: None,
+        old_line: None,
+        new_line: Some(7),
+    };
+    let added =
+        block_on(azure.add_line_comment("pat", FULL, 22, "abc", &target, "Rename this?")).unwrap();
+    assert_eq!(added.thread, "149");
+    assert_eq!(added.line, Some(7));
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
+    assert_eq!(sent["threadContext"]["filePath"], "/src/a.rs");
+    assert_eq!(sent["threadContext"]["rightFileStart"]["line"], 7);
+    assert_eq!(sent["comments"][0]["commentType"], 1);
+
+    let reply = block_on(azure.reply_to_thread("pat", FULL, 22, "149", "Good idea")).unwrap();
+    assert_eq!(reply.id, "149/2");
+    block_on(azure.set_thread_resolved("pat", FULL, 22, "149", true)).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[2].body).unwrap();
+    assert_eq!(sent["status"], "fixed");
+
+    block_on(azure.review("pat", FULL, 22, Verdict::RequestChanges, "Needs tests")).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[4].body).unwrap();
+    assert_eq!(sent["vote"], -5);
+    assert!(client.finished());
+}
+
+#[test]
+fn opens_completes_and_abandons() {
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            &api("/pullrequests?api-version=7.1"),
+            json(200, &pull(23, "Tabs", "active", true)),
+        ),
+        (
+            Method::Get,
+            &api("/pullRequests/23?api-version=7.1"),
+            json(200, &pull(23, "Tabs", "active", false)),
+        ),
+        (
+            Method::Patch,
+            &api("/pullRequests/23?api-version=7.1"),
+            json(200, &pull(23, "Tabs", "completed", false)),
+        ),
+        (
+            Method::Patch,
+            &api("/pullRequests/24?api-version=7.1"),
+            json(200, &pull(24, "Other", "abandoned", false)),
+        ),
+        (
+            Method::Get,
+            &api("/pullRequests/25?api-version=7.1"),
+            json(200, &pull(25, "Clash", "active", false)),
+        ),
+        (
+            Method::Patch,
+            &api("/pullRequests/25?api-version=7.1"),
+            json(
+                200,
+                &pull(25, "Clash", "active", false).replace(
+                    r#""mergeStatus":"succeeded""#,
+                    r#""mergeStatus":"conflicts","mergeFailureMessage":"The merge has conflicts.""#,
+                ),
+            ),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let new = NewPullRequest {
+        title: "Tabs".into(),
+        body: "Adds tabs".into(),
+        head: "feature/tabs".into(),
+        head_repo: None,
+        base: "main".into(),
+        draft: true,
+    };
+    let created = block_on(azure.create_pull_request("pat", FULL, &new)).unwrap();
+    assert_eq!(created.state, ItemState::Draft);
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
+    assert_eq!(sent["sourceRefName"], "refs/heads/feature/tabs");
+    assert_eq!(sent["targetRefName"], "refs/heads/main");
+    assert_eq!(sent["isDraft"], true);
+
+    block_on(azure.merge_pull_request("pat", FULL, 23, MergeMethod::Squash)).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[2].body).unwrap();
+    assert_eq!(sent["status"], "completed");
+    assert_eq!(sent["completionOptions"]["mergeStrategy"], "squash");
+    assert_eq!(
+        sent["lastMergeSourceCommit"]["commitId"],
+        "ae875f124fe5c625664fae12af26cc294ed1575f"
+    );
+
+    block_on(azure.set_open("pat", FULL, ItemKind::PullRequest, 24, false)).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[3].body).unwrap();
+    assert_eq!(sent["status"], "abandoned");
+
+    assert_eq!(
+        block_on(azure.merge_pull_request("pat", FULL, 25, MergeMethod::Merge)),
+        Err(Error::Rejected("The merge has conflicts.".into()))
+    );
+    assert!(client.finished());
+}
+
+#[test]
+fn reads_changed_files_and_commits() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &api("/pullRequests/22/iterations?api-version=7.1"),
+            json(
+                200,
+                r#"{"value":[{"id":1,"sourceRefCommit":{"commitId":"aaa"}},{"id":2,"sourceRefCommit":{"commitId":"bbb"}}],"count":2}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &api("/pullRequests/22/iterations/2/changes?$top=100&api-version=7.1"),
+            json(
+                200,
+                r#"{"changeEntries":[{"changeTrackingId":1,"changeId":1,"item":{"objectId":"e21e56d1","path":"/new_feature.cpp"},"changeType":"add"},{"changeTrackingId":2,"changeId":2,"item":{"objectId":"5ec0f71f","originalObjectId":"ff93e64a","path":"/src/b.rs"},"changeType":"edit, rename","originalPath":"/src/a.rs"},{"changeTrackingId":3,"changeId":3,"item":{"path":"/old.txt"},"changeType":"delete"}]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &api("/pullRequests/22/commits?$top=100&api-version=7.1"),
+            json(
+                200,
+                r#"{"value":[{"commitId":"bbb","author":{"name":"Normal Paulk","email":"paulk@fabrikam.com","date":"2026-11-02T10:00:00Z"},"comment":"Second\n\nbody"},{"commitId":"aaa","author":{"name":"Normal Paulk","date":"2026-11-01T10:00:00Z"},"comment":"First"}],"count":2}"#,
+            ),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let files = block_on(azure.changed_files("pat", FULL, 22)).unwrap();
+    let summary: Vec<_> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.change, f.old_path.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("new_feature.cpp", FileChange::Added, None),
+            ("src/b.rs", FileChange::Renamed, Some("src/a.rs")),
+            ("old.txt", FileChange::Removed, None),
+        ]
+    );
+    let commits = block_on(azure.pull_commits("pat", FULL, 22)).unwrap();
+    assert_eq!(commits[0].sha, "aaa");
+    assert_eq!(commits[1].title, "Second");
+    assert_eq!(
+        commits[1].web_url.as_deref(),
+        Some("https://dev.azure.com/fabrikam/Fiber%20Cloud/_git/app/commit/bbb")
+    );
+    assert!(client.finished());
+}
+
+const REPO_BODY: &str = r#"{"id":"3411ebc1-d5aa-464f-9615-0b527bc66719","name":"app","project":{"id":"a7573007","name":"Fiber Cloud"},"defaultBranch":"refs/heads/main","remoteUrl":"https://fabrikam@dev.azure.com/fabrikam/Fiber%20Cloud/_git/app"}"#;
+
+const BUILDS: &str = r#"{"count":2,"value":[
+ {"id":301,"buildNumber":"20261102.2","status":"inProgress","queueTime":"2026-11-02T10:00:00Z","sourceBranch":"refs/heads/main","sourceVersion":"bbb","definition":{"id":7,"name":"CI"},"reason":"individualCI","requestedFor":{"displayName":"Normal Paulk"},"triggerInfo":{"ci.message":"Second\n\nbody"},"_links":{"web":{"href":"https://dev.azure.com/fabrikam/a7573007/_build/results?buildId=301"}}},
+ {"id":300,"buildNumber":"20261102.1","status":"completed","result":"failed","queueTime":"2026-11-02T09:00:00Z","sourceBranch":"refs/heads/main","sourceVersion":"aaa","definition":{"id":7,"name":"CI"},"reason":"manual"}
+]}"#;
+
+#[test]
+fn reads_pipelines_as_runs_jobs_and_logs() {
+    let builds = "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/build/builds";
+    let list = format!(
+        "{builds}?repositoryId=3411ebc1-d5aa-464f-9615-0b527bc66719&repositoryType=TfsGit&queryOrder=queueTimeDescending&$top=30&branchName=refs%2Fheads%2Fmain&api-version=7.1"
+    );
+    let checks = format!(
+        "{builds}?repositoryId=3411ebc1-d5aa-464f-9615-0b527bc66719&repositoryType=TfsGit&queryOrder=queueTimeDescending&$top=50&api-version=7.1"
+    );
+    let client = Recorded::new(vec![
+        (Method::Get, &api("?api-version=7.1"), json(200, REPO_BODY)),
+        (Method::Get, &list, json(200, BUILDS)),
+        (
+            Method::Get,
+            &format!("{builds}/300/timeline?api-version=7.1"),
+            json(
+                200,
+                r#"{"id":"8f2e","changeId":12,"records":[{"id":"r2","parentId":"s1","type":"Job","name":"Test","state":"completed","result":"failed","order":2,"log":{"id":9,"type":"Container","url":"x"}},{"id":"r1","parentId":"s1","type":"Job","name":"Build","state":"completed","result":"succeeded","order":1,"log":{"id":5}},{"id":"t1","parentId":"r1","type":"Task","name":"Checkout","state":"completed","result":"succeeded","order":1}]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &format!("{builds}/300/logs/9?api-version=7.1"),
+            bonsai_providers::Response {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"2026-11-02T09:01:00Z ##[error]Tests failed".to_vec(),
+            },
+        ),
+        (Method::Get, &api("?api-version=7.1"), json(200, REPO_BODY)),
+        (Method::Get, &checks, json(200, BUILDS)),
+        (
+            Method::Patch,
+            &format!("{builds}/300?retry=true&api-version=7.1"),
+            json(200, "{}"),
+        ),
+        (
+            Method::Patch,
+            &format!("{builds}/301?api-version=7.1"),
+            json(200, "{}"),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    assert!(azure.can_list_runs());
+    let runs = block_on(azure.ci_runs("pat", FULL, Some("main"))).unwrap();
+    assert_eq!(runs[0].id, 301);
+    assert_eq!(runs[0].title, "Second");
+    assert_eq!(runs[0].state, CheckState::Pending);
+    assert_eq!(runs[0].branch, "main");
+    assert_eq!(runs[0].actor.as_deref(), Some("Normal Paulk"));
+    assert_eq!(runs[1].state, CheckState::Failure);
+    assert_eq!(runs[1].title, "20261102.1");
+    assert_eq!(
+        runs[1].url,
+        "https://dev.azure.com/fabrikam/Fiber%20Cloud/_build/results?buildId=300"
+    );
+
+    let jobs = block_on(azure.ci_run_jobs("pat", FULL, 300)).unwrap();
+    let names: Vec<_> = jobs.iter().map(|j| (j.name.as_str(), j.state)).collect();
+    assert_eq!(
+        names,
+        [
+            ("Build", CheckState::Success),
+            ("Test", CheckState::Failure)
+        ]
+    );
+    assert_eq!(jobs[1].job.as_deref(), Some("9"));
+    let log = block_on(azure.ci_job_log("pat", FULL, 300, "9")).unwrap();
+    assert!(log.contains("Tests failed"));
+    assert_eq!(
+        client.requests()[3].header_value("Accept"),
+        Some("text/plain")
+    );
+
+    let checks = block_on(azure.checks("pat", FULL, "aaa")).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].name, "CI");
+    assert_eq!(checks[0].state, CheckState::Failure);
+
+    block_on(azure.rerun_ci_run("pat", FULL, 300, true)).unwrap();
+    block_on(azure.cancel_ci_run("pat", FULL, 301)).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[7].body).unwrap();
+    assert_eq!(sent["status"], "cancelling");
+    assert!(client.finished());
+}
+
+#[test]
+fn reads_a_pull_requests_checks_from_its_merge_builds_and_statuses() {
+    let builds = "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/build/builds";
+    let query = "repositoryId=3411ebc1-d5aa-464f-9615-0b527bc66719&repositoryType=TfsGit&queryOrder=queueTimeDescending&$top=50";
+    let merge = format!("{builds}?{query}&branchName=refs%2Fpull%2F22%2Fmerge&api-version=7.1");
+    let all = format!("{builds}?{query}&api-version=7.1");
+    // Two runs of the pull request's validation build, newest first, on
+    // merge commits that aren't its head.
+    let merge_builds = r#"{"count":2,"value":[
+ {"id":411,"status":"completed","result":"succeeded","sourceBranch":"refs/pull/22/merge","sourceVersion":"m2","definition":{"id":9,"name":"PR validation"}},
+ {"id":410,"status":"completed","result":"failed","sourceBranch":"refs/pull/22/merge","sourceVersion":"m1","definition":{"id":9,"name":"PR validation"}}
+]}"#;
+    let head_builds = r#"{"count":2,"value":[
+ {"id":402,"status":"inProgress","sourceBranch":"refs/heads/npaulk/my_work","sourceVersion":"ae875f1","definition":{"id":7,"name":"CI"}},
+ {"id":401,"status":"completed","result":"succeeded","sourceBranch":"refs/heads/main","sourceVersion":"other","definition":{"id":8,"name":"Nightly"}}
+]}"#;
+    let statuses = r#"{"value":[
+ {"id":1,"state":"pending","description":"Scanning","context":{"name":"scan","genre":"security"},"creationDate":"2026-11-02T10:00:00Z","targetUrl":"https://scan.example.com/1"},
+ {"id":2,"state":"failed","description":"Found one","context":{"name":"scan","genre":"security"},"creationDate":"2026-11-02T10:05:00Z","targetUrl":"https://scan.example.com/2"},
+ {"id":3,"state":"succeeded","context":{"name":"docs"}}
+],"count":3}"#;
+    let client = Recorded::new(vec![
+        (Method::Get, &api("?api-version=7.1"), json(200, REPO_BODY)),
+        (Method::Get, &merge, json(200, merge_builds)),
+        (Method::Get, &all, json(200, head_builds)),
+        (
+            Method::Get,
+            &api("/pullRequests/22/statuses?api-version=7.1"),
+            json(200, statuses),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let checks = block_on(azure.pull_checks("pat", FULL, 22, "ae875f1")).unwrap();
+    let got: Vec<_> = checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.state, c.url.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "CI",
+                CheckState::Pending,
+                Some("https://dev.azure.com/fabrikam/Fiber%20Cloud/_build/results?buildId=402")
+            ),
+            (
+                "PR validation",
+                CheckState::Success,
+                Some("https://dev.azure.com/fabrikam/Fiber%20Cloud/_build/results?buildId=411")
+            ),
+            ("docs", CheckState::Success, None),
+            (
+                "security/scan",
+                CheckState::Failure,
+                Some("https://scan.example.com/2")
+            ),
+        ]
+    );
+    assert!(client.finished());
+}
+
+const PROJECT: &str = "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis";
+
+/// The project's types: Basic's Issue and Task, and a disabled Epic.
+const TYPES: &str = r#"{"count":3,"value":[
+ {"name":"Issue","referenceName":"Microsoft.VSTS.WorkItemTypes.Issue","isDisabled":false,"states":[{"name":"To Do","color":"b2b2b2","category":"Proposed"},{"name":"Doing","color":"007acc","category":"InProgress"},{"name":"Done","color":"339933","category":"Completed"}]},
+ {"name":"Task","referenceName":"Microsoft.VSTS.WorkItemTypes.Task","isDisabled":false,"states":[{"name":"To Do","color":"b2b2b2","category":"Proposed"},{"name":"Done","color":"339933","category":"Completed"},{"name":"Removed","color":"ffffff","category":"Removed"}]},
+ {"name":"Epic","referenceName":"Microsoft.VSTS.WorkItemTypes.Epic","isDisabled":true,"states":[{"name":"Shelved","color":"ffffff","category":"Completed"}]}
+]}"#;
+
+fn work_item(id: u64, title: &str, state: &str, kind: &str) -> String {
+    format!(
+        r#"{{"id":{id},"rev":3,"fields":{{"System.Id":{id},"System.WorkItemType":"{kind}","System.State":"{state}","System.Title":"{title}","System.CreatedDate":"2026-11-0{id}T09:00:00Z","System.ChangedDate":"2026-11-1{id}T09:00:00Z","System.CommentCount":2,"System.Tags":"auth; mobile","System.CreatedBy":{{"displayName":"Jamal Hartnett","uniqueName":"fabrikamfiber4@hotmail.com","imageUrl":"https://dev.azure.com/fabrikam/_api/_common/identityImage?id=d291b0c4"}},"System.AssignedTo":{{"displayName":"Ada Lovelace","uniqueName":"ada@fabrikam.com"}},"System.Description":"<div>Sign-in loops on <b>iOS</b>.</div>"}},"url":"https://dev.azure.com/fabrikam/_apis/wit/workItems/{id}"}}"#
+    )
+}
+
+#[test]
+fn reads_work_items_as_issues() {
+    let wiql = format!("{PROJECT}/wit/wiql?$top=200&api-version=7.1");
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &format!("{PROJECT}/wit/workitemtypes?api-version=7.1"),
+            json(200, TYPES),
+        ),
+        (
+            Method::Post,
+            &wiql,
+            json(
+                200,
+                r#"{"queryType":"flat","queryResultType":"workItem","asOf":"2026-11-20T10:00:00Z","workItems":[{"id":2,"url":"x"},{"id":1,"url":"x"},{"id":3,"url":"x"}]}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &format!("{PROJECT}/wit/workitems?ids=2,1,3&errorPolicy=omit&api-version=7.1"),
+            // Not in the query's order, and 3 since deleted.
+            json(
+                200,
+                &format!(
+                    r#"{{"count":3,"value":[{},{},null]}}"#,
+                    work_item(1, "Sign-in loops", "Doing", "Issue"),
+                    work_item(2, "Cache avatars", "To Do", "Task")
+                ),
+            ),
+        ),
+        (
+            Method::Get,
+            &format!(
+                "{PROJECT}/wit/workItems/1/comments?$top=100&order=asc&api-version=7.1-preview.4"
+            ),
+            json(
+                200,
+                r#"{"totalCount":3,"count":3,"comments":[
+ {"workItemId":1,"commentId":50,"version":1,"text":"Seen on <b>2.1</b> too.<br>Logs attached.","createdBy":{"displayName":"Jamal Hartnett","uniqueName":"fabrikamfiber4@hotmail.com"},"createdDate":"2026-11-03T10:00:00Z","isDeleted":false,"format":"html"},
+ {"workItemId":1,"id":51,"version":1,"text":"Fixed in **#22**","createdBy":{"displayName":"Ada Lovelace"},"createdDate":"2026-11-04T10:00:00Z","isDeleted":false,"format":"markdown"},
+ {"workItemId":1,"commentId":49,"text":"gone","createdDate":"2026-11-02T10:00:00Z","isDeleted":true}
+]}"#,
+            ),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    assert!(azure.has_issues());
+    let page = block_on(azure.issues("pat", FULL, &ItemQuery::default())).unwrap();
+    assert_eq!(page.next, None);
+    let numbers: Vec<_> = page.items.iter().map(|i| i.number).collect();
+    assert_eq!(numbers, [2, 1]);
+    let issue = &page.items[1];
+    assert_eq!(issue.title, "Sign-in loops");
+    assert_eq!(issue.body, "Sign-in loops on iOS.");
+    assert_eq!(issue.state, ItemState::Open);
+    assert_eq!(issue.author.display_name.as_deref(), Some("Jamal Hartnett"));
+    assert_eq!(issue.assignees, ["ada@fabrikam.com"]);
+    assert_eq!(issue.comments, Some(2));
+    let labels: Vec<_> = issue.labels.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(labels, ["Issue", "Doing", "auth", "mobile"]);
+    assert_eq!(
+        issue.web_url,
+        "https://dev.azure.com/fabrikam/Fiber%20Cloud/_workitems/edit/1"
+    );
+    // Open leaves out the states that end a work item, by their category.
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[1].body).unwrap();
+    let query = sent["query"].as_str().unwrap();
+    assert!(
+        query.contains("[System.State] NOT IN ('Done', 'Removed')"),
+        "{query}"
+    );
+    assert!(query.contains("NOT IN GROUP 'Microsoft.HiddenCategory'"));
+
+    let comments = block_on(azure.comments("pat", FULL, ItemKind::Issue, 1)).unwrap();
+    let got: Vec<_> = comments
+        .iter()
+        .map(|c| (c.id.as_str(), c.body.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("50", "Seen on 2.1 too.\nLogs attached."),
+            ("51", "Fixed in **#22**")
+        ]
+    );
+    assert!(client.finished());
+}
+
+#[test]
+fn lists_work_items_where_the_hidden_category_is_refused() {
+    let wiql = format!("{PROJECT}/wit/wiql?$top=200&api-version=7.1");
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &format!("{PROJECT}/wit/workitemtypes?api-version=7.1"),
+            json(200, TYPES),
+        ),
+        (
+            Method::Post,
+            &wiql,
+            json(
+                400,
+                r#"{"message":"VS402337: The category 'Microsoft.HiddenCategory' does not exist."}"#,
+            ),
+        ),
+        (
+            Method::Post,
+            &wiql,
+            json(200, r#"{"workItems":[{"id":1}]}"#),
+        ),
+        (
+            Method::Get,
+            &format!("{PROJECT}/wit/workitems?ids=1&errorPolicy=omit&api-version=7.1"),
+            json(
+                200,
+                &format!(
+                    r#"{{"value":[{}]}}"#,
+                    work_item(1, "Sign-in loops", "Doing", "Issue")
+                ),
+            ),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let page = block_on(azure.issues("pat", FULL, &ItemQuery::default())).unwrap();
+    assert_eq!(page.items.len(), 1);
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[2].body).unwrap();
+    let query = sent["query"].as_str().unwrap();
+    assert!(!query.contains("IN GROUP"), "{query}");
+    assert!(
+        query.contains("@project AND [System.State] NOT IN ('Done', 'Removed') ORDER BY"),
+        "{query}"
+    );
+    assert!(client.finished());
+}
+
+#[test]
+fn pages_closed_work_items() {
+    let ids: Vec<String> = (1..=60).map(|id| format!(r#"{{"id":{id}}}"#)).collect();
+    let found = format!(r#"{{"workItems":[{}]}}"#, ids.join(","));
+    let second: Vec<String> = (51..=60).map(|id| id.to_string()).collect();
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &format!("{PROJECT}/wit/workitemtypes?api-version=7.1"),
+            json(200, TYPES),
+        ),
+        (
+            Method::Post,
+            &format!("{PROJECT}/wit/wiql?$top=200&api-version=7.1"),
+            json(200, &found),
+        ),
+        (
+            Method::Get,
+            &format!(
+                "{PROJECT}/wit/workitems?ids={}&errorPolicy=omit&api-version=7.1",
+                second.join(",")
+            ),
+            json(
+                200,
+                &format!(
+                    r#"{{"value":[{},{}]}}"#,
+                    work_item(5, "Done one", "Done", "Issue"),
+                    work_item(6, "Dropped", "Removed", "Task")
+                )
+                .replace(r#""id":5,"#, r#""id":51,"#)
+                .replace(r#""id":6,"#, r#""id":52,"#),
+            ),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let query = ItemQuery {
+        state: StateFilter::Closed,
+        cursor: Some("50".into()),
+    };
+    let page = block_on(azure.issues("pat", FULL, &query)).unwrap();
+    assert_eq!(page.next, None);
+    let got: Vec<_> = page
+        .items
+        .iter()
+        .map(|i| (i.number, i.state, i.not_planned))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (51, ItemState::Closed, false),
+            (52, ItemState::Closed, true)
+        ]
+    );
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[1].body).unwrap();
+    assert!(
+        sent["query"]
+            .as_str()
+            .unwrap()
+            .contains("[System.State] IN ('Done', 'Removed')")
+    );
+    assert!(client.finished());
+}
+
+#[test]
+fn opens_comments_on_closes_and_renames_work_items() {
+    let types = format!("{PROJECT}/wit/workitemtypes?api-version=7.1");
+    let item = format!("{PROJECT}/wit/workitems/7?api-version=7.1");
+    let client = Recorded::new(vec![
+        (Method::Get, &types, json(200, TYPES)),
+        (
+            Method::Post,
+            &format!("{PROJECT}/wit/workitems/$Issue?api-version=7.1"),
+            json(200, &work_item(7, "Crash on launch", "To Do", "Issue")),
+        ),
+        (
+            Method::Post,
+            &format!("{PROJECT}/wit/workItems/7/comments?api-version=7.0-preview.3"),
+            json(
+                200,
+                r#"{"workItemId":7,"commentId":60,"version":1,"text":"a &lt;b&gt;<br>c","createdBy":{"displayName":"Ada Lovelace"},"createdDate":"2026-11-05T10:00:00Z","isDeleted":false}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &item,
+            json(200, &work_item(7, "Crash on launch", "To Do", "Issue")),
+        ),
+        (Method::Get, &types, json(200, TYPES)),
+        (
+            Method::Patch,
+            &item,
+            json(200, &work_item(7, "Crash on launch", "Done", "Issue")),
+        ),
+        (
+            Method::Patch,
+            &item,
+            json(200, &work_item(7, "Crash at launch", "Done", "Issue")),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let issue = block_on(azure.create_issue(
+        "pat",
+        FULL,
+        &NewIssue {
+            title: "Crash on launch".into(),
+            body: "Steps:\n1. Open".into(),
+        },
+    ))
+    .unwrap();
+    assert_eq!(issue.number, 7);
+    let requests = client.requests();
+    assert_eq!(
+        requests[1].header_value("Content-Type"),
+        Some("application/json-patch+json")
+    );
+    let sent: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!([
+            { "op": "add", "path": "/fields/System.Title", "value": "Crash on launch" },
+            { "op": "add", "path": "/fields/System.Description", "value": "Steps:\n1. Open" },
+            { "op": "add", "path": "/multilineFieldsFormat/System.Description", "value": "Markdown" },
+        ])
+    );
+
+    let comment = block_on(azure.add_comment("pat", FULL, ItemKind::Issue, 7, "a <b>\nc")).unwrap();
+    assert_eq!(comment.id, "60");
+    assert_eq!(comment.body, "a <b>\nc");
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[2].body).unwrap();
+    assert_eq!(sent["text"], "a &lt;b&gt;<br>c");
+
+    block_on(azure.set_open("pat", FULL, ItemKind::Issue, 7, false)).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[5].body).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!([{ "op": "add", "path": "/fields/System.State", "value": "Done" }])
+    );
+
+    let rename = ItemEdit {
+        title: Some("Crash at launch".into()),
+        ..ItemEdit::default()
+    };
+    block_on(azure.edit_item("pat", FULL, ItemKind::Issue, 7, &rename)).unwrap();
+    let body = ItemEdit {
+        body: Some("new".into()),
+        ..ItemEdit::default()
+    };
+    assert!(matches!(
+        block_on(azure.edit_item("pat", FULL, ItemKind::Issue, 7, &body)),
+        Err(Error::Rejected(_))
+    ));
+    assert!(client.finished());
+}
+
+#[test]
+fn opens_a_bug_with_repro_steps_where_there_is_no_issue_type() {
+    let types = r#"{"value":[{"name":"Task","isDisabled":false,"states":[]},{"name":"Bug","isDisabled":false,"states":[]}]}"#;
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &format!("{PROJECT}/wit/workitemtypes?api-version=7.1"),
+            json(200, types),
+        ),
+        (
+            Method::Post,
+            &format!("{PROJECT}/wit/workitems/$Bug?api-version=7.1"),
+            json(200, &work_item(8, "Crash", "New", "Bug")),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    block_on(azure.create_issue(
+        "pat",
+        FULL,
+        &NewIssue {
+            title: "Crash".into(),
+            body: "It crashes".into(),
+        },
+    ))
+    .unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[1].body).unwrap();
+    assert_eq!(sent[1]["path"], "/fields/Microsoft.VSTS.TCM.ReproSteps");
+    assert_eq!(
+        sent[2]["path"],
+        "/multilineFieldsFormat/Microsoft.VSTS.TCM.ReproSteps"
+    );
+    assert!(client.finished());
+}

@@ -709,6 +709,9 @@ impl CommitComposer {
         else {
             return;
         };
+        if !provider.has_issues() {
+            return;
+        }
         self.issues_task = Some(cx.spawn(async move |this, cx| {
             let query = ItemQuery {
                 state: StateFilter::Open,

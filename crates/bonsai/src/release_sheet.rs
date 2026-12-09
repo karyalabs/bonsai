@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    accounts::{Accounts, provider},
+    accounts::{Accounts, account_provider},
     hosted::Target,
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
@@ -310,11 +310,7 @@ impl ReleaseSheet {
     }
 
     fn provider(&self, target: &Target) -> Box<dyn Provider> {
-        provider(
-            target.connected.account.kind,
-            &target.connected.account.host,
-            self.client.clone(),
-        )
+        account_provider(&target.connected.account, self.client.clone())
     }
 
     /// Whether the host writes the notes itself.
@@ -398,11 +394,7 @@ impl ReleaseSheet {
             draft: flags && self.draft,
             prerelease: flags && self.prerelease,
         };
-        let provider = provider(
-            target.connected.account.kind,
-            &target.connected.account.host,
-            self.client.clone(),
-        );
+        let provider = account_provider(&target.connected.account, self.client.clone());
         let api = target.connected.api_token(&token);
         let repository = self.repository.clone();
         let (remote, tag) = (target.remote.clone(), self.tag.clone());

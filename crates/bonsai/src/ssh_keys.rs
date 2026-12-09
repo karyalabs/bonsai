@@ -333,7 +333,8 @@ pub fn key_comment() -> String {
         .unwrap_or_else(machine_name)
 }
 
-/// The page where a key is added by hand on each provider.
+/// The page where a key is added by hand on each provider, for the host
+/// [`crate::accounts::provider_host`] gives.
 #[must_use]
 pub fn keys_page(kind: bonsai_providers::ProviderKind, host: &str) -> String {
     use bonsai_providers::ProviderKind;
@@ -342,6 +343,8 @@ pub fn keys_page(kind: bonsai_providers::ProviderKind, host: &str) -> String {
         ProviderKind::GitLab => format!("https://{host}/-/user_settings/ssh_keys"),
         ProviderKind::Gitea => format!("https://{host}/user/settings/keys"),
         ProviderKind::Bitbucket => "https://bitbucket.org/account/settings/ssh-keys/".to_owned(),
+        // `host` is `dev.azure.com/{organization}` here.
+        ProviderKind::AzureDevOps => format!("https://{host}/_usersSettings/keys"),
     }
 }
 

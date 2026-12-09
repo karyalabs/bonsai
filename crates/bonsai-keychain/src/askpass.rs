@@ -86,14 +86,21 @@ pub fn answer(prompt: &str, accounts: &[AccountRef], store: &dyn TokenStore) -> 
     if prompt.scheme != "https" && !is_loopback(&prompt.host) {
         return None;
     }
+    // An older Azure DevOps remote, `{org}.visualstudio.com`, belongs to
+    // the account on dev.azure.com for that organization, and to no other.
+    let legacy_org = azure_legacy_organization(&prompt.host);
+    let serves = |a: &AccountRef| match legacy_org {
+        Some(org) => a.host == AZURE_HOST && a.git_username.eq_ignore_ascii_case(org),
+        None => a.host == prompt.host,
+    };
     // When Git already chose a user, answer only for the matching account.
     // Without one, two accounts on the host leave Git's intent unclear.
     let account = if let Some(user) = &prompt.username {
         accounts
             .iter()
-            .find(|a| a.host == prompt.host && (a.git_username == *user || a.account == *user))?
+            .find(|a| serves(a) && (a.git_username == *user || a.account == *user))?
     } else {
-        let mut candidates = accounts.iter().filter(|a| a.host == prompt.host);
+        let mut candidates = accounts.iter().filter(|a| serves(a));
         let first = candidates.next()?;
         if candidates.next().is_some() {
             return None;
@@ -107,6 +114,17 @@ pub fn answer(prompt: &str, accounts: &[AccountRef], store: &dyn TokenStore) -> 
             .ok()
             .flatten(),
     }
+}
+
+/// Azure DevOps' host, where its accounts live.
+const AZURE_HOST: &str = "dev.azure.com";
+
+/// `fabrikam` for `fabrikam.visualstudio.com`, the address Azure DevOps
+/// organizations had before dev.azure.com: exactly one label of letters,
+/// digits and hyphens before it, and no port.
+fn azure_legacy_organization(host: &str) -> Option<&str> {
+    let org = host.strip_suffix(".visualstudio.com")?;
+    (!org.is_empty() && org.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(org)
 }
 
 /// `localhost`, `127.x.x.x` or `[::1]`, with or without a port.
@@ -186,6 +204,66 @@ mod tests {
         );
         assert!(!is_loopback("github.com") && !is_loopback("10.0.0.1:80"));
         assert_eq!(ask("Enter passphrase for key 'id_ed25519': "), None);
+    }
+
+    #[test]
+    fn answers_an_azure_organization_at_its_older_address() {
+        let accounts = vec![
+            AccountRef {
+                host: "dev.azure.com".into(),
+                account: "fabrikam/ada@fabrikam.com".into(),
+                git_username: "fabrikam".into(),
+            },
+            // Not Azure DevOps, though its user name is the same.
+            AccountRef {
+                host: "github.com".into(),
+                account: "contoso".into(),
+                git_username: "contoso".into(),
+            },
+        ];
+        let store = MemoryStore::default();
+        store
+            .set(
+                &TokenKey::new("dev.azure.com", "fabrikam/ada@fabrikam.com"),
+                &Secret::new("pat-f"),
+            )
+            .unwrap();
+        store
+            .set(&TokenKey::new("github.com", "contoso"), &Secret::new("ghp"))
+            .unwrap();
+        let ask = |prompt: &str| answer(prompt, &accounts, &store).map(|s| s.expose().to_owned());
+        for prompt in [
+            "Password for 'https://fabrikam.visualstudio.com': ",
+            "Password for 'https://Fabrikam.VisualStudio.com': ",
+            "Password for 'https://fabrikam@fabrikam.visualstudio.com': ",
+        ] {
+            assert_eq!(ask(prompt).as_deref(), Some("pat-f"), "{prompt}");
+        }
+        assert_eq!(
+            ask("Username for 'https://fabrikam.visualstudio.com': ").as_deref(),
+            Some("fabrikam")
+        );
+        // Another organization, a lookalike host, a port, plain HTTP, or a
+        // user that isn't this account's: decline.
+        for prompt in [
+            "Password for 'https://contoso.visualstudio.com': ",
+            "Password for 'https://evil.fabrikam.visualstudio.com': ",
+            "Password for 'https://fabrikam.visualstudio.com.evil.example': ",
+            "Password for 'https://fabrikam.visualstudio.com:8443': ",
+            "Password for 'https://.visualstudio.com': ",
+            "Password for 'https://fabrikam.visualstudio.com.': ",
+            "Password for 'https://fabrikam.visualstudio.com@evil.example': ",
+            "Password for 'https://fabrikam@evil.example/fabrikam.visualstudio.com': ",
+            "Password for 'https://fabrikam.visualstudio.com%2eevil.example': ",
+            "Password for 'https://fabr\u{0131}kam.visualstudio.com': ",
+            "Password for 'https://xn--fabrkam-q4a.visualstudio.com': ",
+            "Password for 'https://fabrikam.visualstudio.co': ",
+            "Password for 'https://fabrikamvisualstudio.com': ",
+            "Password for 'http://fabrikam.visualstudio.com': ",
+            "Password for 'https://contoso@fabrikam.visualstudio.com': ",
+        ] {
+            assert_eq!(ask(prompt), None, "{prompt}");
+        }
     }
 
     #[test]

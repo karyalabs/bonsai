@@ -52,4 +52,6 @@ API features.
 - Askpass answers HTTPS prompts, and plain HTTP only on loopback. A prompt
   for another host, another user, or a host with two accounts and no user
   in the URL is declined with exit code 1, so Git reports it could not read
-  a credential. Credential helpers run before askpass, as Git orders them.
+  a credential. An Azure DevOps organization's older address,
+  `{org}.visualstudio.com`, is answered with the token of the
+  `dev.azure.com` account for that organization, and no other. Credential helpers run before askpass, as Git orders them.

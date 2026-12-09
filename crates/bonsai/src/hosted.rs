@@ -26,7 +26,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    accounts::{Accounts, Connected, provider},
+    accounts::{Accounts, Connected, account_provider},
     activity_panel::ago,
     repository::{RepositoryEvent, RepositoryModel},
     ui::{
@@ -93,6 +93,11 @@ pub enum HostedEvent {
 #[must_use]
 pub fn reference_in(url: &str, home: &str) -> Option<(u64, bool)> {
     let rest = url.strip_prefix(home)?.strip_prefix('/')?;
+    // An Azure Boards work item, under the project's page.
+    if let Some(number) = rest.strip_prefix(WORK_ITEMS) {
+        let number = number.split(['#', '?', '/']).next()?.parse::<u64>().ok()?;
+        return Some((number, false));
+    }
     let rest = rest.strip_prefix("-/").unwrap_or(rest);
     let (page, number) = rest.split_once('/')?;
     let number = number.split(['#', '?', '/']).next()?.parse::<u64>().ok()?;
@@ -107,6 +112,23 @@ pub fn reference_in(url: &str, home: &str) -> Option<(u64, bool)> {
 /// to their pages under `home`, the repository's page, outside code.
 #[must_use]
 pub fn link_references(body: &str, home: &str, gitlab: bool) -> String {
+    let issues = if gitlab { "-/issues" } else { "issues" };
+    link_with(body, home, issues, gitlab)
+}
+
+/// Where Azure DevOps keeps a work item, after the project's page.
+const WORK_ITEMS: &str = "_workitems/edit/";
+
+/// `body` with its `#12` references made into links to Azure Boards work
+/// items under `project`, the project's page, outside code.
+#[must_use]
+pub fn link_work_items(body: &str, project: &str) -> String {
+    link_with(body, project, WORK_ITEMS.trim_end_matches('/'), false)
+}
+
+/// Links `#12` to `{home}/{issues}/12`, and GitLab's `!12` to its merge
+/// request.
+fn link_with(body: &str, home: &str, issues: &str, gitlab: bool) -> String {
     let mut out = String::with_capacity(body.len());
     let mut fenced = false;
     for (i, line) in body.split('\n').enumerate() {
@@ -131,14 +153,14 @@ pub fn link_references(body: &str, home: &str, gitlab: bool) -> String {
             if k % 2 == 1 {
                 out.push_str(piece);
             } else {
-                link_piece(piece, home, gitlab, &mut out);
+                link_piece(piece, home, issues, gitlab, &mut out);
             }
         }
     }
     out
 }
 
-fn link_piece(text: &str, home: &str, gitlab: bool, out: &mut String) {
+fn link_piece(text: &str, home: &str, issues: &str, gitlab: bool, out: &mut String) {
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -156,10 +178,10 @@ fn link_piece(text: &str, home: &str, gitlab: bool, out: &mut String) {
             let in_link = i > 0 && chars[i - 1] == '[';
             if end > i + 1 && after_ok && !in_link {
                 let digits: String = chars[i + 1..end].iter().collect();
-                let page = match (sign, gitlab) {
-                    ('!', _) => "-/merge_requests",
-                    (_, true) => "-/issues",
-                    _ => "issues",
+                let page = if sign == '!' {
+                    "-/merge_requests"
+                } else {
+                    issues
                 };
                 let _ = write!(out, "[{sign}{digits}]({home}/{page}/{digits})");
                 i = end;
@@ -263,9 +285,19 @@ fn availability(snapshot: Option<&Snapshot>, accounts: &[Connected]) -> Availabi
         else {
             continue;
         };
+        let on_host = |c: &&Connected| c.account.host.eq_ignore_ascii_case(&host);
+        // Azure DevOps accounts share one host: prefer the remote's
+        // organization.
+        let org = full_name.split('/').next().unwrap_or_default();
         if let Some(connected) = accounts
             .iter()
-            .find(|c| c.account.host.eq_ignore_ascii_case(&host))
+            .filter(on_host)
+            .find(|c| {
+                c.account.kind == ProviderKind::AzureDevOps
+                    && bonsai_providers::azure::organization(&c.account.api_url)
+                        .is_some_and(|o| o.eq_ignore_ascii_case(org))
+            })
+            .or_else(|| accounts.iter().find(on_host))
         {
             return Availability::Ready(Target {
                 remote: remote.name.clone(),
@@ -297,11 +329,7 @@ pub fn read_session(
         None => return None,
     };
     let api = target.connected.api_token(&token);
-    let provider = provider(
-        target.connected.account.kind,
-        &target.connected.account.host,
-        env.client.clone(),
-    );
+    let provider = account_provider(&target.connected.account, env.client.clone());
     Some((target.full_name, api, provider))
 }
 
@@ -1497,7 +1525,14 @@ impl HostedView {
         let Availability::Ready(target) = &self.availability else {
             return None;
         };
-        Some(format!("https://{}/{}", target.host, target.full_name))
+        Some(
+            bonsai_providers::WebRepository::hosted(
+                target.connected.account.kind,
+                &target.host,
+                &target.full_name,
+            )
+            .home,
+        )
     }
 
     /// The host's page for `#number` of the repository shown, as an issue:
@@ -1505,10 +1540,24 @@ impl HostedView {
     /// request.
     #[must_use]
     pub fn reference_url(&self, number: u64) -> Option<String> {
-        let home = self.home()?;
+        let home = self.reference_home()?;
         Some(match self.provider_kind() {
             Some(ProviderKind::GitLab) => format!("{home}/-/issues/{number}"),
+            Some(ProviderKind::AzureDevOps) => format!("{home}/{WORK_ITEMS}{number}"),
             _ => format!("{home}/issues/{number}"),
+        })
+    }
+
+    /// The page `#12` references sit under: the repository's, or on Azure
+    /// DevOps, whose `#12` is a work item, the project's.
+    fn reference_home(&self) -> Option<String> {
+        let home = self.home()?;
+        Some(match self.provider_kind() {
+            Some(ProviderKind::AzureDevOps) => match home.split_once("/_git/") {
+                Some((project, _)) => project.to_owned(),
+                None => home,
+            },
+            _ => home,
         })
     }
 
@@ -1525,12 +1574,15 @@ impl HostedView {
     /// the repository's pull requests and issues, opening in Bonsai.
     fn rich_text(view: &Entity<Self>, id: SharedString, body: &str, cx: &App) -> AnyElement {
         let this = view.read(cx);
-        let Some(home) = this.home() else {
+        let Some(home) = this.reference_home() else {
             return markdown(id, body.to_owned(), cx).into_any_element();
         };
-        let gitlab = this.provider_kind() == Some(ProviderKind::GitLab);
         let open = view.clone();
-        let text = link_references(body, &home, gitlab);
+        let text = match this.provider_kind() {
+            // `#12` is a work item, which Issues shows.
+            Some(ProviderKind::AzureDevOps) => link_work_items(body, &home),
+            kind => link_references(body, &home, kind == Some(ProviderKind::GitLab)),
+        };
         markdown(id, text, cx)
             .on_link_click(move |url, _, _, cx| match reference_in(url, &home) {
                 Some((number, pull)) => open.update(cx, |_, cx| {
@@ -1811,7 +1863,9 @@ impl HostedView {
             return;
         };
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = provider.checks(&api, &target.full_name, &sha).await;
+            let result = provider
+                .pull_checks(&api, &target.full_name, number, &sha)
+                .await;
             let _ = this.update(cx, |this, cx| {
                 let running = result
                     .as_ref()
@@ -1904,11 +1958,7 @@ impl HostedView {
             None => return Err("This account has no token. Sign in again in Accounts.".into()),
         };
         let api = target.connected.api_token(&token);
-        let provider = provider(
-            target.connected.account.kind,
-            &target.connected.account.host,
-            self.env.client.clone(),
-        );
+        let provider = account_provider(&target.connected.account, self.env.client.clone());
         Ok((target, api, provider))
     }
 
@@ -3786,18 +3836,25 @@ impl HostedView {
         cx.notify();
     }
 
+    /// Whether the host has an issue tracker, for New Issue.
+    #[must_use]
+    pub fn has_issues(&self) -> bool {
+        match &self.availability {
+            Availability::Ready(target) => {
+                account_provider(&target.connected.account, self.env.client.clone()).has_issues()
+            }
+            _ => true,
+        }
+    }
+
     /// Whether this repository's provider has labels.
     #[must_use]
     pub fn supports_labels(&self) -> bool {
         match &self.availability {
             Availability::Ready(target) => {
-                provider(
-                    target.connected.account.kind,
-                    &target.connected.account.host,
-                    self.env.client.clone(),
-                )
-                .capabilities()
-                .labels
+                account_provider(&target.connected.account, self.env.client.clone())
+                    .capabilities()
+                    .labels
             }
             _ => false,
         }
@@ -4372,11 +4429,7 @@ impl HostedView {
         };
         self.loading = true;
         let api = target.connected.api_token(&token);
-        let provider = provider(
-            target.connected.account.kind,
-            &target.connected.account.host,
-            self.env.client.clone(),
-        );
+        let provider = account_provider(&target.connected.account, self.env.client.clone());
         let query = ItemQuery {
             state: self.filter,
             cursor,
@@ -4527,11 +4580,7 @@ impl HostedView {
             });
             return;
         }
-        let provider = provider(
-            target.connected.account.kind,
-            &target.connected.account.host,
-            self.env.client.clone(),
-        );
+        let provider = account_provider(&target.connected.account, self.env.client.clone());
         let Some(source) = provider.pull_request_ref(number) else {
             return;
         };
@@ -4683,11 +4732,7 @@ impl HostedView {
         let source = if pull.head_fork.is_none() {
             format!("refs/heads/{}", pull.head)
         } else {
-            let provider = provider(
-                target.connected.account.kind,
-                &target.connected.account.host,
-                self.env.client.clone(),
-            );
+            let provider = account_provider(&target.connected.account, self.env.client.clone());
             let Some(source) = provider.pull_request_ref(number) else {
                 return;
             };
@@ -4846,7 +4891,7 @@ impl HostedView {
                 Availability::NoRemote => (
                     LucideIcon::Cloud,
                     format!("No {noun} here").into(),
-                    "This repository has no remote on GitHub, GitLab, Bitbucket or Gitea.".into(),
+                    "This repository has no remote on GitHub, GitLab, Bitbucket, Gitea or Azure DevOps.".into(),
                     false,
                 ),
                 Availability::NoAccount(host) => (
@@ -7876,38 +7921,43 @@ impl Render for HostedView {
                                 .on_click(cx.listener(|this, _, _, cx| this.fork(cx))),
                         )
                     })
-                    .when(ready, |this| {
-                        let kind = self.kind;
-                        this.child(
-                            Button::new("hosted.create")
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Sm)
-                                .child(
-                                    lucide(match kind {
-                                        HostedKind::PullRequests => {
-                                            LucideIcon::GitPullRequestCreate
-                                        }
-                                        HostedKind::Issues => LucideIcon::CirclePlus,
+                    .when(
+                        ready && (self.kind == HostedKind::PullRequests || self.has_issues()),
+                        |this| {
+                            let kind = self.kind;
+                            this.child(
+                                Button::new("hosted.create")
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm)
+                                    .child(
+                                        lucide(match kind {
+                                            HostedKind::PullRequests => {
+                                                LucideIcon::GitPullRequestCreate
+                                            }
+                                            HostedKind::Issues => LucideIcon::CirclePlus,
+                                        })
+                                        .size(px(14.))
+                                        .text_color(c.foreground),
+                                    )
+                                    .label(match kind {
+                                        HostedKind::PullRequests => "New Pull Request",
+                                        HostedKind::Issues => "New Issue",
                                     })
-                                    .size(px(14.))
-                                    .text_color(c.foreground),
-                                )
-                                .label(match kind {
-                                    HostedKind::PullRequests => "New Pull Request",
-                                    HostedKind::Issues => "New Issue",
-                                })
-                                .aria_label(match kind {
-                                    HostedKind::PullRequests => "New Pull Request",
-                                    HostedKind::Issues => "New Issue",
-                                })
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(match kind {
-                                        HostedKind::PullRequests => HostedEvent::CreatePullRequest,
-                                        HostedKind::Issues => HostedEvent::CreateIssue,
-                                    });
-                                })),
-                        )
-                    })
+                                    .aria_label(match kind {
+                                        HostedKind::PullRequests => "New Pull Request",
+                                        HostedKind::Issues => "New Issue",
+                                    })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(match kind {
+                                            HostedKind::PullRequests => {
+                                                HostedEvent::CreatePullRequest
+                                            }
+                                            HostedKind::Issues => HostedEvent::CreateIssue,
+                                        });
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("hosted.reload")
                             .variant(ButtonVariant::Ghost)
@@ -8042,6 +8092,7 @@ fn host_name(host: &str) -> String {
         "gitlab.com" => "GitLab".to_owned(),
         "bitbucket.org" => "Bitbucket".to_owned(),
         "codeberg.org" => "Codeberg".to_owned(),
+        "dev.azure.com" => "Azure DevOps".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -8098,6 +8149,16 @@ mod tests {
             None
         );
         assert_eq!(reference_in(&format!("{home}/blob/main/a.rs"), home), None);
+        let project = "https://dev.azure.com/fabrikam/Fiber%20Cloud";
+        let linked = link_work_items("Fixes #12 and `#13`", project);
+        assert_eq!(
+            linked,
+            format!("Fixes [#12]({project}/_workitems/edit/12) and `#13`")
+        );
+        assert_eq!(
+            reference_in(&format!("{project}/_workitems/edit/12"), project),
+            Some((12, false))
+        );
     }
 
     #[test]
