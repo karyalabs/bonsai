@@ -4620,15 +4620,19 @@ impl Workspace {
         ));
         let suggestions = self.palette_suggestions.clone();
         let hidden = self.palette_hidden.clone();
+        // Custom commands run in the open repository.
+        let open = !self.welcome && self.active_model().is_some();
         dialog_with(
             "workspace.palette",
             &self.palette,
             move |window, cx| {
                 let state = window.use_keyed_state(key.clone(), cx, |window, cx| {
                     let mut items = palette::items(&suggestions, &hidden);
-                    items.extend(palette::custom_items(
-                        &crate::settings::get(cx).custom_commands,
-                    ));
+                    if open {
+                        items.extend(palette::custom_items(
+                            &crate::settings::get(cx).custom_commands,
+                        ));
+                    }
                     let state = cx.new(|cx| CommandState::new(items, window, cx));
                     let handle = handle.clone();
                     let workspace = workspace.clone();
@@ -4649,6 +4653,10 @@ impl Workspace {
                                     let model = workspace
                                         .upgrade()
                                         .and_then(|w| w.read(cx).active_model().cloned());
+                                    if let Some(workspace) = workspace.upgrade() {
+                                        let focus = workspace.read(cx).focus.clone();
+                                        window.focus(&focus, cx);
+                                    }
                                     if let (Some(command), Some(model)) = (command, model) {
                                         crate::custom_commands::run_in(
                                             &model,

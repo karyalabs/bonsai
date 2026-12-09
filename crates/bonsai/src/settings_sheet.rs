@@ -109,7 +109,7 @@ impl SettingsSheet {
         let identity_name = field(None, "Name", window, cx);
         let identity_email = field(None, "Email", window, cx);
         let command_name = field(None, "Name", window, cx);
-        let command_text = field(None, "Command, such as open -a Fork .", window, cx);
+        let command_text = field(None, "Command, such as: open -a Fork .", window, cx);
         let subscriptions = vec![
             cx.subscribe(&git_path, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -355,9 +355,9 @@ impl SettingsSheet {
         let caption = match self.command_target {
             CommandTarget::Repository => "In the command palette. Runs in the repository's folder.",
             CommandTarget::Commit => "In a commit's menu in History. $BONSAI_COMMIT is its hash.",
-            CommandTarget::Branch => "In a branch's menu. $BONSAI_BRANCH is its name.",
+            CommandTarget::Branch => "In a local branch's menu. $BONSAI_BRANCH is its name.",
             CommandTarget::File => {
-                "In a file's menu in Changes and Files. $BONSAI_FILE is its path in the repository."
+                "In a file's menu in Changes and Files. $BONSAI_FILE is its path in the repository; write \"$BONSAI_FILE\" in quotes."
             }
         };
         rows.push(

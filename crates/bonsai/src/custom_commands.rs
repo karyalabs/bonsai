@@ -13,7 +13,7 @@ pub enum CommandTarget {
     Repository,
     /// A commit's menu in History; `$BONSAI_COMMIT` is its full hash.
     Commit,
-    /// A branch's menu in the sidebar; `$BONSAI_BRANCH` is its name.
+    /// A local branch's menu in the sidebar; `$BONSAI_BRANCH` is its name.
     Branch,
     /// A file's menu in Changes and Files; `$BONSAI_FILE` is its path from
     /// the repository's folder.
@@ -48,30 +48,81 @@ pub enum CommandSubject {
 
 /// The tail of a command's output shown when it fails.
 const OUTPUT_LINES: usize = 12;
+/// How much of the end of a command's output is read back.
+const OUTPUT_BYTES: u64 = 16 * 1024;
+
+/// The shell and its flags for a command: the person's own zsh or bash as
+/// an interactive login shell, so it sees the PATH their terminal does
+/// (nvm, pyenv and Homebrew are often set up in .zshrc); anything else
+/// runs it with /bin/sh.
+fn shell() -> (std::ffi::OsString, &'static [&'static str]) {
+    let shell = std::env::var_os("SHELL").filter(|shell| !shell.is_empty());
+    let name = shell
+        .as_ref()
+        .and_then(|shell| Path::new(shell).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    match (shell.clone(), name) {
+        (Some(shell), "zsh" | "bash") => (shell, &["-l", "-i", "-c"]),
+        _ => ("/bin/sh".into(), &["-c"]),
+    }
+}
 
 /// Runs `command` with the person's shell in `root`, with the subject in
 /// `$BONSAI_COMMIT`, `$BONSAI_BRANCH` or `$BONSAI_FILE` and the folder in
 /// `$BONSAI_REPOSITORY`. Values go in the environment, never into the
 /// command's text, so a branch or file name can't run as shell code.
+/// Returns once the shell exits, even if it left something running in the
+/// background.
 ///
 /// # Errors
 /// When the shell can't start, or the command fails: the error names it
 /// and ends with the last lines of its output.
 pub fn run(command: &CustomCommand, subject: &CommandSubject, root: &Path) -> Result<(), String> {
-    let shell = std::env::var_os("SHELL")
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
+    let (shell, flags) = shell();
+    // Output goes to a file rather than a pipe: a child the command leaves
+    // running would hold a pipe open, and reading it would wait for that.
+    let log_path = std::env::temp_dir().join(format!(
+        "bonsai-command-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let log = std::fs::File::create(&log_path).map_err(|error| {
+        format!(
+            "Bonsai couldn't run \u{201c}{}\u{201d}: {error}",
+            command.name
+        )
+    })?;
+    let log_err = log.try_clone().map_err(|error| {
+        format!(
+            "Bonsai couldn't run \u{201c}{}\u{201d}: {error}",
+            command.name
+        )
+    })?;
     let mut process = std::process::Command::new(&shell);
-    // A login shell, so a Mac app started from the Dock sees the PATH the
-    // person's terminal does.
     process
-        .arg("-l")
-        .arg("-c")
+        .args(flags)
         .arg(&command.command)
         .current_dir(root)
         .env("BONSAI_REPOSITORY", root)
-        .stdin(std::process::Stdio::null());
-    for name in ["BONSAI_COMMIT", "BONSAI_BRANCH", "BONSAI_FILE"] {
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(log_err);
+    // Bonsai started from a Git hook or a rebase would pass these on, and
+    // the command's Git would work on the wrong repository.
+    for name in [
+        "BONSAI_COMMIT",
+        "BONSAI_BRANCH",
+        "BONSAI_FILE",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
         process.env_remove(name);
     }
     match subject {
@@ -83,30 +134,34 @@ pub fn run(command: &CustomCommand, subject: &CommandSubject, root: &Path) -> Re
             process.env("BONSAI_BRANCH", name);
         }
         CommandSubject::File(path) => {
+            // A name like -rf would read as an option to most tools.
+            let path = if path.starts_with('-') {
+                format!("./{path}")
+            } else {
+                path.clone()
+            };
             process.env("BONSAI_FILE", path);
         }
     }
-    let output = process.output().map_err(|error| {
+    let status = process.status();
+    let text = read_tail(&log_path);
+    let _ = std::fs::remove_file(&log_path);
+    let status = status.map_err(|error| {
         format!(
             "Bonsai couldn't start {} to run \u{201c}{}\u{201d}: {error}",
             Path::new(&shell).display(),
             command.name
         )
     })?;
-    if output.status.success() {
+    if status.success() {
         return Ok(());
     }
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
     let lines: Vec<&str> = text
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
     let tail = lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n");
-    let status = output.status.code().map_or_else(
+    let status = status.code().map_or_else(
         || "was stopped".to_owned(),
         |code| format!("exited with {code}"),
     );
@@ -117,9 +172,23 @@ pub fn run(command: &CustomCommand, subject: &CommandSubject, root: &Path) -> Re
     })
 }
 
-/// Runs `command` on `subject` in `model`'s repository, as one of its
-/// operations: it shows as running, its failure as an error, and the
-/// repository is read again afterwards in case it changed anything.
+/// The last [`OUTPUT_BYTES`] of the file at `path`.
+fn read_tail(path: &Path) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let length = file.metadata().map_or(0, |m| m.len());
+    let _ = file.seek(SeekFrom::Start(length.saturating_sub(OUTPUT_BYTES)));
+    let mut bytes = Vec::new();
+    let _ = file.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Runs `command` on `subject` in `model`'s repository, beside its
+/// operations rather than in their queue, so a slow command doesn't hold up
+/// Git. Its failure shows as an error, and the repository is read again
+/// afterwards in case it changed anything.
 pub fn run_in(
     model: &gpui_kit::Entity<crate::repository::RepositoryModel>,
     command: CustomCommand,
@@ -127,11 +196,10 @@ pub fn run_in(
     cx: &mut gpui_kit::App,
 ) {
     model.update(cx, |model, cx| {
-        model.run_read_only(
-            format!("Run {}", command.name),
-            move |repository| {
-                run(&command, &subject, repository.root()).map_err(bonsai_git::Error::Refused)
-            },
+        let root = model.repository().root().to_path_buf();
+        model.run_beside(
+            format!("Run \u{201c}{}\u{201d}", command.name),
+            move || run(&command, &subject, &root),
             cx,
         );
     });
@@ -204,6 +272,19 @@ mod tests {
         run(&run_it, &CommandSubject::Branch(name.clone()), dir.path()).unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), name);
         assert!(!dir.path().join("pwned").exists());
+    }
+
+    #[test]
+    fn returns_when_the_shell_does_even_with_a_child_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::time::Instant::now();
+        run(
+            &command("sleep 5 & echo started"),
+            &CommandSubject::Repository,
+            dir.path(),
+        )
+        .unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]
