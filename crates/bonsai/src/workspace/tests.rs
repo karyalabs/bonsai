@@ -496,6 +496,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "edit.redo",
         "repository.bisect",
         "repository.add-submodule",
+        "repository.subtrees",
         "repository.publish",
         "repository.create-pull-request",
         "repository.new-issue",

@@ -220,6 +220,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::FolderTree,
             ),
             tool(
+                "repository.subtrees",
+                "Subtrees",
+                "Keep another repository's files in a folder, with its history, and pull or push its changes.",
+                LucideIcon::FolderGit2,
+            ),
+            tool(
                 "repository.settings",
                 "Repository Settings",
                 "Identity, signing, hooks, LFS, sparse checkout and maintenance.",

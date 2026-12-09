@@ -180,7 +180,7 @@ pub struct RewrittenBranch {
 /// Progress callback for network operations.
 pub type Progress = Arc<dyn Fn(CloneProgress) + Send + Sync>;
 
-fn with_progress(
+pub(crate) fn with_progress(
     mut command: GitCommand,
     progress: Option<Progress>,
     cancel: Option<CancelToken>,
