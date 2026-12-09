@@ -199,10 +199,7 @@ impl RebaseSheet {
             step.new_message = (text.trim() != step.message.trim()).then_some(text);
             let name = self.author_name.read(cx).value().trim().to_owned();
             let email = self.author_email.read(cx).value().trim().to_owned();
-            // Empty fields keep the original author.
-            let author = join_identity(&name, &email);
-            step.new_author =
-                (!author.is_empty() && author != step.author.trim()).then_some(author);
+            step.new_author = new_author(&step.author, &name, &email);
         }
     }
 
@@ -666,6 +663,17 @@ impl Render for RebaseSheet {
     }
 }
 
+/// The author to set from the Reword fields, or `None` to keep `original`.
+/// Empty fields keep it, and so do fields that still read as it: compared
+/// as parts, an original Git accepted but the sheet wouldn't write (no
+/// name, say) passes through untouched rather than blocking the plan.
+fn new_author(original: &str, name: &str, email: &str) -> Option<String> {
+    let (old_name, old_email) = split_identity(original);
+    let unchanged =
+        (name.is_empty() && email.is_empty()) || (old_name == name && old_email == email);
+    (!unchanged).then(|| join_identity(name, email))
+}
+
 /// `Name <email>` from its parts, as Git's --author takes it; empty when
 /// both are.
 fn join_identity(name: &str, email: &str) -> String {
@@ -677,9 +685,9 @@ fn join_identity(name: &str, email: &str) -> String {
 }
 
 /// The name and email of `Name <email>`; the whole text as the name when it
-/// has no email.
+/// has no email. An email can't hold `<`, so a name can.
 fn split_identity(text: &str) -> (String, String) {
-    match text.split_once('<') {
+    match text.rsplit_once('<') {
         Some((name, rest)) => (
             name.trim().to_owned(),
             rest.trim_end().trim_end_matches('>').trim().to_owned(),
@@ -721,6 +729,28 @@ mod tests {
         );
         assert_eq!(super::join_identity("", ""), "");
         assert!(!super::is_identity(&super::join_identity("Sam", "")));
+        // Identities Git allows but the sheet wouldn't write still split
+        // into the parts that join back to them.
+        for (author, parts) in [
+            (" <a@b>", ("", "a@b")),
+            ("A<B <a@b>", ("A<B", "a@b")),
+            ("Sam <>", ("Sam", "")),
+        ] {
+            let (name, email) = super::split_identity(author);
+            assert_eq!((name.as_str(), email.as_str()), parts, "{author}");
+            assert_eq!(super::join_identity(&name, &email), author);
+            // Shown unchanged in the Reword fields, it stays as it was.
+            assert_eq!(super::new_author(author, &name, &email), None);
+        }
+        assert_eq!(super::new_author(" <a@b>", "", ""), None);
+        assert_eq!(
+            super::new_author(" <a@b>", "Ada", "a@b").as_deref(),
+            Some("Ada <a@b>")
+        );
+        assert_eq!(
+            super::new_author("A<B <a@b>", "A<B", "c@d").as_deref(),
+            Some("A<B <c@d>")
+        );
     }
     use gpui_kit::TestAppContext;
 

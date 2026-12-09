@@ -128,6 +128,7 @@ impl<V: 'static> Confirm<V> {
                             }
                         })
                     })
+                    // Enter and Space on the focused button come here too.
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if enabled {
                             on_action(this, window, cx);

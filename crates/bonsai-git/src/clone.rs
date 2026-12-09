@@ -147,6 +147,12 @@ pub struct RemoteRefs {
     /// The branch the remote's `HEAD` points to, which a clone checks out.
     /// `None` for an empty repository or a server that doesn't say.
     pub default_branch: Option<String>,
+    /// Whether [`Self::default_branch`] is Bonsai's guess from `HEAD`'s
+    /// commit, as for a bundle, rather than the branch `HEAD` names. Git
+    /// guesses differently (`init.defaultBranch`, then `master`, then the
+    /// first branch there), so a clone must ask for a guessed default by
+    /// name to get it: see [`Self::branch_to_clone`].
+    pub default_guessed: bool,
     /// Branch names, sorted.
     pub branches: Vec<String>,
     /// Tag names, sorted.
@@ -196,12 +202,24 @@ impl RemoteRefs {
                 .collect();
             at_head.sort_by_key(|branch| (!matches!(*branch, "main" | "master"), *branch));
             refs.default_branch = at_head.first().map(|branch| (*branch).to_owned());
+            refs.default_guessed = refs.default_branch.is_some();
         }
         refs.branches.sort();
         refs.branches.dedup();
         refs.tags.sort();
         refs.tags.dedup();
         refs
+    }
+
+    /// The branch or tag to pass to `--branch` to check out `chosen`: none
+    /// when it is the default branch `HEAD` names, as the clone checks that
+    /// out anyway. A guessed default is passed by name, so the clone checks
+    /// out the branch shown as the default rather than Git's own guess.
+    #[must_use]
+    pub fn branch_to_clone(&self, chosen: Option<&str>) -> Option<String> {
+        let chosen = chosen?;
+        (self.default_guessed || self.default_branch.as_deref() != Some(chosen))
+            .then(|| chosen.to_owned())
     }
 
     /// Asks the server at `url` for its branches and tags without cloning,
@@ -392,6 +410,7 @@ mod tests {
             RemoteRefs::parse(output),
             RemoteRefs {
                 default_branch: Some("trunk".into()),
+                default_guessed: false,
                 branches: vec!["develop".into(), "release/2.0".into(), "trunk".into()],
                 tags: vec!["v1.0".into(), "v1.1".into()],
             }
@@ -402,6 +421,7 @@ mod tests {
             RemoteRefs::parse("6c06ee767ae914d6621670aaafdde5d523542802\trefs/heads/main\n"),
             RemoteRefs {
                 default_branch: None,
+                default_guessed: false,
                 branches: vec!["main".into()],
                 tags: Vec::new(),
             }
@@ -411,9 +431,20 @@ mod tests {
             6c06ee767ae914d6621670aaafdde5d523542802\trefs/heads/develop\n\
             8f2a5a792728a717b3b03a3a909cde3caaa4b160\trefs/heads/feature\n\
             8f2a5a792728a717b3b03a3a909cde3caaa4b160\trefs/heads/main\n";
+        let guessed = RemoteRefs::parse(bundle);
+        assert_eq!(guessed.default_branch.as_deref(), Some("main"));
+        assert!(guessed.default_guessed);
+        // A guessed default is cloned by name; a named one needs no flag.
         assert_eq!(
-            RemoteRefs::parse(bundle).default_branch.as_deref(),
+            guessed.branch_to_clone(Some("main")).as_deref(),
             Some("main")
+        );
+        assert_eq!(guessed.branch_to_clone(None), None);
+        let named = RemoteRefs::parse(output);
+        assert_eq!(named.branch_to_clone(Some("trunk")), None);
+        assert_eq!(
+            named.branch_to_clone(Some("develop")).as_deref(),
+            Some("develop")
         );
         // HEAD pointing at something other than a branch isn't a default branch.
         assert_eq!(

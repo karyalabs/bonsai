@@ -11,7 +11,9 @@ pub mod diff;
 /// summary: a faint primary fill with readable text, no hover change and the
 /// default cursor. gpuicn's disabled look halves the whole button's opacity,
 /// which leaves the label hard to read in both themes. The button itself
-/// stays enabled, so a click can still point at what's missing.
+/// stays enabled, so a click can still point at what's missing. Its click
+/// handler must check it can act: Enter and Space on the focused button run
+/// the same handler.
 pub fn inactive_primary<
     T: gpui_kit::Styled + gpui_kit::InteractiveElement + gpui_kit::prelude::FluentBuilder,
 >(

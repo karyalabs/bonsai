@@ -1445,6 +1445,11 @@ impl Workspace {
             |this, _, event: &AccountsEvent, window, cx| match event {
                 AccountsEvent::Dismissed => {
                     this.load_account_hosts(cx);
+                    // A repository that wasn't found may be private, and
+                    // visible to an account just added or signed in again.
+                    if let Some(clone) = &this.clone {
+                        clone.update(cx, |clone, cx| clone.recheck_not_found(window, cx));
+                    }
                     this.accounts_handle.close(window, cx);
                     this.accounts = None;
                     this.remote_browser = None;

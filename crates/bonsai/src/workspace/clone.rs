@@ -2,7 +2,10 @@
 //! A typed URL is checked with `git ls-remote`, which works with any Git
 //! server, to show whether it's reachable and offer its branches and tags.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use bonsai_git::{
     CancelToken, CloneOptions, CloneProgress, Error, Git, RemoteRefs, Repository, clone_name,
@@ -200,30 +203,40 @@ impl CloneDialog {
                 .background_spawn({
                     let cancel = cancel.clone();
                     let url = url.clone();
-                    async move { RemoteRefs::list(&git, &url, Some(cancel)) }
+                    // Reading a failure looks at the disk for a local path,
+                    // so it happens here too.
+                    async move {
+                        RemoteRefs::list(&git, &url, Some(cancel))
+                            .map_err(|error| check_failure(&url, &error))
+                    }
                 })
                 .await;
             if cancel.is_cancelled() {
                 return;
             }
-            let url_text = url;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.check = match result {
                     Ok(refs) => {
                         this.offer_branches(&refs, window, cx);
                         Check::Found(refs)
                     }
-                    Err(error) => {
-                        let (message, missing) = check_failure(&url_text, &error);
-                        Check::Failed {
-                            message: message.into(),
-                            missing,
-                        }
-                    }
+                    Err((message, missing)) => Check::Failed {
+                        message: message.into(),
+                        missing,
+                    },
                 };
                 cx.notify();
             });
         }));
+    }
+
+    /// Checks the URL again if nothing was found there, as an account
+    /// added or signed in again may see a private repository.
+    pub fn recheck_not_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.check, Check::Failed { missing: true, .. }) && !self.is_running() {
+            self.check_later(window, cx);
+            cx.notify();
+        }
     }
 
     /// Lists the checked URL's default branch, its other branches, then its
@@ -280,13 +293,14 @@ impl CloneDialog {
             .update(cx, |state, cx| state.set_value(Some(branch), window, cx));
     }
 
-    /// The branch or tag to pass to `--branch`: none for the default branch.
+    /// The branch or tag to pass to `--branch`: none for a default branch
+    /// the remote's `HEAD` names, so the clone checks out what's shown.
     fn chosen_branch(&self, cx: &gpui_kit::App) -> Option<String> {
         let Check::Found(refs) = &self.check else {
             return None;
         };
         let chosen = self.branch.read(cx).value()?;
-        (refs.default_branch.as_deref() != Some(chosen.as_ref())).then(|| chosen.to_string())
+        refs.branch_to_clone(Some(chosen.as_ref()))
     }
 
     /// Why Clone can't start yet even with a valid form: the URL is still
@@ -797,10 +811,14 @@ fn found_summary(refs: &RemoteRefs) -> String {
 }
 
 /// One sentence on why `url` couldn't be checked, Git's own message when the
-/// cause isn't recognized, and whether nothing is there: a missing local
-/// path or bundle, or a server's "not found".
+/// cause isn't recognized, and whether nothing is there: a local path that
+/// doesn't exist or holds no repository or bundle, or a server's "not
+/// found". A timeout or Git failing to run says so without blocking Clone.
 fn check_failure(url: &str, error: &Error) -> (String, bool) {
-    if is_local(url) {
+    if let Some(path) = local_path(url)
+        && matches!(error, Error::Failed { .. })
+        && !holds_repository(&path)
+    {
         return ("No repository at that path.".to_owned(), true);
     }
     if let Some(failure) = error.remote_failure() {
@@ -830,16 +848,38 @@ fn check_failure(url: &str, error: &Error) -> (String, bool) {
     (message, false)
 }
 
-/// Whether `url` names a path on this computer (a folder or a bundle file)
-/// rather than a server, so a failure means nothing is there.
-fn is_local(url: &str) -> bool {
-    url.starts_with("file://")
-        || url.starts_with('/')
-        || url.starts_with('~')
-        || url.starts_with("./")
-        || url.starts_with("../")
-        || url.ends_with(".bundle")
-        || url.as_bytes().get(1..3) == Some(b":\\")
+/// The path on this computer `url` names (a folder or a bundle file), or
+/// `None` for a server. A URL with a scheme other than `file://` is a
+/// server even when it ends in `.bundle`; so is `host:path`.
+fn local_path(url: &str) -> Option<PathBuf> {
+    if let Some(path) = url.strip_prefix("file://") {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(rest) = url.strip_prefix("~/") {
+        return std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest));
+    }
+    let windows_drive = url.as_bytes().get(1..3) == Some(b":\\");
+    let scheme_or_host = !windows_drive
+        && url
+            .split('/')
+            .next()
+            .is_some_and(|first| first.contains(':'));
+    (!scheme_or_host
+        && (url.starts_with('/')
+            || url.starts_with("./")
+            || url.starts_with("../")
+            || windows_drive
+            || url.ends_with(".bundle")))
+    .then(|| PathBuf::from(url))
+}
+
+/// Whether `path` could hold something to clone: a file (a bundle) or a
+/// folder with a repository in it. When it does, a failure to list it is
+/// worth showing in Git's words rather than as "nothing there".
+fn holds_repository(path: &Path) -> bool {
+    path.is_file()
+        || path.join(".git").exists()
+        || (path.join("HEAD").is_file() && path.join("objects").is_dir())
 }
 
 /// A checkbox with a label and a quieter line explaining it.
@@ -863,4 +903,76 @@ fn option_row(
                 .child(label)
                 .child(div().text_xs().text_color(muted).child(detail)),
         )
+}
+
+#[cfg(test)]
+mod check_tests {
+    use std::time::{Duration, SystemTime};
+
+    use bonsai_git::CommandRecord;
+
+    use super::*;
+
+    fn failed(stderr: &str) -> Error {
+        Error::Failed {
+            record: Box::new(CommandRecord {
+                args: Vec::new(),
+                cwd: None,
+                started_at: SystemTime::now(),
+                duration: Duration::ZERO,
+                exit_code: Some(128),
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+                cancelled: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn only_local_paths_are_checked_on_disk() {
+        assert_eq!(
+            local_path("file:///tmp/x").as_deref(),
+            Some(Path::new("/tmp/x"))
+        );
+        assert!(local_path("/tmp/x.bundle").is_some());
+        assert!(local_path("../x").is_some());
+        assert!(local_path("x.bundle").is_some());
+        assert!(local_path("C:\\work\\x").is_some());
+        assert_eq!(local_path("https://example.com/x.bundle"), None);
+        assert_eq!(local_path("git@host:team/x.bundle"), None);
+        assert_eq!(local_path("ssh://host/x.git"), None);
+        assert_eq!(local_path("https://github.com/a/b.git"), None);
+    }
+
+    #[test]
+    fn only_a_missing_local_repository_blocks_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing").display().to_string();
+        let error = failed("fatal: '/x' does not appear to be a git repository");
+        assert_eq!(
+            check_failure(&missing, &error),
+            ("No repository at that path.".to_owned(), true)
+        );
+        // An empty folder holds no repository either.
+        let empty = dir.path().display().to_string();
+        assert!(check_failure(&empty, &error).1);
+        // A repository that fails for another reason shows Git's message.
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let (message, missing_repo) =
+            check_failure(&empty, &failed("fatal: detected dubious ownership"));
+        assert_eq!(message, "detected dubious ownership");
+        assert!(!missing_repo);
+        // A timeout or no Git at all doesn't block.
+        assert!(!check_failure(&missing, &Error::TimedOut(Duration::from_secs(15))).1);
+        assert!(!check_failure(&missing, &Error::GitNotFound).1);
+        // A bundle URL on a server is the server's failure, not a path's.
+        let (message, missing_repo) = check_failure(
+            "https://example.com/x.bundle",
+            &failed(
+                "fatal: unable to access 'https://example.com/x.bundle/': Could not resolve host: example.com",
+            ),
+        );
+        assert_ne!(message, "No repository at that path.");
+        assert!(!missing_repo);
+    }
 }

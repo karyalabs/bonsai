@@ -2317,11 +2317,15 @@ impl HistoryView {
                     merge.then_some("Brings in what the merge did, as one commit"),
                     cx,
                 ),
-                MenuItem::new(
-                    "history.revert",
-                    if merge { "Revert Merge" } else { "Revert" },
-                )
-                .icon(LucideIcon::Undo2)
+                {
+                    let label = if merge { "Revert Merge" } else { "Revert" };
+                    let item = MenuItem::new("history.revert", label).icon(LucideIcon::Undo2);
+                    if merge {
+                        item.description("Undoes what the merge brought in")
+                    } else {
+                        item
+                    }
+                }
                 .on_click(with_this(&this, {
                     let oid = oid.clone();
                     move |view, cx| view.revert(oid.clone(), cx)
