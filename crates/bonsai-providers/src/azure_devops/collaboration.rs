@@ -119,7 +119,11 @@ impl<C: HttpClient> AzureDevOps<C> {
                     "{username} isn't on a team of this project."
                 )));
             };
-            if pull.reviewers.iter().any(|r| r.id == candidate.id) {
+            if pull
+                .reviewers
+                .iter()
+                .any(|r| r.id.eq_ignore_ascii_case(&candidate.id))
+            {
                 continue;
             }
             let _: serde_json::Value = self
@@ -164,6 +168,12 @@ impl<C: HttpClient> AzureDevOps<C> {
             .completion_options
             .filter(serde_json::Value::is_object)
             .unwrap_or_else(|| json!({}));
+        // Options left from an attempt to complete it over its policies
+        // must not make auto-complete do that.
+        if let Some(kept) = options.as_object_mut() {
+            kept.remove("bypassPolicy");
+            kept.remove("bypassReason");
+        }
         options["mergeStrategy"] = json!(merge_strategy(method));
         // Before REST 5.1 (Server 2019) a squash was a flag, and there was
         // no rebase.
@@ -247,7 +257,7 @@ impl<C: HttpClient> AzureDevOps<C> {
                 Involvement::ReviewRequested => pull
                     .reviewers
                     .iter()
-                    .any(|r| r.id == me_id && r.vote == 0 && !r.has_declined),
+                    .any(|r| r.id.eq_ignore_ascii_case(me_id) && r.vote == 0 && !r.has_declined),
             })
             .filter_map(|pull| {
                 let repository = pull.repository.as_ref()?;
@@ -379,14 +389,24 @@ impl<C: HttpClient> AzureDevOps<C> {
         id: &str,
         body: &str,
     ) -> Result<()> {
-        // Work item comments are HTML, as when they are added.
-        let html = escape_html(body).replace('\n', "<br>");
+        // A comment keeps the format it was written in: Markdown as it
+        // is, HTML as when Bonsai adds one.
+        let url = self.work_item_comment_url(full_name, number, id)?;
+        let comment: CommentFormat = self.get(token, url.clone()).await?;
+        let markdown = comment
+            .format
+            .is_some_and(|f| f.eq_ignore_ascii_case("markdown"));
+        let (format, text) = if markdown {
+            ("markdown", body.to_owned())
+        } else {
+            ("html", escape_html(body).replace('\n', "<br>"))
+        };
         let _: serde_json::Value = self
             .send_json(
                 Request::patch,
                 token,
-                self.work_item_comment_url(full_name, number, id)?,
-                &json!({ "text": html }),
+                url.replacen('?', &format!("?format={format}&"), 1),
+                &json!({ "text": text }),
             )
             .await?;
         Ok(())
@@ -416,6 +436,12 @@ pub(super) fn merge_strategy(method: MergeMethod) -> &'static str {
         MergeMethod::Squash => "squash",
         MergeMethod::Rebase => "rebase",
     }
+}
+
+/// The format of a work item comment: `markdown` or `html`.
+#[derive(Deserialize)]
+struct CommentFormat {
+    format: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -1141,7 +1141,7 @@ fn asks_team_members_to_review_without_resetting_votes() {
 fn drafts_and_auto_completes_pull_requests() {
     let with_options = pull(22, "A new feature", "active", false).replacen(
         r#""mergeStatus""#,
-        r#""completionOptions":{"deleteSourceBranch":true,"mergeCommitMessage":"Ship it"},"mergeStatus""#,
+        r#""completionOptions":{"deleteSourceBranch":true,"mergeCommitMessage":"Ship it","bypassPolicy":true,"bypassReason":"Hotfix"},"mergeStatus""#,
         1,
     );
     let client = Recorded::new(vec![
@@ -1192,6 +1192,9 @@ fn drafts_and_auto_completes_pull_requests() {
     assert_eq!(sent["completionOptions"]["mergeStrategy"], "squash");
     assert_eq!(sent["completionOptions"]["deleteSourceBranch"], true);
     assert_eq!(sent["completionOptions"]["mergeCommitMessage"], "Ship it");
+    // Never over the policies auto-complete waits for.
+    assert!(sent["completionOptions"].get("bypassPolicy").is_none());
+    assert!(sent["completionOptions"].get("bypassReason").is_none());
 
     block_on(azure.set_auto_merge("pat", FULL, 22, None)).unwrap();
     assert_eq!(
@@ -1313,9 +1316,27 @@ fn queues_pipelines_and_edits_own_comments() {
             json(200, ""),
         ),
         (
-            Method::Patch,
+            Method::Get,
             "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/wit/workItems/12/comments/50?api-version=7.1-preview.4",
+            json(200, r#"{"id":50,"text":"a","format":"html"}"#),
+        ),
+        (
+            Method::Patch,
+            "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/wit/workItems/12/comments/50?format=html&api-version=7.1-preview.4",
             json(200, r#"{"id":50,"text":"a &lt; b"}"#),
+        ),
+        (
+            Method::Get,
+            "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/wit/workItems/12/comments/51?api-version=7.1-preview.4",
+            json(200, r#"{"id":51,"text":"**a**","format":"markdown"}"#),
+        ),
+        (
+            Method::Patch,
+            "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/wit/workItems/12/comments/51?format=markdown&api-version=7.1-preview.4",
+            json(
+                200,
+                r#"{"id":51,"text":"a < **b**\nc","format":"markdown"}"#,
+            ),
         ),
         (
             Method::Delete,
@@ -1350,7 +1371,10 @@ fn queues_pipelines_and_edits_own_comments() {
     assert_eq!(body(3), serde_json::json!({ "content": "Better words" }));
     block_on(azure.delete_comment("pat", FULL, ItemKind::PullRequest, 22, "149/2")).unwrap();
     block_on(azure.edit_comment("pat", FULL, ItemKind::Issue, 12, "50", "a < b")).unwrap();
-    assert_eq!(body(5), serde_json::json!({ "text": "a &lt; b" }));
+    assert_eq!(body(6), serde_json::json!({ "text": "a &lt; b" }));
+    // A Markdown comment stays Markdown, as written.
+    block_on(azure.edit_comment("pat", FULL, ItemKind::Issue, 12, "51", "a < **b**\nc")).unwrap();
+    assert_eq!(body(8), serde_json::json!({ "text": "a < **b**\nc" }));
     block_on(azure.delete_comment("pat", FULL, ItemKind::Issue, 12, "50")).unwrap();
     // Not an id Bonsai gave out.
     assert!(matches!(

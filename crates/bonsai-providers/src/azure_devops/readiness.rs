@@ -124,11 +124,16 @@ fn readiness(pull: &Pull, evaluations: &[Evaluation]) -> MergeReadiness {
                 .filter(|r| r.is_required && r.vote < 5)
                 .map(Reviewer::name)
                 .collect();
-            blockers.push(MergeBlocker::Other(if waiting.is_empty() {
+            let blocker = MergeBlocker::Other(if waiting.is_empty() {
                 format!("The {} policy isn't met yet.", name(evaluation))
             } else {
                 format!("Waiting for required reviewers: {}.", waiting.join(", "))
-            }));
+            });
+            // Each path's policy is evaluated on its own, and names the
+            // same people.
+            if !blockers.contains(&blocker) {
+                blockers.push(blocker);
+            }
         } else if kind.display_name == "Comment requirements" {
             blockers.push(MergeBlocker::UnresolvedConversations(None));
         } else {

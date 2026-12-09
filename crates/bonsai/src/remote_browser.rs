@@ -397,13 +397,23 @@ impl RemoteBrowser {
     pub fn pull_path(&self, pull: &InvolvedPull) -> Option<&PathBuf> {
         let account = &self.account()?.account;
         if account.kind == bonsai_providers::ProviderKind::AzureDevOps {
-            // Azure DevOps remotes name the repository after `_git` over
-            // HTTPS, and after `v3/` over SSH to Azure DevOps Services.
+            // Azure DevOps remotes come in many shapes for one repository:
+            // `dev.azure.com/{org}/{project}/_git/{repo}`, the older
+            // `{org}.visualstudio.com`, `v3/` paths over SSH, a server's
+            // collection with or without its base path, and none of them
+            // minds case. Read each clone's remote the way the rest of
+            // Bonsai does and compare names.
             let instance = bonsai_providers::azure::Instance::parse(&account.api_url)?;
-            let ssh = format!("ssh.dev.azure.com/v3/{}", pull.repository).to_ascii_lowercase();
-            return repository_key(&instance.web_home(&pull.repository))
-                .and_then(|key| self.local.get(&key))
-                .or_else(|| self.local.get(&ssh).filter(|_| !instance.is_server()));
+            return self.local.iter().find_map(|(key, path)| {
+                let url = format!("https://{key}");
+                let name = if instance.is_server() {
+                    instance.repository(&url)?
+                } else {
+                    let (host, name) = bonsai_providers::hosted_repository(&url)?;
+                    (host == bonsai_providers::azure::HOST).then_some(name)?
+                };
+                (name.to_lowercase() == pull.repository.to_lowercase()).then_some(path)
+            });
         }
         self.local
             .get(&format!("{}/{}", account.host, pull.repository).to_ascii_lowercase())
@@ -1440,6 +1450,29 @@ mod browse_tests {
                 .collect();
             assert_eq!(rows, [("fabrikam/Fiber Cloud/app", 22)]);
             assert_eq!(browser.pull_path(&browser.pulls()[0]), Some(&local));
+        });
+        // The same repository, by the other addresses Azure DevOps gives it.
+        for url in [
+            "git@ssh.dev.azure.com:v3/fabrikam/Fiber%20Cloud/app",
+            "https://fabrikam.visualstudio.com/Fiber%20Cloud/_git/app",
+            "https://fabrikam.visualstudio.com/DefaultCollection/Fiber%20Cloud/_git/app",
+            "fabrikam@vs-ssh.visualstudio.com:v3/fabrikam/Fiber%20Cloud/app",
+            "https://dev.azure.com/Fabrikam/fiber%20cloud/_git/App",
+        ] {
+            browser.update(cx, |browser, _| {
+                browser.local = HashMap::from([(repository_key(url).unwrap(), local.clone())]);
+                assert_eq!(
+                    browser.pull_path(&browser.pulls()[0]),
+                    Some(&local),
+                    "{url}"
+                );
+            });
+        }
+        // Another project's repository of the same name is not it.
+        browser.update(cx, |browser, _| {
+            let other = "https://dev.azure.com/fabrikam/Other/_git/app";
+            browser.local = HashMap::from([(repository_key(other).unwrap(), local.clone())]);
+            assert_eq!(browser.pull_path(&browser.pulls()[0]), None);
         });
     }
 
