@@ -216,9 +216,16 @@ impl Repository {
     /// [`Self::merge_all`] with `options` on how to settle clashing lines
     /// and whether to commit.
     ///
+    /// With `no_commit`, a merge that went through returns
+    /// [`Integration::Completed`] though it is still in progress, staged
+    /// and waiting for its commit (or [`OperationAction::Continue`]). It
+    /// forces a merge commit even where `merge.ff=only` is set.
+    ///
     /// # Errors
     /// As [`Self::merge_all`]; also refuses `no_commit` with a squash or
-    /// fast-forward-only merge, which never commit a merge anyway.
+    /// fast-forward-only merge, which never commit a merge anyway, and any
+    /// option with several revisions, where Git's octopus merge ignores
+    /// them.
     pub fn merge_with(
         &self,
         revisions: &[&str],
@@ -233,6 +240,11 @@ impl Repository {
         }
         if revisions.is_empty() {
             return Err(Error::Refused("Choose a branch to merge.".to_owned()));
+        }
+        if revisions.len() > 1 && options != MergeOptions::default() {
+            return Err(Error::Refused(
+                "Merge options apply to merging one branch at a time.".to_owned(),
+            ));
         }
         let several = revisions.len() > 1;
         if several && matches!(mode, MergeMode::FastForwardOnly | MergeMode::Squash) {

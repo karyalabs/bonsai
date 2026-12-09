@@ -422,7 +422,6 @@ impl Default for SubtreeChoice {
     }
 }
 
-/// A merge to try again: the revisions and how to merge them.
 /// The Integrate dialog's chosen merge options in a few words, for the
 /// folded Options line; empty when none is set.
 fn merge_options_summary(options: bonsai_git::MergeOptions, merging: bool) -> String {
@@ -445,6 +444,7 @@ fn merge_options_summary(options: bonsai_git::MergeOptions, merging: bool) -> St
     summary
 }
 
+/// A merge to try again: the revisions and how to merge them.
 type RefusedMerge = (Vec<String>, MergeMode, bonsai_git::MergeOptions);
 
 /// A merge preview being worked out, or worked out, for one revision.
@@ -3090,13 +3090,15 @@ impl RefsPanel {
             let options = self.merge_options;
             match (&outlook, options.prefer) {
                 (MergeOutlook::Conflicts(files), Some(side)) => {
+                    // -X settles clashing edits, not a file deleted or
+                    // renamed on one side and changed on the other.
                     let who = match side {
                         bonsai_git::Side::Ours => "yours",
                         bonsai_git::Side::Theirs => "theirs",
                     };
                     return Some((
                         format!(
-                            "Conflicts in {}: clashing lines take {who}",
+                            "Conflicts in {}: clashing edits take {who}, though a deleted or renamed file can still stop the merge",
                             file_list(files)
                         ),
                         true,
@@ -3108,6 +3110,15 @@ impl RefsPanel {
                     return Some((
                         "Merges without conflicts, stopping before the merge commit".to_owned(),
                         false,
+                    ));
+                }
+                (MergeOutlook::Conflicts(files), None) if options.ignore_space => {
+                    return Some((
+                        format!(
+                            "Conflicts in {}, unless they're only in spacing",
+                            file_list(files)
+                        ),
+                        true,
                     ));
                 }
                 _ => {}
@@ -3321,8 +3332,7 @@ impl RefsPanel {
                         cx,
                     ))
                     .child(hint(
-                        "Lines that differ only in spaces or tabs count as unchanged, so reindenting doesn't conflict."
-                            .to_owned(),
+                        format!("Lines that differ only in spaces or tabs count as unchanged, so reindenting doesn't conflict. {revision}'s spacing-only changes are left out."),
                     )),
             )
             .when(merging, |this| {
@@ -5703,7 +5713,7 @@ mod tests {
             assert_eq!(
                 panel.integrate_note(&open),
                 Some((
-                    "Conflicts in a.txt: clashing lines take theirs".to_owned(),
+                    "Conflicts in a.txt: clashing edits take theirs, though a deleted or renamed file can still stop the merge".to_owned(),
                     true
                 ))
             );

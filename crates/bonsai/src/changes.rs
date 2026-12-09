@@ -1066,6 +1066,10 @@ impl ChangesView {
             )
         } else if operation == InProgress::Rebase && self.stopped_to_edit {
             "Rebase paused. Commit the parts, then continue.".to_owned()
+        } else if operation == InProgress::Merge {
+            "Merge ready to commit: nothing left to resolve. Commit it, or Continue to use the \
+             prepared message."
+                .to_owned()
         } else {
             format!("{name} in progress. Every conflict is resolved.")
         };
