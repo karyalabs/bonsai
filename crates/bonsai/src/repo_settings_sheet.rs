@@ -48,6 +48,8 @@ pub struct RepoSettingsSheet {
     rerere: Option<bool>,
     /// How many conflict resolutions Git remembers here.
     remembered: usize,
+    /// Forget All was pressed once and waits for a second press.
+    confirm_forget: bool,
     update_refs: Option<bool>,
     fsmonitor: Option<bool>,
     /// The installed Git LFS version, if any.
@@ -132,6 +134,7 @@ impl RepoSettingsSheet {
             prune: None,
             rerere: None,
             remembered: 0,
+            confirm_forget: false,
             update_refs: None,
             fsmonitor: None,
             lfs_version: None,
@@ -403,7 +406,14 @@ impl RepoSettingsSheet {
     }
 
     /// Forgets every conflict resolution Git remembers here.
+    /// The first press asks again; the second forgets.
     pub fn forget_remembered(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_forget {
+            self.confirm_forget = true;
+            cx.notify();
+            return;
+        }
+        self.confirm_forget = false;
         self.remembered = 0;
         self.model.update(cx, |model, cx| {
             model.run_read_only(
@@ -962,15 +972,23 @@ impl Render for RepoSettingsSheet {
                     SettingsSheet::row(
                         "Remembered resolutions",
                         format!(
-                            "Git remembers {} resolved conflict{}. Forget them if one was resolved wrongly; a conflict in progress keeps its own.",
+                            "Git remembers {} resolved conflict{} and resolves them the same way when they come back. Forget them all if one was resolved wrongly; this can't be undone.",
                             self.remembered,
                             if self.remembered == 1 { "" } else { "s" }
                         ),
                         None,
                         Button::new("repo-settings.forget-resolutions")
-                            .variant(ButtonVariant::Outline)
+                            .variant(if self.confirm_forget {
+                                ButtonVariant::Destructive
+                            } else {
+                                ButtonVariant::Outline
+                            })
                             .size(ButtonSize::Sm)
-                            .label("Forget All")
+                            .label(if self.confirm_forget {
+                                format!("Forget {}?", self.remembered)
+                            } else {
+                                "Forget All".to_owned()
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.forget_remembered(cx))),
                         &theme,
                     )

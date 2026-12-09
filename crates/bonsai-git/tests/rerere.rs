@@ -101,3 +101,49 @@ fn forgets_every_resolution() {
     repository.forget_all_resolutions().unwrap();
     assert_eq!(repository.remembered_resolution_count().unwrap(), 0);
 }
+
+#[test]
+fn knows_a_remembered_resolution_replayed_into_a_changed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    for (key, value) in [
+        ("user.name", "Ada"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+        ("rerere.enabled", "true"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    let write = |text: &str| std::fs::write(root.join("dir/f.txt"), text).unwrap();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    write("top\n\n\n\nbase\n");
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "base"]);
+    run(root, &["switch", "-qc", "topic"]);
+    write("top\n\n\n\ntopic\n");
+    run(root, &["commit", "-qam", "topic"]);
+    run(root, &["switch", "-q", "main"]);
+    write("top\n\n\n\nmain\n");
+    run(root, &["commit", "-qam", "main"]);
+    run_unchecked(root, &["merge", "-q", "topic"]);
+    write("top\n\n\n\nboth\n");
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "merge"]);
+    run(root, &["reset", "-q", "--hard", "HEAD~1"]);
+    // An unrelated change: the file is no longer the remembered one, but
+    // Git still replays the resolution into it.
+    write("changed top\n\n\n\nmain\n");
+    run(root, &["commit", "-qam", "unrelated"]);
+    run_unchecked(root, &["merge", "-q", "topic"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("dir/f.txt")).unwrap(),
+        "changed top\n\n\n\nboth\n"
+    );
+    let path = Path::new("dir/f.txt");
+    assert!(repository.is_remembered_resolution(path).unwrap());
+
+    // Turned off, Git doesn't replay, so nothing is claimed.
+    run(root, &["config", "rerere.enabled", "false"]);
+    assert!(!repository.is_remembered_resolution(path).unwrap());
+}

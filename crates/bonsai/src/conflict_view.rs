@@ -56,7 +56,7 @@ pub struct ConflictView {
     remembered: bool,
     /// The Forget operation to reread the file after: Git restores its
     /// markers without changing what Changes lists.
-    forgetting: Option<SharedString>,
+    forgetting: Option<(SharedString, PathBuf)>,
     /// Whether the view listens for operations finishing yet.
     listening: bool,
     load: Option<Task<()>>,
@@ -358,10 +358,14 @@ impl ConflictView {
             self.listening = true;
             cx.subscribe(&self.model, |this, _, event: &RepositoryEvent, cx| {
                 if let RepositoryEvent::OperationFinished { name, .. } = event
-                    && this.forgetting.as_ref() == Some(name)
+                    && this.forgetting.as_ref().is_some_and(|(n, _)| n == name)
                 {
-                    this.forgetting = None;
-                    if let (Some(path), Some(kind)) = (this.path.clone(), this.kind) {
+                    let forgotten = this.forgetting.take().map(|(_, path)| path);
+                    // Only while the same file is still on screen.
+                    if this.shown
+                        && this.path == forgotten
+                        && let (Some(path), Some(kind)) = (this.path.clone(), this.kind)
+                    {
                         this.show(path, kind, cx);
                     }
                 }
@@ -370,7 +374,7 @@ impl ConflictView {
         }
         let name: SharedString =
             format!("Forget the remembered resolution of {}", path.display()).into();
-        self.forgetting = Some(name.clone());
+        self.forgetting = Some((name.clone(), path.clone()));
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
@@ -1086,7 +1090,7 @@ impl ConflictView {
             Some(ConflictKind::AddedByThem) => format!("Only {theirs} added this file."),
             _ => match &error {
                 Some(error) => error.to_string(),
-                None if self.remembered => "Git filled this in the way you resolved the same conflict before. Mark it resolved if that's still right, or forget that resolution to choose again."
+                None if self.remembered => "Git filled this in the way this conflict was resolved before. Mark it resolved if that's still right, or forget that resolution to bring the conflict back and choose again; edits made since are replaced."
                     .to_owned(),
                 None => "No conflict markers are left. Mark the file resolved when it is right."
                     .to_owned(),
