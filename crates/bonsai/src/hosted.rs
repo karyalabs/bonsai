@@ -6,14 +6,14 @@
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bonsai_git::{CodeOwners, MergePreview, Snapshot};
 use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
     HttpClient, Issue, ItemKind, ItemState, Label, LineComment, LineTarget, MergeMethod, Milestone,
-    Person, Provider, ProviderKind, PullRequest, Reviewer, ReviewerStatus, StateFilter,
+    Page, Person, Provider, ProviderKind, PullRequest, Reviewer, ReviewerStatus, StateFilter,
     TimelineEvent, Verdict, hosted_repository,
 };
 use gpui_kit::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task, px};
@@ -21,6 +21,7 @@ use gpui_kit::{AppContext as _, Context, Entity, EventEmitter, SharedString, Tas
 use crate::{
     accounts::{Accounts, Connected, account_provider},
     branch_pull::BranchPull,
+    changes::ChangesView,
     pending_comments::{HeldComment, Unsent},
     repository::{RepositoryEvent, RepositoryModel},
     review_progress::ReviewProgress,
@@ -250,6 +251,43 @@ pub fn read_account(snapshot: Option<&Snapshot>, env: &HostedEnv) -> Option<Stri
     match availability(snapshot, accounts.list()) {
         Availability::Ready(target) => Some(crate::global_inbox::feed_key(&target.connected)),
         _ => None,
+    }
+}
+
+/// The first page of a repository's open pull requests or issues, as an
+/// account last read it: a view opening within a minute shows it rather
+/// than ask for it again.
+pub struct OpenPage<T> {
+    full_name: String,
+    /// The account that read it, as [`read_account`] names it.
+    account: String,
+    read_at: Instant,
+    page: Page<T>,
+}
+
+impl<T> OpenPage<T> {
+    /// How long a page read for something else is shown rather than read
+    /// again.
+    const FRESH: Duration = Duration::from_secs(60);
+
+    #[must_use]
+    pub fn new(full_name: String, account: String, read_at: Instant, page: Page<T>) -> Self {
+        Self {
+            full_name,
+            account,
+            read_at,
+            page,
+        }
+    }
+
+    /// The page and when it was read, when `account` read it for
+    /// `full_name` under a minute ago.
+    #[must_use]
+    pub fn get(&self, full_name: &str, account: &str) -> Option<(&Page<T>, Instant)> {
+        (self.full_name == full_name
+            && self.account == account
+            && self.read_at.elapsed() < Self::FRESH)
+            .then_some((&self.page, self.read_at))
     }
 }
 
@@ -647,6 +685,9 @@ pub struct HostedView {
     /// The repository's branch badges, which read the open pull requests
     /// too: the list first opens on a page they read under a minute ago.
     branch_pull: Option<Entity<BranchPull>>,
+    /// The repository's Changes, whose commit composer reads the open
+    /// issues for Close an Issue: the list first opens on that page too.
+    changes: Option<Entity<ChangesView>>,
 }
 
 impl EventEmitter<HostedEvent> for HostedView {}
@@ -858,6 +899,7 @@ impl HostedView {
             replies_menu,
             host_search: search::HostSearch::default(),
             branch_pull: None,
+            changes: None,
         }
     }
 
@@ -865,6 +907,12 @@ impl HostedView {
     /// badges read, when that was under a minute ago.
     pub fn set_branch_pull(&mut self, branch_pull: Entity<BranchPull>) {
         self.branch_pull = Some(branch_pull);
+    }
+
+    /// Has the list of issues first open on the page the commit composer
+    /// read for Close an Issue, when that was under a minute ago.
+    pub fn set_changes(&mut self, changes: Entity<ChangesView>) {
+        self.changes = Some(changes);
     }
 
     #[must_use]

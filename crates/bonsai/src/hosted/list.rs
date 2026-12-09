@@ -282,11 +282,12 @@ impl HostedView {
             cx.notify();
             return;
         };
-        // The view's first list is the page the branch badges just read.
+        // The view's first list is the page the branch badges, or the
+        // commit composer, just read.
         if first
             && !replace
             && self.listed_at.is_none()
-            && let Some((page, read_at)) = self.badges_page(&target, cx)
+            && let Some((page, read_at)) = self.shared_page(&target, cx)
         {
             self.loading = false;
             self.page_read(first, replace, quiet, Ok(page), read_at, cx);
@@ -333,20 +334,36 @@ impl HostedView {
         cx.notify();
     }
 
-    /// The first page of open pull requests as the branch badges read it
-    /// under a minute ago, for this repository and account, and when.
-    fn badges_page(&self, target: &Target, cx: &Context<Self>) -> Option<(ListPage, Instant)> {
-        if self.kind != HostedKind::PullRequests || self.filter != StateFilter::Open {
+    /// The first page of the open pull requests as the branch badges read
+    /// it, or of the open issues as the commit composer read it, under a
+    /// minute ago for this repository and account, and when.
+    fn shared_page(&self, target: &Target, cx: &Context<Self>) -> Option<(ListPage, Instant)> {
+        if self.filter != StateFilter::Open {
             return None;
         }
         let account = crate::global_inbox::feed_key(&target.connected);
-        let (page, read_at) = self
-            .branch_pull
-            .as_ref()?
-            .read(cx)
-            .open_pulls(&target.full_name, &account)?;
-        let items = page.items.iter().cloned().map(Item::from).collect();
-        Some(((items, page.next.clone()), read_at))
+        match self.kind {
+            HostedKind::PullRequests => {
+                let (page, read_at) = self
+                    .branch_pull
+                    .as_ref()?
+                    .read(cx)
+                    .open_pulls(&target.full_name, &account)?;
+                let items = page.items.iter().cloned().map(Item::from).collect();
+                Some(((items, page.next.clone()), read_at))
+            }
+            HostedKind::Issues => {
+                let (page, read_at) = self
+                    .changes
+                    .as_ref()?
+                    .read(cx)
+                    .composer()?
+                    .read(cx)
+                    .open_issues(&target.full_name, &account)?;
+                let items = page.items.iter().cloned().map(Item::from).collect();
+                Some(((items, page.next.clone()), read_at))
+            }
+        }
     }
 
     /// A page of the list is in, or failed, as the host had it at

@@ -1,5 +1,6 @@
-//! How many requests opening a pull request sends, and how many of them
-//! the host answers with 304 Not Modified when it's read again.
+//! How many requests opening a pull request or showing Issues sends, and
+//! how many of them the host answers with 304 Not Modified when it's read
+//! again.
 
 use std::sync::{Arc, Mutex};
 
@@ -126,6 +127,25 @@ fn open_list<'a>(
     tempfile::TempDir,
     Vec<Seen>,
 ) {
+    open_section(cx, remote, gitlab, false, host)
+}
+
+/// Opens Pull Requests, or Issues when `issues` is set, on `remote` with
+/// `host` answering, and returns the view once its list is in, with what
+/// showing it asked for (the repository was open, its branch badges and
+/// the commit composer's open issues read).
+fn open_section<'a>(
+    cx: &'a mut TestAppContext,
+    remote: &str,
+    gitlab: bool,
+    issues: bool,
+    host: &Arc<Host>,
+) -> (
+    gpui_kit::Entity<HostedView>,
+    &'a mut gpui_kit::VisualTestContext,
+    tempfile::TempDir,
+    Vec<Seen>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let local = root.join("engine");
@@ -167,7 +187,20 @@ fn open_list<'a>(
         1,
         "{opening:?}"
     );
-    cx.dispatch_action(commands::ShowPullRequests);
+    // So did the commit composer the open issues, for Close an Issue.
+    assert_eq!(
+        opening
+            .iter()
+            .filter(|s| s.url.contains("/issues?"))
+            .count(),
+        1,
+        "{opening:?}"
+    );
+    if issues {
+        cx.dispatch_action(commands::ShowIssues);
+    } else {
+        cx.dispatch_action(commands::ShowPullRequests);
+    }
     settle(cx);
     let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
     (view, cx, dir, host.take())
@@ -418,4 +451,85 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
     view.update(cx, HostedView::load_reviewer_choices);
     settle(cx);
     assert_eq!(asked(&host.take(), api), Vec::<String>::new());
+}
+
+/// How many requests for the open issues `seen` holds.
+fn issue_lists(seen: &[Seen]) -> usize {
+    seen.iter().filter(|s| s.url.contains("/issues?")).count()
+}
+
+#[gpui_kit::test]
+fn showing_github_issues(cx: &mut TestAppContext) {
+    let issue = |number: u64| {
+        format!(
+            r#"{{"number":{number},"title":"Issue {number}","body":"","user":{{"login":"margaret"}},"state":"open","labels":[],"comments":0,"created_at":"2026-11-01T09:00:00Z","updated_at":"2026-11-02T09:00:00Z","html_url":"https://github.com/ada/engine/issues/{number}"}}"#
+        )
+    };
+    let host = Host::new(vec![
+        (
+            "/repos/ada/engine/issues?",
+            format!("[{},{}]", issue(9), issue(8)),
+        ),
+        ("/issues/9", issue(9)),
+    ]);
+    let (view, cx, _dir, listing) =
+        open_section(cx, "https://github.com/ada/engine.git", false, true, &host);
+    // The list opens on #9, on the page the commit composer read for
+    // Close an Issue as the repository opened. Three before: the list
+    // again, answered 304.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected_number()),
+        Some(9)
+    );
+    assert_eq!(
+        asked(&listing, "https://api.github.com/repos/ada/engine"),
+        ["GET /issues/9/comments", "GET /issues/9/events"]
+    );
+    // Reload reads it again, and the host says nothing changed.
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    let reloaded = host.take();
+    assert_eq!(issue_lists(&reloaded), 1, "{reloaded:?}");
+    assert!(
+        reloaded
+            .iter()
+            .filter(|s| s.url.contains("/issues?"))
+            .all(|s| s.not_modified),
+        "{reloaded:?}"
+    );
+    // Another filter asks the host.
+    view.update(cx, |view, cx| {
+        view.set_filter(bonsai_providers::StateFilter::Closed, cx);
+    });
+    settle(cx);
+    assert_eq!(issue_lists(&host.take()), 1);
+}
+
+#[gpui_kit::test]
+fn showing_gitlab_issues(cx: &mut TestAppContext) {
+    let issue = |number: u64| {
+        format!(
+            r#"{{"iid":{number},"title":"Issue {number}","description":null,"author":{{"username":"grace","name":"Grace","avatar_url":null}},"state":"opened","labels":[],"user_notes_count":0,"created_at":"2026-11-01T09:00:00Z","updated_at":"2026-11-02T09:00:00Z","web_url":"https://gitlab.com/ada/engine/-/issues/{number}"}}"#
+        )
+    };
+    let host = Host::new(vec![
+        ("/issues?", format!("[{},{}]", issue(7), issue(6))),
+        ("/issues/7", issue(7)),
+    ]);
+    let (view, cx, _dir, listing) =
+        open_section(cx, "https://gitlab.com/ada/engine.git", true, true, &host);
+    // Five before: the list again, answered 304.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected_number()),
+        Some(7)
+    );
+    assert_eq!(
+        asked(&listing, "https://gitlab.com/api/v4/projects/ada%2Fengine"),
+        [
+            "GET /issues/7/notes",
+            "GET /issues/7/resource_label_events",
+            "GET /issues/7/resource_milestone_events",
+            "GET /issues/7/resource_state_events",
+        ]
+    );
 }

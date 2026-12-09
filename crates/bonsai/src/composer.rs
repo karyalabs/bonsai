@@ -1,6 +1,8 @@
 //! The commit composer under the Changes list: summary, body, amend, signing
 //! and recent messages (CONTEXT.md: Commit).
 
+use std::time::Instant;
+
 use bonsai_git::{AbsorbPlan, CommitOptions, CommitWarning, Head, Signing};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -9,10 +11,10 @@ use gpui_kit::{
     base::Button as BaseButton, div, prelude::FluentBuilder as _, px,
 };
 
-use bonsai_providers::{ItemQuery, StateFilter};
+use bonsai_providers::{Issue, ItemQuery, Page, StateFilter};
 
 use crate::{
-    hosted::{HostedEnv, read_session},
+    hosted::{HostedEnv, OpenPage, read_account, read_session},
     repository::{RepositoryEvent, RepositoryModel},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
@@ -238,6 +240,9 @@ pub struct CommitComposer {
     issues: Vec<(u64, String)>,
     issues_menu: Entity<MenuState>,
     issues_task: Option<Task<()>>,
+    /// The page `issues` was last read from, until the next read starts:
+    /// Issues opens on it rather than ask for it again.
+    open_issues: Option<OpenPage<Issue>>,
     /// Commit and Push, and other commit options.
     commit_menu: Entity<MenuState>,
     /// Adds a `Signed-off-by` line; kept per repository.
@@ -369,6 +374,7 @@ impl CommitComposer {
             issues: Vec::new(),
             issues_menu,
             issues_task: None,
+            open_issues: None,
             commit_menu,
             sign_off: false,
             skip_hooks: false,
@@ -705,6 +711,14 @@ impl CommitComposer {
         &self.issues
     }
 
+    /// The first page of `full_name`'s open issues as `account` read it
+    /// for Close an Issue, and when: only while it is the newest read
+    /// (none has started since) and under a minute old.
+    #[must_use]
+    pub fn open_issues(&self, full_name: &str, account: &str) -> Option<(&Page<Issue>, Instant)> {
+        self.open_issues.as_ref()?.get(full_name, account)
+    }
+
     /// Reads the hosted repository's open issues.
     fn load_issues(&mut self, cx: &mut Context<Self>) {
         let Some(env) = self.hosted.clone() else {
@@ -717,6 +731,9 @@ impl CommitComposer {
         if !provider.has_issues() {
             return;
         }
+        // A read is asked for because the page may have changed.
+        self.open_issues = None;
+        let account = read_account(self.model.read(cx).snapshot(), &env);
         self.issues_task = Some(cx.spawn(async move |this, cx| {
             let query = ItemQuery {
                 state: StateFilter::Open,
@@ -726,12 +743,15 @@ impl CommitComposer {
             let Ok(page) = provider.issues(&api, &full_name, &query).await else {
                 return;
             };
+            let read_at = Instant::now();
             let _ = this.update(cx, |this, cx| {
                 this.issues = page
                     .items
-                    .into_iter()
-                    .map(|issue| (issue.number, issue.title))
+                    .iter()
+                    .map(|issue| (issue.number, issue.title.clone()))
                     .collect();
+                this.open_issues =
+                    account.map(|account| OpenPage::new(full_name, account, read_at, page));
                 this.rebuild_issues_menu(cx);
                 cx.notify();
             });

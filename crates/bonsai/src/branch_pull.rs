@@ -16,7 +16,7 @@ use gpui_kit::{Context, Entity, Subscription, Task};
 
 use crate::{
     ci_notify::{self, CiTarget, CiWatch, Reading, Wants},
-    hosted::{HostedEnv, checks_summary, read_account, read_session},
+    hosted::{HostedEnv, OpenPage, checks_summary, read_account, read_session},
     repository::{RepositoryEvent, RepositoryModel},
 };
 
@@ -42,16 +42,6 @@ pub struct PullBadge {
     pub draft: bool,
 }
 
-/// The first page of a repository's open pull requests, as an account
-/// last read it.
-struct OpenPulls {
-    full_name: String,
-    /// The account that read it, as [`read_account`] names it.
-    account: String,
-    read_at: Instant,
-    page: Page<PullRequest>,
-}
-
 pub struct BranchPull {
     model: Entity<RepositoryModel>,
     /// Open pull requests by their head branch in this repository.
@@ -63,7 +53,7 @@ pub struct BranchPull {
     read_at: Option<Instant>,
     /// The page the badges were last read from, until the next read
     /// starts: Pull Requests opens on it rather than ask for it again.
-    open_pulls: Option<OpenPulls>,
+    open_pulls: Option<OpenPage<PullRequest>>,
     task: Option<Task<()>>,
     /// The CI seen on heads pushed from here, for notifications.
     ci: CiWatch,
@@ -143,14 +133,7 @@ impl BranchPull {
         full_name: &str,
         account: &str,
     ) -> Option<(&Page<PullRequest>, Instant)> {
-        self.open_pulls
-            .as_ref()
-            .filter(|read| {
-                read.full_name == full_name
-                    && read.account == account
-                    && read.read_at.elapsed() < STALE
-            })
-            .map(|read| (&read.page, read.read_at))
+        self.open_pulls.as_ref()?.get(full_name, account)
     }
 
     /// Reads the pull request again when the branch changed, when `force`
@@ -286,12 +269,8 @@ impl BranchPull {
                 this.task = None;
                 this.tell_ci(push.as_ref(), ci, &full_name, wants, cx);
                 this.badges = badges;
-                this.open_pulls = account.map(|account| OpenPulls {
-                    full_name,
-                    account,
-                    read_at,
-                    page,
-                });
+                this.open_pulls =
+                    account.map(|account| OpenPage::new(full_name, account, read_at, page));
                 cx.notify();
                 if this.branch.as_deref() == Some(branch.as_str()) {
                     this.found = found;

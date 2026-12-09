@@ -135,6 +135,14 @@ open):
 | Reload it, nothing changed (GitHub) | 6 answers of 304 | 5 |
 | Reload it, nothing changed (GitLab) | 7 answers of 304 | 6 |
 
+A third pass, the same test counting what showing Issues asks for (the
+list and its first issue, the repository already open):
+
+| What | Before | After |
+|---|---|---|
+| Show Issues, GitHub | 3, 1 of them a 304 | 2 |
+| Show Issues, GitLab | 5, 1 of them a 304 | 4 |
+
 - **GETs are conditional.** `ConditionalClient` (bonsai-providers) keeps
   each answer that carries an `ETag` or `Last-Modified` and asks again
   with `If-None-Match`, or `If-Modified-Since` where there is no `ETag`
@@ -164,7 +172,9 @@ open):
   under a minute ago (the age at which coming back to the window reads
   the list again, counted from the badges' read) and no newer read of
   theirs has started. Reload, another filter and every later read ask the
-  host.
+  host. Issues does the same with the open issues the commit composer
+  reads for Close an Issue when the repository opens (and after each
+  commit): the same request, so the same page.
 - **Menus read what they offer as they open.** Who can review or be
   assigned, the teams and the milestones were read with the first pull
   request or issue shown; each is now read when its menu first opens (the
