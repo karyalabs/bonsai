@@ -729,30 +729,18 @@ impl ChangesView {
     /// The selected change rows; in the tree, a selected folder stands for
     /// every change under it.
     fn selected_rows(&self) -> impl Iterator<Item = &ChangeRow> {
-        let selected: Vec<SharedString> = if self.tree_mode {
-            self.tree.selected()
-        } else {
-            self.list
-                .selected()
-                .into_iter()
-                .filter_map(|id| match id {
-                    ElementId::Name(name) => Some(name),
-                    _ => None,
-                })
-                .collect()
-        };
-        // A set, so selecting all 10,000 changes isn't 10,000 × 10,000
-        // comparisons: each row looks up itself and its folders instead.
-        let folders = selected
-            .iter()
-            .any(|id| id.ends_with('/') || id.ends_with(':'));
-        let selected: HashSet<SharedString> = selected.into_iter().collect();
+        // The list holds no folders, so each row asks it about itself rather
+        // than reading and sorting the whole selection. The tree's selection
+        // goes in a set, so selecting all 10,000 changes isn't 10,000 ×
+        // 10,000 comparisons: each row looks up itself and its folders.
+        let tree: Option<HashSet<SharedString>> = self
+            .tree_mode
+            .then(|| self.tree.selected().into_iter().collect());
         self.rows.iter().filter(move |row| {
             row.change.is_some()
-                && if folders {
-                    is_covered(&selected, &row.id)
-                } else {
-                    selected.contains(&row.id)
+                && match &tree {
+                    Some(selected) => is_covered(selected, &row.id),
+                    None => self.list.is_selected(&ElementId::Name(row.id.clone())),
                 }
         })
     }

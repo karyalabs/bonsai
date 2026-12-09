@@ -1426,12 +1426,11 @@ impl HistoryView {
     /// the diff pane follows the keyboard.
     #[must_use]
     pub fn selected(&self) -> Option<&CommitInfo> {
-        let selected = self.graph.selected();
         let id = self
             .graph
             .focused()
-            .filter(|id| selected.contains(id))
-            .or_else(|| selected.into_iter().next())?;
+            .filter(|id| self.graph.is_selected(id))
+            .or_else(|| self.graph.selected().into_iter().next())?;
         self.commit_for(&id)
     }
 
