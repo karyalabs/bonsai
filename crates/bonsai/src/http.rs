@@ -469,10 +469,10 @@ impl HttpClient for CurlClient {
 /// `BONSAI_HTTP_REPLAY`, `{"url substring": "body", ...}`, so screenshots
 /// and demos show hosted data with no network or account. The most
 /// specific key wins. An answer can also be an object with `$status`,
-/// `$headers` (an object), and `$body` or `$file` (a file whose bytes are
-/// the body, such as an image).
+/// `$headers` (an object), `$body` or `$file` (a file whose bytes are the
+/// body, such as an image), and `$delay_ms`, how long it takes to come.
 #[cfg(debug_assertions)]
-pub struct Replay(Vec<(String, Response)>);
+pub struct Replay(Vec<(String, Response, u64)>);
 
 #[cfg(debug_assertions)]
 impl Replay {
@@ -487,7 +487,13 @@ impl Replay {
         let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).ok()?;
         Some(Self(
             map.into_iter()
-                .map(|(k, v)| (k, Self::answer(&v)))
+                .map(|(k, v)| {
+                    let delay = v
+                        .get("$delay_ms")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    (k, Self::answer(&v), delay)
+                })
                 .collect(),
         ))
     }
@@ -544,17 +550,27 @@ impl HttpClient for Replay {
         let found = self
             .0
             .iter()
-            .filter(|(key, _)| request.url.contains(key.as_str()))
+            .filter(|(key, ..)| request.url.contains(key.as_str()))
             // The most specific key wins: `/issues/7/comments` over `/issues`.
-            .max_by_key(|(key, _)| key.len())
-            .map(|(_, response)| response.clone());
-        Box::pin(async move {
-            Ok(found.unwrap_or_else(|| Response {
+            .max_by_key(|(key, ..)| key.len())
+            .map(|(_, response, delay)| (response.clone(), *delay));
+        let (response, delay) = found.unwrap_or_else(|| {
+            let missing = Response {
                 status: 404,
                 headers: Vec::new(),
                 body: b"{}".to_vec(),
-            }))
-        })
+            };
+            (missing, 0)
+        });
+        if delay == 0 {
+            return Box::pin(async move { Ok(response) });
+        }
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            let _ = tx.send(response);
+        });
+        Box::pin(async move { rx.await.map_err(|_| "The request stopped.".to_owned()) })
     }
 }
 
