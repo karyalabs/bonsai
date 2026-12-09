@@ -483,6 +483,14 @@ fn cherry_picks_with_a_note_or_without_committing() {
     assert_eq!(run(root, &["diff", "--cached", "--name-only"]), "c.txt\n");
     assert_eq!(repository.in_progress(), None);
 
+    // Applying again finds nothing new, and staged work is kept apart.
+    assert!(repository.cherry_pick_with(&[&c], staged).is_err());
+    run(root, &["reset", "-q", "--hard"]);
+    assert!(repository.cherry_pick_with(&[&c], staged).is_ok());
+    assert!(
+        repository.cherry_pick_with(&[&b], staged).is_err(),
+        "c is staged"
+    );
     // A conflict leaves the conflicted file to resolve, not an error.
     run(root, &["reset", "-q", "--hard"]);
     run(root, &["switch", "-q", "topic"]);
@@ -498,4 +506,18 @@ fn cherry_picks_with_a_note_or_without_committing() {
         run(root, &["diff", "--name-only", "--diff-filter=U"]),
         "a.txt\n"
     );
+    assert!(
+        repository.cherry_pick_with(&[&c], staged).is_err(),
+        "refused while conflicts remain"
+    );
+
+    // Several commits stop at the first conflict with nothing in progress.
+    run(root, &["reset", "-q", "--hard"]);
+    let error = repository
+        .cherry_pick_with(&[&a, &c], staged)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("1 commit after it"), "{error}");
+    assert!(!root.join(".git/sequencer").exists());
+    assert_eq!(repository.in_progress(), None);
 }

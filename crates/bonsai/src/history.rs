@@ -1523,6 +1523,8 @@ impl HistoryView {
         };
         let name = if options.no_commit {
             format!("Apply the changes of {what}")
+        } else if options.record_origin {
+            format!("Cherry-pick {what}, noting the original")
         } else {
             format!("Cherry-pick {what}")
         };
