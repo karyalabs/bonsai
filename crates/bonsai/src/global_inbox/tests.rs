@@ -518,3 +518,85 @@ fn marks_one_or_everything_read(cx: &mut TestAppContext) {
     let body: serde_json::Value = serde_json::from_slice(&last.body).unwrap();
     assert_eq!(body["last_read_at"], "2026-12-08T10:00:00Z");
 }
+
+const MODIFIED: &str = "Tue, 08 Dec 2026 10:00:00 GMT";
+
+fn review(id: &str, at: &str) -> String {
+    thread(id, "review_requested", "ada/engine", "PullRequest", 42, at)
+}
+
+#[gpui_kit::test]
+fn reads_the_whole_list_again_on_refresh_and_every_so_often(cx: &mut TestAppContext) {
+    let h = harness(cx, &[(ProviderKind::GitHub, "github.com")]);
+    let listed = || {
+        ok(
+            &format!("[{}]", review("1", "2026-12-08T10:00:00Z")),
+            &[("Last-Modified", MODIFIED)],
+        )
+    };
+    h.client.push("/notifications", listed());
+    tick(cx, &h);
+    h.advance(MIN_INTERVAL);
+    h.client.push("/notifications", not_modified());
+    tick(cx, &h);
+    assert_eq!(
+        h.client.sent()[1].header_value("If-Modified-Since"),
+        Some(MODIFIED)
+    );
+    // Refresh asks for the list itself: GitHub says "not modified" for
+    // one read on its website, which would stay listed here.
+    h.client.push("/notifications", ok("[]", &[]));
+    h.inbox.update(cx, GlobalInbox::refresh);
+    cx.run_until_parked();
+    assert_eq!(h.client.sent()[2].header_value("If-Modified-Since"), None);
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 0));
+
+    // So does a read once the list is older than FULL_READ_EVERY.
+    h.advance(MIN_INTERVAL);
+    h.client.push("/notifications", listed());
+    tick(cx, &h);
+    h.advance(MIN_INTERVAL);
+    h.client.push("/notifications", not_modified());
+    tick(cx, &h);
+    assert_eq!(
+        h.client.sent()[4].header_value("If-Modified-Since"),
+        Some(MODIFIED)
+    );
+    h.advance(super::FULL_READ_EVERY);
+    h.client.push("/notifications", ok("[]", &[]));
+    tick(cx, &h);
+    assert_eq!(h.client.sent()[5].header_value("If-Modified-Since"), None);
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 0));
+}
+
+#[gpui_kit::test]
+fn a_notification_marked_read_stays_gone_while_the_host_catches_up(cx: &mut TestAppContext) {
+    let h = harness(cx, &[(ProviderKind::GitHub, "github.com")]);
+    let listed = |at: &str| ok(&format!("[{}]", review("1", at)), &[]);
+    h.client
+        .push("/notifications?", listed("2026-12-08T10:00:00Z"));
+    tick(cx, &h);
+    h.client.push("/notifications/threads/1", ok("", &[]));
+    h.inbox.update(cx, |inbox, cx| {
+        inbox.mark_read("github.com/ada", vec!["1".into()], cx, |_, _| {});
+    });
+    cx.run_until_parked();
+    // The host still lists it, unchanged: it stays off the list.
+    h.advance(MIN_INTERVAL);
+    h.client
+        .push("/notifications?", listed("2026-12-08T10:00:00Z"));
+    tick(cx, &h);
+    h.inbox.read_with(cx, |inbox, _| {
+        assert_eq!(inbox.unread(), 0);
+        assert_eq!(inbox.badge(), 0);
+    });
+    // Something new on it brings it back.
+    h.advance(MIN_INTERVAL);
+    h.client
+        .push("/notifications?", listed("2026-12-08T11:00:00Z"));
+    tick(cx, &h);
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 1));
+}

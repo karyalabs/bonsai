@@ -31,6 +31,11 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(60);
 pub const MAX_BACKOFF: Duration = Duration::from_mins(15);
 /// How long Bonsai may stay in the background before it stops reading.
 pub const IDLE_PAUSE: Duration = Duration::from_mins(30);
+/// The longest an account's inbox goes without being read whole. GitHub
+/// answers 304 Not Modified until a new notification arrives, so one read
+/// on its website would stay listed, and counted on the Dock icon, for as
+/// long as the validator is sent.
+pub const FULL_READ_EVERY: Duration = Duration::from_mins(10);
 /// How often the poller looks at what's due.
 const TICK: Duration = Duration::from_secs(15);
 
@@ -50,6 +55,8 @@ pub struct Schedule {
     /// The host's validator from the last read, sent back so an unchanged
     /// inbox costs nothing.
     last_modified: Option<String>,
+    /// When the whole list was last read, rather than "nothing changed".
+    full_read: Option<Instant>,
     running: bool,
 }
 
@@ -60,6 +67,7 @@ impl Default for Schedule {
             next: None,
             failures: 0,
             last_modified: None,
+            full_read: None,
             running: false,
         }
     }
@@ -86,6 +94,22 @@ impl Schedule {
         self.last_modified.as_deref()
     }
 
+    /// The validator to send with a read at `now`: none once the whole
+    /// list hasn't been read for [`FULL_READ_EVERY`], so what was read
+    /// elsewhere leaves the list.
+    #[must_use]
+    pub fn validator(&self, now: Instant) -> Option<&str> {
+        let fresh = self
+            .full_read
+            .is_some_and(|at| now.saturating_duration_since(at) < FULL_READ_EVERY);
+        self.last_modified.as_deref().filter(|_| fresh)
+    }
+
+    /// Reads the whole list next time, whatever the host says changed.
+    pub fn forget_validator(&mut self) {
+        self.last_modified = None;
+    }
+
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.running
@@ -105,6 +129,9 @@ impl Schedule {
             .max(MIN_INTERVAL);
         if poll.last_modified.is_some() {
             self.last_modified.clone_from(&poll.last_modified);
+        }
+        if poll.notifications.is_some() {
+            self.full_read = Some(now);
         }
         self.next = Some(now + self.interval);
     }
@@ -168,6 +195,25 @@ pub struct Feed {
     /// Whether a read has worked yet.
     pub loaded: bool,
     pub schedule: Schedule,
+    /// Notifications marked read here, by id and `updated_at`, until the
+    /// host stops listing them: a read that was under way, or a host that
+    /// is still catching up, doesn't bring them back.
+    dismissed: HashSet<(String, String)>,
+}
+
+impl Feed {
+    /// Takes the notifications `gone` picks off the list, for good unless
+    /// they're updated.
+    fn dismiss(&mut self, gone: impl Fn(&Notification) -> bool) {
+        let dismissed = &mut self.dismissed;
+        self.notifications.retain(|n| {
+            let gone = gone(n);
+            if gone {
+                dismissed.insert((n.id.clone(), n.updated_at.clone()));
+            }
+            !gone
+        });
+    }
 }
 
 /// One repository's notifications, for the list.
@@ -363,6 +409,10 @@ impl GlobalInbox {
         let now = (self.clock)();
         if self.activity.set_active(active, now) {
             for feed in &mut self.feeds {
+                // What was read on the host's website meanwhile goes at
+                // the next read, which a validator would answer with
+                // "nothing changed".
+                feed.schedule.forget_validator();
                 if feed.error.is_some() {
                     feed.schedule.read_now();
                 }
@@ -374,6 +424,7 @@ impl GlobalInbox {
     /// Reads every inbox at the next look, as Refresh does.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         for feed in &mut self.feeds {
+            feed.schedule.forget_validator();
             feed.schedule.read_now();
         }
         self.tick(cx);
@@ -412,7 +463,13 @@ impl GlobalInbox {
         for connected in self.accounts.list() {
             let key = feed_key(connected);
             match self.feeds.iter().position(|feed| feed.key == key) {
-                Some(index) => feeds.push(self.feeds.swap_remove(index)),
+                Some(index) => {
+                    // Signing in again may have changed how its token is
+                    // sent.
+                    let mut feed = self.feeds.swap_remove(index);
+                    feed.connected = connected.clone();
+                    feeds.push(feed);
+                }
                 None => feeds.push(Feed {
                     connected: connected.clone(),
                     key,
@@ -420,6 +477,7 @@ impl GlobalInbox {
                     error: None,
                     loaded: false,
                     schedule: Schedule::default(),
+                    dismissed: HashSet::new(),
                 }),
             }
         }
@@ -454,7 +512,7 @@ impl GlobalInbox {
             return;
         };
         feed.schedule.start();
-        let since = feed.schedule.last_modified().map(str::to_owned);
+        let since = feed.schedule.validator(now).map(str::to_owned);
         let key = key.to_owned();
         self.polls.push(cx.spawn(async move |this, cx| {
             let result = provider.all_notifications(&api, since.as_deref()).await;
@@ -479,7 +537,21 @@ impl GlobalInbox {
             Ok(poll) => {
                 feed.schedule.succeed(now, &poll);
                 feed.error = None;
-                if let Some(list) = poll.notifications {
+                if let Some(mut list) = poll.notifications {
+                    // Ones marked read here stay off the list while the
+                    // host still lists them unchanged, and are forgotten
+                    // once it doesn't.
+                    let mut still = HashSet::new();
+                    list.retain(|n| {
+                        let key = (n.id.clone(), n.updated_at.clone());
+                        if feed.dismissed.contains(&key) {
+                            still.insert(key);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    feed.dismissed = still;
                     if feed.loaded {
                         let known: HashSet<(&str, &str)> = feed
                             .notifications
@@ -526,8 +598,7 @@ impl GlobalInbox {
     /// read: the ones with these ids in `repository`.
     pub fn forget(&mut self, repository: &str, ids: &[String], cx: &mut Context<Self>) {
         for feed in &mut self.feeds {
-            feed.notifications
-                .retain(|n| !(ids.contains(&n.id) && n.repository.as_deref() == Some(repository)));
+            feed.dismiss(|n| ids.contains(&n.id) && n.repository.as_deref() == Some(repository));
         }
         self.update_badge();
         cx.notify();
@@ -571,7 +642,7 @@ impl GlobalInbox {
                     this.marking.remove(&(account.clone(), id.clone()));
                 }
                 if let Some(feed) = this.feeds.iter_mut().find(|feed| feed.key == account) {
-                    feed.notifications.retain(|n| !marked.contains(&n.id));
+                    feed.dismiss(|n| marked.contains(&n.id));
                 }
                 this.update_badge();
                 cx.notify();
@@ -623,7 +694,7 @@ impl GlobalInbox {
                     let failure = match result {
                         Ok(()) => {
                             if let Some(feed) = this.feeds.iter_mut().find(|f| f.key == key) {
-                                feed.notifications.retain(|n| !shown.contains(&n.id));
+                                feed.dismiss(|n| shown.contains(&n.id));
                             }
                             None
                         }
