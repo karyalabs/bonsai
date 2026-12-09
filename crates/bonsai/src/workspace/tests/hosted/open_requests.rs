@@ -23,7 +23,7 @@ use crate::{
 /// One request the host saw: its method, URL, and whether it was answered
 /// 304 Not Modified.
 #[derive(Clone, Debug)]
-struct Seen {
+pub(super) struct Seen {
     method: Method,
     url: String,
     not_modified: bool,
@@ -31,7 +31,7 @@ struct Seen {
 
 /// Answers GETs from `routes` (the longest key the URL contains), with an
 /// `ETag` of the body, and 304 when the request names that `ETag`.
-struct Host {
+pub(super) struct Host {
     routes: Vec<(&'static str, String)>,
     /// Paths answered 500 the next time they're asked for.
     failing: Mutex<Vec<&'static str>>,
@@ -39,7 +39,7 @@ struct Host {
 }
 
 impl Host {
-    fn new(routes: Vec<(&'static str, String)>) -> Arc<Self> {
+    pub(super) fn new(routes: Vec<(&'static str, String)>) -> Arc<Self> {
         Arc::new(Self {
             routes,
             failing: Mutex::new(Vec::new()),
@@ -140,7 +140,7 @@ impl HttpClient for Host {
 /// Opens Pull Requests on `remote` with `host` answering, and returns the
 /// view once its list is in, with what showing Pull Requests asked for
 /// (the repository was open, its branch badges read).
-fn open_list<'a>(
+pub(super) fn open_list<'a>(
     cx: &'a mut TestAppContext,
     remote: &str,
     gitlab: bool,
@@ -232,7 +232,7 @@ fn open_section<'a>(
 
 /// Runs everything started, drawing the window in between so what the
 /// view reads as it renders is read too.
-fn settle(cx: &mut gpui_kit::VisualTestContext) {
+pub(super) fn settle(cx: &mut gpui_kit::VisualTestContext) {
     for _ in 0..4 {
         cx.run_until_parked();
         cx.update(|window, _| window.refresh());

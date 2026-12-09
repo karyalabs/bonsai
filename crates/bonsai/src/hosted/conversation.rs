@@ -961,28 +961,31 @@ impl HostedView {
     }
 }
 
-/// One entry in an item's conversation.
-pub(crate) enum Entry<'a> {
-    Comment(usize, &'a Comment),
-    Event(&'a TimelineEvent),
+/// Where one entry of an item's conversation is: a comment's index in
+/// its comments, or an event's in its events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryAt {
+    Comment(usize),
+    Event(usize),
 }
 
 /// Comments and events together, oldest first. Comments keep their index
 /// for editing; at the same moment a comment comes first.
-pub(crate) fn timeline<'a>(comments: &'a [Comment], events: &'a [TimelineEvent]) -> Vec<Entry<'a>> {
-    let mut entries: Vec<(&str, Entry<'a>)> = comments
+pub(crate) fn timeline_order(comments: &[Comment], events: &[TimelineEvent]) -> Vec<EntryAt> {
+    let mut entries: Vec<(&str, EntryAt)> = comments
         .iter()
         .enumerate()
-        .map(|(i, c)| (c.created_at.as_str(), Entry::Comment(i, c)))
+        .map(|(i, c)| (c.created_at.as_str(), EntryAt::Comment(i)))
         .chain(
             events
                 .iter()
-                .map(|e| (e.created_at.as_str(), Entry::Event(e))),
+                .enumerate()
+                .map(|(i, e)| (e.created_at.as_str(), EntryAt::Event(i))),
         )
         .collect();
     // Hosts write times in different shapes, so compare moments; unreadable
-    // ones go last.
-    entries.sort_by_key(|(time, _)| {
+    // ones go last. Each time is read once, not once a comparison.
+    entries.sort_by_cached_key(|(time, _)| {
         let moment = parse_time(time);
         (moment.is_none(), moment)
     });

@@ -1,14 +1,14 @@
 //! The detail pane of the selected pull request or issue: its header,
 //! actions and sections.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, rc::Rc};
 
 use bonsai_providers::{CheckState, ItemState, Verdict};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AnyElement, App, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, div,
-    prelude::FluentBuilder as _, px,
+    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, div,
+    list, prelude::FluentBuilder as _, px,
 };
 
 use crate::ui::{
@@ -22,13 +22,63 @@ use crate::ui::{
 };
 
 use super::{
-    Checks, Commits, Conversation, Entry, Files, HostedKind, HostedView, check_color, check_icon,
+    Checks, Commits, Conversation, EntryAt, Files, HostedKind, HostedView, check_color, check_icon,
     checks_summary,
     display::{branch_chip, comment_count, item_color, item_icon, item_state_label, when},
     label_color,
     merge::{MERGE_METHODS, behind_note, conflict_note},
-    merge_blockers, merge_options, timeline,
+    merge_blockers, merge_options, timeline_order,
 };
+
+/// The space around the detail pane's content.
+const PANE_PADDING: f32 = 20.;
+
+/// A row of the detail pane, which is one list so that it scrolls as one
+/// and draws only the rows on screen: a conversation of hundreds of
+/// comments or a diff of thousands of lines costs a frame what its
+/// visible rows cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DetailRow {
+    /// The title, description and actions, down to the section switch.
+    Top,
+    /// That the conversation is loading, failed or empty.
+    ConversationStatus,
+    /// The comment at this index of the conversation.
+    Comment(usize),
+    /// The event at this index of the item's events.
+    Event(usize),
+    /// The box a new comment is written in.
+    Reply,
+    Commits,
+    /// The review bar and how many files are viewed, or that the files
+    /// are loading, failed or none.
+    FilesHead,
+    /// A part of the changed file at this index: its header and first
+    /// lines, then each next [`FILE_CHUNK`] lines of its diff.
+    File(usize, usize),
+}
+
+impl DetailRow {
+    /// The space between this row, at `index`, and the one above.
+    fn gap_above(self, index: usize) -> f32 {
+        match self {
+            Self::Top => PANE_PADDING,
+            // Comments, events and files sit closer to each other than
+            // to what's above them.
+            Self::Comment(_) | Self::Event(_) | Self::File(_, 0) if index > 1 => 10.,
+            // A file's parts join up.
+            Self::File(..) if index > 1 => 0.,
+            _ => 14.,
+        }
+    }
+}
+
+/// Which part of the detail pane [`HostedView::render_part`] builds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Top,
+    Reply,
+}
 
 /// What a pull request's detail shows below its description.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,25 +137,187 @@ impl HostedView {
         cx.notify();
     }
 
-    /// The selected item's description and actions, for the detail pane.
+    /// The selected item's detail pane: its description and actions, then
+    /// its conversation, commits or files. Only the rows on screen are
+    /// built and laid out: see [`DetailRow`].
     pub fn render_detail(view: &Entity<Self>, cx: &mut App) -> AnyElement {
         let this = view.read(cx);
-        let theme = UiTheme::read(cx).clone();
-        let c = &theme.colors;
-        let Some(item) = this.selected().cloned() else {
+        let Some(item) = this.selected() else {
+            let theme = UiTheme::read(cx);
             return div()
                 .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(c.muted_foreground)
+                .text_color(theme.colors.muted_foreground)
                 .child(match this.kind {
                     HostedKind::PullRequests => "Select a pull request",
                     HostedKind::Issues => "Select an issue",
                 })
                 .into_any_element();
         };
+        let number = item.number;
+        let section = if item.pull.is_some() {
+            this.section
+        } else {
+            DetailSection::Conversation
+        };
+        let rows = Rc::new(this.detail_rows(number, section));
+        let state = this.detail_list.show((number, section), &rows);
+        let last = rows.len().saturating_sub(1);
+        let row_view = view.clone();
+        let body = list(state, move |ix, _, cx| {
+            let Some(&row) = rows.get(ix) else {
+                return div().into_any_element();
+            };
+            let element = Self::render_detail_row(&row_view, number, row, cx);
+            if row == DetailRow::Reply && element.is_none() {
+                return div()
+                    .h(px(if ix == last { PANE_PADDING } else { 0. }))
+                    .into_any_element();
+            }
+            div()
+                .w_full()
+                .px(px(PANE_PADDING))
+                .pt(px(row.gap_above(ix)))
+                .when(ix == last, |this| this.pb(px(PANE_PADDING)))
+                .children(element)
+                .into_any_element()
+        })
+        .size_full();
+        let pane = div().id("hosted.detail").size_full().child(body);
+        if section != DetailSection::Files {
+            return pane.into_any_element();
+        }
+        let release = view.clone();
+        let release_out = view.clone();
+        pane.on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            release.update(cx, |this, cx| {
+                if this.picking_lines {
+                    this.picking_lines = false;
+                    cx.notify();
+                }
+            });
+        })
+        // A drag let go of outside the pane ends the picking too, or
+        // the comment box would stay hidden.
+        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+            release_out.update(cx, |this, cx| {
+                if this.picking_lines {
+                    this.picking_lines = false;
+                    cx.notify();
+                }
+            });
+        })
+        // Where the menu a right click on diff lines opens is drawn.
+        .child(
+            div()
+                .absolute()
+                .size_0()
+                .child(Menu::new(&this.line_menu, "Line actions").context_area(div())),
+        )
+        .into_any_element()
+    }
+
+    /// The first row of the detail pane on screen, counted from 0, and
+    /// how many rows it was last drawn with: the top, then a row for each
+    /// comment and event and the reply box, or for each
+    /// [`FILE_CHUNK`](super::lines::FILE_CHUNK) lines of each file.
+    #[must_use]
+    pub fn detail_scroll(&self) -> (usize, usize) {
+        (self.detail_list.top(), self.detail_list.len())
+    }
+
+    /// The rows of the detail pane for item `number` showing `section`,
+    /// top to bottom.
+    fn detail_rows(&self, number: u64, section: DetailSection) -> Vec<DetailRow> {
+        let mut rows = vec![DetailRow::Top];
+        match section {
+            DetailSection::Conversation => {
+                match self.conversation(number) {
+                    Some(Conversation::Loaded(comments))
+                        if !(comments.is_empty() && self.events(number).is_empty()) =>
+                    {
+                        rows.extend(
+                            timeline_order(comments, self.events(number))
+                                .into_iter()
+                                .map(|at| match at {
+                                    EntryAt::Comment(i) => DetailRow::Comment(i),
+                                    EntryAt::Event(i) => DetailRow::Event(i),
+                                }),
+                        );
+                    }
+                    _ => rows.push(DetailRow::ConversationStatus),
+                }
+                rows.push(DetailRow::Reply);
+            }
+            DetailSection::Commits => rows.push(DetailRow::Commits),
+            DetailSection::Files => {
+                rows.push(DetailRow::FilesHead);
+                for (i, parts) in self.file_parts(number).into_iter().enumerate() {
+                    rows.extend((0..parts).map(|part| DetailRow::File(i, part)));
+                }
+            }
+        }
+        rows
+    }
+
+    /// One row of the detail pane, or nothing for a reply box that isn't
+    /// there.
+    fn render_detail_row(
+        view: &Entity<Self>,
+        number: u64,
+        row: DetailRow,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let this = view.read(cx);
+        // What's selected can't change between a render and its layout,
+        // but a row for another item would be wrong, so nothing is drawn.
+        if this.selected_number() != Some(number) {
+            return None;
+        }
+        let status = |text: SharedString, failed: bool, cx: &App| {
+            let c = &UiTheme::read(cx).colors;
+            div()
+                .text_sm()
+                .text_color(if failed {
+                    c.destructive
+                } else {
+                    c.muted_foreground
+                })
+                .child(text)
+                .into_any_element()
+        };
+        Some(match row {
+            DetailRow::Top => Self::render_part(view, Part::Top, cx)?,
+            DetailRow::Reply => Self::render_part(view, Part::Reply, cx)?,
+            DetailRow::ConversationStatus => match this.conversation(number) {
+                None | Some(Conversation::Loading) => status("Loading comments…".into(), false, cx),
+                Some(Conversation::Failed(error)) => status(error.clone(), true, cx),
+                Some(Conversation::Loaded(_)) => status("No comments yet.".into(), false, cx),
+            },
+            DetailRow::Comment(i) => {
+                let Some(Conversation::Loaded(comments)) = this.conversation(number) else {
+                    return None;
+                };
+                Self::render_comment(view, this, number, i, comments.get(i)?, cx)
+            }
+            DetailRow::Event(i) => Self::render_event(this.events(number).get(i)?, cx),
+            DetailRow::Commits => Self::render_commits(view, number, cx),
+            DetailRow::FilesHead => Self::render_files_head(view, number, cx),
+            DetailRow::File(i, part) => Self::render_file(view, number, i, part, cx)?,
+        })
+    }
+
+    /// The top of the detail pane (the selected item's title, description
+    /// and actions, down to the section switch) or the reply box under
+    /// its conversation, which read the same state.
+    fn render_part(view: &Entity<Self>, part: Part, cx: &mut App) -> Option<AnyElement> {
+        let this = view.read(cx);
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let item = this.selected().cloned()?;
         let kind = this.kind;
         let can_check_out = this.can_check_out(&item);
         let leftover = this.leftover_branch(&item, cx);
@@ -187,7 +399,11 @@ impl HostedView {
         let pending = this.current_drafts(item.number).len();
         let can_attach = this.can_attach();
         let attaching = this.attaching(item.number);
-        let reply = this.composer.clone().map(|composer| {
+        let reply = this
+            .composer
+            .clone()
+            .filter(|_| part == Part::Reply)
+            .map(|composer| {
             let empty = composer.read(cx).value().trim().is_empty() || attaching > 0;
             let attach = view.clone();
             let send = view.clone();
@@ -336,6 +552,9 @@ impl HostedView {
                 })
                 .child(buttons)
         });
+        if part == Part::Reply {
+            return reply.map(IntoElement::into_any_element);
+        }
         let can_rerun = this.can_rerun_checks();
         let this_rerunning = this.rerunning == Some(item.number);
         let rerun_icon = c.foreground;
@@ -715,48 +934,10 @@ impl HostedView {
                 )
                 .children(merge_options)
         });
-        let conversation = match this.conversation(item.number) {
-            None | Some(Conversation::Loading) => div()
-                .text_sm()
-                .text_color(c.muted_foreground)
-                .child("Loading comments…")
-                .into_any_element(),
-            Some(Conversation::Failed(error)) => div()
-                .text_sm()
-                .text_color(c.destructive)
-                .child(error.clone())
-                .into_any_element(),
-            Some(Conversation::Loaded(comments))
-                if comments.is_empty() && this.events(item.number).is_empty() =>
-            {
-                div()
-                    .text_sm()
-                    .text_color(c.muted_foreground)
-                    .child("No comments yet.")
-                    .into_any_element()
-            }
-            Some(Conversation::Loaded(comments)) => {
-                let mut list = div().flex().flex_col().gap(px(10.));
-                for entry in timeline(comments, this.events(item.number)) {
-                    list = list.child(match entry {
-                        Entry::Comment(i, comment) => {
-                            Self::render_comment(view, this, item.number, i, comment, cx)
-                        }
-                        Entry::Event(event) => Self::render_event(event, cx),
-                    });
-                }
-                list.into_any_element()
-            }
-        };
         let section = if item.pull.is_some() {
             this.section
         } else {
             DetailSection::Conversation
-        };
-        let files = match section {
-            DetailSection::Files => Self::render_files(view, item.number, cx),
-            DetailSection::Commits => Self::render_commits(view, item.number, cx),
-            DetailSection::Conversation => div().into_any_element(),
         };
         let section_switch = if item.pull.is_some() {
             let count = match this.files(item.number) {
@@ -807,11 +988,7 @@ impl HostedView {
                 .child("Conversation")
                 .into_any_element()
         };
-        div()
-            .id("hosted.detail")
-            .size_full()
-            .overflow_y_scroll()
-            .p(px(20.))
+        let top = div()
             .flex()
             .flex_col()
             .gap(px(14.))
@@ -1118,11 +1295,7 @@ impl HostedView {
             .child(div().h(px(1.)).bg(c.border))
             // The editor holds the description while it is edited.
             .when(!editing, |this| this.child(body))
-            .child(section_switch)
-            .when(section != DetailSection::Conversation, |this| this.child(files))
-            .when(section == DetailSection::Conversation, |this| {
-                this.child(conversation).children(reply)
-            })
-            .into_any_element()
+            .child(section_switch);
+        Some(top.into_any_element())
     }
 }

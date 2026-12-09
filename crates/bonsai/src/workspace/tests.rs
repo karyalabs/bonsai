@@ -1247,6 +1247,7 @@ mod hosted {
         session::Session,
     };
 
+    mod detail_rows;
     mod open_requests;
 
     /// Answers each request with the first body whose key the URL contains.
@@ -4005,13 +4006,18 @@ mod hosted {
             let Some(crate::hosted::Conversation::Loaded(comments)) = view.conversation(7) else {
                 panic!("the comments load");
             };
-            let order: Vec<String> = crate::hosted::timeline(comments, view.events(7))
+            let events = view.events(7);
+            let order: Vec<String> = crate::hosted::timeline_order(comments, events)
                 .into_iter()
                 .map(|entry| match entry {
-                    crate::hosted::Entry::Comment(_, c) => {
+                    crate::hosted::EntryAt::Comment(i) => {
+                        let c = &comments[i];
                         format!("{}: {}", c.author.username, c.body)
                     }
-                    crate::hosted::Entry::Event(e) => format!("{} {}", e.actor, e.describe()),
+                    crate::hosted::EntryAt::Event(i) => {
+                        let e = &events[i];
+                        format!("{} {}", e.actor, e.describe())
+                    }
                 })
                 .collect();
             assert_eq!(

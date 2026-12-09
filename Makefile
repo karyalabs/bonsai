@@ -18,9 +18,11 @@ check:
 	cargo clippy --workspace --all-targets --locked --features bonsai/runtime_shaders -- -D warnings
 	cargo test --workspace --locked --features bonsai/runtime_shaders
 
-# Measures a generated 100k-commit repository against docs/performance.md.
+# Measures a generated 100k-commit repository, and the hosted screens with
+# large pull requests and logs, against docs/performance.md. One test at a
+# time, so that neither's timings include the other's work.
 perf:
-	cargo test -p bonsai --release --locked --features bonsai/runtime_shaders --test perf -- --ignored --nocapture
+	cargo test -p bonsai --release --locked --features bonsai/runtime_shaders --test perf -- --ignored --nocapture --test-threads=1
 
 # Release packaging (macOS): see docs/releasing.md.
 release-verify:

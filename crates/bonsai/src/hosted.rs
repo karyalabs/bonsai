@@ -49,6 +49,7 @@ mod merge_blockers;
 mod merge_options;
 mod review;
 mod reviewers;
+mod rows;
 mod search;
 mod unsent;
 
@@ -57,7 +58,7 @@ pub use checks::Checks;
 pub(crate) use checks::{check_color, check_icon, checks_summary};
 pub use commits::Commits;
 pub use conversation::{Conversation, count_reaction};
-pub(crate) use conversation::{Entry, timeline};
+pub(crate) use conversation::{EntryAt, timeline_order};
 pub use detail::DetailSection;
 pub(crate) use display::label_color;
 pub use display::{due_text, parse_time, pull_state_color, pull_state_icon, pull_state_label};
@@ -515,6 +516,11 @@ pub struct HostedView {
     line_selection: Option<LineSelection>,
     /// Whether the pointer is down on a diff, picking lines as it moves.
     picking_lines: bool,
+    /// The rows of the list of items, of which only those on screen are
+    /// drawn.
+    item_rows: rows::Rows<(), list::ItemRow>,
+    /// The rows of the detail pane, for the item and section it shows.
+    detail_list: rows::Rows<(u64, DetailSection), detail::DetailRow>,
     /// Comments on the lines picked, from a right click on them.
     line_menu: Entity<MenuState>,
     /// The line comment thread being replied to.
@@ -827,6 +833,8 @@ impl HostedView {
             line_target: None,
             line_selection: None,
             picking_lines: false,
+            item_rows: rows::Rows::new(),
+            detail_list: rows::Rows::new(),
             line_menu,
             reply_thread: None,
             expanded_threads: std::collections::HashSet::new(),

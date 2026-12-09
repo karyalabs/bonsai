@@ -62,6 +62,11 @@ pub(super) fn line_numbers_iter(
 /// Lines of one file's diff shown before pointing to the browser.
 pub(super) const PATCH_LINES: usize = 400;
 
+/// How many lines of a file's diff one row of the detail pane holds. The
+/// pane builds only the rows on screen, so this bounds what a frame of a
+/// long diff costs.
+pub(super) const FILE_CHUNK: usize = 40;
+
 /// The comment target for rows `anchor` to `head` of a file's diff, in
 /// either order, and the first and last rows it covers. The rows stay in
 /// the anchor's hunk, and lines that aren't in the file (`@@` headers)

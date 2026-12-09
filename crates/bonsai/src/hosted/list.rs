@@ -8,7 +8,7 @@ use bonsai_keychain::Secret;
 use bonsai_providers::{ItemQuery, ItemState, ProviderKind, StateFilter};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
@@ -107,6 +107,16 @@ impl ListCache {
     }
 }
 
+/// A row of the list of items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ItemRow {
+    /// The item with this number.
+    Item(u64),
+    /// That the filter shows none of the loaded items.
+    NothingShown,
+    LoadMore,
+}
+
 const FILTERS: [(StateFilter, &str); 3] = [
     (StateFilter::Open, "Open"),
     (StateFilter::Closed, "Closed"),
@@ -114,6 +124,13 @@ const FILTERS: [(StateFilter, &str); 3] = [
 ];
 
 impl HostedView {
+    /// The first row of the list on screen, counted from 0, and how many
+    /// rows it was last drawn with: the items shown, and Load More.
+    #[must_use]
+    pub fn list_scroll(&self) -> (usize, usize) {
+        (self.item_rows.top(), self.item_rows.len())
+    }
+
     /// The loaded items the list shows under the current filter.
     #[must_use]
     pub fn shown(&self) -> Vec<&Item> {
@@ -425,7 +442,9 @@ impl HostedView {
         cx.notify();
     }
 
-    fn render_row(&self, item: &Item, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// One row of the list, built as the list lays out the rows on
+    /// screen: `view` is this view, for the click.
+    fn render_row(&self, view: &Entity<Self>, item: &Item, cx: &App) -> AnyElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let selected = self.selected == Some(item.number);
@@ -458,7 +477,10 @@ impl HostedView {
             .when(!selected, |this| {
                 this.hover(|this| this.bg(c.accent.opacity(0.5)))
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.select(number, cx)))
+            .on_click({
+                let view = view.clone();
+                move |_, _, cx| view.update(cx, |this, cx| this.select(number, cx))
+            })
             .child(
                 div().pt(px(2.)).child(
                     lucide(item_icon(self.kind, item))
@@ -513,6 +535,7 @@ impl HostedView {
                         .child("Draft"),
                 )
             })
+            .into_any_element()
     }
 
     fn render_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -862,42 +885,66 @@ impl Render for HostedView {
             .child(Input::new(&search).aria_label("Filter"))
             .children(self.render_search_note(cx));
         let status = self.render_status(cx);
-        let mut list = div()
-            .id("hosted.list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col();
-        for &i in &self.list.shown {
-            list = list.child(self.render_row(&self.items[i], cx));
-        }
-        if self.list.shown.is_empty() && !self.items.is_empty() {
-            list = list.child(
-                div()
+        // Only the rows on screen are built: the list may hold thousands.
+        let nothing_shown = (self.list.shown.is_empty() && !self.items.is_empty()).then_some(
+            match (self.involves, self.kind) {
+                _ if !self.query.is_empty() => "Nothing loaded matches the filter.",
+                (Involves::ReviewRequested, _) => "No one is waiting on your review here.",
+                (Involves::Assigned, _) => "None of these are assigned to you.",
+                (_, HostedKind::PullRequests) => "None of these are yours.",
+                (_, HostedKind::Issues) => "You didn't open any of these.",
+            },
+        );
+        let mut rows: Vec<ItemRow> = self
+            .list
+            .shown
+            .iter()
+            .map(|&i| ItemRow::Item(self.items[i].number))
+            .collect();
+        // What follows the items: that none are shown, and Load More.
+        rows.extend(nothing_shown.map(|_| ItemRow::NothingShown));
+        rows.extend(self.can_load_more().then_some(ItemRow::LoadMore));
+        let state = self.item_rows.show((), &rows);
+        let view = cx.entity();
+        let muted = c.muted_foreground;
+        let rows = gpui_kit::list(state, move |ix, _, cx| {
+            let this = view.read(cx);
+            match rows.get(ix) {
+                None => div().into_any_element(),
+                Some(ItemRow::Item(number)) => this
+                    .list
+                    .positions
+                    .get(number)
+                    .and_then(|&i| this.items.get(i))
+                    .map_or_else(
+                        || div().into_any_element(),
+                        |item| this.render_row(&view, item, cx),
+                    ),
+                Some(ItemRow::NothingShown) => div()
                     .p(px(16.))
                     .text_sm()
-                    .text_color(c.muted_foreground)
-                    .child(match (self.involves, self.kind) {
-                        _ if !self.query.is_empty() => "Nothing loaded matches the filter.",
-                        (Involves::ReviewRequested, _) => "No one is waiting on your review here.",
-                        (Involves::Assigned, _) => "None of these are assigned to you.",
-                        (_, HostedKind::PullRequests) => "None of these are yours.",
-                        (_, HostedKind::Issues) => "You didn't open any of these.",
-                    }),
-            );
-        }
-        if self.can_load_more() {
-            list = list.child(
-                div().p(px(12.)).child(
-                    Button::new("hosted.more")
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Sm)
-                        .label("Load More")
-                        .on_click(cx.listener(|this, _, _, cx| this.load_more(cx))),
-                ),
-            );
-        }
+                    .text_color(muted)
+                    .child(nothing_shown.unwrap_or_default())
+                    .into_any_element(),
+                Some(ItemRow::LoadMore) => {
+                    let view = view.clone();
+                    div()
+                        .p(px(12.))
+                        .child(
+                            Button::new("hosted.more")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .label("Load More")
+                                .on_click(move |_, _, cx| {
+                                    view.update(cx, Self::load_more);
+                                }),
+                        )
+                        .into_any_element()
+                }
+            }
+        })
+        .size_full();
+        let list = div().id("hosted.list").flex_1().min_h_0().child(rows);
         div()
             .size_full()
             .flex()
