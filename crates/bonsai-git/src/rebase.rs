@@ -144,6 +144,19 @@ pub fn is_commit_date(text: &str) -> bool {
 /// name, as `git rebase --autosquash` does: each moves to just after its
 /// target (after any earlier ones for the same target) and becomes a Fixup
 /// or a Squash. A target is named by its summary or a hash prefix. Returns
+/// A name no other scratch file of this or another Bonsai has.
+fn scratch_name(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!(
+        "{prefix}-{}-{}-{nanos}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 /// The header lines of each file in a patch: those before its first hunk.
 fn patch_header_lines(patch: &str) -> impl Iterator<Item = &str> {
     let mut header = false;
@@ -798,6 +811,11 @@ impl Repository {
                 .stdout_lossy()
                 .trim(),
         );
+        if self.in_progress().is_some() {
+            return Err(Error::Refused(
+                "Finish or abort the operation in progress first.".to_owned(),
+            ));
+        }
         let branch = run(&["symbolic-ref", "-q", "HEAD"])
             .map(|o| o.stdout_lossy().trim().to_owned())
             .map_err(|_| Error::Refused("Switch to a branch first.".to_owned()))?;
@@ -889,7 +907,9 @@ impl Repository {
             ));
         }
         let git = self.git();
-        let index = self.git_dir().join("bonsai-remove-from-commit.index");
+        let index = self
+            .git_dir()
+            .join(scratch_name("bonsai-remove-from-commit.index"));
         let attempt = |patch: &str| -> Result<String> {
             let scratch = |command: crate::GitCommand| {
                 git.run(
@@ -933,56 +953,102 @@ impl Repository {
     }
 
     /// Runs `steps` on a detached copy of `head` in a scratch worktree and
-    /// gives the commit it ends on. Nothing here changes.
+    /// gives the commit it ends on. Nothing here changes. The scratch tree
+    /// checks out no files (only those a conflict needs), runs no hooks and
+    /// fetches no LFS content, and is removed however this ends.
     fn rewrite_aside(&self, head: &str, base: &str, steps: &[RebaseStep]) -> Result<String> {
-        let git = self.git();
-        let place = std::env::temp_dir().join(format!(
-            "bonsai-rewrite-{}-{}",
-            std::process::id(),
-            &head[..head.len().min(12)]
-        ));
-        let _ = std::fs::remove_dir_all(&place);
+        /// Unregisters and deletes the scratch worktree when dropped.
+        struct Aside<'a> {
+            repository: &'a Repository,
+            place: std::path::PathBuf,
+            hooks: std::path::PathBuf,
+        }
+        impl Drop for Aside<'_> {
+            fn drop(&mut self) {
+                let git = self.repository.git();
+                let _ = git.run(
+                    &git.command([
+                        "worktree".as_ref(),
+                        "remove".as_ref(),
+                        "--force".as_ref(),
+                        self.place.as_os_str(),
+                    ])
+                    .cwd(self.repository.root()),
+                );
+                let _ = std::fs::remove_dir_all(&self.place);
+                let _ = std::fs::remove_dir_all(&self.hooks);
+            }
+        }
+        let unique = scratch_name("bonsai-rewrite");
+        let aside = Aside {
+            repository: self,
+            place: std::env::temp_dir().join(&unique),
+            hooks: std::env::temp_dir().join(format!("{unique}-hooks")),
+        };
+        std::fs::create_dir_all(&aside.hooks).map_err(|source| Error::Io {
+            path: aside.hooks.clone(),
+            source,
+        })?;
+        let git = self
+            .git()
+            .clone()
+            .with_env("GIT_CONFIG_COUNT", "3")
+            .with_env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .with_env("GIT_CONFIG_VALUE_0", aside.hooks.as_os_str())
+            .with_env("GIT_CONFIG_KEY_1", "core.sparseCheckout")
+            .with_env("GIT_CONFIG_VALUE_1", "true")
+            .with_env("GIT_CONFIG_KEY_2", "core.sparseCheckoutCone")
+            .with_env("GIT_CONFIG_VALUE_2", "false")
+            .with_env("GIT_LFS_SKIP_SMUDGE", "1");
         git.run(
             &git.command([
                 "worktree".as_ref(),
                 "add".as_ref(),
                 "-q".as_ref(),
+                "-f".as_ref(),
+                "--no-checkout".as_ref(),
                 "--detach".as_ref(),
-                place.as_os_str(),
+                aside.place.as_os_str(),
                 head.as_ref(),
             ])
             .cwd(self.root()),
         )?;
-        let result = Repository::open(git, &place).and_then(|aside| {
-            if let Ok(Integration::Completed) = aside.rebase_interactive(Some(base), steps) {
-                Ok(aside
-                    .git()
-                    .run(&aside.git().command(["rev-parse", "HEAD"]).cwd(aside.root()))?
-                    .stdout_lossy()
-                    .trim()
-                    .to_owned())
-            } else {
-                let _ = aside
-                    .git()
-                    .run(&aside.git().command(["rebase", "--abort"]).cwd(aside.root()));
-                Err(Error::Refused(
-                    "Later commits build on those lines, so they can't come out on their own."
-                        .to_owned(),
-                ))
+        let admin = git
+            .run(
+                &git.command(["rev-parse", "--absolute-git-dir"])
+                    .cwd(&aside.place),
+            )?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        let info = std::path::Path::new(&admin).join("info");
+        let io = |source| Error::Io {
+            path: info.clone(),
+            source,
+        };
+        std::fs::create_dir_all(&info).map_err(io)?;
+        // A pattern no path matches: files appear only where a step needs
+        // them, such as a conflict.
+        std::fs::write(info.join("sparse-checkout"), "/.bonsai-no-files\n").map_err(io)?;
+        git.run(&git.command(["read-tree", "-mu", "HEAD"]).cwd(&aside.place))?;
+        let scratch = Repository::open(&git, &aside.place)?;
+        match scratch.rebase_interactive(Some(base), steps) {
+            Ok(Integration::Completed) => Ok(git
+                .run(&git.command(["rev-parse", "HEAD"]).cwd(&aside.place))?
+                .stdout_lossy()
+                .trim()
+                .to_owned()),
+            other => {
+                let _ = git.run(&git.command(["rebase", "--abort"]).cwd(&aside.place));
+                match other {
+                    Err(error) => Err(error),
+                    _ => Err(Error::Refused(
+                        "Later commits build on those lines, so they can't come out on their own."
+                            .to_owned(),
+                    )),
+                }
             }
-        });
-        let _ = git.run(
-            &git.command([
-                "worktree".as_ref(),
-                "remove".as_ref(),
-                "--force".as_ref(),
-                place.as_os_str(),
-            ])
-            .cwd(self.root()),
-        );
-        let _ = std::fs::remove_dir_all(&place);
-        let _ = git.run(&git.command(["worktree", "prune"]).cwd(self.root()));
-        result
+        }
     }
 
     /// Runs a commit that needs no message from an editor.

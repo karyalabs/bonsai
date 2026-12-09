@@ -1468,11 +1468,15 @@ impl DiffPane {
             .details
             .as_ref()
             .is_some_and(|details| &details.oid == oid && details.parents.len() == 1);
-        let Some(bonsai_git::Head::Branch { name, .. }) =
-            self.model.read(cx).snapshot().map(|s| &s.head)
-        else {
+        let Some(snapshot) = self.model.read(cx).snapshot() else {
             return false;
         };
+        let bonsai_git::Head::Branch { name, .. } = &snapshot.head else {
+            return false;
+        };
+        if snapshot.operation.is_some() {
+            return false;
+        }
         one_parent
             && self
                 .reach()

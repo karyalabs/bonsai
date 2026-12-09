@@ -633,3 +633,25 @@ fn keeps_a_rename_when_removing_lines_of_the_renamed_file() {
         Some("R100")
     );
 }
+
+#[test]
+fn removing_lines_runs_no_hooks_and_leaves_no_worktree_behind() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new();
+    let hook = f.root.join(".git/hooks/post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\ntouch \"$0.ran\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let four = f.run(&["rev-parse", "HEAD~1"]).trim().to_owned();
+    let patch = f.run(&["show", "--format=", &four]);
+
+    f.repository.remove_from_commit(&four, &patch).unwrap();
+
+    assert_eq!(f.subjects(), ["base", "one", "two", "three", "five"]);
+    assert!(!f.root.join(".git/hooks/post-checkout.ran").exists());
+    assert_eq!(
+        f.run(&["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
