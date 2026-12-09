@@ -219,6 +219,7 @@ pub enum PaneStatus {
     Failed(SharedString),
 }
 
+#[allow(clippy::struct_excessive_bools, reason = "independent view options")]
 pub struct DiffPane {
     model: Entity<RepositoryModel>,
     /// The algorithm the shown diff was lined up with.
@@ -3180,6 +3181,7 @@ index 0000000..2222222
 
     #[gpui_kit::test]
     fn shows_whole_functions_when_asked(cx: &mut TestAppContext) {
+        use std::fmt::Write as _;
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
         let git = Git::locate(None).unwrap();
@@ -3192,12 +3194,12 @@ index 0000000..2222222
         let body = |n: &str| {
             let mut text = String::from("struct Counter;\n\nimpl Counter {\n");
             for name in ["first", "second", "third"] {
-                text.push_str(&format!("    fn {name}(&self) -> u32 {{\n"));
+                let _ = writeln!(text, "    fn {name}(&self) -> u32 {{");
                 for i in 0..8 {
-                    text.push_str(&format!("        let v{i} = {i};\n"));
+                    let _ = writeln!(text, "        let v{i} = {i};");
                 }
                 let value = if name == "second" { n } else { "1" };
-                text.push_str(&format!("        {value}\n    }}\n\n"));
+                let _ = write!(text, "        {value}\n    }}\n\n");
             }
             text.push_str("}\n");
             text

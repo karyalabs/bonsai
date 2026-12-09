@@ -232,14 +232,15 @@ fn lines_up_with_the_chosen_algorithm_and_still_stages() {
 }
 
 fn three_methods(changed: &str) -> String {
+    use std::fmt::Write as _;
     let mut text = String::from("struct Counter;\n\nimpl Counter {\n");
     for name in ["first", "second", "third"] {
-        text.push_str(&format!("    fn {name}(&self) -> u32 {{\n"));
+        let _ = writeln!(text, "    fn {name}(&self) -> u32 {{");
         for i in 0..8 {
-            text.push_str(&format!("        let v{i} = {i};\n"));
+            let _ = writeln!(text, "        let v{i} = {i};");
         }
         let value = if name == "second" { changed } else { "1" };
-        text.push_str(&format!("        {value}\n    }}\n\n"));
+        let _ = write!(text, "        {value}\n    }}\n\n");
     }
     text.push_str("}\n");
     text
