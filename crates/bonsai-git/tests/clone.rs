@@ -244,7 +244,8 @@ fn a_bundle_clones_the_branch_shown_as_its_default() {
     let dir = tempfile::tempdir().unwrap();
     let source_path = source(dir.path());
     // `main` (checked out) and `master` share a commit, so the bundle's
-    // HEAD could be either. Git alone would pick `master`.
+    // HEAD could be either. Older Git alone picks `master`; newer Git
+    // reads HEAD's branch from the bundle and agrees with Bonsai.
     run(&source_path, &["branch", "master"]);
     let source = Repository::discover(&git(), &source_path).unwrap();
     let bundle = dir.path().join("source.bundle");
@@ -261,7 +262,11 @@ fn a_bundle_clones_the_branch_shown_as_its_default() {
     };
     let plain =
         Repository::clone_from(&git(), &url, &dir.path().join("plain"), |_| {}, None).unwrap();
-    assert_eq!(head(&plain), "master", "Git's own guess differs");
+    let guessed = head(&plain);
+    assert!(
+        guessed == "master" || guessed == "main",
+        "Git's own guess: {guessed}"
+    );
 
     for (folder, single_branch) in [("all", false), ("one", true)] {
         let options = CloneOptions {
