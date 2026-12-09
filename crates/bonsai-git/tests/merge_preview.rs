@@ -99,7 +99,7 @@ fn replays_a_branch_commit_by_commit_to_find_where_a_rebase_stops() {
 
     let merged = repository.merge_preview("main", "feature").unwrap();
     assert_eq!(merged.conflicts, Vec::<String>::new());
-    let preview = repository.rebase_preview("main").unwrap();
+    let preview = repository.rebase_preview("main", None).unwrap();
     assert_eq!(preview.commits, 4);
     assert!(preview.complete);
     let stop = preview.stop.unwrap();
@@ -115,9 +115,14 @@ fn replays_a_branch_commit_by_commit_to_find_where_a_rebase_stops() {
     commit(root, "e", "e\n");
     run(root, &["switch", "-q", "clean"]);
     commit(root, "f", "f\n");
-    let clean = repository.rebase_preview("main").unwrap();
+    let clean = repository.rebase_preview("main", None).unwrap();
     assert_eq!(clean.commits, 1);
     assert_eq!(clean.stop, None);
+    assert!(clean.behind > 0);
+
+    // Already on main: nothing to replay onto.
+    let on_top = repository.rebase_preview("clean^", None).unwrap();
+    assert_eq!(on_top.behind, 0);
     // Nothing moved.
     assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "main\n");
 }

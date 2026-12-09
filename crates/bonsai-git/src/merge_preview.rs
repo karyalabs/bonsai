@@ -21,7 +21,7 @@ pub struct MergePreview {
 pub const REBASE_PREVIEW_SINCE: crate::GitVersion = crate::GitVersion::new(2, 40, 0);
 
 /// How many commits [`Repository::rebase_preview`] replays at most.
-const REBASE_PREVIEW_LIMIT: usize = 300;
+const REBASE_PREVIEW_LIMIT: usize = 60;
 
 /// How rebasing the current branch onto another would go, commit by
 /// commit.
@@ -29,6 +29,9 @@ const REBASE_PREVIEW_LIMIT: usize = 300;
 pub struct RebasePreview {
     /// The commits the rebase would replay.
     pub commits: usize,
+    /// Commits on the target the branch doesn't have: none means the
+    /// branch already sits on it, and the rebase changes nothing.
+    pub behind: usize,
     /// The first one that would stop for conflicts, if any.
     pub stop: Option<RebaseStop>,
     /// Whether every commit was tried: long branches are tried up to a
@@ -56,8 +59,13 @@ impl Repository {
     /// # Errors
     /// When Git can't tell, such as with an older Git, unrelated
     /// histories or a missing revision.
-    pub fn rebase_preview(&self, onto: &str) -> Result<RebasePreview> {
-        let git = self.git();
+    pub fn rebase_preview(
+        &self,
+        onto: &str,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<RebasePreview> {
+        // Many commands, for a hint: keep them out of the activity log.
+        let git = &self.git().without_log();
         if git.version() < REBASE_PREVIEW_SINCE {
             return Err(Error::Refused(
                 "Checking a rebase for conflicts needs Git 2.40 or later.".into(),
@@ -84,12 +92,22 @@ impl Repository {
             .lines()
             .filter_map(|line| line.split_once('\0'))
             .collect();
+        let behind = git
+            .run(
+                &git.command(["rev-list", "--count", &format!("HEAD..{onto}")])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy()
+            .trim()
+            .parse()
+            .unwrap_or(0);
         let mut preview = RebasePreview {
             commits: commits.len(),
+            behind,
             stop: None,
             complete: commits.len() <= REBASE_PREVIEW_LIMIT,
         };
-        if commits.is_empty() {
+        if commits.is_empty() || behind == 0 {
             return Ok(preview);
         }
         let scratch = ScratchObjects::new(self)?;
@@ -102,6 +120,9 @@ impl Repository {
             .trim()
             .to_owned();
         for (index, (oid, summary)) in commits.iter().take(REBASE_PREVIEW_LIMIT).enumerate() {
+            if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+                return Err(Error::Cancelled);
+            }
             let merge = git.run_unchecked(
                 &scratch
                     .apply(git.command([
@@ -152,6 +173,11 @@ impl Repository {
                         if !files.contains(&file) {
                             files.push(file);
                         }
+                    }
+                    if files.is_empty() {
+                        return Err(Error::Failed {
+                            record: Box::new(merge.record),
+                        });
                     }
                     preview.stop = Some(RebaseStop {
                         position: index + 1,

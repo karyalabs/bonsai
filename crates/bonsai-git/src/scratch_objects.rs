@@ -41,6 +41,12 @@ impl ScratchObjects {
             path: dir.clone(),
             source,
         })?;
+        // The variable splits on colons unless the path is C-quoted.
+        let objects = if objects.contains([':', '"', '\\']) {
+            format!("\"{}\"", objects.replace('\\', "\\\\").replace('"', "\\\""))
+        } else {
+            objects
+        };
         Ok(Self { dir, objects })
     }
 
