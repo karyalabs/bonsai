@@ -1464,6 +1464,15 @@ impl RefsPanel {
         }
     }
 
+    /// Moves `branch` forward to its upstream without switching to it.
+    pub fn fast_forward(&mut self, branch: String, cx: &mut Context<Self>) {
+        self.run(
+            format!("Fast-forward {branch}"),
+            move |repository| repository.fast_forward_branch(&branch),
+            cx,
+        );
+    }
+
     pub fn merge(&mut self, revision: String, cx: &mut Context<Self>) {
         self.merge_revisions(vec![revision], MergeMode::Default, false, cx);
     }
@@ -2475,6 +2484,35 @@ impl RefsPanel {
                         let name = name.clone();
                         move |view, _, cx| view.checkout(Checkout::Branch(name.clone()), cx)
                     })),
+            );
+        }
+        // Behind its upstream with nothing of its own: catch it up where
+        // it is, without switching.
+        if let Some(upstream) = branch.upstream.as_ref().filter(|u| {
+            !branch.is_head && elsewhere.is_none() && !u.gone && u.ahead == 0 && u.behind > 0
+        }) {
+            let behind = upstream.behind;
+            items.push(
+                MenuItem::new(
+                    "refs.fast-forward",
+                    format!(
+                        "Fast-Forward to {}",
+                        upstream
+                            .name
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(&upstream.name)
+                    ),
+                )
+                .icon(LucideIcon::FastForward)
+                .description(if behind == 1 {
+                    "1 new commit, without switching".to_owned()
+                } else {
+                    format!("{behind} new commits, without switching")
+                })
+                .on_click(with(&this, {
+                    let name = name.clone();
+                    move |view, _, cx| view.fast_forward(name.clone(), cx)
+                })),
             );
         }
         if elsewhere.is_none() && !branch.is_head {
@@ -5602,6 +5640,45 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "2");
         model.read_with(cx, |model, _| {
             assert_eq!(model.snapshot().unwrap().stashes.len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn fast_forwards_another_branch_in_place(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["branch", "--track", "old", "main"]);
+        std::fs::write(root.join("a.txt"), "2").unwrap();
+        git(root, &["commit", "-qam", "second"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+        model.read_with(cx, |model, _| {
+            let snapshot = model.snapshot().unwrap();
+            let old = snapshot.branches.iter().find(|b| b.name == "old").unwrap();
+            assert_eq!(old.upstream.as_ref().unwrap().behind, 1);
+        });
+        panel.update(cx, |panel, cx| panel.fast_forward("old".into(), cx));
+        cx.run_until_parked();
+        model.read_with(cx, |model, _| {
+            let snapshot = model.snapshot().unwrap();
+            let old = snapshot.branches.iter().find(|b| b.name == "old").unwrap();
+            let main = snapshot.branches.iter().find(|b| b.name == "main").unwrap();
+            assert_eq!(old.oid, main.oid);
+            assert!(main.is_head);
         });
     }
 
