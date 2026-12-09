@@ -32,7 +32,10 @@ use crate::{
     commit_pulls::CommitPulls,
     confirm::{self, Confirm},
     file_icon::file_icon,
-    hosted::{Checks, HostedEnv, check_color, check_icon, checks_summary},
+    hosted::{
+        Checks, HostedEnv, check_color, check_icon, checks_summary,
+        watch::{Watch, epoch_now},
+    },
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
@@ -411,8 +414,25 @@ pub struct DiffPane {
     checks_open: bool,
     /// Checks being read, by commit.
     checks_tasks: HashMap<String, Task<()>>,
-    /// Reads the shown commit's checks again while some are still running.
+    /// Waits to read the shown commit's checks again while some are still
+    /// running, or after a first read that failed.
     checks_poll: Option<Task<()>>,
+    /// The commit whose checks are being read again: a read or the wait
+    /// for one is under way, or reading again can't help.
+    checks_watched: Option<String>,
+    /// When they are read again: see [`Watch`].
+    checks_watch: Watch,
+    /// The commit whose wait is over: its checks are read as the pane
+    /// next draws, so not while another screen, tab or Welcome hides it.
+    checks_due: Option<String>,
+    /// Why a commit's checks shown couldn't be read again, when they
+    /// couldn't: they stay, as last read.
+    checks_unread: HashMap<String, SharedString>,
+    /// Commits whose checks couldn't be read at all yet, and may be
+    /// later: the network's or the host's trouble, or a rate limit.
+    checks_retry: std::collections::HashSet<String>,
+    /// Starts a commit's failed checks again, then reads them.
+    rerun_task: Option<Task<()>>,
     /// The commit whose failed checks are being started again, and why the
     /// last attempt failed.
     rerunning: Option<String>,
@@ -494,10 +514,10 @@ fn any_running(checks: &[bonsai_providers::Check]) -> bool {
         .any(|c| c.state == bonsai_providers::CheckState::Pending)
 }
 
-/// How long to wait before reading running checks again.
 /// How long after starting checks again they are read, so the host has
 /// queued them by then.
 const RERUN_SETTLE: Duration = Duration::from_secs(3);
+/// How long to wait before reading running checks again.
 const CHECKS_POLL: Duration = Duration::from_secs(20);
 
 impl DiffPane {
@@ -574,6 +594,12 @@ impl DiffPane {
             checks_open: false,
             checks_tasks: HashMap::new(),
             checks_poll: None,
+            checks_watched: None,
+            checks_watch: Watch::default(),
+            checks_due: None,
+            checks_unread: HashMap::new(),
+            checks_retry: std::collections::HashSet::new(),
+            rerun_task: None,
             rerunning: None,
             rerun_error: None,
             checks_stale: std::collections::HashSet::new(),
@@ -681,61 +707,212 @@ impl DiffPane {
         self.checks.get(oid.as_str()).map(|(checks, _)| checks)
     }
 
+    /// Why the checks shown for a commit couldn't be read again, when
+    /// they couldn't: they stay, as they were last read.
+    #[must_use]
+    pub fn commit_checks_unread(&self, oid: &Oid) -> Option<&str> {
+        self.checks_unread
+            .get(oid.as_str())
+            .map(SharedString::as_ref)
+    }
+
     /// Reads the shown commit's CI checks the first time it is shown, and
-    /// again while some are still running.
+    /// has them read again while some are still running or after a first
+    /// read that may work later: every little while, as long as the pane
+    /// shows (see [`Watch`]).
     fn load_checks(&mut self, oid: &Oid, cx: &mut Context<Self>) {
         let sha = oid.as_str().to_owned();
-        let fresh = match self.checks.get(&sha) {
-            _ if self.checks_stale.remove(&sha) => false,
-            Some((Checks::Loaded(checks), at)) => {
-                !any_running(checks) || at.elapsed() < CHECKS_POLL
-            }
-            Some(_) => true,
-            None => false,
-        };
-        if fresh || self.checks_tasks.contains_key(&sha) {
+        if self.checks_tasks.contains_key(&sha) {
+            // Shown again while its read is out: that read is the watch's.
+            self.checks_watched = Some(sha);
             return;
         }
+        let now = cx.background_executor().now();
+        // Started again by hand: read now, however fresh.
+        let forced = self.checks_stale.remove(&sha);
+        // How long until they're read, when they are to be.
+        let wait = match self.checks.get(&sha) {
+            _ if forced => Duration::ZERO,
+            None => Duration::ZERO,
+            Some((Checks::Loaded(checks), at)) if any_running(checks) => {
+                CHECKS_POLL.saturating_sub(now.saturating_duration_since(*at))
+            }
+            Some((Checks::Failed(_), _)) if self.checks_retry.contains(&sha) => Duration::ZERO,
+            Some(_) => return,
+        };
+        let first = forced || !self.checks.contains_key(&sha);
+        if !first {
+            // Its read or the wait for one is under way; or the window
+            // has long been behind others, and it's read as it comes back.
+            if self.checks_watched.as_deref() == Some(&sha) || !self.checks_watch.reads() {
+                return;
+            }
+            // Shown again after another commit, whose wait is over with
+            // it. A read that failed said to wait: what's left of that.
+            let wait = self
+                .checks_watch
+                .held(now)
+                .map_or(wait, |left| left.max(wait));
+            if !wait.is_zero() {
+                self.poll_checks(sha, wait, cx);
+                return;
+            }
+        }
+        // Asked for anew: reads that failed before don't hold this one up.
+        self.checks_watch.succeeded();
+        self.checks_poll = None;
+        self.checks_due = None;
+        self.checks_watched = Some(sha.clone());
+        self.fetch_checks(sha, cx);
+    }
+
+    /// Reads a commit's checks, and has them read again in a while as
+    /// long as some are running and it is still the one shown.
+    fn fetch_checks(&mut self, sha: String, cx: &mut Context<Self>) {
         let Some(env) = self.hosted.clone() else {
+            self.checks_watched = None;
             return;
         };
         let Some((full_name, api, provider)) =
             crate::hosted::read_session(self.model.read(cx).snapshot(), &env)
         else {
+            self.checks_watched = None;
             return;
         };
+        let now = cx.background_executor().now();
         self.checks
             .entry(sha.clone())
-            .or_insert_with(|| (Checks::Loading, Instant::now()));
+            .or_insert((Checks::Loading, now));
         let task = cx.spawn({
             let sha = sha.clone();
-            let shown = oid.clone();
             async move |this, cx| {
                 let result = provider.checks(&api, &full_name, &sha).await;
                 let _ = this.update(cx, |this, cx| {
-                    let running = result.as_ref().is_ok_and(|checks| any_running(checks));
-                    let checks = match result {
-                        Ok(checks) => Checks::Loaded(checks),
-                        // A commit the host hasn't seen has no checks to show.
-                        Err(error) => Checks::Failed(error.to_string().into()),
-                    };
-                    this.checks.insert(sha.clone(), (checks, Instant::now()));
                     this.checks_tasks.remove(&sha);
-                    if running {
-                        this.checks_poll = Some(cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(CHECKS_POLL).await;
-                            let _ = this.update(cx, |this, cx| {
-                                if this.target == Some(DiffTarget::Commit(shown.clone())) {
-                                    this.load_checks(&shown, cx);
-                                }
-                            });
-                        }));
+                    let now = cx.background_executor().now();
+                    let watched = this.checks_watched.as_deref() == Some(&sha);
+                    // Reading again helps after the network's or the
+                    // host's trouble, later each time; not a sign-in that
+                    // expired, nor a commit the host hasn't seen.
+                    let again = match &result {
+                        Ok(_) => {
+                            if watched {
+                                this.checks_watch.succeeded();
+                            }
+                            true
+                        }
+                        Err(error) => {
+                            let again = matches!(
+                                error,
+                                bonsai_providers::Error::Network { .. }
+                                    | bonsai_providers::Error::RateLimited(..)
+                                    | bonsai_providers::Error::Status { .. }
+                            );
+                            if watched {
+                                this.checks_watch.failed(error, CHECKS_POLL, epoch_now(), now);
+                            }
+                            again
+                        }
+                    };
+                    // Checks already shown stay when reading them again
+                    // fails, and say they weren't updated.
+                    let shown = matches!(this.checks.get(&sha), Some((Checks::Loaded(_), _)));
+                    match result {
+                        Ok(checks) => {
+                            this.checks_unread.remove(&sha);
+                            this.checks_retry.remove(&sha);
+                            this.checks
+                                .insert(sha.clone(), (Checks::Loaded(checks), now));
+                        }
+                        Err(error) if shown => {
+                            this.checks_unread
+                                .insert(sha.clone(), error.to_string().into());
+                            if let Some((_, at)) = this.checks.get_mut(&sha) {
+                                *at = now;
+                            }
+                        }
+                        // A commit the host hasn't seen has no checks to
+                        // show.
+                        Err(error) => {
+                            if again {
+                                this.checks_retry.insert(sha.clone());
+                            } else {
+                                this.checks_retry.remove(&sha);
+                            }
+                            this.checks.insert(
+                                sha.clone(),
+                                (Checks::Failed(error.to_string().into()), now),
+                            );
+                        }
                     }
                     cx.notify();
+                    if !watched {
+                        return;
+                    }
+                    let unsettled = match this.checks.get(&sha) {
+                        Some((Checks::Loaded(checks), _)) => any_running(checks),
+                        Some((Checks::Failed(_), _)) => true,
+                        _ => false,
+                    };
+                    let target = matches!(&this.target, Some(DiffTarget::Commit(oid)) if oid.as_str() == sha);
+                    if again && unsettled && target {
+                        let wait = this.checks_watch.wait(CHECKS_POLL);
+                        this.poll_checks(sha, wait, cx);
+                    } else if again {
+                        // Done, or another commit shows: read as it next
+                        // shows.
+                        this.checks_watched = None;
+                    }
                 });
             }
         });
         self.checks_tasks.insert(sha, task);
+    }
+
+    /// Has commit `sha`'s checks read in `after`, if it's still the one
+    /// shown: as the pane next draws, so not behind another screen.
+    fn poll_checks(&mut self, sha: String, after: Duration, cx: &mut Context<Self>) {
+        self.checks_watched = Some(sha.clone());
+        self.checks_due = None;
+        self.checks_poll = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.checks_watched.as_deref() != Some(&sha) {
+                    return;
+                }
+                let target =
+                    matches!(&this.target, Some(DiffTarget::Commit(oid)) if oid.as_str() == sha);
+                if !target || !this.checks_watch.due(after) {
+                    this.checks_watched = None;
+                    return;
+                }
+                this.checks_due = Some(sha);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The pane is drawn: reads the shown commit's checks when their wait
+    /// is over.
+    fn read_due_checks(&mut self, cx: &mut Context<Self>) {
+        let Some(sha) = self.checks_due.take() else {
+            return;
+        };
+        if matches!(&self.target, Some(DiffTarget::Commit(oid)) if oid.as_str() == sha) {
+            self.fetch_checks(sha, cx);
+        } else if self.checks_watched.as_deref() == Some(&sha) {
+            self.checks_watched = None;
+        }
+    }
+
+    /// The window came to the front or went behind others: checks that
+    /// were running when reads stopped are read now.
+    pub fn set_in_front(&mut self, in_front: bool, cx: &mut Context<Self>) {
+        if self.checks_watch.set_in_front(in_front)
+            && let Some(DiffTarget::Commit(oid)) = self.target.clone()
+        {
+            self.load_checks(&oid, cx);
+        }
     }
 
     /// Starts a commit's failed checks again, then reads them once the
@@ -757,7 +934,7 @@ impl DiffPane {
         self.rerun_error = None;
         cx.notify();
         let shown = oid.clone();
-        self.checks_poll = Some(cx.spawn(async move |this, cx| {
+        self.rerun_task = Some(cx.spawn(async move |this, cx| {
             let result = provider.rerun_failed_checks(&api, &full_name, &sha).await;
             let ok = result.is_ok();
             let _ = this.update(cx, |this, cx| {
@@ -850,6 +1027,11 @@ impl DiffPane {
         self.words = None;
         self.target = target;
         self.title = title;
+        // Another commit's checks are no longer watched: they're read
+        // again as it next shows, whatever their last read said.
+        self.checks_watched = None;
+        self.checks_poll = None;
+        self.checks_due = None;
         self.rebuild_more(cx);
         self.load(false, cx);
     }
@@ -2916,6 +3098,29 @@ impl DiffPane {
                 .when_some(rerun_error, |this, error| {
                     this.child(div().text_xs().text_color(c.destructive).child(error))
                 })
+                // The checks are as they were last read.
+                .when_some(
+                    self.commit_checks_unread(oid).map(SharedString::new),
+                    |this, why| {
+                        this.child(
+                            div()
+                                .id("diff.commit.checks.stale")
+                                .flex()
+                                .items_start()
+                                .gap(px(6.))
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child(
+                                    div().pt(px(1.)).child(
+                                        lucide(LucideIcon::TriangleExclamationPoint)
+                                            .size(px(12.))
+                                            .text_color(c.warning),
+                                    ),
+                                )
+                                .child(div().min_w_0().child(format!("Not updated. {why}"))),
+                        )
+                    },
+                )
                 .when(open, |this| {
                     this.child(
                         div()
@@ -3855,6 +4060,7 @@ impl DiffPane {
 
 impl Render for DiffPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.read_due_checks(cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let body = match &self.status {

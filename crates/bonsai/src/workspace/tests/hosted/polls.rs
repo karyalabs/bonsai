@@ -743,3 +743,181 @@ fn a_search_limit_does_not_hold_the_list_back(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| view.set_query("crash", cx));
     assert_eq!(searches(&after(cx, &host, 2)), 1);
 }
+
+/// Shows History on the repository's one commit, whose check is
+/// running, and returns the diff pane and the commit.
+fn show_commit(
+    workspace: &gpui_kit::Entity<crate::workspace::Workspace>,
+    cx: &mut VisualTestContext,
+    dir: &tempfile::TempDir,
+) -> (
+    gpui_kit::Entity<crate::diff_pane::DiffPane>,
+    bonsai_git::Oid,
+) {
+    let head = git(
+        &dir.path().canonicalize().unwrap().join("engine"),
+        &["rev-parse", "HEAD"],
+    );
+    let oid = bonsai_git::Oid::new(head);
+    cx.dispatch_action(commands::ShowHistory);
+    let (history, diff) = workspace.read_with(cx, |w, _| {
+        let tab = &w.tabs[w.active];
+        (tab.history.clone(), tab.diff.clone())
+    });
+    history.update(cx, |history, cx| history.reveal(&oid, cx));
+    settle(cx);
+    (diff, oid)
+}
+
+/// How many of `seen` read a commit's checks in `ada/engine`.
+fn commit_reads(seen: &[String]) -> usize {
+    seen.iter()
+        .filter(|asked| asked.starts_with("GET /commits/") && asked.contains("/check-runs"))
+        .count()
+}
+
+/// How many times the commit's checks are read in `polls` waits of
+/// `seconds`.
+fn commit_polls(cx: &mut VisualTestContext, host: &Host, polls: usize, seconds: u64) -> usize {
+    (0..polls)
+        .map(|_| commit_reads(&after(cx, host, seconds)))
+        .sum()
+}
+
+#[gpui_kit::test]
+fn a_commits_checks_are_read_only_while_history_shows(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    let (_diff, _oid) = show_commit(&workspace, cx, &dir);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    // Its check is running: read again every 20 seconds, two requests
+    // the host answers 304.
+    after(cx, &host, 21);
+    let poll = after(cx, &host, 21);
+    assert_eq!(poll.len(), 2, "{poll:?}");
+    assert!(poll.iter().all(|asked| asked.ends_with(" 304")), "{poll:?}");
+    assert_eq!(commit_polls(cx, &host, 13, 21), 13);
+    // On another screen they aren't: 15 reads in five minutes, before,
+    // for as long as the commit stayed selected in History.
+    cx.dispatch_action(commands::ShowReleases);
+    settle(cx);
+    host.take();
+    assert_eq!(commit_polls(cx, &host, 15, 21), 0);
+    // Shown again, they're read at once, and on.
+    cx.dispatch_action(commands::ShowHistory);
+    settle(cx);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(commit_polls(cx, &host, 3, 21), 3);
+    // Nor behind Welcome.
+    cx.dispatch_action(commands::ShowWelcome);
+    settle(cx);
+    host.take();
+    assert_eq!(commit_polls(cx, &host, 15, 21), 0);
+    cx.dispatch_action(commands::CloseTab);
+    settle(cx);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    // Nor behind another repository's tab.
+    open_other(&workspace, cx, &dir);
+    host.take();
+    assert_eq!(requests(cx, &host, 15), 0);
+    cx.dispatch_action(commands::PreviousTab);
+    settle(cx);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(commit_polls(cx, &host, 3, 21), 3);
+}
+
+#[gpui_kit::test]
+fn a_commits_checks_stop_being_read_long_behind_other_windows(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    show_commit(&workspace, cx, &dir);
+    host.take();
+    // Behind other windows they're read on for half an hour, then not
+    // at all: 180 reads in an hour, before.
+    cx.deactivate_window();
+    settle(cx);
+    assert_eq!(commit_polls(cx, &host, 180, 20), 89);
+    // Back in front, they're read at once, and on.
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(commit_polls(cx, &host, 3, 21), 3);
+}
+
+#[gpui_kit::test]
+fn a_failed_read_keeps_a_commits_checks_and_the_watch(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    let (diff, oid) = show_commit(&workspace, cx, &dir);
+    host.take();
+    let shown = |cx: &mut VisualTestContext| {
+        diff.read_with(cx, |diff, _| {
+            (
+                matches!(diff.commit_checks(&oid), Some(Checks::Loaded(checks)) if checks.len() == 1),
+                diff.commit_checks_unread(&oid).map(str::to_owned),
+            )
+        })
+    };
+    assert_eq!(shown(cx), (true, None));
+    // One read fails. Before, the checks went from the commit, and were
+    // never read again.
+    host.fail_once("/check-runs");
+    assert_eq!(commit_polls(cx, &host, 1, 21), 1);
+    assert_eq!(
+        shown(cx),
+        (true, Some("github.com answered with HTTP 500.".to_owned()))
+    );
+    // Read again after twice the wait, then as before.
+    assert_eq!(commit_polls(cx, &host, 1, 21), 0);
+    assert_eq!(commit_polls(cx, &host, 1, 20), 1);
+    assert_eq!(shown(cx), (true, None));
+    assert_eq!(commit_polls(cx, &host, 1, 21), 1);
+    // Offline for half an hour: 9 reads, where every 20 seconds is 90.
+    host.fail("/check-runs", usize::MAX, 0, &[]);
+    assert_eq!(commit_polls(cx, &host, 86, 21), 9);
+    assert!(shown(cx).1.unwrap().starts_with("Could not reach"));
+    host.recover();
+    assert!(commit_polls(cx, &host, 15, 21) > 0);
+    assert_eq!(shown(cx), (true, None));
+    // A host that limits requests is asked again when it says: nothing
+    // for five minutes, 14 reads before.
+    host.fail("/check-runs", 1, 429, &[("Retry-After", "300")]);
+    assert_eq!(commit_polls(cx, &host, 1, 21), 1);
+    assert_eq!(requests(cx, &host, 14), 0);
+    assert_eq!(commit_polls(cx, &host, 1, 21), 1);
+    assert_eq!(shown(cx), (true, None));
+    // A sign-in that expired isn't asked about again.
+    host.fail("/check-runs", 1, 401, &[]);
+    assert_eq!(commit_polls(cx, &host, 1, 21), 1);
+    assert_eq!(commit_polls(cx, &host, 15, 21), 0);
+    assert!(shown(cx).0);
+}
+
+#[gpui_kit::test]
+fn a_commits_checks_that_could_not_be_read_are_read_again(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    // The first read fails, so there's nothing to show. Before, that was
+    // the end: no checks on the commit until another was selected and
+    // this one again.
+    host.fail_once("/check-runs");
+    let (diff, oid) = show_commit(&workspace, cx, &dir);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    assert!(diff.read_with(cx, |diff, _| matches!(
+        diff.commit_checks(&oid),
+        Some(Checks::Failed(_))
+    )));
+    // Read again after 40 seconds, and then on as its check runs.
+    assert_eq!(commit_polls(cx, &host, 1, 21), 0);
+    assert_eq!(commit_polls(cx, &host, 1, 20), 1);
+    assert!(diff.read_with(cx, |diff, _| matches!(
+        diff.commit_checks(&oid),
+        Some(Checks::Loaded(_))
+    )));
+    assert_eq!(commit_polls(cx, &host, 3, 21), 3);
+}

@@ -454,6 +454,8 @@ impl Workspace {
                         if let Some((runs, _)) = &tab.runs {
                             runs.update(cx, |runs, cx| runs.set_in_front(active, cx));
                         }
+                        tab.diff
+                            .update(cx, |diff, cx| diff.set_in_front(active, cx));
                         for (view, _) in [&tab.pulls, &tab.issues].into_iter().flatten() {
                             view.update(cx, |view, cx| view.set_in_front(active, cx));
                         }
@@ -611,6 +613,7 @@ impl Workspace {
                 cx.notify();
             });
             let hosted_env = self.hosted_env();
+            let in_front = self.in_front;
             let changes = cx.new(|cx| {
                 let mut changes = ChangesView::new(model.clone(), cx);
                 changes.set_hosted_env(hosted_env.clone(), cx);
@@ -625,6 +628,9 @@ impl Workspace {
                 let mut diff = DiffPane::new(model.clone(), cx);
                 diff.set_hosted_env(hosted_env.clone());
                 diff.set_commit_pulls(commit_pulls.clone(), cx);
+                // Built behind other windows: its checks stop being read
+                // in a while, as an older tab's do.
+                diff.set_in_front(in_front, cx);
                 diff
             });
             let branch_pull = cx.new(|cx| {
