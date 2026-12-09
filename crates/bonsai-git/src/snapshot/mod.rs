@@ -29,6 +29,14 @@ impl Oid {
     }
 }
 
+/// Lets a map keyed by `Oid` be looked up by a hex string without building
+/// an `Oid`. Sound because `Oid` hashes and compares as its `String`.
+impl std::borrow::Borrow<str> for Oid {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl fmt::Debug for Oid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Oid({})", self.short())
