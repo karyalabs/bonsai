@@ -19,6 +19,12 @@
 //! hold the account's credential: one account never gets another's
 //! answer. The bodies kept are bounded by bytes, least recently used out
 //! first. A request with a body, or its own conditions, isn't kept.
+//!
+//! Answers are kept in two lots, each with its own bound: those to
+//! requests that say the most they'll read ([`Request::at_most`]: the
+//! images a comment shows) and all the others. A few megabytes of
+//! screenshots would otherwise push out thousands of lists, which would
+//! each be read whole again.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -30,8 +36,31 @@ use sha2::{Digest as _, Sha256};
 
 use crate::http::{BoxFuture, HttpClient, Method, Request, Response};
 
-/// How many bytes of answers [`ConditionalClient::new`] keeps.
+/// How many bytes of answers [`ConditionalClient::new`] keeps, the
+/// images apart.
 pub const DEFAULT_CAPACITY: usize = 32 * 1024 * 1024;
+
+/// How many bytes of images [`ConditionalClient::new`] keeps: the answers
+/// to requests that say the most they'll read.
+pub const DEFAULT_IMAGE_CAPACITY: usize = 16 * 1024 * 1024;
+
+/// Which lot an answer is kept in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lot {
+    Answers,
+    Images,
+}
+
+impl Lot {
+    /// The lot for `request`'s answer.
+    fn of(request: &Request) -> Self {
+        if request.max_response.is_some() {
+            Self::Images
+        } else {
+            Self::Answers
+        }
+    }
+}
 
 /// What an answer is kept under: a hash of the URL and the headers sent,
 /// so no credential is kept.
@@ -52,6 +81,15 @@ struct Entry {
     response: Arc<Response>,
     size: usize,
     used: u64,
+    lot: Lot,
+}
+
+/// One lot's entries by when they were last used, oldest first, and
+/// their bytes together.
+#[derive(Default)]
+struct Kept {
+    order: BTreeMap<u64, Key>,
+    bytes: usize,
 }
 
 type Waiters = Vec<oneshot::Sender<Result<Response, String>>>;
@@ -69,10 +107,9 @@ enum Turn {
 #[derive(Default)]
 struct State {
     entries: HashMap<Key, Entry>,
-    /// Entries by when they were last used, oldest first.
-    order: BTreeMap<u64, Key>,
+    answers: Kept,
+    images: Kept,
     clock: u64,
-    bytes: usize,
     /// GETs on their way, with the count of `writes` when each left and
     /// whoever is waiting for the same answer.
     in_flight: HashMap<Key, (u64, Waiters)>,
@@ -87,23 +124,36 @@ impl State {
         self.clock
     }
 
+    fn kept(&mut self, lot: Lot) -> &mut Kept {
+        match lot {
+            Lot::Answers => &mut self.answers,
+            Lot::Images => &mut self.images,
+        }
+    }
+
     fn get(&mut self, key: &Key) -> Option<Arc<Response>> {
         let used = self.tick();
         let entry = self.entries.get_mut(key)?;
-        self.order.remove(&entry.used);
+        let (was, lot) = (entry.used, entry.lot);
         entry.used = used;
-        self.order.insert(used, *key);
-        Some(entry.response.clone())
+        let response = entry.response.clone();
+        let kept = self.kept(lot);
+        kept.order.remove(&was);
+        kept.order.insert(used, *key);
+        Some(response)
     }
 
     fn remove(&mut self, key: &Key) {
         if let Some(entry) = self.entries.remove(key) {
-            self.order.remove(&entry.used);
-            self.bytes -= entry.size;
+            let kept = self.kept(entry.lot);
+            kept.order.remove(&entry.used);
+            kept.bytes -= entry.size;
         }
     }
 
-    fn insert(&mut self, key: Key, response: Response, capacity: usize) {
+    /// Keeps `response` in `lot`, which holds up to `capacity` bytes:
+    /// only that lot's oldest make room for it.
+    fn insert(&mut self, key: Key, response: Response, lot: Lot, capacity: usize) {
         self.remove(&key);
         let size = response.body.len()
             + response
@@ -116,23 +166,25 @@ impl State {
         if size > capacity / 4 {
             return;
         }
-        while self.bytes + size > capacity {
-            let Some((_, oldest)) = self.order.pop_first() else {
+        while self.kept(lot).bytes + size > capacity {
+            let Some((_, oldest)) = self.kept(lot).order.pop_first() else {
                 break;
             };
             if let Some(entry) = self.entries.remove(&oldest) {
-                self.bytes -= entry.size;
+                self.kept(lot).bytes -= entry.size;
             }
         }
         let used = self.tick();
-        self.order.insert(used, key);
-        self.bytes += size;
+        let kept = self.kept(lot);
+        kept.order.insert(used, key);
+        kept.bytes += size;
         self.entries.insert(
             key,
             Entry {
                 response: Arc::new(response),
                 size,
                 used,
+                lot,
             },
         );
     }
@@ -142,28 +194,43 @@ impl State {
 pub struct ConditionalClient<C> {
     inner: C,
     capacity: usize,
+    image_capacity: usize,
     state: Mutex<State>,
 }
 
 impl<C: HttpClient> ConditionalClient<C> {
-    /// Keeps up to [`DEFAULT_CAPACITY`] bytes of answers.
+    /// Keeps up to [`DEFAULT_CAPACITY`] bytes of answers, and
+    /// [`DEFAULT_IMAGE_CAPACITY`] of images.
     pub fn new(inner: C) -> Self {
-        Self::with_capacity(inner, DEFAULT_CAPACITY)
+        Self::with_capacities(inner, DEFAULT_CAPACITY, DEFAULT_IMAGE_CAPACITY)
     }
 
-    /// Keeps up to `capacity` bytes of answers.
+    /// Keeps up to `capacity` bytes of answers, and as many of images.
     pub fn with_capacity(inner: C, capacity: usize) -> Self {
+        Self::with_capacities(inner, capacity, capacity)
+    }
+
+    /// Keeps up to `capacity` bytes of answers and, apart from them,
+    /// `image_capacity` bytes of images.
+    pub fn with_capacities(inner: C, capacity: usize, image_capacity: usize) -> Self {
         Self {
             inner,
             capacity,
+            image_capacity,
             state: Mutex::new(State::default()),
         }
     }
 
-    /// How many bytes of answers are kept now.
+    /// How many bytes of answers are kept now, the images apart.
     #[must_use]
     pub fn kept_bytes(&self) -> usize {
-        self.lock().bytes
+        self.lock().answers.bytes
+    }
+
+    /// How many bytes of images are kept now.
+    #[must_use]
+    pub fn kept_image_bytes(&self) -> usize {
+        self.lock().images.bytes
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -175,6 +242,11 @@ impl<C: HttpClient> ConditionalClient<C> {
     /// Sends `request` as the one in flight for `key`: conditionally when
     /// an answer is kept, keeping or dropping what comes back.
     async fn lead(&self, key: Key, mut request: Request) -> Result<Response, String> {
+        let lot = Lot::of(&request);
+        let capacity = match lot {
+            Lot::Answers => self.capacity,
+            Lot::Images => self.image_capacity,
+        };
         let kept = self.lock().get(&key);
         if let Some(kept) = &kept {
             // One validator: a host that looked at the date though the
@@ -193,7 +265,7 @@ impl<C: HttpClient> ConditionalClient<C> {
         }
         let mut state = self.lock();
         if keepable(&response) {
-            state.insert(key, response.clone(), self.capacity);
+            state.insert(key, response.clone(), lot, capacity);
         } else {
             // Whatever was kept no longer stands.
             state.remove(&key);
@@ -725,6 +797,60 @@ mod tests {
         send("https://h/large");
         send("https://h/large");
         assert_eq!(host.seen()[1].header_value("If-None-Match"), None);
+    }
+
+    #[test]
+    fn images_never_push_out_other_answers() {
+        let host = Arc::new(Host::default());
+        let lists = ["a", "b", "c", "d"].map(|name| format!("https://h/{name}"));
+        for url in &lists {
+            host.set(url, &"x".repeat(300));
+        }
+        let images = ["1", "2", "3", "4", "5", "6"].map(|name| format!("https://h/img/{name}"));
+        for url in &images {
+            host.set(url, &"p".repeat(300));
+        }
+        // Room for four answers of about 400 bytes, and as much again for
+        // four images.
+        let client = ConditionalClient::with_capacities(host.clone(), 1900, 1900);
+        let send = |request: Request| block_on(client.send(request)).unwrap();
+        for url in &lists {
+            send(get(url, "a"));
+        }
+        let kept = client.kept_bytes();
+        // Six images, more than their room: the oldest two make way.
+        for url in &images {
+            send(get(url, "a").at_most(1000));
+        }
+        assert_eq!(client.kept_bytes(), kept);
+        assert!(client.kept_image_bytes() <= 1900);
+        host.seen();
+        // Every list is still asked about conditionally, and answered 304.
+        for url in &lists {
+            assert_eq!(send(get(url, "a")).body.len(), 300);
+        }
+        assert!(
+            host.seen()
+                .iter()
+                .all(|r| r.header_value("If-None-Match").is_some())
+        );
+        // So are the four newest images, asked for newest first; the two
+        // oldest went, and are read whole.
+        for url in images.iter().rev() {
+            assert_eq!(send(get(url, "a").at_most(1000)).body.len(), 300);
+        }
+        let conditional: Vec<bool> = host
+            .seen()
+            .iter()
+            .map(|r| r.header_value("If-None-Match").is_some())
+            .collect();
+        assert_eq!(conditional, [true, true, true, true, false, false]);
+        // Lists more than their room push out lists, and no image.
+        let kept_images = client.kept_image_bytes();
+        host.set("https://h/e", &"x".repeat(300));
+        send(get("https://h/e", "a"));
+        assert!(client.kept_bytes() <= 1900);
+        assert_eq!(client.kept_image_bytes(), kept_images);
     }
 
     #[test]
