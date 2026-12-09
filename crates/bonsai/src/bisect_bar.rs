@@ -2,7 +2,7 @@
 //! left, Good, Bad and Skip, a command to run at each step, and the first
 //! bad commit once found (CONTEXT.md: Bisect).
 
-use bonsai_git::{BisectState, BisectVerdict, InProgress, Oid};
+use bonsai_git::{BisectGoal, BisectState, BisectVerdict, InProgress, Oid};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
@@ -37,6 +37,14 @@ impl EventEmitter<BisectEvent> for BisectBar {}
 
 fn short(oid: &Oid) -> String {
     oid.as_str().chars().take(7).collect()
+}
+
+/// What Good and Bad are called while looking for `goal`.
+fn labels(goal: BisectGoal) -> (&'static str, &'static str) {
+    match goal {
+        BisectGoal::Bug => ("Good", "Bad"),
+        BisectGoal::Fix => ("Broken", "Fixed"),
+    }
 }
 
 impl BisectBar {
@@ -94,10 +102,11 @@ impl BisectBar {
 
     /// Marks the commit being tested.
     pub fn mark(&mut self, verdict: BisectVerdict, cx: &mut Context<Self>) {
+        let (good, bad) = labels(self.state.as_ref().map_or_default(|s| s.goal));
         let name = match verdict {
-            BisectVerdict::Good => "Bisect: Mark Good",
-            BisectVerdict::Bad => "Bisect: Mark Bad",
-            BisectVerdict::Skip => "Bisect: Skip",
+            BisectVerdict::Good => format!("Bisect: Mark {good}"),
+            BisectVerdict::Bad => format!("Bisect: Mark {bad}"),
+            BisectVerdict::Skip => "Bisect: Skip".to_owned(),
         };
         self.model.update(cx, |model, cx| {
             model.run(
@@ -109,14 +118,21 @@ impl BisectBar {
     }
 
     /// Marks a commit picked in History, starting a bisect if needed.
-    pub fn mark_commit(&mut self, oid: Oid, verdict: BisectVerdict, cx: &mut Context<Self>) {
+    pub fn mark_commit(
+        &mut self,
+        oid: Oid,
+        verdict: BisectVerdict,
+        goal: BisectGoal,
+        cx: &mut Context<Self>,
+    ) {
+        let (good, bad) = labels(goal);
         let name = format!(
             "Bisect: Mark {} {}",
             short(&oid),
             if verdict == BisectVerdict::Good {
-                "Good"
+                good
             } else {
-                "Bad"
+                bad
             }
         );
         self.model.update(cx, |model, cx| {
@@ -124,7 +140,7 @@ impl BisectBar {
                 name,
                 move |repository| {
                     repository
-                        .bisect_mark_commit(oid.as_str(), verdict)
+                        .bisect_mark_commit(oid.as_str(), verdict, goal)
                         .map(drop)
                 },
                 cx,
@@ -145,10 +161,11 @@ impl BisectBar {
         if self.command.is_some() {
             return;
         }
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Command that fails on bad commits, e.g. cargo test parser")
-        });
+        let placeholder = match self.state.as_ref().map_or_default(|s| s.goal) {
+            BisectGoal::Bug => "Command that fails on bad commits, e.g. cargo test parser",
+            BisectGoal::Fix => "Command that passes once it's fixed, e.g. cargo test parser",
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         input.update(cx, |input, cx| input.focus(window, cx));
         self.subscriptions.push(cx.subscribe_in(
             &input,
@@ -194,6 +211,8 @@ impl Render for BisectBar {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let busy = self.busy(cx);
+        let fix = state.goal == BisectGoal::Fix;
+        let (good_label, bad_label) = labels(state.goal);
         let mono = theme.fonts.mono.clone();
         let commit_label = |oid: &Oid, summary: &str| {
             div()
@@ -225,16 +244,26 @@ impl Render for BisectBar {
             gpui_kit::AnyElement,
         ) = if let Some(found) = &state.found {
             (
-                LucideIcon::Crosshair,
-                c.destructive,
-                "Found the first bad commit".into(),
+                if fix {
+                    LucideIcon::Wrench
+                } else {
+                    LucideIcon::Crosshair
+                },
+                if fix { c.primary } else { c.destructive },
+                if fix {
+                    "Found the commit that fixed it"
+                } else {
+                    "Found the first bad commit"
+                }
+                .into(),
                 commit_label(&found.oid, &found.summary).into_any_element(),
             )
         } else if state.needs_more_marks() {
-            let missing = if state.bad.is_none() {
-                "Mark a bad commit in History, or mark the commit you're on."
-            } else {
-                "Now mark a good commit in History: one from before the problem."
+            let missing = match (fix, state.bad.is_none()) {
+                (false, true) => "Mark a bad commit in History, or mark the commit you're on.",
+                (false, false) => "Now mark a good commit in History: one from before the problem.",
+                (true, true) => "Mark a fixed commit in History, or mark the commit you're on.",
+                (true, false) => "Now mark a broken commit in History: one from before the fix.",
             };
             (
                 LucideIcon::Search,
@@ -288,14 +317,14 @@ impl Render for BisectBar {
             let can_test = state.current.is_some();
             actions = actions
                 .child(
-                    button("bisect.good", "Good")
+                    button("bisect.good", good_label)
                         .disabled(busy || !can_test)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.mark(BisectVerdict::Good, cx);
                         })),
                 )
                 .child(
-                    button("bisect.bad", "Bad")
+                    button("bisect.bad", bad_label)
                         .disabled(busy || !can_test)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.mark(BisectVerdict::Bad, cx);
@@ -350,7 +379,11 @@ impl Render for BisectBar {
                             .text_xs()
                             .text_color(c.muted_foreground)
                             .flex_shrink_0()
-                            .child("Exit 0 is good, 125 skips, anything else is bad."),
+                            .child(if fix {
+                                "Exit 0 is fixed, 125 skips, anything else is broken."
+                            } else {
+                                "Exit 0 is good, 125 skips, anything else is bad."
+                            }),
                     )
             });
 
@@ -433,8 +466,8 @@ mod tests {
         bar.read_with(cx, |bar, _| assert!(bar.state().is_none()));
 
         bar.update(cx, |bar, cx| {
-            bar.mark_commit(commits[7].clone(), BisectVerdict::Bad, cx);
-            bar.mark_commit(commits[0].clone(), BisectVerdict::Good, cx);
+            bar.mark_commit(commits[7].clone(), BisectVerdict::Bad, BisectGoal::Bug, cx);
+            bar.mark_commit(commits[0].clone(), BisectVerdict::Good, BisectGoal::Bug, cx);
         });
         cx.run_until_parked();
         for _ in 0..4 {

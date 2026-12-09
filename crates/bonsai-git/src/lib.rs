@@ -59,9 +59,10 @@ mod worktrees;
 
 pub use absorb::{AbsorbPlan, AbsorbTarget};
 pub use archive::{archive_format, archive_name};
-pub use bisect::{BisectCommit, BisectState, BisectVerdict};
+pub use bisect::{BisectCommit, BisectGoal, BisectState, BisectVerdict};
 pub use blame::{
-    Blame, BlameCommit, BlameLine, IGNORE_REVS_FILE, count_ignored_revs, parse_porcelain,
+    Blame, BlameCommit, BlameLine, BlameMoves, IGNORE_REVS_FILE, count_ignored_revs,
+    parse_porcelain,
 };
 pub use branch::{CheckoutBlocker, StaleBranch, StaleReason, is_valid_ref_name};
 pub use clone::{CloneOptions, CloneProgress, RemoteRefs, clone_name};
@@ -71,8 +72,8 @@ pub use compare::Comparison;
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};
 pub use deleted::{DeletedFile, parse_deleted};
 pub use diff::{
-    DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts, Whitespace,
-    parse_numstat,
+    DiffAlgorithm, DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts,
+    Whitespace, parse_numstat,
 };
 pub use dropped::DroppedStash;
 pub use error::{Error, Result};

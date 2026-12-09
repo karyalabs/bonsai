@@ -1,18 +1,19 @@
 //! GitLab.com and self-managed GitLab: OAuth with PKCE through a loopback
 //! redirect, or a personal access token, and REST v4.
 
+use futures::stream::{self, StreamExt as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiArtifact, CiRun, Comment,
-    Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
-    ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
-    NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, StateFilter,
-    TimelineEvent, Verdict, Workflow, draft_title, form_encode, github::next_link, oauth::Tokens,
-    percent_encode,
+    Account, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiArtifact,
+    CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull,
+    Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
+    LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository,
+    Notification, NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit,
+    PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
+    RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
+    draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
 };
 
 mod readiness;
@@ -20,6 +21,14 @@ mod readiness;
 const PER_PAGE: u32 = 50;
 /// The most pages of one long list that are read, at 100 a page.
 const MAX_PAGES: usize = 10;
+/// How many notes' emoji reactions are read at once.
+const REACTIONS_AT_ONCE: usize = 8;
+/// The first GitLab whose `bulk_publish` takes `reviewer_state`, to request
+/// changes. An older one ignores it.
+const REQUEST_CHANGES_SINCE: (u32, u32) = (19, 2);
+/// The first GitLab whose `bulk_publish` takes `ids`, to publish only some
+/// draft notes. An older one ignores it and publishes them all.
+const PUBLISH_SOME_SINCE: (u32, u32) = (19, 7);
 /// The scopes Bonsai asks for: the API (projects, create) and Git over HTTPS.
 pub const SCOPES: &str = "api read_user write_repository";
 
@@ -137,14 +146,16 @@ impl<C: HttpClient> GitLab<C> {
         if let Some(token) = token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
-        let response = self
-            .client
-            .send(request)
-            .await
-            .map_err(|message| Error::Network {
-                host: self.host.clone(),
-                message,
-            })?;
+        // A file body, such as a release asset, streams from disk.
+        let sent = if request.file.is_some() {
+            self.client.upload(request)
+        } else {
+            self.client.send(request)
+        };
+        let response = sent.await.map_err(|message| Error::Network {
+            host: self.host.clone(),
+            message,
+        })?;
         if response.is_success() {
             Ok(response)
         } else {
@@ -537,13 +548,32 @@ impl<C: HttpClient> Provider for GitLab<C> {
             );
             let response = self.send(Request::get(url), Some(token)).await?;
             let notes: Vec<Note> = self.parse(&response.body)?;
-            Ok(notes
+            let comments: Vec<Comment> = notes
                 .into_iter()
                 // System notes are GitLab's own ("added 1 commit").
                 // Line comments show in Files.
                 .filter(|note| !note.system && note.position.is_none())
                 .map(Note::into_comment)
-                .collect())
+                .collect();
+            // Notes don't carry their emoji reactions; each one's are read
+            // on its own, and a note whose reactions can't be read shows
+            // none.
+            Ok(stream::iter(comments)
+                .map(|mut comment| async move {
+                    if !comment.id.is_empty()
+                        && let Ok(awards) = self
+                            .awards(token, full_name, kind, number, &comment.id)
+                            .await
+                    {
+                        comment.reactions = crate::types::count_reactions(
+                            awards.iter().filter_map(|award| reaction_of(&award.name)),
+                        );
+                    }
+                    comment
+                })
+                .buffered(REACTIONS_AT_ONCE)
+                .collect()
+                .await)
         })
     }
 
@@ -695,32 +725,225 @@ impl<C: HttpClient> Provider for GitLab<C> {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             if verdict == Verdict::RequestChanges {
-                return Err(Error::Rejected(
-                    "GitLab can't request changes. Leave a comment instead.".to_owned(),
-                ));
+                let version = self.version(token).await?;
+                self.check_request_changes(&version)?;
+                let mr_url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+                if self
+                    .publishes_other_drafts(token, &mr_url, &version)
+                    .await?
+                {
+                    return Err(other_drafts());
+                }
+                // With no draft notes named, only the review state and the
+                // summary note are sent.
+                return self
+                    .publish_drafts(token, full_name, number, &[], Some(body))
+                    .await;
             }
-            self.send(
-                Request::post(
-                    format!(
-                        "{}/merge_requests/{number}/approve",
-                        self.project_url(full_name)
-                    ),
-                    "{}",
-                )
-                .header("Content-Type", "application/json"),
-                Some(token),
-            )
-            .await?;
-            if !body.trim().is_empty() {
-                self.add_comment(token, full_name, ItemKind::PullRequest, number, body)
-                    .await?;
-            }
-            Ok(())
+            self.approve(token, full_name, number, body).await
         })
     }
 
+    // GitLab 19.2 and later; an older one is told apart when it's asked.
     fn can_request_changes(&self) -> bool {
-        false
+        true
+    }
+
+    fn submit_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        _: &'a str,
+        verdict: Option<Verdict>,
+        body: &'a str,
+        comments: &'a [DraftComment],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let requests_changes = verdict == Some(Verdict::RequestChanges);
+            let mr_url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            if requests_changes || !comments.is_empty() {
+                let version = self.version(token).await?;
+                if requests_changes {
+                    self.check_request_changes(&version)?;
+                }
+                // Publishing would send this account's other pending draft
+                // notes too: the comments go one by one instead, and a
+                // request for changes, which only publishing makes, waits.
+                if self
+                    .publishes_other_drafts(token, &mr_url, &version)
+                    .await?
+                {
+                    if requests_changes {
+                        return Err(other_drafts());
+                    }
+                    return self
+                        .review_one_by_one(token, full_name, number, verdict, body, comments)
+                        .await;
+                }
+            }
+            // Draft notes are seen only by their author until they are all
+            // published together, as one review.
+            let mut drafts = Vec::with_capacity(comments.len());
+            if !comments.is_empty() {
+                let refs = self.diff_refs(token, &mr_url).await?;
+                for comment in comments {
+                    let created = self
+                        .send(
+                            Request::post(
+                                format!("{mr_url}/draft_notes"),
+                                json!({
+                                    "note": comment.body,
+                                    "position": position(&refs, &comment.target),
+                                })
+                                .to_string(),
+                            )
+                            .header("Content-Type", "application/json"),
+                            Some(token),
+                        )
+                        .await;
+                    match created {
+                        Ok(response) => drafts.push(self.parse::<DraftNote>(&response.body)?.id),
+                        // A GitLab too old for draft notes gets the comments
+                        // one by one.
+                        Err(Error::NotFound) if drafts.is_empty() => {
+                            return self
+                                .review_one_by_one(
+                                    token, full_name, number, verdict, body, comments,
+                                )
+                                .await;
+                        }
+                        Err(error) => {
+                            self.discard_drafts(token, &mr_url, &drafts).await;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            if !drafts.is_empty() || requests_changes {
+                let summary = requests_changes.then_some(body);
+                if let Err(error) = self
+                    .publish_drafts(token, full_name, number, &drafts, summary)
+                    .await
+                {
+                    self.discard_drafts(token, &mr_url, &drafts).await;
+                    return Err(error);
+                }
+            }
+            match verdict {
+                Some(Verdict::RequestChanges) => Ok(()),
+                Some(Verdict::Approve) => self.approve(token, full_name, number, body).await,
+                None if body.trim().is_empty() => Ok(()),
+                None => self
+                    .add_comment(token, full_name, ItemKind::PullRequest, number, body)
+                    .await
+                    .map(|_| ()),
+            }
+        })
+    }
+
+    fn can_upload_release_assets(&self) -> bool {
+        true
+    }
+
+    // GitLab keeps a release's files elsewhere and links them: the file
+    // goes to the project's generic package registry, in a package named
+    // for the project at the tag's version, and the release links to it.
+    fn upload_release_asset<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        release: &'a Release,
+        file: AssetUpload,
+    ) -> BoxFuture<'a, Result<ReleaseAsset>> {
+        Box::pin(async move {
+            let project = self.project_url(full_name);
+            let package = package_part(full_name.rsplit('/').next().unwrap_or(full_name));
+            let version = package_part(&release.tag);
+            let file_name = package_part(&file.name);
+            let package_url = format!(
+                "{project}/packages/generic/{}/{}/{}",
+                percent_encode(&package),
+                percent_encode(&version),
+                percent_encode(&file_name)
+            );
+            self.send(
+                Request::put(package_url.clone(), Vec::new())
+                    .header("Content-Type", file.content_type.clone())
+                    .file(FileBody::Raw(file.path)),
+                Some(token),
+            )
+            .await?;
+            let response = self
+                .send(
+                    Request::post(
+                        format!(
+                            "{project}/releases/{}/assets/links",
+                            percent_encode(&release.tag)
+                        ),
+                        json!({
+                            "name": file.name,
+                            "url": package_url,
+                            "link_type": "package",
+                        })
+                        .to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let link: ReleaseLink = self.parse(&response.body)?;
+            Ok(ReleaseAsset {
+                name: link.name,
+                url: link.url,
+                size: None,
+                downloads: None,
+            })
+        })
+    }
+
+    fn can_react(&self) -> bool {
+        true
+    }
+
+    fn toggle_reaction<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        id: &'a str,
+        content: &'a str,
+        me: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let name = award_name(content)
+                .ok_or_else(|| Error::Rejected(format!("GitLab has no {content} reaction.")))?;
+            let mine = self
+                .awards(token, full_name, kind, number, id)
+                .await?
+                .into_iter()
+                .find(|award| {
+                    reaction_of(&award.name) == Some(content)
+                        && award
+                            .user
+                            .as_ref()
+                            .is_some_and(|user| user.username.eq_ignore_ascii_case(me))
+                });
+            let url = award_url(&self.project_url(full_name), kind, number, id);
+            if let Some(mine) = mine {
+                self.send(Request::delete(format!("{url}/{}", mine.id)), Some(token))
+                    .await?;
+                return Ok(false);
+            }
+            self.send(
+                Request::post(url, json!({ "name": name }).to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(true)
+        })
     }
 
     fn line_comments<'a>(
@@ -779,24 +1002,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
         body: &'a str,
     ) -> BoxFuture<'a, Result<LineComment>> {
         Box::pin(async move {
-            // A position names the merge request's diff by its three commits.
             let mr_url = format!("{}/merge_requests/{number}", self.project_url(full_name));
-            let response = self.send(Request::get(mr_url.clone()), Some(token)).await?;
-            let refs = self.parse::<DiffRefsBody>(&response.body)?.diff_refs;
-            let mut position = json!({
-                "position_type": "text",
-                "base_sha": refs.base_sha,
-                "start_sha": refs.start_sha,
-                "head_sha": refs.head_sha,
-                "new_path": target.path,
-                "old_path": target.old_path.as_ref().unwrap_or(&target.path),
-            });
-            if let Some(line) = target.new_line {
-                position["new_line"] = json!(line);
-            }
-            if let Some(line) = target.old_line {
-                position["old_line"] = json!(line);
-            }
+            let refs = self.diff_refs(token, &mr_url).await?;
+            let position = position(&refs, target);
             let response = self
                 .send(
                     Request::post(
@@ -1982,6 +2190,172 @@ impl<C: HttpClient> GitLab<C> {
         }
     }
 
+    /// The diff a line comment's position names, by its three commits, from
+    /// the merge request at `mr_url`.
+    async fn diff_refs(&self, token: &str, mr_url: &str) -> Result<DiffRefs> {
+        let response = self.send(Request::get(mr_url), Some(token)).await?;
+        Ok(self.parse::<DiffRefsBody>(&response.body)?.diff_refs)
+    }
+
+    /// The emoji reactions on note `id` of a merge request or issue.
+    async fn awards(
+        &self,
+        token: &str,
+        full_name: &str,
+        kind: ItemKind,
+        number: u64,
+        id: &str,
+    ) -> Result<Vec<Award>> {
+        let url = award_url(&self.project_url(full_name), kind, number, id);
+        let response = self
+            .send(Request::get(format!("{url}?per_page=100")), Some(token))
+            .await?;
+        self.parse(&response.body)
+    }
+
+    /// Approves merge request `number`, and leaves `body` as a comment.
+    async fn approve(&self, token: &str, full_name: &str, number: u64, body: &str) -> Result<()> {
+        self.send(
+            Request::post(
+                format!(
+                    "{}/merge_requests/{number}/approve",
+                    self.project_url(full_name)
+                ),
+                "{}",
+            )
+            .header("Content-Type", "application/json"),
+            Some(token),
+        )
+        .await?;
+        if !body.trim().is_empty() {
+            self.add_comment(token, full_name, ItemKind::PullRequest, number, body)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The version this GitLab runs, such as `19.2.1-ee`.
+    async fn version(&self, token: &str) -> Result<String> {
+        let response = self
+            .send(Request::get(format!("{}/version", self.api)), Some(token))
+            .await?;
+        Ok(self.parse::<VersionBody>(&response.body)?.version)
+    }
+
+    /// Fails unless a GitLab at `version` can request changes through the
+    /// API: an older one would publish the review and quietly drop the
+    /// request.
+    fn check_request_changes(&self, version: &str) -> Result<()> {
+        if gitlab_version(version).is_some_and(|v| v >= REQUEST_CHANGES_SINCE) {
+            return Ok(());
+        }
+        let (major, minor) = REQUEST_CHANGES_SINCE;
+        Err(Error::Rejected(format!(
+            "Requesting changes needs GitLab {major}.{minor} or later, and {} runs {version}. Leave a comment instead.",
+            self.host
+        )))
+    }
+
+    /// Whether publishing a review on the merge request at `mr_url` would
+    /// also send draft notes this account left pending there, such as in
+    /// the browser: a GitLab at `version` too old to publish only some
+    /// publishes them all.
+    async fn publishes_other_drafts(
+        &self,
+        token: &str,
+        mr_url: &str,
+        version: &str,
+    ) -> Result<bool> {
+        if gitlab_version(version).is_some_and(|v| v >= PUBLISH_SOME_SINCE) {
+            return Ok(false);
+        }
+        let pending = self
+            .send(
+                Request::get(format!("{mr_url}/draft_notes?per_page=1")),
+                Some(token),
+            )
+            .await;
+        match pending {
+            Ok(response) => Ok(!self.parse::<Vec<DraftNote>>(&response.body)?.is_empty()),
+            // A GitLab too old for draft notes has none pending.
+            Err(Error::NotFound) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Takes back the draft notes `ids` of a review that failed: left
+    /// behind, they would go out with the next one.
+    async fn discard_drafts(&self, token: &str, mr_url: &str, ids: &[u64]) {
+        for id in ids {
+            let _ = self
+                .send(
+                    Request::delete(format!("{mr_url}/draft_notes/{id}")),
+                    Some(token),
+                )
+                .await;
+        }
+    }
+
+    /// Publishes this account's draft notes `ids` on merge request `number`
+    /// as one review. With a `summary`, it also requests changes and leaves
+    /// the summary as the review's note.
+    async fn publish_drafts(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+        ids: &[u64],
+        summary: Option<&str>,
+    ) -> Result<()> {
+        // `ids` is honored from GitLab 19.7; an older one publishes every
+        // pending draft note of this account, so the caller has checked
+        // that there are no others.
+        let mut body = json!({ "ids": ids });
+        if let Some(summary) = summary {
+            body["reviewer_state"] = json!("requested_changes");
+            if !summary.trim().is_empty() {
+                body["note"] = json!(summary);
+            }
+        }
+        self.send(
+            Request::post(
+                format!(
+                    "{}/merge_requests/{number}/draft_notes/bulk_publish",
+                    self.project_url(full_name)
+                ),
+                body.to_string(),
+            )
+            .header("Content-Type", "application/json"),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A review as separate comments, for a GitLab without draft notes.
+    async fn review_one_by_one(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+        verdict: Option<Verdict>,
+        body: &str,
+        comments: &[DraftComment],
+    ) -> Result<()> {
+        for comment in comments {
+            self.add_line_comment(token, full_name, number, "", &comment.target, &comment.body)
+                .await?;
+        }
+        match verdict {
+            Some(verdict) => self.review(token, full_name, number, verdict, body).await,
+            None if body.trim().is_empty() => Ok(()),
+            None => self
+                .add_comment(token, full_name, ItemKind::PullRequest, number, body)
+                .await
+                .map(|_| ()),
+        }
+    }
+
     /// The id of the user named `username`.
     async fn user_id(&self, token: &str, username: &str) -> Result<u64> {
         let response = self
@@ -2279,6 +2653,124 @@ fn item_path(kind: ItemKind) -> &'static str {
     }
 }
 
+/// Where note `id`'s emoji reactions are listed and left.
+fn award_url(project: &str, kind: ItemKind, number: u64, id: &str) -> String {
+    format!(
+        "{project}/{}/{number}/notes/{}/award_emoji",
+        item_path(kind),
+        percent_encode(id)
+    )
+}
+
+/// The emoji GitLab names a [`crate::REACTIONS`] reaction by.
+fn award_name(content: &str) -> Option<&'static str> {
+    Some(match content {
+        "+1" => "thumbsup",
+        "-1" => "thumbsdown",
+        "laugh" => "smile",
+        "hooray" => "tada",
+        "confused" => "confused",
+        "heart" => "heart",
+        "rocket" => "rocket",
+        "eyes" => "eyes",
+        _ => return None,
+    })
+}
+
+/// The [`crate::REACTIONS`] reaction a GitLab emoji is, if it is one.
+fn reaction_of(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "thumbsup" => "+1",
+        "thumbsdown" => "-1",
+        "smile" | "laughing" => "laugh",
+        "tada" => "hooray",
+        "confused" => "confused",
+        "heart" => "heart",
+        "rocket" => "rocket",
+        "eyes" => "eyes",
+        _ => return None,
+    })
+}
+
+/// A line comment's position: the file and line in the diff `refs` name.
+fn position(refs: &DiffRefs, target: &LineTarget) -> Value {
+    let mut position = json!({
+        "position_type": "text",
+        "base_sha": refs.base_sha,
+        "start_sha": refs.start_sha,
+        "head_sha": refs.head_sha,
+        "new_path": target.path,
+        "old_path": target.old_path.as_ref().unwrap_or(&target.path),
+    });
+    if let Some(line) = target.new_line {
+        position["new_line"] = json!(line);
+    }
+    if let Some(line) = target.old_line {
+        position["old_line"] = json!(line);
+    }
+    position
+}
+
+/// Why a request for changes isn't sent while other draft notes are
+/// pending on an older GitLab.
+fn other_drafts() -> Error {
+    let (major, minor) = PUBLISH_SOME_SINCE;
+    Error::Rejected(format!(
+        "You have pending review comments on this merge request, and GitLab before {major}.{minor} would publish them with the request for changes. Submit or discard them on GitLab first."
+    ))
+}
+
+/// `(major, minor)` from a GitLab version such as `19.2.1-ee`.
+fn gitlab_version(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split(['.', '-']);
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// `text` as a generic package's name, version or file name may spell it:
+/// letters, digits and `.`, `_`, `-`, `+`, with anything else as `-`,
+/// and no `..`.
+fn package_part(text: &str) -> String {
+    let mut part: String = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    // A version can't hold `..`.
+    while part.contains("..") {
+        part = part.replace("..", ".");
+    }
+    // A part of only dots would be read as a step in the path.
+    if part.chars().all(|c| c == '.') {
+        "-".to_owned()
+    } else {
+        part
+    }
+}
+
+#[derive(Deserialize)]
+struct Award {
+    id: u64,
+    name: String,
+    user: Option<User>,
+}
+
+#[derive(Deserialize)]
+struct DraftNote {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct VersionBody {
+    version: String,
+}
+
 #[derive(Deserialize)]
 struct MergeRequest {
     iid: u64,
@@ -2538,4 +3030,27 @@ struct StateEvent {
     state: String,
     user: Option<EventUser>,
     created_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gitlab_version, package_part};
+
+    #[test]
+    fn package_parts_cant_step_through_the_path() {
+        assert_eq!(package_part("v1.2.0"), "v1.2.0");
+        assert_eq!(package_part("../../etc/passwd"), ".-.-etc-passwd");
+        assert_eq!(package_part("Bonsai 1.2%2F.dmg"), "Bonsai-1.2-2F.dmg");
+        assert_eq!(package_part(".."), "-");
+        assert_eq!(package_part("."), "-");
+        assert_eq!(package_part(""), "-");
+    }
+
+    #[test]
+    fn gitlab_versions_compare_by_number() {
+        assert_eq!(gitlab_version("19.2.0-ee"), Some((19, 2)));
+        assert_eq!(gitlab_version("19.10.1"), Some((19, 10)));
+        assert!(gitlab_version("19.10.1") > gitlab_version("19.7.0-pre"));
+        assert_eq!(gitlab_version("unknown"), None);
+    }
 }

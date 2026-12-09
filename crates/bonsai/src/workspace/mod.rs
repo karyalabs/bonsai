@@ -632,10 +632,10 @@ impl Workspace {
                             cx.notify();
                             return;
                         }
-                        HistoryEvent::Bisect(oid, verdict) => {
+                        HistoryEvent::Bisect(oid, verdict, goal) => {
                             if let Some(tab) = this.tabs.iter().find(|t| t.model == history_model) {
                                 tab.bisect.update(cx, |bar, cx| {
-                                    bar.mark_commit(oid.clone(), *verdict, cx);
+                                    bar.mark_commit(oid.clone(), *verdict, *goal, cx);
                                 });
                             }
                             return;
@@ -1315,7 +1315,12 @@ impl Workspace {
         let bisecting = tab.bisect.read(cx).state().is_some();
         if !bisecting {
             tab.bisect.update(cx, |bar, cx| {
-                bar.mark_commit(head, bonsai_git::BisectVerdict::Bad, cx);
+                bar.mark_commit(
+                    head,
+                    bonsai_git::BisectVerdict::Bad,
+                    bonsai_git::BisectGoal::Bug,
+                    cx,
+                );
             });
         }
         self.set_section(Section::History, cx);

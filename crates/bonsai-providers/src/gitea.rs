@@ -1,6 +1,7 @@
 //! Gitea and Forgejo, such as Codeberg or a self-hosted server: REST
 //! `/api/v1` with a personal access token.
 
+use futures::stream::{self, StreamExt as _};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -18,6 +19,8 @@ use crate::{
 mod readiness;
 
 const PER_PAGE: u32 = 50;
+/// How many comments' reactions are read at once.
+const REACTIONS_AT_ONCE: usize = 8;
 
 pub struct Gitea<C> {
     client: C,
@@ -131,6 +134,23 @@ impl<C: HttpClient> Gitea<C> {
             Some(token),
         )
         .await
+    }
+
+    /// Where the reactions on comment `id` are listed, left and taken back.
+    fn reactions_url(&self, full_name: &str, id: &str) -> Result<String> {
+        Ok(format!(
+            "{}/issues/comments/{}/reactions",
+            self.repo_url(full_name)?,
+            percent_encode(id)
+        ))
+    }
+
+    /// The reactions on comment `id`, all of them.
+    async fn reactions(&self, token: &str, full_name: &str, id: &str) -> Result<Vec<ReactionBody>> {
+        // Gitea answers `null` for a comment without reactions.
+        let reactions: Option<Vec<ReactionBody>> =
+            self.get(token, self.reactions_url(full_name, id)?).await?;
+        Ok(reactions.unwrap_or_default())
     }
 
     async fn user(&self, token: &str) -> Result<User> {
@@ -498,10 +518,26 @@ impl<C: HttpClient> Provider for Gitea<C> {
                     ),
                 )
                 .await?;
-            Ok(comments
-                .into_iter()
-                .map(CommentBody::into_comment)
-                .collect())
+            // Comments don't carry their reactions; each one's are read on
+            // its own, and a comment whose reactions can't be read shows
+            // none.
+            Ok(
+                stream::iter(comments.into_iter().map(CommentBody::into_comment))
+                    .map(|mut comment| async move {
+                        if !comment.id.is_empty()
+                            && let Ok(reactions) =
+                                self.reactions(token, full_name, &comment.id).await
+                        {
+                            comment.reactions = crate::types::count_reactions(
+                                reactions.iter().map(|r| r.content.as_str()),
+                            );
+                        }
+                        comment
+                    })
+                    .buffered(REACTIONS_AT_ONCE)
+                    .collect()
+                    .await,
+            )
         })
     }
 
@@ -1255,6 +1291,45 @@ impl<C: HttpClient> Provider for Gitea<C> {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    fn can_react(&self) -> bool {
+        true
+    }
+
+    fn toggle_reaction<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _: ItemKind,
+        _: u64,
+        id: &'a str,
+        content: &'a str,
+        me: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let mine = self.reactions(token, full_name, id).await?.iter().any(|r| {
+                r.content == content
+                    && r.user
+                        .as_ref()
+                        .is_some_and(|u| u.login.eq_ignore_ascii_case(me))
+            });
+            let url = self.reactions_url(full_name, id)?;
+            let body = json!({ "content": content });
+            if mine {
+                // Gitea names the reaction to take back in the body.
+                let mut request = Request::delete(url);
+                request.body = body.to_string().into_bytes();
+                self.send(
+                    request.header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+                return Ok(false);
+            }
+            self.send_json(Request::post, token, url, &body).await?;
+            Ok(true)
         })
     }
 
@@ -2145,6 +2220,17 @@ impl CommentBody {
             reactions: Vec::new(),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ReactionBody {
+    content: String,
+    user: Option<ReactionUser>,
+}
+
+#[derive(Deserialize)]
+struct ReactionUser {
+    login: String,
 }
 
 #[derive(Deserialize)]

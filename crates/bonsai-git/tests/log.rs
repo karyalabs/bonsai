@@ -215,6 +215,50 @@ fn finds_commits_that_add_or_remove_code() {
 }
 
 #[test]
+fn finds_commits_whose_changed_lines_match_a_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    for (contents, message) in [
+        ("retry(1)\n", "Start"),
+        ("retry(3)\n", "Retry more"),
+        ("retry(3)\nnotes\n", "Add notes"),
+    ] {
+        std::fs::write(root.join("main.rs"), contents).unwrap();
+        run(root, &["add", "."]);
+        run(root, &["commit", "-qm", message]);
+    }
+    let search = |pattern: &str| {
+        repository
+            .log_filtered(
+                &LogScope::All,
+                &LogFilter {
+                    changed: Some(pattern.into()),
+                    ..LogFilter::default()
+                },
+                0,
+                100,
+            )
+            .map(|commits| commits.into_iter().map(|c| c.summary).collect::<Vec<_>>())
+    };
+    // An edit that keeps one `retry(` counts, which `code:` would miss.
+    assert_eq!(search(r"retry\([0-9]\)").unwrap(), ["Retry more", "Start"]);
+    assert_eq!(search("notes|nothing").unwrap(), ["Add notes"]);
+    // Checked whatever HEAD is, here a merge, which -G doesn't diff.
+    run(root, &["checkout", "-qb", "side", "HEAD~1"]);
+    std::fs::write(root.join("side.rs"), "side\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "Side"]);
+    run(root, &["checkout", "-q", "main"]);
+    run(
+        root,
+        &["merge", "-q", "--no-ff", "-m", "Merge side", "side"],
+    );
+    let error = search("(").unwrap_err().to_string();
+    assert!(error.starts_with("That pattern isn't a valid"), "{error}");
+}
+
+#[test]
 fn follows_a_range_of_lines_back_through_renames() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

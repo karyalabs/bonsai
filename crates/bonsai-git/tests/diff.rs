@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use bonsai_git::{DiffOptions, DiffOutput, DiffTarget, Git, Oid, Repository, Whitespace};
+use bonsai_git::{
+    DiffAlgorithm, DiffOptions, DiffOutput, DiffTarget, Git, Oid, Repository, Whitespace,
+};
 
 fn git() -> Git {
     Git::locate(None).expect("git is installed")
@@ -181,4 +183,50 @@ fn reads_a_file_as_each_version_has_it() {
             .unwrap(),
         None
     );
+}
+
+const FROBNITZ: &str = "#include <stdio.h>\n\n// Frobs foo heartily\nint frobnitz(int foo)\n{\n    int i;\n    for(i = 0; i < 10; i++)\n    {\n        printf(\"Your answer is: \");\n        printf(\"%d\\n\", foo);\n    }\n}\n\nint fact(int n)\n{\n    if(n > 1)\n    {\n        return fact(n-1) * n;\n    }\n    return 1;\n}\n\nint main(int argc, char **argv)\n{\n    frobnitz(fact(10));\n}\n";
+const FIB: &str = "#include <stdio.h>\n\nint fib(int n)\n{\n    if(n > 2)\n    {\n        return fib(n-1) + fib(n-2);\n    }\n    return 1;\n}\n\n// Frobs foo heartily\nint frobnitz(int foo)\n{\n    int i;\n    for(i = 0; i < 10; i++)\n    {\n        printf(\"%d\\n\", foo);\n    }\n}\n\nint main(int argc, char **argv)\n{\n    frobnitz(fib(10));\n}\n";
+
+#[test]
+fn lines_up_with_the_chosen_algorithm_and_still_stages() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(root.join("frob.c"), FROBNITZ).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "frob"]);
+    std::fs::write(root.join("frob.c"), FIB).unwrap();
+    let with = |algorithm| match repository
+        .diff(
+            &DiffTarget::Unstaged(Vec::new()),
+            DiffOptions {
+                algorithm,
+                ..DiffOptions::default()
+            },
+        )
+        .unwrap()
+    {
+        DiffOutput::Patch(patch) => patch,
+        DiffOutput::TooLarge { .. } => unreachable!(),
+    };
+    let myers = with(DiffAlgorithm::Default);
+    let histogram = with(DiffAlgorithm::Histogram);
+    // Myers pairs frobnitz's lines with fib's; histogram keeps frobnitz
+    // whole and adds fib above it.
+    assert!(myers.contains("-// Frobs foo heartily"));
+    assert!(!histogram.contains("-// Frobs foo heartily"));
+    assert!(histogram.contains("+int fib(int n)"));
+    assert_eq!(histogram, with(DiffAlgorithm::Patience));
+    assert_eq!(myers, with(DiffAlgorithm::Minimal));
+
+    // `diff.algorithm` still decides the default.
+    run(&root, &["config", "diff.algorithm", "histogram"]);
+    assert_eq!(with(DiffAlgorithm::Default), histogram);
+    assert_eq!(with(DiffAlgorithm::Minimal), myers, "a choice wins over it");
+
+    // A histogram patch stages like any other.
+    repository
+        .apply_patch(&histogram, bonsai_git::ApplyMode::Stage)
+        .unwrap();
+    assert_eq!(run(&root, &["diff", "--name-only"]), "");
+    assert_eq!(run(&root, &["diff", "--cached", "--name-only"]), "frob.c\n");
 }

@@ -1,29 +1,35 @@
 //! The New Pull Request sheet (CONTEXT.md: Pull request): pick the base,
 //! write a title and description, and create it on the provider. A branch
 //! with commits the remote lacks is pushed first, with its upstream set.
+//! Reviewers, assignees, labels and a milestone chosen here are set right
+//! after it opens, each where the provider supports it.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use bonsai_git::{Head, PushRequest, Snapshot};
 use bonsai_keychain::Secret;
-use bonsai_providers::{HttpClient, NewPullRequest, PullRequest};
+use bonsai_providers::{
+    HttpClient, ItemEdit, ItemKind, Label, Milestone, NewPullRequest, Person, Provider, PullRequest,
+};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, Styled, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
+    SharedString, Styled, Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _,
+    px,
 };
 
 use crate::{
     accounts::{Accounts, account_provider},
-    hosted::Target,
+    hosted::{Candidates, Milestones, RepoLabels, Target, due_text, label_color},
     repository::{RepositoryEvent, RepositoryModel},
     templates::{self, Template},
     ui::{
-        button::{Button, ButtonVariant},
+        button::{Button, ButtonSize, ButtonVariant, style_button},
         checkbox::Checkbox,
         dialog::{dialog_description, dialog_footer, dialog_title},
         input::{Input, InputEvent, InputState},
-        menu::MenuState,
+        menu::{Menu, MenuItem, MenuState},
+        tag::Tag,
         textarea::{Textarea, TextareaState},
         theme::UiTheme,
     },
@@ -41,6 +47,220 @@ pub enum Phase {
     Pushing,
     Creating,
     Done(Box<PullRequest>),
+}
+
+/// One thing New Pull Request sets once the pull request exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extra {
+    Reviewers,
+    Assignees,
+    Labels,
+    Milestone,
+}
+
+impl Extra {
+    /// How it reads in "Couldn't set …".
+    #[must_use]
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Reviewers => "the reviewers",
+            Self::Assignees => "the assignees",
+            Self::Labels => "the labels",
+            Self::Milestone => "the milestone",
+        }
+    }
+}
+
+/// What to set on a new pull request once it is opened.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Extras {
+    /// Usernames asked to review.
+    pub reviewers: Vec<String>,
+    /// Usernames it is assigned to.
+    pub assignees: Vec<String>,
+    /// Label names.
+    pub labels: Vec<String>,
+    pub milestone: Option<Milestone>,
+}
+
+impl Extras {
+    /// The parts with something chosen, in the order they are set.
+    #[must_use]
+    pub fn parts(&self) -> Vec<Extra> {
+        [
+            (Extra::Reviewers, !self.reviewers.is_empty()),
+            (Extra::Assignees, !self.assignees.is_empty()),
+            (Extra::Labels, !self.labels.is_empty()),
+            (Extra::Milestone, self.milestone.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(part, chosen)| chosen.then_some(part))
+        .collect()
+    }
+
+    /// Just `parts` of these, the rest left empty.
+    #[must_use]
+    pub fn only(&self, parts: &[Extra]) -> Self {
+        let has = |part| parts.contains(&part);
+        Self {
+            reviewers: if has(Extra::Reviewers) {
+                self.reviewers.clone()
+            } else {
+                Vec::new()
+            },
+            assignees: if has(Extra::Assignees) {
+                self.assignees.clone()
+            } else {
+                Vec::new()
+            },
+            labels: if has(Extra::Labels) {
+                self.labels.clone()
+            } else {
+                Vec::new()
+            },
+            milestone: self.milestone.clone().filter(|_| has(Extra::Milestone)),
+        }
+    }
+}
+
+/// Which of the extras a provider can set from Bonsai: Bitbucket asks
+/// for reviewers only; Azure DevOps sets none of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Pickers {
+    pub reviewers: bool,
+    pub assignees: bool,
+    pub labels: bool,
+    pub milestone: bool,
+}
+
+impl Pickers {
+    #[must_use]
+    pub fn of(provider: &dyn Provider) -> Self {
+        Self {
+            reviewers: provider.can_request_reviewers(),
+            assignees: provider.can_assign(),
+            labels: provider.capabilities().labels,
+            milestone: provider.can_set_milestone(),
+        }
+    }
+
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.reviewers || self.assignees || self.labels || self.milestone
+    }
+}
+
+/// Sets `extras` on pull request `number`, each part on its own so one
+/// failing doesn't stop the rest, and says which parts failed and why.
+pub async fn apply_extras(
+    provider: &dyn Provider,
+    api: &str,
+    full_name: &str,
+    number: u64,
+    extras: &Extras,
+) -> Vec<(Extra, String)> {
+    let mut failed = Vec::new();
+    for part in extras.parts() {
+        let result = match part {
+            Extra::Reviewers => {
+                provider
+                    .request_reviewers(api, full_name, number, &extras.reviewers)
+                    .await
+            }
+            Extra::Assignees => {
+                provider
+                    .set_assignees(
+                        api,
+                        full_name,
+                        ItemKind::PullRequest,
+                        number,
+                        &extras.assignees,
+                    )
+                    .await
+            }
+            Extra::Labels => {
+                let edit = ItemEdit {
+                    labels: Some(extras.labels.clone()),
+                    ..ItemEdit::default()
+                };
+                provider
+                    .edit_item(api, full_name, ItemKind::PullRequest, number, &edit)
+                    .await
+            }
+            Extra::Milestone => {
+                let id = extras.milestone.as_ref().map(|m| m.id);
+                provider
+                    .set_milestone(api, full_name, ItemKind::PullRequest, number, id)
+                    .await
+            }
+        };
+        if let Err(error) = result {
+            failed.push((part, error.to_string()));
+        }
+    }
+    failed
+}
+
+/// Who can be asked to review a new pull request from `me`: code owners
+/// of its changed files first (any the candidate list leaves out too),
+/// then everyone else, never `me`.
+#[must_use]
+pub fn reviewer_choices(candidates: &[Person], owners: &[String], me: &str) -> Vec<Person> {
+    let mut choices: Vec<Person> = owners
+        .iter()
+        .filter(|owner| !owner.eq_ignore_ascii_case(me))
+        .map(|owner| {
+            candidates
+                .iter()
+                .find(|p| p.username.eq_ignore_ascii_case(owner))
+                .cloned()
+                .unwrap_or_else(|| Person {
+                    username: owner.clone(),
+                    ..Person::default()
+                })
+        })
+        .collect();
+    for person in candidates {
+        if !person.username.eq_ignore_ascii_case(me)
+            && !choices
+                .iter()
+                .any(|c| c.username.eq_ignore_ascii_case(&person.username))
+        {
+            choices.push(person.clone());
+        }
+    }
+    choices
+}
+
+/// Who a new pull request can be assigned to: `me` first, then the rest.
+#[must_use]
+pub fn assignee_choices(candidates: &[Person], me: &str) -> Vec<Person> {
+    let mine = candidates
+        .iter()
+        .find(|p| p.username.eq_ignore_ascii_case(me))
+        .cloned()
+        .unwrap_or_else(|| Person {
+            username: me.to_owned(),
+            ..Person::default()
+        });
+    std::iter::once(mine)
+        .chain(
+            candidates
+                .iter()
+                .filter(|p| !p.username.eq_ignore_ascii_case(me))
+                .cloned(),
+        )
+        .collect()
+}
+
+/// Adds `name` to `list`, or takes it off when it is there.
+fn toggle(list: &mut Vec<String>, name: &str) {
+    if let Some(i) = list.iter().position(|n| n.eq_ignore_ascii_case(name)) {
+        list.remove(i);
+    } else {
+        list.push(name.to_owned());
+    }
 }
 
 /// A title from a branch name: `feature/sync-bar` reads "Sync bar".
@@ -179,6 +399,24 @@ pub struct CreatePullSheet {
     error: Option<SharedString>,
     /// The push queued before creating, by its operation name.
     push: Option<SharedString>,
+    /// Which extras this provider can set, what is chosen, and what can be
+    /// chosen from.
+    pickers: Pickers,
+    extras: Extras,
+    candidates: Option<Candidates>,
+    repo_labels: Option<RepoLabels>,
+    milestones: Option<Milestones>,
+    /// Who `CODEOWNERS` names for the files the branch changes.
+    code_owners: Vec<String>,
+    owners_task: Option<Task<()>>,
+    reviewers_menu: Entity<MenuState>,
+    assignees_menu: Entity<MenuState>,
+    labels_menu: Entity<MenuState>,
+    milestone_menu: Entity<MenuState>,
+    /// The extras that didn't apply once the pull request opened, and why.
+    unapplied: Vec<(Extra, SharedString)>,
+    /// Setting the extras on the open pull request.
+    applying: bool,
     tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -232,6 +470,12 @@ impl CreatePullSheet {
                 })
             })
             .collect();
+        // A new base changes which files the branch changes, so who owns them.
+        subscriptions.push(cx.subscribe(&base, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.find_owners(true, cx);
+            }
+        }));
         subscriptions.push(
             cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
                 if let RepositoryEvent::OperationFinished { name, error, .. } = event
@@ -253,6 +497,12 @@ impl CreatePullSheet {
             .token(&target.connected)
             .or_else(|| crate::http::replaying().then(|| Secret::new("")));
         let found = templates::pull_templates(model.read(cx).repository().root());
+        let pickers = Pickers::of(&*account_provider(
+            &target.connected.account,
+            client.clone(),
+        ));
+        let menu =
+            |cx: &mut Context<Self>| cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let mut this = Self {
             model,
             target,
@@ -270,9 +520,25 @@ impl CreatePullSheet {
             phase: Phase::Form,
             error: None,
             push: None,
+            pickers,
+            extras: Extras::default(),
+            candidates: None,
+            repo_labels: None,
+            milestones: None,
+            code_owners: Vec::new(),
+            owners_task: None,
+            reviewers_menu: menu(cx),
+            assignees_menu: menu(cx),
+            labels_menu: menu(cx),
+            milestone_menu: menu(cx),
+            unapplied: Vec::new(),
+            applying: false,
             tasks: Vec::new(),
             _subscriptions: subscriptions,
         };
+        this.load_choices(cx);
+        this.find_owners(false, cx);
+        this.update_menus(cx);
         this.set_templates(found, window, cx);
         // Without a template, the branch's description starts the body.
         if this.templates.is_empty()
@@ -320,9 +586,454 @@ impl CreatePullSheet {
                 this.base
                     .update(cx, |input, cx| input.set_value(below.clone(), window, cx));
                 this.stacked_on = Some(below);
+                this.find_owners(false, cx);
                 cx.notify();
             });
         }));
+    }
+
+    /// The provider and the account's API token, when it has one.
+    fn session(&self) -> Option<(String, Box<dyn Provider>)> {
+        let token = self.token.as_ref()?;
+        let connected = &self.target.connected;
+        Some((
+            connected.api_token(token),
+            account_provider(&connected.account, self.client.clone()),
+        ))
+    }
+
+    /// Reads who can review and be assigned, the labels and the
+    /// milestones, for the pickers the provider offers.
+    fn load_choices(&mut self, cx: &mut Context<Self>) {
+        let Some((api, provider)) = self.session() else {
+            return;
+        };
+        let pickers = self.pickers;
+        if !pickers.any() {
+            return;
+        }
+        let full_name = self.target.full_name.clone();
+        if pickers.reviewers || pickers.assignees {
+            self.candidates = Some(Candidates::Loading);
+        }
+        if pickers.labels {
+            self.repo_labels = Some(RepoLabels::Loading);
+        }
+        if pickers.milestone {
+            self.milestones = Some(Milestones::Loading);
+        }
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            if pickers.reviewers || pickers.assignees {
+                let result = provider.reviewer_candidates(&api, &full_name).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.candidates = Some(match result {
+                        Ok(people) => Candidates::Loaded(people),
+                        Err(error) => Candidates::Failed(error.to_string().into()),
+                    });
+                    this.update_menus(cx);
+                });
+            }
+            if pickers.labels {
+                let result = provider.repo_labels(&api, &full_name).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.repo_labels = Some(match result {
+                        Ok(labels) => RepoLabels::Loaded(labels),
+                        Err(error) => RepoLabels::Failed(error.to_string().into()),
+                    });
+                    this.update_menus(cx);
+                });
+            }
+            if pickers.milestone {
+                let result = provider.milestones(&api, &full_name).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.milestones = Some(match result {
+                        Ok(milestones) => Milestones::Loaded(milestones),
+                        Err(error) => Milestones::Failed(error.to_string().into()),
+                    });
+                    this.update_menus(cx);
+                });
+            }
+        }));
+    }
+
+    /// Reads who `CODEOWNERS` names for the files the branch changes
+    /// against the base on the remote, off the main thread; `settle` waits
+    /// for typing in the base to stop first.
+    fn find_owners(&mut self, settle: bool, cx: &mut Context<Self>) {
+        if !self.pickers.reviewers {
+            return;
+        }
+        let Some(head) = self.head.clone() else {
+            return;
+        };
+        let base = format!("{}/{}", self.target.remote, Self::value(&self.base, cx));
+        let me = self.target.connected.account.username.clone();
+        let repository = self.model.read(cx).repository().clone();
+        let executor = cx.background_executor().clone();
+        self.owners_task = Some(cx.spawn(async move |this, cx| {
+            if settle {
+                executor.timer(Duration::from_millis(300)).await;
+            }
+            let owners = cx
+                .background_spawn(async move {
+                    let Some(rules) = repository.code_owners() else {
+                        return Vec::new();
+                    };
+                    let paths = repository.changed_paths(&base, &head).unwrap_or_default();
+                    rules.people(paths.iter().map(String::as_str), &me)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.code_owners != owners {
+                    this.code_owners = owners;
+                    this.update_menus(cx);
+                }
+            });
+        }));
+    }
+
+    /// The code owners of the changed files, by username.
+    #[must_use]
+    pub fn code_owners(&self) -> &[String] {
+        &self.code_owners
+    }
+
+    /// The Reviewers menu.
+    #[must_use]
+    pub fn reviewers_menu(&self) -> &Entity<MenuState> {
+        &self.reviewers_menu
+    }
+
+    #[must_use]
+    pub fn pickers(&self) -> Pickers {
+        self.pickers
+    }
+
+    #[must_use]
+    pub fn extras(&self) -> &Extras {
+        &self.extras
+    }
+
+    /// The extras that didn't apply once the pull request opened, and why.
+    #[must_use]
+    pub fn unapplied(&self) -> &[(Extra, SharedString)] {
+        &self.unapplied
+    }
+
+    fn me(&self) -> &str {
+        &self.target.connected.account.username
+    }
+
+    fn people(&self) -> &[Person] {
+        match &self.candidates {
+            Some(Candidates::Loaded(people)) => people,
+            _ => &[],
+        }
+    }
+
+    /// Asks `username` to review once it opens, or stops asking.
+    pub fn toggle_reviewer(&mut self, username: &str, cx: &mut Context<Self>) {
+        toggle(&mut self.extras.reviewers, username);
+        self.update_menus(cx);
+    }
+
+    /// Assigns it to `username` once it opens, or stops.
+    pub fn toggle_assignee(&mut self, username: &str, cx: &mut Context<Self>) {
+        toggle(&mut self.extras.assignees, username);
+        self.update_menus(cx);
+    }
+
+    /// Adds the label named `name` once it opens, or stops.
+    pub fn toggle_label(&mut self, name: &str, cx: &mut Context<Self>) {
+        toggle(&mut self.extras.labels, name);
+        self.update_menus(cx);
+    }
+
+    /// Puts it in `milestone` once it opens; choosing the chosen one, or
+    /// `None`, leaves it out of any.
+    pub fn set_milestone(&mut self, milestone: Option<Milestone>, cx: &mut Context<Self>) {
+        let current = self.extras.milestone.as_ref().map(|m| m.id);
+        self.extras.milestone = milestone.filter(|m| Some(m.id) != current);
+        self.update_menus(cx);
+    }
+
+    /// Opens `menu` again after a pick closed it, so several reviewers,
+    /// assignees or labels are picked in one go.
+    fn keep_open(menu: &Entity<MenuState>, window: &mut Window, cx: &mut Context<Self>) {
+        menu.update(cx, |menu, cx| menu.open(window, cx));
+    }
+
+    /// Rebuilds the four menus from what can be chosen and what is.
+    fn update_menus(&mut self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let reviewers = self.reviewer_items(&this);
+        let assignees = self.assignee_items(&this);
+        let labels = self.label_items(&this);
+        let milestones = self.milestone_items(&this);
+        for (menu, items) in [
+            (&self.reviewers_menu, reviewers),
+            (&self.assignees_menu, assignees),
+            (&self.labels_menu, labels),
+            (&self.milestone_menu, milestones),
+        ] {
+            menu.update(cx, |menu, cx| menu.set_items(items, cx));
+        }
+        cx.notify();
+    }
+
+    /// "Loading…" or why the list couldn't load, when there is nothing
+    /// to choose.
+    fn empty_note(
+        id: &'static str,
+        loading: bool,
+        failed: Option<&SharedString>,
+        what: &str,
+        empty: &'static str,
+    ) -> MenuItem {
+        let note: SharedString = if loading {
+            "Loading…".into()
+        } else if let Some(error) = failed {
+            format!("Couldn't load {what}: {error}").into()
+        } else {
+            empty.into()
+        };
+        MenuItem::label(id, note)
+    }
+
+    fn reviewer_items(&self, this: &WeakEntity<Self>) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::label(
+            "create-pull.reviewers.heading",
+            "Request Review",
+        )];
+        let mut choices = reviewer_choices(self.people(), &self.code_owners, self.me());
+        // Anyone chosen stays listed, so they can be taken off.
+        for name in &self.extras.reviewers {
+            if !choices
+                .iter()
+                .any(|p| p.username.eq_ignore_ascii_case(name))
+            {
+                choices.push(Person {
+                    username: name.clone(),
+                    ..Person::default()
+                });
+            }
+        }
+        if choices.is_empty() {
+            let failed = match &self.candidates {
+                Some(Candidates::Failed(error)) => Some(error),
+                _ => None,
+            };
+            items.push(Self::empty_note(
+                "create-pull.reviewers.none",
+                matches!(self.candidates, Some(Candidates::Loading)),
+                failed,
+                "who can review",
+                "No one else can review this.",
+            ));
+        }
+        for (index, person) in choices.into_iter().enumerate() {
+            let owner = self
+                .code_owners
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(&person.username));
+            let chosen = self
+                .extras
+                .reviewers
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&person.username));
+            let mut entry =
+                MenuItem::new(("create-pull.reviewer", index), person.name().to_owned())
+                    .checked(chosen);
+            match (owner, person.display_name.is_some()) {
+                (true, true) => {
+                    entry = entry.description(format!("{} · Code owner", person.username));
+                }
+                (true, false) => entry = entry.description("Code owner"),
+                (false, true) => entry = entry.description(person.username.clone()),
+                (false, false) => {}
+            }
+            let this = this.clone();
+            let username = person.username;
+            items.push(entry.on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.toggle_reviewer(&username, cx);
+                    Self::keep_open(&this.reviewers_menu, window, cx);
+                });
+            }));
+        }
+        items
+    }
+
+    fn assignee_items(&self, this: &WeakEntity<Self>) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::label(
+            "create-pull.assignees.heading",
+            "Assignees",
+        )];
+        let mut choices = assignee_choices(self.people(), self.me());
+        for name in &self.extras.assignees {
+            if !choices
+                .iter()
+                .any(|p| p.username.eq_ignore_ascii_case(name))
+            {
+                choices.push(Person {
+                    username: name.clone(),
+                    ..Person::default()
+                });
+            }
+        }
+        let me = self.me().to_owned();
+        for (index, person) in choices.into_iter().enumerate() {
+            let chosen = self
+                .extras
+                .assignees
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&person.username));
+            let mine = person.username.eq_ignore_ascii_case(&me);
+            let mut entry =
+                MenuItem::new(("create-pull.assignee", index), person.name().to_owned())
+                    .checked(chosen);
+            match (mine, person.display_name.is_some()) {
+                (true, true) => entry = entry.description(format!("{} · You", person.username)),
+                (true, false) => entry = entry.description("You"),
+                (false, true) => entry = entry.description(person.username.clone()),
+                (false, false) => {}
+            }
+            let this = this.clone();
+            let username = person.username;
+            items.push(entry.on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.toggle_assignee(&username, cx);
+                    Self::keep_open(&this.assignees_menu, window, cx);
+                });
+            }));
+        }
+        match &self.candidates {
+            Some(Candidates::Loading) => items.push(MenuItem::label(
+                "create-pull.assignees.loading",
+                "Loading others…",
+            )),
+            Some(Candidates::Failed(error)) => items.push(MenuItem::label(
+                "create-pull.assignees.failed",
+                format!("Couldn't load who can be assigned: {error}"),
+            )),
+            _ => {}
+        }
+        items
+    }
+
+    /// The repository's labels, then any chosen that it doesn't list.
+    fn label_choices(&self) -> Vec<Label> {
+        let mut choices = match &self.repo_labels {
+            Some(RepoLabels::Loaded(labels)) => labels.clone(),
+            _ => Vec::new(),
+        };
+        for name in &self.extras.labels {
+            if !choices.iter().any(|l| &l.name == name) {
+                choices.push(Label {
+                    name: name.clone(),
+                    color: None,
+                });
+            }
+        }
+        choices
+    }
+
+    fn label_items(&self, this: &WeakEntity<Self>) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::label("create-pull.labels.heading", "Labels")];
+        let choices = self.label_choices();
+        if choices.is_empty() {
+            let failed = match &self.repo_labels {
+                Some(RepoLabels::Failed(error)) => Some(error),
+                _ => None,
+            };
+            items.push(Self::empty_note(
+                "create-pull.labels.none",
+                matches!(self.repo_labels, Some(RepoLabels::Loading)),
+                failed,
+                "labels",
+                "This repository has no labels.",
+            ));
+        }
+        for (index, label) in choices.into_iter().enumerate() {
+            let chosen = self.extras.labels.contains(&label.name);
+            let mut entry =
+                MenuItem::new(("create-pull.label", index), label.name.clone()).checked(chosen);
+            if let Some(color) = label_color(&label) {
+                entry = entry.leading(move |_, _| {
+                    div()
+                        .size(px(10.))
+                        .rounded(px(999.))
+                        .bg(color)
+                        .into_any_element()
+                });
+            }
+            let this = this.clone();
+            let name = label.name;
+            items.push(entry.on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.toggle_label(&name, cx);
+                    Self::keep_open(&this.labels_menu, window, cx);
+                });
+            }));
+        }
+        items
+    }
+
+    fn milestone_items(&self, this: &WeakEntity<Self>) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::label(
+            "create-pull.milestone.heading",
+            "Milestone",
+        )];
+        let mut choices = match &self.milestones {
+            Some(Milestones::Loaded(milestones)) => milestones.clone(),
+            _ => Vec::new(),
+        };
+        let current = self.extras.milestone.clone();
+        if let Some(current) = &current
+            && !choices.iter().any(|m| m.id == current.id)
+        {
+            choices.insert(0, current.clone());
+        }
+        if choices.is_empty() {
+            let failed = match &self.milestones {
+                Some(Milestones::Failed(error)) => Some(error),
+                _ => None,
+            };
+            items.push(Self::empty_note(
+                "create-pull.milestone.none",
+                matches!(self.milestones, Some(Milestones::Loading)),
+                failed,
+                "milestones",
+                "This repository has no open milestones.",
+            ));
+        }
+        let current = current.map(|m| m.id);
+        for (index, milestone) in choices.into_iter().enumerate() {
+            let mut entry =
+                MenuItem::new(("create-pull.milestone", index), milestone.title.clone())
+                    .checked(current == Some(milestone.id));
+            if let Some(due) = &milestone.due_on {
+                entry = entry.description(due_text(due));
+            }
+            let this = this.clone();
+            items.push(entry.on_click(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_milestone(Some(milestone.clone()), cx);
+                });
+            }));
+        }
+        if current.is_some() {
+            let this = this.clone();
+            items.push(MenuItem::separator());
+            items.push(
+                MenuItem::new("create-pull.milestone.clear", "No Milestone").on_click(
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| this.set_milestone(None, cx));
+                    },
+                ),
+            );
+        }
+        items
     }
 
     #[must_use]
@@ -464,24 +1175,229 @@ impl CreatePullSheet {
         let provider = account_provider(&connected.account, self.client.clone());
         let api = connected.api_token(&token);
         let full_name = self.target.full_name.clone();
+        // Only what this provider can set, in case the pickers were
+        // filled some other way.
+        let pickers = self.pickers;
+        let extras = Extras {
+            reviewers: if pickers.reviewers {
+                self.extras.reviewers.clone()
+            } else {
+                Vec::new()
+            },
+            assignees: if pickers.assignees {
+                self.extras.assignees.clone()
+            } else {
+                Vec::new()
+            },
+            labels: if pickers.labels {
+                self.extras.labels.clone()
+            } else {
+                Vec::new()
+            },
+            milestone: self.extras.milestone.clone().filter(|_| pickers.milestone),
+        };
         self.phase = Phase::Creating;
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.create_pull_request(&api, &full_name, &new).await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(pull) => {
-                        cx.emit(CreatePullEvent::Created(pull.number));
-                        this.phase = Phase::Done(Box::new(pull));
-                    }
-                    Err(error) => {
+            let pull = match result {
+                Ok(pull) => pull,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
                         this.error = Some(error.to_string().into());
                         this.phase = Phase::Form;
-                    }
+                        cx.notify();
+                    });
+                    return;
                 }
+            };
+            // It's open; what doesn't apply is said, not undone.
+            let failed = apply_extras(&*provider, &api, &full_name, pull.number, &extras).await;
+            let _ = this.update(cx, |this, cx| {
+                this.unapplied = failed
+                    .into_iter()
+                    .map(|(part, error)| (part, error.into()))
+                    .collect();
+                cx.emit(CreatePullEvent::Created(pull.number));
+                this.phase = Phase::Done(Box::new(pull));
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    /// Sets the extras that didn't apply again.
+    pub fn retry_extras(&mut self, cx: &mut Context<Self>) {
+        let Phase::Done(pull) = &self.phase else {
+            return;
+        };
+        if self.applying || self.unapplied.is_empty() {
+            return;
+        }
+        let Some((api, provider)) = self.session() else {
+            return;
+        };
+        let number = pull.number;
+        let parts: Vec<Extra> = self.unapplied.iter().map(|(part, _)| *part).collect();
+        let extras = self.extras.only(&parts);
+        let full_name = self.target.full_name.clone();
+        self.applying = true;
+        cx.notify();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let failed = apply_extras(&*provider, &api, &full_name, number, &extras).await;
+            let _ = this.update(cx, |this, cx| {
+                this.applying = false;
+                this.unapplied = failed
+                    .into_iter()
+                    .map(|(part, error)| (part, error.into()))
+                    .collect();
+                cx.emit(CreatePullEvent::Created(number));
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The row of Reviewers, Assignees, Labels and Milestone menus, and
+    /// what is chosen in each as chips.
+    fn render_pickers(&self, busy: bool, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let pickers = self.pickers;
+        if !pickers.any() {
+            return None;
+        }
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let trigger = |menu: &Entity<MenuState>, name: &'static str, icon: LucideIcon| {
+            let style = theme.clone();
+            Menu::new(menu, name)
+                .disabled(busy)
+                .trigger_style_with(move |button| {
+                    style_button(button, busy, ButtonVariant::Outline, ButtonSize::Sm, &style)
+                })
+                .trigger(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_xs()
+                        .child(lucide(icon).size(px(13.)).text_color(c.muted_foreground))
+                        .child(name)
+                        .child(
+                            lucide(LucideIcon::ChevronDown)
+                                .size(px(12.))
+                                .text_color(c.muted_foreground),
+                        ),
+                )
+        };
+        let extras = &self.extras;
+        let mut buttons = div().flex().flex_wrap().items_center().gap(px(6.));
+        if pickers.reviewers {
+            buttons = buttons.child(trigger(
+                &self.reviewers_menu,
+                "Reviewers",
+                LucideIcon::UserPlus,
+            ));
+        }
+        if pickers.assignees {
+            buttons = buttons.child(trigger(
+                &self.assignees_menu,
+                "Assignees",
+                LucideIcon::UserCheck,
+            ));
+        }
+        if pickers.labels {
+            buttons = buttons.child(trigger(&self.labels_menu, "Labels", LucideIcon::Tag));
+        }
+        if pickers.milestone {
+            buttons = buttons.child(trigger(
+                &self.milestone_menu,
+                "Milestone",
+                LucideIcon::Milestone,
+            ));
+        }
+        let this = cx.entity().downgrade();
+        let mut chips = div().flex().flex_wrap().items_center().gap(px(6.));
+        let mut any = false;
+        for (i, name) in extras.reviewers.iter().enumerate() {
+            any = true;
+            let owner = self
+                .code_owners
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(name));
+            let text = if owner {
+                format!("{name} · Code owner")
+            } else {
+                name.clone()
+            };
+            let (this, name) = (this.clone(), name.clone());
+            chips = chips.child(
+                Tag::new(("create-pull.reviewer-chip", i), text)
+                    .icon(if owner {
+                        LucideIcon::ShieldCheck
+                    } else {
+                        LucideIcon::Eye
+                    })
+                    .when(!busy, |tag| {
+                        tag.on_remove(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.toggle_reviewer(&name, cx));
+                        })
+                    }),
+            );
+        }
+        for (i, name) in extras.assignees.iter().enumerate() {
+            any = true;
+            let (this, name) = (this.clone(), name.clone());
+            chips = chips.child(
+                Tag::new(("create-pull.assignee-chip", i), name.clone())
+                    .icon(LucideIcon::UserCheck)
+                    .when(!busy, |tag| {
+                        tag.on_remove(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.toggle_assignee(&name, cx));
+                        })
+                    }),
+            );
+        }
+        let labels = self.label_choices();
+        for (i, name) in extras.labels.iter().enumerate() {
+            any = true;
+            let color = labels
+                .iter()
+                .find(|l| &l.name == name)
+                .and_then(label_color);
+            let (this, name) = (this.clone(), name.clone());
+            chips = chips.child(
+                Tag::new(("create-pull.label-chip", i), name.clone())
+                    .map(|tag| match color {
+                        Some(color) => tag.dot(color),
+                        None => tag.icon(LucideIcon::Tag),
+                    })
+                    .when(!busy, |tag| {
+                        tag.on_remove(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.toggle_label(&name, cx));
+                        })
+                    }),
+            );
+        }
+        if let Some(milestone) = &extras.milestone {
+            any = true;
+            let this = this.clone();
+            chips = chips.child(
+                Tag::new("create-pull.milestone-chip", milestone.title.clone())
+                    .icon(LucideIcon::Milestone)
+                    .when(!busy, |tag| {
+                        tag.on_remove(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.set_milestone(None, cx));
+                        })
+                    }),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(buttons)
+                .when(any, |this| this.child(chips))
+                .into_any_element(),
+        )
     }
 
     fn render_form(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -587,6 +1503,7 @@ impl CreatePullSheet {
                 )))
             })
             .child(Textarea::new(&self.body).aria_label("Description"))
+            .children(self.render_pickers(busy, cx))
             .child(
                 div()
                     .flex()
@@ -640,6 +1557,38 @@ impl Render for CreatePullSheet {
             return self.render_form(cx);
         };
         let web = pull.web_url.clone();
+        let c = &theme.colors;
+        let unapplied =
+            (!self.unapplied.is_empty()).then(|| {
+                let mut column = div().flex().flex_col().gap(px(4.)).text_xs();
+                for (part, error) in &self.unapplied {
+                    column = column.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .text_color(c.destructive)
+                            .child(
+                                lucide(LucideIcon::TriangleAlert)
+                                    .size(px(12.))
+                                    .text_color(c.destructive),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(format!("Couldn't set {}: {error}", part.noun())),
+                            ),
+                    );
+                }
+                column.child(div().text_color(c.muted_foreground).child(
+                    if self.unapplied.len() == 1 {
+                        "Try again, or set it in the pull request."
+                    } else {
+                        "Try again, or set them in the pull request."
+                    },
+                ))
+            });
         div()
             .flex()
             .flex_col()
@@ -654,6 +1603,7 @@ impl Render for CreatePullSheet {
                     .text_color(theme.colors.muted_foreground)
                     .child(format!("{} → {}: {}", pull.head, pull.base, pull.title)),
             )
+            .children(unapplied)
             .child(
                 dialog_footer(cx)
                     .child(
@@ -662,6 +1612,19 @@ impl Render for CreatePullSheet {
                             .label("Open in Browser")
                             .on_click(move |_, _, cx| cx.open_url(&web)),
                     )
+                    .when(!self.unapplied.is_empty(), |this| {
+                        this.child(
+                            Button::new("create-pull.retry")
+                                .variant(ButtonVariant::Outline)
+                                .label(if self.applying {
+                                    "Trying…"
+                                } else {
+                                    "Try Again"
+                                })
+                                .disabled(self.applying)
+                                .on_click(cx.listener(|this, _, _, cx| this.retry_extras(cx))),
+                        )
+                    })
                     .child(
                         Button::new("create-pull.done").label("Done").on_click(
                             cx.listener(|_, _, _, cx| cx.emit(CreatePullEvent::Dismissed)),
@@ -674,7 +1637,80 @@ impl Render for CreatePullSheet {
 
 #[cfg(test)]
 mod tests {
-    use super::{stacked_base, title_from_branch};
+    use bonsai_providers::{BoxFuture, HttpClient, Person, ProviderKind, Request, Response};
+
+    use super::{
+        Extra, Extras, Pickers, assignee_choices, reviewer_choices, stacked_base, title_from_branch,
+    };
+
+    struct Offline;
+
+    impl HttpClient for Offline {
+        fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, String>> {
+            Box::pin(async { Err("offline".to_owned()) })
+        }
+    }
+
+    #[test]
+    fn each_provider_offers_the_pickers_it_can_set() {
+        let pickers = |kind, host| Pickers::of(&*crate::accounts::provider(kind, host, Offline));
+        let all = Pickers {
+            reviewers: true,
+            assignees: true,
+            labels: true,
+            milestone: true,
+        };
+        assert_eq!(pickers(ProviderKind::GitHub, "github.com"), all);
+        assert_eq!(pickers(ProviderKind::GitLab, "gitlab.com"), all);
+        assert_eq!(
+            pickers(ProviderKind::Bitbucket, "bitbucket.org"),
+            Pickers {
+                reviewers: true,
+                ..Pickers::default()
+            }
+        );
+        assert!(!pickers(ProviderKind::AzureDevOps, "dev.azure.com/acme").any());
+    }
+
+    fn person(username: &str) -> Person {
+        Person {
+            username: username.to_owned(),
+            ..Person::default()
+        }
+    }
+
+    #[test]
+    fn code_owners_come_first_and_the_author_never_reviews() {
+        let candidates = [person("ada"), person("linus"), person("grace")];
+        let names = |people: Vec<Person>| -> Vec<String> {
+            people.into_iter().map(|p| p.username).collect()
+        };
+        assert_eq!(
+            names(reviewer_choices(
+                &candidates,
+                &["grace".into(), "ken".into(), "Ada".into()],
+                "ada"
+            )),
+            ["grace", "ken", "linus"]
+        );
+        assert_eq!(
+            names(assignee_choices(&candidates, "grace")),
+            ["grace", "ada", "linus"]
+        );
+        assert_eq!(names(assignee_choices(&[], "grace")), ["grace"]);
+    }
+
+    #[test]
+    fn only_what_was_chosen_is_set() {
+        let extras = Extras {
+            reviewers: vec!["grace".into()],
+            labels: vec!["bug".into()],
+            ..Extras::default()
+        };
+        assert_eq!(extras.parts(), [Extra::Reviewers, Extra::Labels]);
+        assert_eq!(extras.only(&[Extra::Labels]).parts(), [Extra::Labels]);
+        assert_eq!(Extras::default().parts(), []);
+    }
 
     #[test]
     fn a_stacked_branch_merges_into_the_one_below() {

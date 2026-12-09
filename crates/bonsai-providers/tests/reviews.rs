@@ -562,16 +562,25 @@ fn approves_and_requests_changes_on_each_provider() {
     assert_eq!(sent["body"], "Add a test");
     assert!(github.can_request_changes());
 
-    let gitlab_client = Recorded::new(vec![(
-        Method::Post,
-        "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4/approve",
-        json(201, r#"{"id":4}"#),
-    )]);
+    let gitlab_client = Recorded::new(vec![
+        (
+            Method::Post,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4/approve",
+            json(201, r#"{"id":4}"#),
+        ),
+        // Requesting changes needs GitLab 19.2; an older one is refused
+        // before anything is sent.
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/version",
+            json(200, r#"{"version":"17.11.2-ee","revision":"abc"}"#),
+        ),
+    ]);
     let gitlab = GitLab::new(&gitlab_client);
     block_on(gitlab.review("t", "team/engine", 4, Verdict::Approve, "")).unwrap();
     let refused = block_on(gitlab.review("t", "team/engine", 4, Verdict::RequestChanges, "x"));
     assert!(matches!(refused, Err(Error::Rejected(_))));
-    assert!(!gitlab.can_request_changes());
+    assert!(gitlab.can_request_changes());
     assert!(gitlab_client.finished());
 
     let bitbucket_client = Recorded::new(vec![
@@ -1413,15 +1422,253 @@ fn reacts_to_comments_on_github() {
         .map(|r| (r.content.as_str(), r.count))
         .collect();
     assert_eq!(counts, [("+1", 2), ("hooray", 1)]);
-    assert!(!block_on(github.toggle_reaction("t", "ada/engine", "901", "+1", "ada")).unwrap());
-    assert!(block_on(github.toggle_reaction("t", "ada/engine", "901", "rocket", "ada")).unwrap());
+    assert!(
+        !block_on(github.toggle_reaction(
+            "t",
+            "ada/engine",
+            ItemKind::Issue,
+            4,
+            "901",
+            "+1",
+            "ada"
+        ))
+        .unwrap()
+    );
+    assert!(
+        block_on(github.toggle_reaction(
+            "t",
+            "ada/engine",
+            ItemKind::Issue,
+            4,
+            "901",
+            "rocket",
+            "ada"
+        ))
+        .unwrap()
+    );
     assert_eq!(
         String::from_utf8_lossy(&client.requests()[4].body),
         r#"{"content":"rocket"}"#
     );
     assert!(client.finished());
-    let gitlab_client = Recorded::new(Vec::new());
-    assert!(!GitLab::new(&gitlab_client).can_react());
+}
+
+/// A GitLab emoji reaction by `username`.
+fn award(id: u64, name: &str, username: &str) -> String {
+    format!(
+        r#"{{"id":{id},"name":"{name}","user":{{"name":"{username}","username":"{username}","id":{id},"state":"active"}},"created_at":"2026-12-01T10:00:00.000Z","updated_at":"2026-12-01T10:00:00.000Z","awardable_id":301,"awardable_type":"Note"}}"#
+    )
+}
+
+#[test]
+fn reacts_to_comments_on_gitlab() {
+    let notes = "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/7/notes";
+    let awards = format!("{notes}/301/award_emoji");
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &format!("{notes}?sort=asc&order_by=created_at&per_page=100"),
+            json(
+                200,
+                r#"[{"id":301,"body":"Ship it","system":false,"author":{"username":"grace"},"created_at":"2026-12-01T09:00:00Z"},
+                    {"id":302,"body":"Wait","system":false,"author":{"username":"linus"},"created_at":"2026-12-01T09:30:00Z"}]"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &format!("{awards}?per_page=100"),
+            json(
+                200,
+                &format!(
+                    "[{},{},{},{}]",
+                    award(11, "thumbsup", "grace"),
+                    award(12, "thumbsup", "ada"),
+                    award(13, "laughing", "grace"),
+                    award(14, "microphone", "grace")
+                ),
+            ),
+        ),
+        // A note whose reactions can't be read shows none.
+        (
+            Method::Get,
+            &format!("{notes}/302/award_emoji?per_page=100"),
+            json(404, r#"{"message":"404 Not found"}"#),
+        ),
+        (
+            Method::Get,
+            &format!("{awards}?per_page=100"),
+            json(200, &format!("[{}]", award(12, "thumbsup", "ada"))),
+        ),
+        (Method::Delete, &format!("{awards}/12"), json(204, "")),
+        (
+            Method::Get,
+            &format!("{awards}?per_page=100"),
+            json(200, "[]"),
+        ),
+        (
+            Method::Post,
+            &awards,
+            json(201, &award(15, "rocket", "ada")),
+        ),
+    ]);
+    let gitlab = GitLab::new(&client);
+    assert!(gitlab.can_react());
+    let comments = block_on(gitlab.comments("t", "team/engine", ItemKind::PullRequest, 7)).unwrap();
+    let counts: Vec<(&str, u32)> = comments[0]
+        .reactions
+        .iter()
+        .map(|r| (r.content.as_str(), r.count))
+        .collect();
+    assert_eq!(counts, [("+1", 2), ("laugh", 1)]);
+    assert_eq!(comments[1].reactions.len(), 0);
+    let toggle = |content| {
+        block_on(gitlab.toggle_reaction(
+            "t",
+            "team/engine",
+            ItemKind::PullRequest,
+            7,
+            "301",
+            content,
+            "Ada",
+        ))
+        .unwrap()
+    };
+    assert!(!toggle("+1"));
+    assert!(toggle("rocket"));
+    assert_eq!(
+        String::from_utf8_lossy(&client.requests()[6].body),
+        r#"{"name":"rocket"}"#
+    );
+    assert!(client.finished());
+}
+
+#[test]
+fn reacts_to_issue_notes_on_gitlab() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/issues/3/notes/41/award_emoji?per_page=100",
+            json(200, &format!("[{}]", award(21, "tada", "grace"))),
+        ),
+        (
+            Method::Post,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/issues/3/notes/41/award_emoji",
+            json(201, &award(22, "tada", "ada")),
+        ),
+    ]);
+    let gitlab = GitLab::new(&client);
+    // Grace's party doesn't count as Ada's.
+    assert!(
+        block_on(gitlab.toggle_reaction(
+            "t",
+            "team/engine",
+            ItemKind::Issue,
+            3,
+            "41",
+            "hooray",
+            "ada"
+        ))
+        .unwrap()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&client.requests()[1].body),
+        r#"{"name":"tada"}"#
+    );
+    assert!(client.finished());
+}
+
+/// A Gitea reaction by `login`.
+fn gitea_reaction(content: &str, login: &str) -> String {
+    format!(
+        r#"{{"user":{{"id":1,"login":"{login}","full_name":"","email":"{login}@noreply.codeberg.org","avatar_url":"https://codeberg.org/avatars/1"}},"content":"{content}","created_at":"2026-12-01T10:00:00Z"}}"#
+    )
+}
+
+#[test]
+fn reacts_to_comments_on_gitea() {
+    let repo = "https://codeberg.org/api/v1/repos/ada/engine";
+    let reactions = format!("{repo}/issues/comments/401/reactions");
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &format!("{repo}/issues/7/comments?limit=100"),
+            json(
+                200,
+                r#"[{"id":401,"html_url":"https://codeberg.org/ada/engine/pulls/7#issuecomment-401","user":{"id":2,"login":"grace"},"body":"Ship it","created_at":"2026-12-01T09:00:00Z","updated_at":"2026-12-01T09:00:00Z"},
+                    {"id":402,"html_url":"https://codeberg.org/ada/engine/pulls/7#issuecomment-402","user":{"id":3,"login":"linus"},"body":"Wait","created_at":"2026-12-01T09:30:00Z","updated_at":"2026-12-01T09:30:00Z"}]"#,
+            ),
+        ),
+        (
+            Method::Get,
+            &reactions,
+            json(
+                200,
+                &format!(
+                    "[{},{},{}]",
+                    gitea_reaction("heart", "grace"),
+                    gitea_reaction("heart", "ada"),
+                    gitea_reaction("eyes", "grace")
+                ),
+            ),
+        ),
+        // Gitea answers null for a comment with no reactions.
+        (
+            Method::Get,
+            &format!("{repo}/issues/comments/402/reactions"),
+            json(200, "null"),
+        ),
+        (
+            Method::Get,
+            &reactions,
+            json(200, &format!("[{}]", gitea_reaction("heart", "ada"))),
+        ),
+        (Method::Delete, &reactions, json(200, "")),
+        (Method::Get, &reactions, json(200, "null")),
+        (
+            Method::Post,
+            &reactions,
+            json(201, &gitea_reaction("+1", "ada")),
+        ),
+    ]);
+    let gitea = Gitea::new(&client, "codeberg.org");
+    assert!(gitea.can_react());
+    let comments = block_on(gitea.comments("t", "ada/engine", ItemKind::PullRequest, 7)).unwrap();
+    let counts: Vec<(&str, u32)> = comments[0]
+        .reactions
+        .iter()
+        .map(|r| (r.content.as_str(), r.count))
+        .collect();
+    assert_eq!(counts, [("heart", 2), ("eyes", 1)]);
+    assert_eq!(comments[1].reactions.len(), 0);
+    let toggle = |content| {
+        block_on(gitea.toggle_reaction(
+            "t",
+            "ada/engine",
+            ItemKind::PullRequest,
+            7,
+            "401",
+            content,
+            "ada",
+        ))
+        .unwrap()
+    };
+    assert!(!toggle("heart"));
+    assert!(toggle("+1"));
+    let sent = client.requests();
+    // Gitea names the reaction to take back in the DELETE's body.
+    assert_eq!(
+        String::from_utf8_lossy(&sent[4].body),
+        r#"{"content":"heart"}"#
+    );
+    assert_eq!(
+        sent[4].header_value("Content-Type"),
+        Some("application/json")
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&sent[6].body),
+        r#"{"content":"+1"}"#
+    );
+    assert!(client.finished());
 }
 
 #[test]

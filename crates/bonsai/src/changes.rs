@@ -653,7 +653,8 @@ impl ChangesView {
             return;
         }
         let repository = model.repository().clone();
-        let task = cx.background_spawn(async move { repository.line_counts() });
+        let algorithm = crate::settings::get(cx).diff_algorithm;
+        let task = cx.background_spawn(async move { repository.line_counts(algorithm) });
         self.counts_task = Some(cx.spawn(async move |this, cx| {
             let Ok(counts) = task.await else { return };
             let _ = this.update(cx, |this, cx| {
