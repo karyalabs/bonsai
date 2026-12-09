@@ -59,6 +59,8 @@ pub struct RepoSettingsSheet {
     lfs_version: Option<String>,
     /// Patterns stored with Git LFS.
     lfs_patterns: Vec<String>,
+    /// Committed files the patterns cover that aren't in Git LFS yet.
+    lfs_not_stored: Vec<std::path::PathBuf>,
     lfs_locks: LfsLocks,
     /// The working tree's sparse checkout, as last applied.
     sparse: SparseCheckout,
@@ -86,6 +88,7 @@ struct Loaded {
     settings: Result<RepoSettings, String>,
     lfs_version: Option<String>,
     lfs_patterns: Vec<String>,
+    lfs_not_stored: Vec<std::path::PathBuf>,
     sparse: SparseCheckout,
     sparse_choices: Vec<String>,
     remembered: usize,
@@ -100,10 +103,20 @@ impl Loaded {
                 sparse_choices.push(folder.clone());
             }
         }
+        let lfs_version = repository.lfs_version();
+        let lfs_patterns = repository.lfs_tracked().unwrap_or_default();
+        // Nested .gitattributes count too, so not only when the root one
+        // names patterns.
+        let lfs_not_stored = if lfs_version.is_some() {
+            repository.lfs_not_stored().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Self {
             settings: repository.repo_settings().map_err(|e| e.to_string()),
-            lfs_version: repository.lfs_version(),
-            lfs_patterns: repository.lfs_tracked().unwrap_or_default(),
+            lfs_version,
+            lfs_patterns,
+            lfs_not_stored,
             sparse,
             sparse_choices,
             remembered: repository.remembered_resolution_count().unwrap_or(0),
@@ -143,6 +156,7 @@ impl RepoSettingsSheet {
             show_base: None,
             lfs_version: None,
             lfs_patterns: Vec::new(),
+            lfs_not_stored: Vec::new(),
             sparse: SparseCheckout::default(),
             sparse_choices: Vec::new(),
             sparse_chosen: Vec::new(),
@@ -204,6 +218,7 @@ impl RepoSettingsSheet {
         self.error = error;
         self.lfs_version = loaded.lfs_version;
         self.lfs_patterns = loaded.lfs_patterns;
+        self.lfs_not_stored = loaded.lfs_not_stored;
         // Off, every folder is there; on, only the chosen ones.
         self.sparse_chosen = if loaded.sparse.enabled {
             loaded.sparse.folders.clone()
@@ -538,6 +553,23 @@ impl RepoSettingsSheet {
         cx.notify();
     }
 
+    /// Stages the committed files the patterns cover as LFS pointers.
+    pub fn store_committed_in_lfs(&mut self, cx: &mut Context<Self>) {
+        let paths = std::mem::take(&mut self.lfs_not_stored);
+        let name = match paths.as_slice() {
+            [one] => format!("Store {} with Git LFS", one.display()),
+            many => format!("Store {} committed files with Git LFS", many.len()),
+        };
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.lfs_store_committed(&paths),
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
     /// Downloads the LFS files the checked-out commit needs.
     pub fn pull_lfs(&mut self, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
@@ -586,8 +618,37 @@ impl RepoSettingsSheet {
                 theme,
             ));
         }
-        if self.lfs_patterns.is_empty() {
+        if self.lfs_patterns.is_empty() && self.lfs_not_stored.is_empty() {
             return rows;
+        }
+        if !self.lfs_not_stored.is_empty() {
+            let count = self.lfs_not_stored.len();
+            let first = self.lfs_not_stored[0].display().to_string();
+            rows.push(SettingsSheet::row(
+                if count == 1 {
+                    "1 committed file isn't in Git LFS".to_owned()
+                } else {
+                    format!("{count} committed files aren't in Git LFS")
+                },
+                format!(
+                    "{first}{} {} committed before {} pattern was added, so {} still in the repository and can show as changed. Storing stages {} as LFS pointers; earlier commits keep their copies.",
+                    match count {
+                        1 => String::new(),
+                        2 => " and 1 more".to_owned(),
+                        n => format!(" and {} more", n - 1),
+                    },
+                    if count == 1 { "was" } else { "were" },
+                    if count == 1 { "its" } else { "their" },
+                    if count == 1 { "it's" } else { "they're" },
+                    if count == 1 { "it" } else { "them" },
+                ),
+                None,
+                Button::new("repo-settings.lfs.store-committed")
+                    .label("Store with Git LFS")
+                    .variant(ButtonVariant::Outline)
+                    .on_click(cx.listener(|sheet, _, _, cx| sheet.store_committed_in_lfs(cx))),
+                theme,
+            ));
         }
         rows.push(SettingsSheet::row(
             "Download files",

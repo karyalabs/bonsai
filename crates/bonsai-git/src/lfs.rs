@@ -1,9 +1,19 @@
 //! Git LFS: large files stored outside the repository, with a small pointer
 //! committed in their place (CONTEXT.md: LFS).
 
-use std::path::Path;
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
 
 use crate::{Error, Repository, Result};
+
+/// A staged file, as `ls-files -s` lists it.
+struct IndexEntry {
+    mode: String,
+    oid: String,
+    path: PathBuf,
+}
 
 /// A file locked on the LFS server, so others can't push changes to it
 /// until it's unlocked (CONTEXT.md: LFS lock).
@@ -219,6 +229,202 @@ impl Repository {
         self.require_lfs()?;
         self.lfs_git(["lfs", "untrack", "--", pattern])?;
         self.lfs_git(["add", "--", ".gitattributes"])?;
+        Ok(())
+    }
+
+    /// Staged files that `.gitattributes` stores with Git LFS but whose
+    /// staged version is still the whole file, not an LFS pointer: those
+    /// committed before their pattern was added. They show as changed
+    /// until converted ([`Self::lfs_store_committed`]). Empty files, and
+    /// files left out of a sparse checkout or marked unchanged, are left
+    /// out.
+    pub fn lfs_not_stored(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .lfs_unconverted()?
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect())
+    }
+
+    fn lfs_unconverted(&self) -> Result<Vec<IndexEntry>> {
+        let pathspec = ":(attr:filter=lfs)";
+        let listed = self
+            .lfs_git(["ls-files", "-s", "-z", "--", pathspec])?
+            .stdout;
+        // `-v` tags skip-worktree entries `S` and assume-unchanged ones in
+        // lowercase; rewriting those entries would drop the flags.
+        let tagged = self
+            .lfs_git(["ls-files", "-v", "-z", "--", pathspec])?
+            .stdout;
+        let flagged: std::collections::HashSet<&[u8]> = tagged
+            .split(|&b| b == 0)
+            .filter_map(|entry| {
+                let (&tag, rest) = entry.split_first()?;
+                (tag == b'S' || tag.is_ascii_lowercase()).then(|| rest.get(1..).unwrap_or_default())
+            })
+            .collect();
+        let mut entries: Vec<IndexEntry> = listed
+            .split(|&b| b == 0)
+            .filter_map(|entry| {
+                let tab = entry.iter().position(|&b| b == b'\t')?;
+                let (meta, path) = (std::str::from_utf8(&entry[..tab]).ok()?, &entry[tab + 1..]);
+                let mut fields = meta.split(' ');
+                let (mode, oid, stage) = (fields.next()?, fields.next()?, fields.next()?);
+                // Regular files only, not mid-conflict, without flags.
+                (mode.starts_with("100") && stage == "0" && !flagged.contains(path)).then(|| {
+                    IndexEntry {
+                        mode: mode.to_owned(),
+                        oid: oid.to_owned(),
+                        path: crate::purge::bytes_to_path(path),
+                    }
+                })
+            })
+            .collect();
+        if entries.is_empty() {
+            return Ok(entries);
+        }
+        let mut oids = String::new();
+        for entry in &entries {
+            let _ = writeln!(oids, "{}", entry.oid);
+        }
+        let sizes = self.git().run(
+            &self
+                .git()
+                .command(["cat-file", "--batch-check=%(objectsize)"])
+                .cwd(self.root())
+                .stdin(oids.into_bytes()),
+        )?;
+        let sizes: Vec<u64> = sizes
+            .stdout_lossy()
+            .lines()
+            .map(|size| size.trim().parse().unwrap_or(u64::MAX))
+            .collect();
+        // Empty files stay empty in Git LFS. A pointer is under 1 KB; read
+        // those small blobs in one go to tell pointers from small files.
+        let mut small = String::new();
+        for (entry, size) in entries.iter().zip(&sizes) {
+            if (1..1024).contains(size) {
+                let _ = writeln!(small, "{}", entry.oid);
+            }
+        }
+        let mut pointers = std::collections::HashSet::new();
+        if !small.is_empty() {
+            let blobs = self.git().run(
+                &self
+                    .git()
+                    .command(["cat-file", "--batch"])
+                    .cwd(self.root())
+                    .stdin(small.into_bytes()),
+            )?;
+            let mut rest = blobs.stdout.as_slice();
+            while let Some(end) = rest.iter().position(|&b| b == b'\n') {
+                let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+                let mut parts = header.split(' ');
+                let (Some(oid), Some(_), Some(size)) = (parts.next(), parts.next(), parts.next())
+                else {
+                    break;
+                };
+                let size: usize = size.parse().unwrap_or_default();
+                let body = rest.get(end + 1..end + 1 + size).unwrap_or_default();
+                if parse_lfs_pointer(&String::from_utf8_lossy(body)).is_some() {
+                    pointers.insert(oid.to_owned());
+                }
+                rest = rest.get(end + 2 + size..).unwrap_or_default();
+            }
+        }
+        let mut index = 0;
+        entries.retain(|entry| {
+            let size = sizes.get(index).copied().unwrap_or_default();
+            index += 1;
+            size > 0 && !pointers.contains(&entry.oid)
+        });
+        Ok(entries)
+    }
+
+    /// Stores these already committed files with Git LFS: each staged
+    /// version goes through Git LFS and is staged again as a pointer, ready
+    /// to commit. Edits in the work tree stay unstaged. Earlier commits
+    /// keep their copies; only a history rewrite removes those. Paths that
+    /// don't need it are skipped.
+    ///
+    /// # Errors
+    /// When Git LFS isn't set up to store a file; nothing is staged then.
+    pub fn lfs_store_committed(&self, paths: &[PathBuf]) -> Result<()> {
+        self.require_lfs()?;
+        let wanted: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        let entries: Vec<IndexEntry> = self
+            .lfs_unconverted()?
+            .into_iter()
+            .filter(|entry| wanted.contains(&entry.path))
+            .collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        // A clone may never have run it, and without the filter Git would
+        // hand the file back unchanged.
+        self.lfs_git(["lfs", "install", "--local"])?;
+        let mut info: Vec<u8> = Vec::new();
+        for entry in entries {
+            // The staged version goes to a file, not memory: these are the
+            // large ones.
+            let written = self.git().run(
+                &self
+                    .git()
+                    .command([
+                        std::ffi::OsString::from("checkout-index"),
+                        "--temp".into(),
+                        "-z".into(),
+                        "--".into(),
+                        entry.path.as_os_str().to_owned(),
+                    ])
+                    .cwd(self.root()),
+            )?;
+            let temporary = written
+                .stdout
+                .split(|&b| b == b'\t')
+                .next()
+                .map(crate::purge::bytes_to_path)
+                .ok_or_else(|| Error::Parse("checkout-index --temp".to_owned()))?;
+            let temporary = self.root().join(temporary);
+            let mut path_arg = std::ffi::OsString::from("--path=");
+            path_arg.push(&entry.path);
+            // With --path, Git runs the file through its filters, so Git LFS
+            // stores the content and gives back the pointer.
+            let pointer = self.git().run(
+                &self
+                    .git()
+                    .command([
+                        std::ffi::OsString::from("hash-object"),
+                        "-w".into(),
+                        path_arg,
+                        "--".into(),
+                        temporary.as_os_str().to_owned(),
+                    ])
+                    .cwd(self.root()),
+            );
+            let _ = std::fs::remove_file(&temporary);
+            let pointer = pointer?.stdout_lossy().trim().to_owned();
+            let stored = pointer != entry.oid
+                && self
+                    .lfs_git(["cat-file", "blob", pointer.as_str()])
+                    .is_ok_and(|blob| parse_lfs_pointer(&blob.stdout_lossy()).is_some());
+            if !stored {
+                return Err(Error::Refused(format!(
+                    "Git LFS didn't store {}. Check that Git LFS is set up for this repository.",
+                    entry.path.display()
+                )));
+            }
+            info.extend_from_slice(format!("{} {pointer} 0\t", entry.mode).as_bytes());
+            info.extend_from_slice(entry.path.as_os_str().as_encoded_bytes());
+            info.push(0);
+        }
+        self.git().run(
+            &self
+                .git()
+                .command(["update-index", "-z", "--index-info"])
+                .cwd(self.root())
+                .stdin(info),
+        )?;
         Ok(())
     }
 
