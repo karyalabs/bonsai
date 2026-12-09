@@ -2387,6 +2387,10 @@ fn stash_title(message: &str) -> (String, Option<String>) {
 /// `On main: notes`.
 fn stash_heading(message: &str) -> String {
     match stash_title(message) {
+        // Git names no branch when the stash was made on a detached HEAD.
+        (title, Some(branch)) if branch == "(no branch)" => {
+            format!("{title} · stashed on a detached HEAD")
+        }
         (title, Some(branch)) => format!("{title} · stashed on {branch}"),
         (title, None) => format!("{title} · stash"),
     }
@@ -3233,6 +3237,10 @@ mod tests {
             "half-done notes · stashed on main"
         );
         assert_eq!(stash_heading("autostash"), "autostash · stash");
+        assert_eq!(
+            stash_heading("WIP on (no branch): 1a2b3c4 Fix it"),
+            "Untitled stash · stashed on a detached HEAD"
+        );
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
