@@ -825,6 +825,24 @@ impl ChangesView {
     }
 
     /// Discards without asking; the UI asks first through [`Self::ask_discard`].
+    /// Puts the conflict back in files marked resolved. Their resolution
+    /// is saved first, so undo brings its text back (to mark resolved).
+    pub fn resolve_again(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let name = describe("Resolve again", &paths);
+        self.model.update(cx, |model, cx| {
+            model.run_with(
+                name,
+                UndoHints {
+                    backup: paths.clone(),
+                    reset: None,
+                    irreversible: false,
+                },
+                move |repository| repository.resolve_again(&paths),
+                cx,
+            );
+        });
+    }
+
     pub fn discard(&mut self, targets: Targets, cx: &mut Context<Self>) {
         if targets.discardable() == 0 {
             return;
@@ -1368,6 +1386,30 @@ impl ChangesView {
                             let _ = this.update(cx, |view, cx| {
                                 view.ignore(IgnoreRule::Path(path.clone()), cx);
                             });
+                        }
+                    }),
+            );
+            items.push(MenuItem::separator());
+        }
+        // Staged files whose conflict was marked resolved, to bring back.
+        let again: Vec<PathBuf> = self.model.read(cx).snapshot().map_or_default(|s| {
+            targets
+                .staged
+                .iter()
+                .filter(|path| s.resolved_conflicts.contains(path))
+                .cloned()
+                .collect()
+        });
+        if !again.is_empty() {
+            items.push(
+                MenuItem::new("changes.resolve-again", "Resolve Again")
+                    .icon(LucideIcon::Undo2)
+                    .description("Brings the conflict back, to resolve it another way")
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            let paths = again.clone();
+                            let _ = this.update(cx, |view, cx| view.resolve_again(paths, cx));
                         }
                     }),
             );

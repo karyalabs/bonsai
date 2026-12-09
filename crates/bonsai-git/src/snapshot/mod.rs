@@ -65,6 +65,9 @@ pub struct Snapshot {
     /// Every submodule, by path; empty without `.gitmodules`.
     pub submodules: Vec<crate::Submodule>,
     pub operation: Option<InProgress>,
+    /// Paths whose conflict in the operation in progress was marked
+    /// resolved, which Git can put back (its resolve-undo record).
+    pub resolved_conflicts: Vec<std::path::PathBuf>,
     /// Each local branch's description (`branch.<name>.description`), by
     /// branch name.
     pub descriptions: BTreeMap<String, String>,
@@ -466,6 +469,7 @@ impl Repository {
             None => (self.bare_head()?, Vec::new()),
         };
 
+        let operation = self.in_progress();
         Ok(Snapshot {
             head: head.0,
             changes: head.1,
@@ -482,7 +486,22 @@ impl Repository {
             // A submodule Git can't read shouldn't hide the repository.
             submodules: submodules.unwrap_or_default(),
             skipped: skipped.unwrap_or_default(),
-            operation: self.in_progress(),
+            // Only operations that stop on conflicts: a bisect or `git am`
+            // can carry a finished merge's leftover record.
+            resolved_conflicts: if matches!(
+                operation,
+                Some(
+                    InProgress::Merge
+                        | InProgress::Rebase
+                        | InProgress::CherryPick
+                        | InProgress::Revert
+                )
+            ) {
+                self.resolved_conflicts().unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+            operation,
         })
     }
 
