@@ -1113,10 +1113,6 @@ mod tests {
         );
     }
 
-     #[test]
-     fn reads_a_remote_on_a_connected_azure_devops_server() {
-         let server = azure(
-
     #[test]
     fn reads_a_remote_on_a_connected_azure_devops_server() {
         let server = azure(
