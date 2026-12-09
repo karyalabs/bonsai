@@ -521,3 +521,66 @@ fn cherry_picks_with_a_note_or_without_committing() {
     assert!(!root.join(".git/sequencer").exists());
     assert_eq!(repository.in_progress(), None);
 }
+
+#[test]
+fn rebase_keeps_merged_branches_but_drops_catching_up() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    // topic has a sub-branch merged into it.
+    run(root, &["switch", "-qc", "topic"]);
+    commit(root, "t.txt", "t\n", "topic one");
+    run(root, &["switch", "-qc", "sub"]);
+    commit(root, "s.txt", "s\n", "sub work");
+    run(root, &["switch", "-q", "topic"]);
+    run(root, &["merge", "-q", "--no-ff", "--no-edit", "sub"]);
+    commit(root, "t.txt", "t2\n", "topic two");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m\n", "main moves");
+    run(root, &["switch", "-q", "topic"]);
+
+    let merges = repository.branch_merges("main").unwrap();
+    assert_eq!(
+        merges,
+        bonsai_git::BranchMerges {
+            branches: 1,
+            catching_up: 0
+        }
+    );
+    assert!(merges.keep_by_default());
+    assert_eq!(repository.rebase("main").unwrap(), Integration::Completed);
+    assert_eq!(
+        run(root, &["rev-list", "--merges", "--count", "main..HEAD"]).trim(),
+        "1"
+    );
+    assert_eq!(
+        run(root, &["merge-base", "HEAD", "main"]),
+        run(root, &["rev-parse", "main"])
+    );
+
+    // Merging main in only catches up, so a rebase flattens as Git does.
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m2\n", "main again");
+    run(root, &["switch", "-q", "topic"]);
+    run(root, &["merge", "-q", "--no-edit", "main"]);
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m.txt", "m3\n", "main third");
+    run(root, &["switch", "-q", "topic"]);
+    let merges = repository.branch_merges("main").unwrap();
+    assert_eq!(
+        merges,
+        bonsai_git::BranchMerges {
+            branches: 1,
+            catching_up: 1
+        }
+    );
+    assert!(!merges.keep_by_default());
+    assert_eq!(
+        repository.rebase_keeping_merges("main", false).unwrap(),
+        Integration::Completed
+    );
+    assert_eq!(
+        run(root, &["rev-list", "--merges", "--count", "main..HEAD"]).trim(),
+        "0"
+    );
+    assert!(subjects(root).contains(&"sub work".to_owned()));
+}

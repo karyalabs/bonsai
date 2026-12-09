@@ -253,6 +253,10 @@ pub struct RefsPanel {
     checkout_new: bool,
     /// How the Integrate dialog brings a dropped branch in.
     integrate_mode: IntegrateMode,
+    /// For a rebase in the Integrate dialog: the branch's merges, for the
+    /// revision they were counted against, and whether to keep them.
+    branch_merges: Option<(String, bonsai_git::BranchMerges)>,
+    keep_merges: bool,
     /// How Stash Changes stashes.
     stash_options: bonsai_git::StashOptions,
     /// The files Stash Changes stashes; all changes when empty.
@@ -385,6 +389,8 @@ impl RefsPanel {
             inputs: None,
             checkout_new: true,
             integrate_mode: IntegrateMode::Merge,
+            branch_merges: None,
+            keep_merges: false,
             stash_options: bonsai_git::StashOptions {
                 include_untracked: true,
                 keep_staged: false,
@@ -423,7 +429,53 @@ impl RefsPanel {
         self.stash_paths.clear();
         self.dialog = Some(dialog);
         self.open_requested = true;
+        // The branch may have moved since they were last counted.
+        self.branch_merges = None;
+        self.load_branch_merges(cx);
         cx.notify();
+    }
+
+    /// Counts the current branch's merges when the Integrate dialog is set
+    /// to rebase, to offer keeping them.
+    fn load_branch_merges(&mut self, cx: &mut Context<Self>) {
+        let Some(RefDialog::Integrate { revision }) = &self.dialog else {
+            return;
+        };
+        if self.integrate_mode != IntegrateMode::Rebase
+            || self
+                .branch_merges
+                .as_ref()
+                .is_some_and(|(r, _)| r == revision)
+        {
+            return;
+        }
+        self.branch_merges = None;
+        let revision = revision.clone();
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let counted = revision.clone();
+            let merges = cx
+                .background_spawn(async move { repository.branch_merges(&counted) })
+                .await;
+            let Ok(merges) = merges else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.keep_merges = merges.keep_by_default();
+                this.branch_merges = Some((revision, merges));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the Integrate dialog's rebase keeps merges, once they've
+    /// been counted for `revision`.
+    fn keep_merges_for(&self, revision: &str) -> Option<bool> {
+        self.branch_merges
+            .as_ref()
+            .filter(|(counted, _)| counted == revision)
+            .map(|_| self.keep_merges)
     }
 
     /// A branch was dropped onto another in the sidebar. When either is
@@ -452,6 +504,7 @@ impl RefsPanel {
 
     pub fn set_integrate_mode(&mut self, mode: IntegrateMode, cx: &mut Context<Self>) {
         self.integrate_mode = mode;
+        self.load_branch_merges(cx);
         cx.notify();
     }
 
@@ -763,11 +816,19 @@ impl RefsPanel {
         );
     }
 
-    pub fn rebase(&mut self, onto: String, cx: &mut Context<Self>) {
+    /// Rebases onto `onto`, keeping merges as `keep_merges` says, or as
+    /// suits the branch when it's `None`.
+    pub fn rebase(&mut self, onto: String, keep_merges: Option<bool>, cx: &mut Context<Self>) {
         let name = format!("Rebase onto {onto}");
         self.run(
             name,
-            move |repository| repository.rebase(&onto).map(|_| ()),
+            move |repository| {
+                match keep_merges {
+                    Some(keep) => repository.rebase_keeping_merges(&onto, keep),
+                    None => repository.rebase(&onto),
+                }
+                .map(|_| ())
+            },
             cx,
         );
     }
@@ -866,7 +927,7 @@ impl RefsPanel {
                 .icon(LucideIcon::GitPullRequestArrow)
                 .on_click(with(&this, {
                     let rev = rev.clone();
-                    move |view, _, cx| view.rebase(rev.clone(), cx)
+                    move |view, _, cx| view.rebase(rev.clone(), None, cx)
                 })),
             MenuItem::submenu("refs.reset", format!("Reset {current} to {rev}"), reset)
                 .icon(LucideIcon::RotateCcw),
@@ -1185,7 +1246,10 @@ impl RefsPanel {
             RefDialog::Integrate { revision } => match self.integrate_mode {
                 IntegrateMode::Merge => self.merge(revision, cx),
                 IntegrateMode::SquashMerge => self.squash_merge(revision, cx),
-                IntegrateMode::Rebase => self.rebase(revision, cx),
+                IntegrateMode::Rebase => {
+                    let keep = self.keep_merges_for(&revision);
+                    self.rebase(revision, keep, cx);
+                }
             },
             RefDialog::AddRemote => {
                 let url = self.url_value(cx);
@@ -1892,6 +1956,47 @@ impl RefsPanel {
         self.menu.update(cx, |menu, cx| menu.set_items(items, cx));
     }
 
+    /// For a rebase in the Integrate dialog onto a revision whose merges
+    /// have been counted, and when the branch merged other work in: the
+    /// hint under "Keep merge commits", and whether it's checked.
+    fn keep_merges_choice(&self, open: &RefDialog, current: &str) -> Option<(String, bool)> {
+        let RefDialog::Integrate { revision } = open else {
+            return None;
+        };
+        if self.integrate_mode != IntegrateMode::Rebase {
+            return None;
+        }
+        let (_, merges) = self
+            .branch_merges
+            .as_ref()
+            .filter(|(counted, _)| counted == revision)?;
+        if merges.branches == 0 {
+            return None;
+        }
+        let count = |n: usize| {
+            if n == 1 {
+                "1 merge".to_owned()
+            } else {
+                format!("{n} merges")
+            }
+        };
+        let hint = if !self.keep_merges {
+            format!(
+                "{current} has {} of other work. Unchecked, their commits are lined up one after another instead.",
+                count(merges.branches)
+            )
+        } else if merges.catching_up > 0 {
+            format!(
+                "This also keeps {current}'s {} of {revision}, which leaves its commits on their old base. Uncheck to line everything up on {revision}.",
+                count(merges.catching_up)
+            )
+        } else {
+            "Merged branches are merged again on top. A merge that needed conflicts resolved needs them resolved again."
+                .to_owned()
+        };
+        Some((hint, self.keep_merges))
+    }
+
     fn render_dialog(
         &mut self,
         window: &mut Window,
@@ -2423,6 +2528,37 @@ impl RefsPanel {
                     }
                 })))
             })
+            .when_some(
+                self.keep_merges_choice(&open, &current),
+                |this, (hint, kept)| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_sm()
+                                    .child(
+                                        Checkbox::new("refs.dialog.keep-merges")
+                                            .checked(kept)
+                                            .aria_label("Keep merge commits")
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    this.keep_merges = *checked;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .child("Keep merge commits"),
+                            )
+                            .child(div().text_xs().text_color(c.muted_foreground).child(hint)),
+                    )
+                },
+            )
             .child(
                 Confirm::new(
                     "refs.dialog",

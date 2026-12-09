@@ -86,7 +86,9 @@ pub use insights::{
     CHURN_LIMIT, ChurnCommit, Insights, InsightsAuthor, InsightsCommit, civil_from_days,
     days_from_civil,
 };
-pub use integrate::{CherryPick, Integration, MergeMode, OperationAction, ResetMode, Side};
+pub use integrate::{
+    BranchMerges, CherryPick, Integration, MergeMode, OperationAction, ResetMode, Side,
+};
 pub use lfs::{
     LfsLock, LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_locks, parse_lfs_patch,
     parse_lfs_pointer,
