@@ -159,5 +159,5 @@ pub use tag_check::{TagCheck, TagSignature};
 pub use undo::{FileBackup, HeadRef, RefState, Undo, UndoReset, UndoStep, plan_undo};
 pub use version::GitVersion;
 pub use word_diff::{WordFile, WordHunk, WordKind, WordLine, parse_word_diff};
-pub use worktree::IgnoreRule;
+pub use worktree::{IgnoreRule, case_collisions, move_problem};
 pub use worktrees::{NewWorktree, Worktree, parse_worktrees};

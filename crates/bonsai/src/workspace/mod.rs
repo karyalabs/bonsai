@@ -796,10 +796,17 @@ impl Workspace {
             let files = cx.new(|cx| FilesView::new(model.clone(), cx));
             let files_history = history.downgrade();
             let files_diff = diff.downgrade();
+            let files_refs = refs.downgrade();
             let files_events = cx.subscribe(&files, move |this, _, event: &FilesEvent, cx| {
                 match event {
                     FilesEvent::Purge(path) => this.purge_requested = Some(path.clone()),
                     FilesEvent::Split(folder) => this.split_folder(folder.clone(), cx),
+                    FilesEvent::Move(path) => {
+                        let from = path.clone();
+                        let _ = files_refs.update(cx, |refs, cx| {
+                            refs.show(crate::refs::RefDialog::MovePath { from }, cx);
+                        });
+                    }
                     FilesEvent::History(path) => {
                         let search = crate::history::path_search(path);
                         let _ =
