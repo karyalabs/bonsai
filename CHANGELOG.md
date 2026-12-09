@@ -12,9 +12,11 @@ another branch, sign commits after the fact, change a commit's author, and
 fix a name or email everywhere it appears. Conflicts can be resolved by
 editing the text by hand. Azure DevOps joins GitHub, GitLab, Bitbucket and
 Gitea as a fifth host, CI Runs come to Gitea and Forgejo, and Bitbucket
-Cloud gains reviewers, drafts and forks. A repository can be saved as one
+Cloud gains reviewers, drafts and forks. Pull requests say exactly why
+they can't merge yet. Clone works with any Git server URL, a folder can be
+split into its own repository, and a repository can be saved as one
 bundle file and cloned from it. Big repositories stop stalling:
-selecting 10,000 changes went from 953 ms to 17 ms, and a 10,000-file
+selecting 10,000 changes went from 953 ms to 3.4 ms, and a 10,000-file
 diff from 16 s to 7 ms. A polish pass over the redesign shows the next
 step on every screen.
 
@@ -47,6 +49,29 @@ step on every screen.
 - **Search filters.** History's search now says "Search commits". A filter
   button beside it lists `author:`, `path:`, `since:` and `code:`, and
   adds the one you pick to the search. (#253)
+
+- **Cherry-pick with Options** in History's commit menu, for one commit
+  or several: Note the Original in the Message (`git cherry-pick -x`), or
+  Apply Changes without Committing, which leaves them staged so you can
+  commit them your own way. It refuses when you have staged work, so your
+  own changes never get mixed in. (#265)
+
+### Repositories
+
+- **Split Folder into New Repository.** Right-click a folder in Files (or
+  use Tools › Rewrite and secure) to make a new repository from it. Its
+  history is the current branch's history of just that folder, with the
+  folder's contents at the root. The new repository opens in a tab, and
+  the original isn't changed. (#261)
+- **Clone from any Git server.** Paste a URL and Clone checks it as you
+  go: "Found. Default branch main · 12 branches, 4 tags.", or what's wrong
+  (not found, credentials refused, SSH key, unreachable). Pick a branch or
+  tag, and This branch only clones just that one. Self-hosted, SSH-only
+  and plain HTTPS servers all work, with no account needed. (#259)
+- **Find repositories anywhere.** On GitHub, GitLab and Gitea/Forgejo the
+  repository browser on Welcome switches between Mine, Starred and
+  Everywhere (every repository you can see on the host), with an
+  Organization menu. Rows show stars and language. (#259)
 
 ### Bundles
 
@@ -98,6 +123,22 @@ step on every screen.
 
 ### Pull requests and hosting
 
+- **Why it can't merge yet.** Instead of "Ready to merge" when the host
+  would refuse, a "Before this can merge" box lists each reason with what
+  to do: conflicts with the base (Resolve Locally merges the base for you
+  so they show in Changes), a branch that's out of date (Update Branch),
+  failing or missing required checks by name, missing approvals ("1 of
+  2"), changes requested, unresolved conversations, and the host's own
+  rules. With a GitHub merge queue, Merge becomes Add to Merge Queue and
+  then shows the queue position. GitHub, GitLab, Gitea/Forgejo and Azure
+  DevOps. (#264)
+- **Viewed files stay in step with GitHub.** The Viewed boxes in a
+  pull request's Files tab show and save GitHub's own viewed state. Files
+  changed since you viewed them unfold and say so, and Changes Since Your
+  Last Review opens just what's new. GitHub pull requests now list all
+  their changed files, up to GitHub's 3,000, not just the first 100.
+  (#259)
+
 - **Azure DevOps.** Connect an organization on dev.azure.com (or
   `{org}.visualstudio.com`) with a personal access token. Browse and clone
   its repositories, and work with pull requests: create (also as drafts),
@@ -131,9 +172,9 @@ step on every screen.
 
 ### Performance
 
-- **Selecting all 10,000 changes:** 953 ms → 17 ms. In a repository with
+- **Selecting all 10,000 changes:** 953 ms → 3.4 ms. In a repository with
   100,000 commits and 10,000 changes, opening went from 78 ms to 64 ms
-  and refreshing from 78 ms to 44 ms. (#246)
+  and refreshing from 78 ms to 44 ms. (#246, #260)
 - **Diff hunks:** working them out for a 10,000-file diff went from about
   16 s to 7 ms (a 500-file diff took 160 ms), and it happens off the main
   thread, so the window stays responsive. (#242)
@@ -152,6 +193,9 @@ step on every screen.
   (#240)
 
 ### Fixes
+
+- Attaching a large file to a release no longer reads it all into memory
+  first. (#264)
 
 - **Staging lines and hunks during a merge** works again for the file
   listed before a conflicted one, whose hunks were hidden. Staging part
