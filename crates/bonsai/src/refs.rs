@@ -648,6 +648,61 @@ impl RefsPanel {
         );
     }
 
+    /// Asks for a new location for the worktree at `path` and moves it.
+    fn move_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let parent = path.parent().unwrap_or(&path).to_path_buf();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let to = cx.prompt_for_new_path(&parent, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(to))) = to.await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.run(
+                    format!("Move {name}"),
+                    move |repository| repository.move_worktree(&path, &to),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where a missing worktree's folder went, and reconnects it.
+    fn find_moved_worktree(&mut self, entry: PathBuf, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Reconnect".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                view.run(
+                    format!("Reconnect {name}"),
+                    move |repository| repository.repair_worktree(&entry, &path),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     fn worktree_menu(
         &self,
         worktree: &Worktree,
@@ -657,7 +712,10 @@ impl RefsPanel {
         let this = cx.entity().downgrade();
         let path = worktree.path.clone();
         let mut items = Vec::new();
-        if !current && !worktree.prunable {
+        // Git doesn't call a locked worktree prunable, even when its
+        // folder is gone, as on an unplugged drive.
+        let missing = worktree_missing(worktree);
+        if !current && !missing {
             items.push(
                 MenuItem::new("refs.worktree.open", "Open in Tab")
                     .icon(LucideIcon::AppWindow)
@@ -667,7 +725,7 @@ impl RefsPanel {
                     })),
             );
         }
-        if !worktree.prunable {
+        if !missing {
             let reveal = path.clone();
             items.push(
                 MenuItem::new("refs.worktree.reveal", "Reveal in Finder")
@@ -683,8 +741,61 @@ impl RefsPanel {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                 }),
         );
-        if worktree.prunable {
+        let locked = worktree.locked.is_some();
+        if !worktree.main && (!missing || locked) {
             items.push(MenuItem::separator());
+            if !current && !missing {
+                items.push(
+                    MenuItem::new("refs.worktree.move", "Move…")
+                        .icon(LucideIcon::FolderInput)
+                        .disabled(locked)
+                        .on_click(with(&this, {
+                            let path = path.clone();
+                            move |view, _, cx| view.move_worktree(path.clone(), cx)
+                        })),
+                );
+            }
+            items.push(
+                MenuItem::new("refs.worktree.lock", if locked { "Unlock" } else { "Lock" })
+                    .icon(if locked {
+                        LucideIcon::LockOpen
+                    } else {
+                        LucideIcon::Lock
+                    })
+                    .on_click(with(&this, {
+                        let path = path.clone();
+                        move |view, _, cx| {
+                            let path = path.clone();
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            if locked {
+                                view.run(
+                                    format!("Unlock {name}"),
+                                    move |repository| repository.unlock_worktree(&path),
+                                    cx,
+                                );
+                            } else {
+                                view.run(
+                                    format!("Lock {name}"),
+                                    move |repository| repository.lock_worktree(&path),
+                                    cx,
+                                );
+                            }
+                        }
+                    })),
+            );
+        }
+        if missing {
+            items.push(MenuItem::separator());
+            items.push(
+                MenuItem::new("refs.worktree.find", "Find Moved Folder…")
+                    .icon(LucideIcon::FolderSearch)
+                    .on_click(with(&this, {
+                        let path = path.clone();
+                        move |view, _, cx| view.find_moved_worktree(path.clone(), cx)
+                    })),
+            );
+        }
+        if worktree.prunable {
             items.push(
                 MenuItem::new("refs.worktree.prune", "Forget Missing Worktrees")
                     .icon(LucideIcon::Eraser)
@@ -697,7 +808,6 @@ impl RefsPanel {
                     })),
             );
         } else if !worktree.main && !current {
-            items.push(MenuItem::separator());
             items.push(
                 MenuItem::new("refs.worktree.remove", "Remove…")
                     .icon(LucideIcon::Trash)
@@ -2684,7 +2794,8 @@ impl RefsPanel {
                     || default_worktree_folder(main, worktree.branch.as_deref().unwrap_or(""))
                         == worktree.path
             });
-            let (icon, trailing) = if worktree.prunable {
+            let missing = worktree_missing(worktree);
+            let (icon, trailing) = if missing {
                 (
                     LucideIcon::TriangleExclamationPoint,
                     Some("missing".to_owned()),
@@ -2698,7 +2809,7 @@ impl RefsPanel {
                 SharedString::from(format!("worktree:{}", worktree.path.display())),
                 label,
             )
-            .icon(lucide(icon).size(px(16.)).text_color(if worktree.prunable {
+            .icon(lucide(icon).size(px(16.)).text_color(if missing {
                 c.warning
             } else {
                 c.sidebar_foreground
@@ -2714,7 +2825,7 @@ impl RefsPanel {
                         .child(trailing),
                 );
             }
-            if !current && !worktree.prunable {
+            if !current && !missing {
                 let path = worktree.path.clone();
                 item = item.on_activate(with(&this, move |_, _, cx| {
                     cx.emit(RefsEvent::OpenRepository(path.clone()));
@@ -3423,6 +3534,12 @@ impl Render for RefsPanel {
             .child(context_menu(&self.menu, "Branch actions", list))
             .child(self.render_dialog(window, cx))
     }
+}
+
+/// Whether a linked worktree's folder is gone. Git marks it prunable, but
+/// not when it's locked.
+fn worktree_missing(worktree: &Worktree) -> bool {
+    worktree.prunable || (!worktree.main && !worktree.bare && !worktree.path.exists())
 }
 
 #[cfg(test)]
