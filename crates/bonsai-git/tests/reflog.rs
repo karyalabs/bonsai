@@ -54,3 +54,64 @@ fn lists_where_head_has_been_and_which_commits_are_lost() {
 
     assert_eq!(repository.reflog(2).unwrap().len(), 2);
 }
+
+#[test]
+fn finds_what_the_last_pull_brought_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = dir.path().join("upstream");
+    let repository = Repository::init(&git(), &upstream, Some("main")).unwrap();
+    drop(repository);
+    for args in [
+        &["config", "user.name", "Ada Lovelace"][..],
+        &["config", "user.email", "ada@example.com"],
+        &["commit", "-q", "--allow-empty", "-m", "One"],
+    ] {
+        run(&upstream, args);
+    }
+    let local = dir.path().join("local");
+    run(
+        dir.path(),
+        &["clone", "-q", upstream.to_str().unwrap(), "local"],
+    );
+    for args in [
+        &["config", "user.name", "Ada Lovelace"][..],
+        &["config", "user.email", "ada@example.com"],
+        &["config", "pull.rebase", "false"],
+    ] {
+        run(&local, args);
+    }
+    let repository = Repository::open(&git(), &local).unwrap();
+    assert_eq!(
+        repository.last_pull().unwrap(),
+        None,
+        "cloned, never pulled"
+    );
+
+    run(&upstream, &["commit", "-q", "--allow-empty", "-m", "Two"]);
+    run(&upstream, &["commit", "-q", "--allow-empty", "-m", "Three"]);
+    let before = run(&local, &["rev-parse", "HEAD"]);
+    run(&local, &["pull", "-q"]);
+    let pull = repository.last_pull().unwrap().unwrap();
+    assert_eq!(pull.branch, "main");
+    assert_eq!(pull.before.as_str(), before);
+    assert_eq!(pull.after.as_str(), run(&upstream, &["rev-parse", "HEAD"]));
+
+    // A rebasing pull: what came in is the upstream, not the rebased work.
+    run(&local, &["commit", "-q", "--allow-empty", "-m", "Mine"]);
+    run(&upstream, &["commit", "-q", "--allow-empty", "-m", "Four"]);
+    let before = run(&local, &["rev-parse", "HEAD"]);
+    run(&local, &["pull", "-q", "--rebase"]);
+    let pull = repository.last_pull().unwrap().unwrap();
+    assert_eq!(pull.before.as_str(), before);
+    assert_eq!(pull.after.as_str(), run(&upstream, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        pull.since.as_str(),
+        run(&upstream, &["rev-parse", "HEAD~1"])
+    );
+    // Later commits don't hide it.
+    run(&local, &["commit", "-q", "--allow-empty", "-m", "Five"]);
+    assert_eq!(
+        repository.last_pull().unwrap().unwrap().before.as_str(),
+        before
+    );
+}

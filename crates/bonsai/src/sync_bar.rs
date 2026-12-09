@@ -381,6 +381,13 @@ impl SyncBar {
                         bar.pull(cx);
                     })),
             );
+            pull.push(
+                MenuItem::new("sync.pull.last", "Show What the Last Pull Brought In")
+                    .icon(LucideIcon::ArrowDownToLine)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(crate::commands::ShowLastPull), cx);
+                    }),
+            );
             pull.push(MenuItem::separator());
         }
         pull.push(

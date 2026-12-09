@@ -197,6 +197,102 @@ impl Repository {
     }
 }
 
+/// What the current branch's last pull brought in: the commits in
+/// `before..after`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastPull {
+    pub branch: String,
+    /// The branch before the pull.
+    pub before: Oid,
+    /// Where what came in starts: `before`, or for a rebasing pull the
+    /// commit it and the upstream last shared, so the branch's own commits
+    /// don't show as left behind.
+    pub since: Oid,
+    /// What came in: the branch after a fast-forward or merge, or the
+    /// upstream it was rebased onto, so the branch's own rebased commits
+    /// don't count as new.
+    pub after: Oid,
+    /// Seconds since the Unix epoch.
+    pub time: i64,
+}
+
+impl Repository {
+    /// The current branch's last pull, from its reflog; `None` when it has
+    /// none there, such as on a detached HEAD or a branch never pulled.
+    ///
+    /// # Errors
+    /// When Git fails.
+    pub fn last_pull(&self) -> Result<Option<LastPull>> {
+        let git = self.git();
+        let branch = git.run_unchecked(
+            &git.command(["symbolic-ref", "-q", "--short", "HEAD"])
+                .cwd(self.root()),
+        )?;
+        if !branch.status.success() {
+            return Ok(None);
+        }
+        let branch = branch.stdout_lossy().trim().to_owned();
+        let output = git.run_unchecked(
+            &git.command([
+                "log",
+                "-g",
+                "-z",
+                "--format=%H%x1f%gs%x1f%gd",
+                "--date=unix",
+                &format!("refs/heads/{branch}"),
+                "--",
+            ])
+            .cwd(self.root()),
+        )?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let text = output.stdout_lossy();
+        let entries: Vec<(&str, &str, i64)> = text
+            .split('\0')
+            .filter(|record| !record.trim().is_empty())
+            .filter_map(|record| {
+                let mut fields = record.trim_start_matches('\n').splitn(3, FIELD);
+                let oid = fields.next()?;
+                let message = fields.next()?;
+                let time = fields
+                    .next()?
+                    .rsplit_once("@{")
+                    .and_then(|(_, t)| t.trim_end_matches('}').parse().ok())
+                    .unwrap_or(0);
+                Some((oid, message, time))
+            })
+            .collect();
+        // Newest first: the entry after a pull's is the branch before it.
+        for (i, (oid, message, time)) in entries.iter().enumerate() {
+            if !message.starts_with("pull") {
+                continue;
+            }
+            let Some((before, _, _)) = entries.get(i + 1) else {
+                return Ok(None);
+            };
+            // "pull --rebase (finish): refs/heads/main onto <oid>"
+            let after = message
+                .rsplit_once(" onto ")
+                .map_or(*oid, |(_, onto)| onto.trim());
+            let since = git
+                .run(&git.command(["merge-base", before, after]).cwd(self.root()))
+                .map(|output| output.stdout_lossy().trim().to_owned())
+                .ok()
+                .filter(|since| !since.is_empty())
+                .unwrap_or_else(|| (*before).to_owned());
+            return Ok(Some(LastPull {
+                branch,
+                before: Oid::new(*before),
+                since: Oid::new(since),
+                after: Oid::new(after),
+                time: *time,
+            }));
+        }
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
