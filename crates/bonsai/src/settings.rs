@@ -68,6 +68,8 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// A version the person chose to skip; automatic checks don't offer it.
     pub skipped_update: Option<String>,
+    /// Shell commands the person added to Bonsai's menus.
+    pub custom_commands: Vec<crate::custom_commands::CustomCommand>,
 }
 
 impl Default for Settings {
@@ -83,6 +85,7 @@ impl Default for Settings {
             pull: PullSetting::Merge,
             check_for_updates: true,
             skipped_update: None,
+            custom_commands: Vec::new(),
         }
     }
 }

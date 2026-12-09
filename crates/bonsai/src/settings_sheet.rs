@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    custom_commands::{CommandTarget, CustomCommand},
     settings::{self, AppearanceSetting, PullSetting, Settings},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
@@ -45,6 +46,10 @@ pub struct SettingsSheet {
     identities: Identities,
     identity_name: Entity<InputState>,
     identity_email: Entity<InputState>,
+    /// The form that adds a custom command.
+    command_name: Entity<InputState>,
+    command_text: Entity<InputState>,
+    command_target: CommandTarget,
     /// The sections' scroll position, for their scrollbar.
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -103,6 +108,8 @@ impl SettingsSheet {
         let terminal = field(current.terminal, "Terminal", window, cx);
         let identity_name = field(None, "Name", window, cx);
         let identity_email = field(None, "Email", window, cx);
+        let command_name = field(None, "Name", window, cx);
+        let command_text = field(None, "Command, such as open -a Fork .", window, cx);
         let subscriptions = vec![
             cx.subscribe(&git_path, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -131,6 +138,8 @@ impl SettingsSheet {
             }),
             cx.observe(&identity_name, |_, _, cx| cx.notify()),
             cx.observe(&identity_email, |_, _, cx| cx.notify()),
+            cx.observe(&command_name, |_, _, cx| cx.notify()),
+            cx.observe(&command_text, |_, _, cx| cx.notify()),
         ];
         let detected = detect(git_path.read(cx).value().trim());
         let merge_tool = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(220.)));
@@ -148,6 +157,9 @@ impl SettingsSheet {
             ),
             identity_name,
             identity_email,
+            command_name,
+            command_text,
+            command_target: CommandTarget::Repository,
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -246,6 +258,156 @@ impl SettingsSheet {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         cx.notify();
+    }
+
+    /// Adds the custom command the form describes.
+    pub fn add_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.command_name.read(cx).value().trim().to_owned();
+        let command = self.command_text.read(cx).value().trim().to_owned();
+        if name.is_empty() || command.is_empty() {
+            return;
+        }
+        let target = self.command_target;
+        self.save(cx, |s| {
+            s.custom_commands.push(CustomCommand {
+                name,
+                command,
+                target,
+            });
+        });
+        self.command_name
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.command_text
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn remove_command(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.save(cx, |s| {
+            if index < s.custom_commands.len() {
+                s.custom_commands.remove(index);
+            }
+        });
+        cx.notify();
+    }
+
+    /// The Custom commands section: each command, then a form to add one.
+    fn render_commands(&self, theme: &UiTheme, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let c = &theme.colors;
+        let commands = settings::get(cx).custom_commands;
+        let mut rows: Vec<gpui_kit::Div> = commands
+            .iter()
+            .enumerate()
+            .map(|(index, command)| {
+                let target = CommandTarget::ALL
+                    .iter()
+                    .find(|(target, _)| *target == command.target)
+                    .map_or("", |(_, label)| label);
+                Self::row(
+                    command.name.clone(),
+                    format!("{target} \u{b7} {}", command.command),
+                    None,
+                    Button::new(("settings.command.remove", index))
+                        .label("Remove")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .aria_label(format!("Remove {}", command.name))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_command(index, cx);
+                        })),
+                    theme,
+                )
+            })
+            .collect();
+        let ready = !self.command_name.read(cx).value().trim().is_empty()
+            && !self.command_text.read(cx).value().trim().is_empty();
+        let selected = CommandTarget::ALL
+            .iter()
+            .position(|(target, _)| *target == self.command_target)
+            .map(|i| SharedString::from(i.to_string()));
+        let mut targets = ToggleGroup::new("settings.command.target")
+            .aria_label("Where it appears")
+            .segmented(true)
+            .value(selected);
+        for (i, (_, label)) in CommandTarget::ALL.iter().enumerate() {
+            targets = targets.item(
+                ToggleGroupItem::new(
+                    SharedString::from(format!("settings.command.target.{i}")),
+                    i.to_string(),
+                )
+                .aria_label(*label)
+                .child(*label),
+            );
+        }
+        let this = cx.entity().downgrade();
+        let targets = targets.on_change(move |next, _, cx| {
+            if let Some((target, _)) = next
+                .first()
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| CommandTarget::ALL.get(i))
+            {
+                let _ = this.update(cx, |sheet, cx| {
+                    sheet.command_target = *target;
+                    cx.notify();
+                });
+            }
+        });
+        let caption = match self.command_target {
+            CommandTarget::Repository => "In the command palette. Runs in the repository's folder.",
+            CommandTarget::Commit => "In a commit's menu in History. $BONSAI_COMMIT is its hash.",
+            CommandTarget::Branch => "In a branch's menu. $BONSAI_BRANCH is its name.",
+            CommandTarget::File => {
+                "In a file's menu in Changes and Files. $BONSAI_FILE is its path in the repository."
+            }
+        };
+        rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().text_sm().child("Add a command"))
+                        .child(targets),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .child(Input::new(&self.command_name).aria_label("Command name")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.command_text).aria_label("Command")),
+                        )
+                        .child(
+                            Button::new("settings.command.add")
+                                .label("Add")
+                                .size(ButtonSize::Sm)
+                                .disabled(!ready)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_command(window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(caption),
+                ),
+        );
+        Self::section("Custom commands", LucideIcon::SquareTerminal, rows, theme)
     }
 
     pub fn remove_identity(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -675,6 +837,7 @@ impl Render for SettingsSheet {
                         &theme,
                     ))
                     .child(self.render_identities(&theme, cx))
+                    .child(self.render_commands(&theme, cx))
                     .child(Self::section(
                         "Updates",
                         LucideIcon::CircleArrowDown,

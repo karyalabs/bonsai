@@ -17,6 +17,7 @@ pub mod composer;
 pub mod confirm;
 pub mod conflict_view;
 pub mod create_pull_sheet;
+pub mod custom_commands;
 pub mod diff_pane;
 pub mod existing_sign_in;
 pub mod file_icon;
