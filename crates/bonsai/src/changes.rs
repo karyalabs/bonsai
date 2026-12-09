@@ -89,9 +89,26 @@ impl Group {
 
 /// Whether a change not yet staged looks like a secrets file, by the names the
 /// purge scanner looks for. Staged rows are left alone: that choice is made.
+/// `.key` and `.pem` aren't warned about here, though the scanner looks for
+/// them: `.key` is also a Keynote deck, and a `.pem` is often a public
+/// certificate, so a warning on every such row would mostly be wrong.
 fn looks_secret(group: Group, path: &Path) -> bool {
+    let often_not_secret = path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("key") || extension.eq_ignore_ascii_case("pem")
+    });
     matches!(group, Group::Unstaged | Group::Untracked)
+        && !often_not_secret
         && sensitive_name(path.as_os_str().as_encoded_bytes())
+}
+
+/// What the shield on a secrets row says. A tracked file can't be ignored
+/// away, so for one it points at Purge from History in the row's menu.
+fn secret_tip(group: Group) -> &'static str {
+    if group == Group::Untracked {
+        "Looks like a secrets file. Ignore it rather than commit it."
+    } else {
+        "Looks like a secrets file that Git already tracks. Purge it from history if it was ever pushed: right-click it and choose Purge from History."
+    }
 }
 
 /// One row: a group heading or a change within a group.
@@ -1556,11 +1573,9 @@ impl ChangesView {
                 div()
                     .id(SharedString::from(format!("changes.secret.{key}")))
                     .flex_shrink_0()
-                    .tooltip(|_, cx| {
-                        text_tooltip(
-                            "Looks like a secrets file. Ignore it rather than commit it.".into(),
-                            cx,
-                        )
+                    .tooltip({
+                        let group = row.group;
+                        move |_, cx| text_tooltip(secret_tip(group).into(), cx)
                     })
                     .child(
                         lucide(LucideIcon::ShieldAlert)
@@ -2270,7 +2285,8 @@ mod tests {
             ".env",
             "config/.env.production",
             "deploy/id_ed25519",
-            "certs/server.pem",
+            "id_rsa",
+            "x.p12",
             "service-account-prod.json",
         ] {
             assert!(looks_secret(Group::Untracked, Path::new(path)), "{path}");
@@ -2279,6 +2295,9 @@ mod tests {
         for path in [
             ".env.example",
             "id_rsa.pub",
+            // A Keynote deck and a certificate, not secrets.
+            "slides.key",
+            "cert.pem",
             "src/environment.rs",
             "README.md",
         ] {
@@ -2287,6 +2306,9 @@ mod tests {
         // Staged and conflicted rows keep their file icon.
         assert!(!looks_secret(Group::Staged, Path::new(".env")));
         assert!(!looks_secret(Group::Conflicted, Path::new(".env")));
+        // Only an untracked file can be ignored instead.
+        assert!(secret_tip(Group::Untracked).contains("Ignore it"));
+        assert!(secret_tip(Group::Unstaged).contains("Purge it from history"));
     }
 
     fn change(path: &str, kind: ChangeKind) -> Change {

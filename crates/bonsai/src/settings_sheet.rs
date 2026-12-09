@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use bonsai_git::{EXTERNAL_TOOLS, ExternalTool, FolderIdentity, Git, folder_pattern};
 use gpui_icons::{LucideIcon, lucide};
+use gpui_kit::base::ScrollbarMode;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Pixels, Render, SharedString,
+    ParentElement as _, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
@@ -18,6 +19,7 @@ use crate::{
         dialog::{dialog_footer, dialog_title},
         input::{Input, InputEvent, InputState},
         menu::{Menu, MenuItem, MenuState},
+        scroll_area::scroll_area_scrollbar_for,
         switch::Switch,
         theme::UiTheme,
         toggle_group::{ToggleGroup, ToggleGroupItem},
@@ -43,6 +45,8 @@ pub struct SettingsSheet {
     identities: Identities,
     identity_name: Entity<InputState>,
     identity_email: Entity<InputState>,
+    /// The sections' scroll position, for their scrollbar.
+    scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -144,6 +148,7 @@ impl SettingsSheet {
             ),
             identity_name,
             identity_email,
+            scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         sheet.rebuild_merge_tools(cx);
@@ -588,15 +593,25 @@ impl Render for SettingsSheet {
             .gap(px(16.))
             .child(dialog_title("settings.title", cx).child("Settings"))
             // Only the sections scroll, so the title and Done stay in view on
-            // a short window.
+            // a short window. The scroller reaches into the sheet's padding:
+            // its own padding keeps fields' focus rings from being clipped at
+            // the sides, and leaves a gutter for an always-visible scrollbar
+            // that says there is more below.
             .child(
                 div()
-                    .id("settings.body")
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .max_h(body_height(window.viewport_size().height))
-                    .overflow_y_scroll()
+                    .relative()
+                    .mx(px(-12.))
+                    .child(
+                        div()
+                            .id("settings.body")
+                            .track_scroll(&self.scroll)
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.))
+                            .px(px(12.))
+                            .py(px(4.))
+                            .max_h(body_height(window.viewport_size().height))
+                            .overflow_y_scroll()
                     .child(Self::section(
                         "General",
                         LucideIcon::SlidersHorizontal,
@@ -696,6 +711,11 @@ impl Render for SettingsSheet {
                         )],
                         &theme,
                     )),
+                    )
+                    .child(
+                        scroll_area_scrollbar_for("settings.scrollbar", &self.scroll, cx)
+                            .mode(ScrollbarMode::Always),
+                    ),
             )
             .when_some(self.error.clone(), |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
