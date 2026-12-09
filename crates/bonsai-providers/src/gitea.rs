@@ -9,9 +9,9 @@ use crate::{
     Account, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment,
     DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull, Involvement,
     Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget,
-    MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification,
-    NotificationPoll, NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit,
-    PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
+    MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository,
+    Notification, NotificationPoll, NotificationSubject, Page, Person, Provider, ProviderKind,
+    PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
     RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
     count_lines, draft_title, github::next_link, percent_encode,
 };
@@ -20,6 +20,10 @@ mod readiness;
 mod search;
 
 const PER_PAGE: u32 = 50;
+/// The most pages of one long list that are read.
+const MAX_PAGES: usize = 10;
+/// The most reviews whose line comments are read, one request each.
+const MAX_COMMENTED_REVIEWS: usize = 50;
 /// How many comments' reactions are read at once.
 const REACTIONS_AT_ONCE: usize = 8;
 
@@ -116,6 +120,29 @@ impl<C: HttpClient> Gitea<C> {
             ))),
             None => Ok(first),
         }
+    }
+
+    /// An oldest-first list from `first`, read a page at a time: see
+    /// [`crate::http::newest_pages`].
+    async fn newest_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        first: String,
+    ) -> Result<Vec<T>> {
+        let prefix = format!("{}/", self.api);
+        let pages = crate::http::newest_pages(first, &prefix, MAX_PAGES, |url| {
+            self.send(Request::get(url), Some(token))
+        })
+        .await?;
+        let mut items = Vec::new();
+        for page in pages {
+            // Gitea answers `null` for an empty list.
+            items.extend(
+                self.parse::<Option<Vec<T>>>(&page.body)?
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(items)
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, token: &str, url: String) -> Result<T> {
@@ -294,7 +321,8 @@ impl<C: HttpClient> Gitea<C> {
             .collect())
     }
 
-    /// The review comments of a pull request's first 50 reviews.
+    /// The review comments of a pull request's reviews: of the newest
+    /// [`MAX_COMMENTED_REVIEWS`] that have any, when there are more.
     async fn review_comments(
         &self,
         token: &str,
@@ -302,7 +330,7 @@ impl<C: HttpClient> Gitea<C> {
         number: u64,
     ) -> Result<Vec<ReviewComment>> {
         let reviews: Vec<Review> = self
-            .get(
+            .newest_pages(
                 token,
                 format!(
                     "{}/pulls/{number}/reviews?limit={PER_PAGE}",
@@ -310,8 +338,10 @@ impl<C: HttpClient> Gitea<C> {
                 ),
             )
             .await?;
+        let commented: Vec<&Review> = reviews.iter().filter(|r| r.comments_count > 0).collect();
+        let newest = &commented[commented.len().saturating_sub(MAX_COMMENTED_REVIEWS)..];
         let mut comments = Vec::new();
-        for review in reviews.iter().filter(|r| r.comments_count > 0) {
+        for review in newest {
             let mut more: Vec<ReviewComment> = self
                 .get(
                     token,
@@ -323,13 +353,44 @@ impl<C: HttpClient> Gitea<C> {
                 )
                 .await?;
             comments.append(&mut more);
-            if comments.len() >= 100 {
-                break;
-            }
         }
         comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        comments.truncate(100);
         Ok(comments)
+    }
+}
+
+/// What the merge endpoint is sent. The title and message go by the names
+/// both Gitea and Forgejo read (`MergeTitleField`, `MergeMessageField`).
+fn merge_body(options: &MergeOptions) -> serde_json::Value {
+    let how = match options.method {
+        MergeMethod::Merge => "merge",
+        MergeMethod::Squash => "squash",
+        MergeMethod::Rebase => "rebase",
+    };
+    let mut body = json!({ "Do": how });
+    if options.writes_commit() {
+        if let Some(title) = options.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            body["MergeTitleField"] = json!(title.trim());
+        }
+        if let Some(message) = &options.message {
+            body["MergeMessageField"] = json!(message.trim());
+        }
+    }
+    // Left out, the repository's own default decides.
+    if options.delete_branch {
+        body["delete_branch_after_merge"] = json!(true);
+    }
+    if let Some(sha) = &options.expected_head {
+        body["head_commit_id"] = json!(sha);
+    }
+    body
+}
+
+/// Gitea's 409 for a `head_commit_id` that is no longer the head.
+fn head_moved(error: Error) -> Error {
+    match error {
+        Error::Rejected(message) if message.contains("head out of date") => Error::HeadMoved,
+        other => other,
     }
 }
 
@@ -530,7 +591,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
     ) -> BoxFuture<'a, Result<Vec<Comment>>> {
         Box::pin(async move {
             let comments: Vec<CommentBody> = self
-                .get(
+                .newest_pages(
                     token,
                     format!(
                         "{}/issues/{number}/comments?limit=100",
@@ -566,22 +627,18 @@ impl<C: HttpClient> Provider for Gitea<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>> {
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
-            let how = match method {
-                MergeMethod::Merge => "merge",
-                MergeMethod::Squash => "squash",
-                MergeMethod::Rebase => "rebase",
-            };
             self.send_json(
                 Request::post,
                 token,
                 format!("{}/pulls/{number}/merge", self.repo_url(full_name)?),
-                &json!({ "Do": how }),
+                &merge_body(options),
             )
-            .await?;
-            Ok(())
+            .await
+            .map_err(head_moved)?;
+            Ok(None)
         })
     }
 
@@ -1011,15 +1068,43 @@ impl<C: HttpClient> Provider for Gitea<C> {
     ) -> BoxFuture<'a, Result<Vec<TimelineEvent>>> {
         Box::pin(async move {
             let url = format!(
-                "{}/issues/{number}/timeline?limit=50",
+                "{}/issues/{number}/timeline?limit={PER_PAGE}",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let entries: Vec<TimelineEntry> = self.parse(&response.body)?;
+            let entries: Vec<TimelineEntry> = self.newest_pages(token, url).await?;
             Ok(entries
                 .into_iter()
                 .filter_map(TimelineEntry::into_event)
                 .collect())
+        })
+    }
+
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            // Gitea and Forgejo find only the pull request merged as this
+            // commit: its merge commit, or the commit a squash made.
+            let url = format!(
+                "{}/commits/{}/pull",
+                self.repo_url(full_name)?,
+                percent_encode(sha)
+            );
+            match self.send(Request::get(url), Some(token)).await {
+                Ok(response) => Ok(vec![
+                    self.parse::<Pull>(&response.body)?
+                        .into_pull_request(full_name),
+                ]),
+                Err(Error::NotFound) => Ok(Vec::new()),
+                Err(error) => Err(error),
+            }
         })
     }
 
@@ -1031,11 +1116,10 @@ impl<C: HttpClient> Provider for Gitea<C> {
     ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
         Box::pin(async move {
             let url = format!(
-                "{}/pulls/{number}/commits?limit=50",
+                "{}/pulls/{number}/commits?limit={PER_PAGE}",
                 self.repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let commits: Vec<HostCommit> = self.parse(&response.body)?;
+            let commits: Vec<HostCommit> = self.newest_pages(token, url).await?;
             Ok(commits.into_iter().map(HostCommit::into_commit).collect())
         })
     }
@@ -1145,6 +1229,16 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 )
                 .await?;
             }
+            // The base is the pull request's own field.
+            if let Some(base) = &edit.base {
+                self.send_json(
+                    Request::patch,
+                    token,
+                    format!("{}/pulls/{number}", self.repo_url(full_name)?),
+                    &json!({ "base": base }),
+                )
+                .await?;
+            }
             if let Some(labels) = &edit.labels {
                 // Labels are set by id.
                 let ids = self.label_ids(token, full_name, labels).await?;
@@ -1212,24 +1306,17 @@ impl<C: HttpClient> Provider for Gitea<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: Option<MergeMethod>,
+        options: Option<&'a MergeOptions>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!("{}/pulls/{number}/merge", self.repo_url(full_name)?);
-            match method {
-                Some(method) => {
-                    let how = match method {
-                        MergeMethod::Merge => "merge",
-                        MergeMethod::Squash => "squash",
-                        MergeMethod::Rebase => "rebase",
-                    };
-                    self.send_json(
-                        Request::post,
-                        token,
-                        url,
-                        &json!({ "Do": how, "merge_when_checks_succeed": true }),
-                    )
-                    .await?;
+            match options {
+                Some(options) => {
+                    let mut body = merge_body(options);
+                    body["merge_when_checks_succeed"] = json!(true);
+                    self.send_json(Request::post, token, url, &body)
+                        .await
+                        .map_err(head_moved)?;
                 }
                 None => {
                     self.send(Request::delete(url), Some(token)).await?;

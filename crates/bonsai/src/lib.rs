@@ -12,6 +12,7 @@ pub mod blame_view;
 pub mod branch_pull;
 pub mod changes;
 pub mod commands;
+pub mod commit_pulls;
 pub mod compare_view;
 pub mod composer;
 pub mod confirm;

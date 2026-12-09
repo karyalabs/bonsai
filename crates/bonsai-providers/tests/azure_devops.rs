@@ -5,8 +5,8 @@ mod recorded;
 
 use bonsai_providers::{
     AzureDevOps, CheckState, Error, FileChange, Involvement, ItemEdit, ItemKind, ItemQuery,
-    ItemState, LineTarget, MergeMethod, Method, NewIssue, NewPullRequest, Provider, ProviderKind,
-    RepositoryQuery, StateFilter, Verdict,
+    ItemState, LineTarget, MergeMethod, MergeOptions, Method, NewIssue, NewPullRequest, Provider,
+    ProviderKind, RepositoryQuery, StateFilter, Verdict,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json};
@@ -345,7 +345,8 @@ fn opens_completes_and_abandons() {
     assert_eq!(sent["targetRefName"], "refs/heads/main");
     assert_eq!(sent["isDraft"], true);
 
-    block_on(azure.merge_pull_request("pat", FULL, 23, MergeMethod::Squash)).unwrap();
+    block_on(azure.merge_pull_request("pat", FULL, 23, &MergeOptions::new(MergeMethod::Squash)))
+        .unwrap();
     let sent: serde_json::Value = serde_json::from_slice(&client.requests()[2].body).unwrap();
     assert_eq!(sent["status"], "completed");
     assert_eq!(sent["completionOptions"]["mergeStrategy"], "squash");
@@ -359,7 +360,7 @@ fn opens_completes_and_abandons() {
     assert_eq!(sent["status"], "abandoned");
 
     assert_eq!(
-        block_on(azure.merge_pull_request("pat", FULL, 25, MergeMethod::Merge)),
+        block_on(azure.merge_pull_request("pat", FULL, 25, &MergeOptions::new(MergeMethod::Merge))),
         Err(Error::Rejected("The merge has conflicts.".into()))
     );
     assert!(client.finished());
@@ -1182,7 +1183,13 @@ fn drafts_and_auto_completes_pull_requests() {
     };
     assert_eq!(body(0), serde_json::json!({ "isDraft": true }));
 
-    block_on(azure.set_auto_merge("pat", FULL, 22, Some(MergeMethod::Squash))).unwrap();
+    block_on(azure.set_auto_merge(
+        "pat",
+        FULL,
+        22,
+        Some(&MergeOptions::new(MergeMethod::Squash)),
+    ))
+    .unwrap();
     let sent = body(3);
     assert_eq!(
         sent["autoCompleteSetBy"]["id"],
@@ -1381,5 +1388,110 @@ fn queues_pipelines_and_edits_own_comments() {
         block_on(azure.edit_comment("pat", FULL, ItemKind::PullRequest, 22, "149", "x")),
         Err(Error::NotFound)
     ));
+    assert!(client.finished());
+}
+
+#[test]
+fn completes_with_a_message_keeping_the_pull_requests_own_options() {
+    let with_options = pull(23, "Tabs", "active", false).replace(
+        r#""mergeStatus":"succeeded""#,
+        r#""mergeStatus":"succeeded","completionOptions":{"transitionWorkItems":true,"mergeCommitMessage":"Old"}"#,
+    );
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &api("/pullRequests/23?api-version=7.1"),
+            json(200, &with_options),
+        ),
+        (
+            Method::Patch,
+            &api("/pullRequests/23?api-version=7.1"),
+            json(200, &pull(23, "Tabs", "completed", false)),
+        ),
+        (
+            Method::Get,
+            &api("/pullRequests/23?api-version=7.1"),
+            json(200, &with_options),
+        ),
+        (
+            Method::Patch,
+            &api("/pullRequests/23?api-version=7.1"),
+            json(200, &pull(23, "Tabs", "active", false)),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let head = "ae875f124fe5c625664fae12af26cc294ed1575f";
+    let options = MergeOptions {
+        method: MergeMethod::Squash,
+        title: Some("Merged PR 23: Tabs".into()),
+        message: Some("Adds tabs".into()),
+        delete_branch: true,
+        expected_head: Some(head.into()),
+    };
+    block_on(azure.merge_pull_request("pat", FULL, 23, &options)).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[1].body).unwrap();
+    assert_eq!(sent["lastMergeSourceCommit"]["commitId"], head);
+    let completion = &sent["completionOptions"];
+    assert_eq!(completion["mergeStrategy"], "squash");
+    assert_eq!(
+        completion["mergeCommitMessage"],
+        "Merged PR 23: Tabs\n\nAdds tabs"
+    );
+    assert_eq!(completion["deleteSourceBranch"], true);
+    assert_eq!(completion["transitionWorkItems"], true);
+
+    // Auto-complete takes the same options.
+    let auto = MergeOptions {
+        expected_head: None,
+        ..options.clone()
+    };
+    let client_me = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://dev.azure.com/fabrikam/_apis/connectionData",
+            json(200, ME),
+        ),
+        (
+            Method::Get,
+            &api("/pullRequests/23?api-version=7.1"),
+            json(200, &with_options),
+        ),
+        (
+            Method::Patch,
+            &api("/pullRequests/23?api-version=7.1"),
+            json(200, &pull(23, "Tabs", "active", false)),
+        ),
+    ]);
+    let azure_me = AzureDevOps::new(&client_me, "dev.azure.com");
+    block_on(azure_me.set_auto_merge("pat", FULL, 23, Some(&auto))).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client_me.requests()[2].body).unwrap();
+    assert_eq!(sent["completionOptions"]["deleteSourceBranch"], true);
+    assert_eq!(
+        sent["completionOptions"]["mergeCommitMessage"],
+        "Merged PR 23: Tabs\n\nAdds tabs"
+    );
+    assert_eq!(sent["completionOptions"]["transitionWorkItems"], true);
+    assert!(client_me.finished());
+
+    // A head that moved since is refused before anything is sent.
+    let moved = MergeOptions {
+        expected_head: Some("0000000".into()),
+        ..options
+    };
+    assert_eq!(
+        block_on(azure.merge_pull_request("pat", FULL, 23, &moved)),
+        Err(Error::HeadMoved)
+    );
+    // Retargeting names the new branch in full.
+    let base = ItemEdit {
+        base: Some("release".into()),
+        ..ItemEdit::default()
+    };
+    block_on(azure.edit_item("pat", FULL, ItemKind::PullRequest, 23, &base)).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[3].body).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!({ "targetRefName": "refs/heads/release" })
+    );
     assert!(client.finished());
 }

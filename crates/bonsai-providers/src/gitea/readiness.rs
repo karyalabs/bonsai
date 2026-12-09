@@ -36,7 +36,7 @@ impl<C: HttpClient> Gitea<C> {
         let protected = branch.as_ref().filter(|b| b.protected);
         let reviews: Vec<Review> = match protected {
             Some(_) => self
-                .get(token, format!("{repo}/pulls/{number}/reviews?limit=50"))
+                .newest_pages(token, format!("{repo}/pulls/{number}/reviews?limit=50"))
                 .await
                 .unwrap_or_default(),
             None => Vec::new(),

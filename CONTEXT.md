@@ -282,9 +282,19 @@ waiting for its vote); Open goes to one in a local clone. New Pull Request can a
 files the branch changes first), assign it, label it and put it in a
 milestone, as far as the provider allows; they are set right after it
 opens, and any that don't apply are named with Try Again.
+A commit's details in History name the pull requests that hold it (ones
+it is in or that merged it; on Gitea and Forgejo only the one merged as
+that commit), read once the selection rests on it; each opens in Pull
+Requests. Open Pull Request from Here in a commit's menu makes a branch at
+it, named from its title, pushes it and opens New Pull Request for it.
 The list's filter matches the loaded ones at once and, once typing
 pauses, searches the host for more of the same state (every host but Azure
 DevOps pull requests, which filter only what is loaded).
+Merging can set the commit's title and message (a squash starts as the
+title and `#number`) and delete the branch (never a fork's), and is only
+for the head commit shown: if the branch has moved on since, the host
+refuses and Bonsai reads the pull request again. Its base branch can be
+changed from the remote's branches in its header.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
 
 **Line comment**:

@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest,
-    NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, Workflow, form_encode,
-    oauth::Tokens, percent_encode,
+    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, MergeOptions, NewIssue,
+    NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict, Workflow,
+    form_encode, oauth::Tokens, percent_encode,
 };
 
 const HOST: &str = "bitbucket.org";
@@ -772,24 +772,46 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        method: MergeMethod,
-    ) -> BoxFuture<'a, Result<()>> {
+        options: &'a MergeOptions,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
-            let strategy = match method {
+            let url = format!("{}/pullrequests/{number}", repo_url(full_name)?);
+            // Bitbucket's merge takes no head commit, so it is checked
+            // first. Bitbucket gives a short hash.
+            if let Some(expected) = &options.expected_head {
+                let response = self.send(Request::get(url.clone()), Some(token)).await?;
+                let current: Value = parse(&response.body)?;
+                if let Some(hash) = current
+                    .pointer("/source/commit/hash")
+                    .and_then(Value::as_str)
+                    .filter(|h| !h.is_empty())
+                    && !(expected.starts_with(hash) || hash.starts_with(expected.as_str()))
+                {
+                    return Err(Error::HeadMoved);
+                }
+            }
+            let strategy = match options.method {
                 MergeMethod::Merge => "merge_commit",
                 MergeMethod::Squash => "squash",
                 MergeMethod::Rebase => "fast_forward",
             };
+            let mut body = json!({ "type": "pullrequest", "merge_strategy": strategy });
+            if options.writes_commit()
+                && let Some(message) = options.full_message()
+            {
+                body["message"] = json!(message);
+            }
+            // Left out, the pull request's own setting decides.
+            if options.delete_branch {
+                body["close_source_branch"] = json!(true);
+            }
             self.send(
-                Request::post(
-                    format!("{}/pullrequests/{number}/merge", repo_url(full_name)?),
-                    json!({ "merge_strategy": strategy }).to_string(),
-                )
-                .header("Content-Type", "application/json"),
+                Request::post(format!("{url}/merge"), body.to_string())
+                    .header("Content-Type", "application/json"),
                 Some(token),
             )
             .await?;
-            Ok(())
+            Ok(None)
         })
     }
 
@@ -1241,6 +1263,49 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
+    fn can_find_commit_pulls(&self) -> bool {
+        true
+    }
+
+    fn commit_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<PullRequest>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/commit/{}/pullrequests?pagelen={COMMIT_PULLS}",
+                repo_url(full_name)?,
+                percent_encode(sha)
+            );
+            let found: Values<PullId> = match self.send(Request::get(url), Some(token)).await {
+                // 202: Bitbucket is still indexing the repository's pull
+                // request commits, and has nothing to list yet.
+                Ok(response) if response.status == 202 => return Ok(Vec::new()),
+                Ok(response) => parse(&response.body)?,
+                // Also what Bitbucket answers before it has indexed the
+                // repository's pull request commits.
+                Err(Error::NotFound) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            };
+            // The list names each pull request by its id, title and links
+            // alone, so each is read for its state and branches.
+            let mut pulls = Vec::new();
+            for PullId { id } in found.values.into_iter().take(COMMIT_PULLS) {
+                let url = format!("{}/pullrequests/{id}", repo_url(full_name)?);
+                match self.send(Request::get(url), Some(token)).await {
+                    Ok(response) => {
+                        pulls.push(parse::<Pull>(&response.body)?.into_pull_request(full_name));
+                    }
+                    Err(Error::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(pulls)
+        })
+    }
+
     fn pull_commits<'a>(
         &'a self,
         token: &'a str,
@@ -1672,6 +1737,12 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             if let Some(text) = &edit.body {
                 fields.insert("description".to_owned(), json!(text));
             }
+            if let Some(base) = &edit.base {
+                fields.insert(
+                    "destination".to_owned(),
+                    json!({ "branch": { "name": base } }),
+                );
+            }
             if fields.is_empty() {
                 return Ok(());
             }
@@ -1873,6 +1944,15 @@ struct Endpoint {
     branch: Branch,
     commit: Option<CommitHash>,
     repository: Option<FullName>,
+}
+
+/// How many of the pull requests that hold a commit are read.
+const COMMIT_PULLS: usize = 10;
+
+/// A pull request as the list of those that hold a commit names it.
+#[derive(Deserialize)]
+struct PullId {
+    id: u64,
 }
 
 #[derive(Deserialize)]

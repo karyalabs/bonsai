@@ -48,8 +48,10 @@ use crate::{
 };
 
 mod merge_blockers;
+mod merge_options;
 mod search;
 
+pub use merge_options::{MergeMessage, MergedHere};
 pub use search::SearchStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +109,9 @@ pub enum HostedEvent {
         head: String,
         reviewed_at: Option<SystemTime>,
     },
+    /// Open Clean Up Branches, after switching away from a branch that
+    /// merged.
+    CleanUpBranches,
 }
 
 /// The pull request or issue a link to `home`'s pages names: its number,
@@ -378,6 +383,24 @@ pub fn read_session(
     Some((target.full_name, api, provider))
 }
 
+/// Whether the repository has a remote on a host Bonsai reads, with an
+/// account for it or not.
+#[must_use]
+pub fn has_hosted_remote(snapshot: Option<&Snapshot>) -> bool {
+    availability(snapshot, &[]) != Availability::NoRemote
+}
+
+/// Whether the repository has a hosted remote and an account on its host,
+/// so pull requests can be opened for it.
+#[must_use]
+pub fn has_hosted_account(snapshot: Option<&Snapshot>, env: &HostedEnv) -> bool {
+    let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+    matches!(
+        availability(snapshot, accounts.list()),
+        Availability::Ready(_)
+    )
+}
+
 /// The host of this repository's hosted remote when no account is
 /// connected for it, such as `github.com`: the pages that read the host
 /// have nothing to show until one is.
@@ -582,6 +605,24 @@ fn state_label(state: ItemState) -> &'static str {
         ItemState::Merged => "Merged",
         ItemState::Closed => "Closed",
     }
+}
+
+/// How a pull request's state reads, such as "Merged".
+#[must_use]
+pub fn pull_state_label(state: ItemState) -> &'static str {
+    state_label(state)
+}
+
+/// The icon Pull Requests marks a pull request in `state` with.
+#[must_use]
+pub fn pull_state_icon(state: ItemState) -> LucideIcon {
+    state_icon(HostedKind::PullRequests, state)
+}
+
+/// The color Pull Requests marks a pull request in `state` with.
+#[must_use]
+pub fn pull_state_color(state: ItemState, cx: &App) -> gpui_kit::Hsla {
+    state_color(state, cx)
 }
 
 fn state_icon(kind: HostedKind, state: ItemState) -> LucideIcon {
@@ -870,6 +911,20 @@ pub struct HostedView {
     /// What a pull request's detail shows below its description.
     section: DetailSection,
     merge_method: MergeMethod,
+    /// The commit message being written for a merge.
+    merge_message: Option<MergeMessage>,
+    /// Whether merging deletes the pull request's branch.
+    branch_after_merge: merge_options::AfterMerge,
+    /// The branch that merged while checked out here.
+    merged_here: Option<MergedHere>,
+    /// The switch away from a merged branch, after which Clean Up
+    /// Branches opens.
+    clean_up_after: Option<SharedString>,
+    /// The branches the selected pull request can be moved onto.
+    base_menu: Entity<MenuState>,
+    base_menu_for: Option<(u64, String, Vec<String>)>,
+    /// The pull request whose base is being changed.
+    setting_base: Option<u64>,
     /// The pull request being merged.
     merging: Option<u64>,
     /// What merging the selected pull request would meet, worked out from
@@ -1456,6 +1511,7 @@ impl HostedView {
         let reviewers_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let assignees_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let milestone_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
+        let base_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let open_after: Arc<Mutex<Option<(SharedString, PathBuf)>>> = Arc::default();
         let model_events = cx.subscribe(&model, {
             let open_after = open_after.clone();
@@ -1468,6 +1524,7 @@ impl HostedView {
                     }
                     return;
                 };
+                this.operation_finished(name, error.is_some(), cx);
                 let Ok(mut slot) = open_after.lock() else {
                     return;
                 };
@@ -1533,6 +1590,13 @@ impl HostedView {
             commits: std::collections::HashMap::new(),
             section: DetailSection::Conversation,
             merge_method: MergeMethod::Merge,
+            merge_message: None,
+            branch_after_merge: merge_options::AfterMerge::KeepBranch,
+            merged_here: None,
+            clean_up_after: None,
+            base_menu,
+            base_menu_for: None,
+            setting_base: None,
             merging: None,
             merge_preview: None,
             merge_preview_task: None,
@@ -1610,6 +1674,12 @@ impl HostedView {
         }
     }
 
+    /// The selected pull request or issue's number, listed yet or not.
+    #[must_use]
+    pub fn selected_number(&self) -> Option<u64> {
+        self.selected
+    }
+
     #[must_use]
     pub fn selected(&self) -> Option<&Item> {
         self.item(self.selected?)
@@ -1656,6 +1726,11 @@ impl HostedView {
             self.relist();
             self.started = true;
             self.selected = None;
+            // These go by number, which another repository's pull
+            // requests share.
+            self.merge_message = None;
+            self.merged_here = None;
+            self.base_menu_for = None;
             self.reload(cx);
         } else if let Some(number) = self.selected {
             // Shown again: its merge may have moved on meanwhile.
@@ -4589,6 +4664,7 @@ impl HostedView {
             body: (body != item.body.trim_end()).then_some(body),
             labels: (names.iter().map(String::as_str).collect::<Vec<_>>() != old)
                 .then(|| names.clone()),
+            base: None,
         };
         if edit == ItemEdit::default() {
             self.editing = None;
@@ -4829,13 +4905,20 @@ impl HostedView {
                 return;
             }
         };
-        let method = on.then_some(self.merge_method);
+        let options = self
+            .selected()
+            .filter(|_| on)
+            .map(|item| self.merge_options(item, cx));
+        // No options would turn it off.
+        if on && options.is_none() {
+            return;
+        }
         self.setting_auto_merge = Some(number);
         self.action_error = None;
         cx.notify();
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider
-                .set_auto_merge(&api, &target.full_name, number, method)
+                .set_auto_merge(&api, &target.full_name, number, options.as_ref())
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.setting_auto_merge = None;
@@ -4845,7 +4928,12 @@ impl HostedView {
                             pull.auto_merge = on;
                         }
                     }
-                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                    Err(error) => {
+                        if matches!(error, bonsai_providers::Error::HeadMoved) {
+                            this.refresh_pull(number, cx);
+                        }
+                        this.action_error = Some((number, error.to_string().into()));
+                    }
                 }
                 cx.notify();
             });
@@ -4870,17 +4958,30 @@ impl HostedView {
             }
         };
         let number = item.number;
-        let method = self.merge_method;
+        let options = self.merge_options(&item, cx);
+        // A branch deleted on the host goes from here too, so Clean Up
+        // Branches sees it gone.
+        let prune = options.delete_branch;
         self.merging = Some(number);
         self.action_error = None;
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider
-                .merge_pull_request(&api, &target.full_name, number, method)
+                .merge_pull_request(&api, &target.full_name, number, &options)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.merging = None;
+                let (result, note) = match result {
+                    Ok(note) => (Ok(()), note),
+                    Err(error) => (Err(error), None),
+                };
+                this.after_merge(number, &result, cx);
                 match result {
                     Ok(()) => {
+                        // Merged, but something around it didn't happen,
+                        // such as deleting the branch.
+                        if let Some(note) = note {
+                            this.action_error = Some((number, note.into()));
+                        }
                         if let Some(item) = this.item_mut(number) {
                             item.state = ItemState::Merged;
                         }
@@ -4892,7 +4993,7 @@ impl HostedView {
                                 move |repository, progress, cancel| {
                                     repository.fetch(
                                         Some(&remote),
-                                        false,
+                                        prune,
                                         Some(progress),
                                         Some(cancel),
                                     )
@@ -5849,6 +5950,8 @@ impl HostedView {
         });
         let to_draft = view.clone();
         let mergeable = item.pull.is_some() && item.state == ItemState::Open;
+        let base_menu = (mergeable && this.session().is_ok()).then(|| this.base_menu.clone());
+        let setting_base = this.setting_base();
         let merging = this.merging == Some(item.number);
         let merge_method = this.merge_method;
         let action_error = this
@@ -5908,6 +6011,11 @@ impl HostedView {
             merge_blockers::offers_auto_merge(readiness.as_ref(), checks_pending);
         let is_queue = queue_label.is_some();
         let blockers_box = merge_blockers::render(view, &item, cx);
+        // A merge queue takes neither a commit message nor a branch to
+        // delete: it merges as the repository says.
+        let merge_options =
+            (mergeable && !is_queue).then(|| merge_options::render(view, &item, cx));
+        let merged_here = merge_options::render_merged_here(view, &item, cx);
         let updating_branch = this.updating_branch == Some(item.number);
         let can_update_branch = this.can_update_branch();
         let behind_row =
@@ -5964,13 +6072,16 @@ impl HostedView {
                 );
             }
             let on_method = view.clone();
-            let group = group.on_change(move |next, _, cx| {
+            let group = group.on_change(move |next, window, cx| {
                 if let Some((method, _, _)) = next
                     .first()
                     .and_then(|i| i.parse::<usize>().ok())
                     .and_then(|i| MERGE_METHODS.get(i))
                 {
-                    on_method.update(cx, |this, cx| this.set_merge_method(*method, cx));
+                    on_method.update(cx, |this, cx| {
+                        this.set_merge_method(*method, cx);
+                        this.refill_merge_message(window, cx);
+                    });
                 }
             });
             let label = admin_label.unwrap_or_else(|| {
@@ -6088,6 +6199,7 @@ impl HostedView {
                         .when(!is_queue, |row| row.child(group))
                         .child(merge_button),
                 )
+                .children(merge_options)
         });
         let conversation = match this.conversation(item.number) {
             None | Some(Conversation::Loading) => div()
@@ -6235,6 +6347,36 @@ impl HostedView {
                     Some(fork) => format!("{fork}:{}", pull.head),
                     None => pull.head.clone(),
                 };
+                let style = theme.clone();
+                // Another base for an open pull request, from the remote's
+                // branches.
+                let base_picker = match (base_menu.clone(), setting_base) {
+                    (_, true) => Some(
+                        div()
+                            .text_color(c.muted_foreground)
+                            .child("Saving…")
+                            .into_any_element(),
+                    ),
+                    (Some(menu), false) => Some(
+                        Menu::new(&menu, "Change base branch")
+                            .trigger_style_with(move |button| {
+                                style_button(
+                                    button,
+                                    false,
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::IconSm,
+                                    &style,
+                                )
+                            })
+                            .trigger(
+                                lucide(LucideIcon::ChevronDown)
+                                    .size(px(14.))
+                                    .text_color(c.muted_foreground),
+                            )
+                            .into_any_element(),
+                    ),
+                    (None, false) => None,
+                };
                 this.child(
                     div()
                         .flex()
@@ -6248,7 +6390,8 @@ impl HostedView {
                                 .size(px(12.))
                                 .text_color(c.muted_foreground),
                         )
-                        .child(branch_chip(pull.base, cx)),
+                        .child(branch_chip(pull.base, cx))
+                        .children(base_picker),
                 )
             })
             .when(!item.labels.is_empty() && !editing, |this| {
@@ -6454,6 +6597,7 @@ impl HostedView {
             .children(behind_row)
             .children(blockers_box)
             .children(merge_row)
+            .children(merged_here)
             .when_some(action_error, |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
             })
@@ -8478,19 +8622,13 @@ fn suggested_change(comment: &LineComment) -> Option<SuggestedChange> {
 /// A branch name for work on an issue, such as `42-crash-on-empty-repo`:
 /// its number, then its title's first few words in lowercase.
 fn issue_branch(number: u64, title: &str) -> String {
-    let mut name = number.to_string();
-    for word in title
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .take(6)
-    {
-        if name.len() + word.len() > 48 {
-            break;
-        }
-        name.push('-');
-        name.push_str(&word.to_ascii_lowercase());
+    let number = number.to_string();
+    let words = crate::refs::branch_name_from_title(title, 48 - number.len());
+    if words.is_empty() {
+        number
+    } else {
+        format!("{number}-{words}")
     }
-    name
 }
 
 /// `folder`, or the first of `folder-2`, `folder-3`… that doesn't exist yet.
@@ -8562,6 +8700,7 @@ impl Render for HostedView {
         self.update_reviewers_menu(cx);
         self.update_assignees_menu(cx);
         self.update_milestone_menu(cx);
+        self.update_base_menu(cx);
         self.ensure_composer(window, cx);
         self.swap_unsent(window, cx);
         let search = self.ensure_search(window, cx);
