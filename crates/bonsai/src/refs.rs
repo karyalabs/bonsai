@@ -43,6 +43,12 @@ pub enum RefDialog {
     CreateBranch {
         start: Option<String>,
     },
+    /// A new branch at commit `start`, named from its `summary`, then New
+    /// Pull Request for it.
+    PullFromHere {
+        start: String,
+        summary: String,
+    },
     RenameBranch {
         name: String,
     },
@@ -192,6 +198,28 @@ impl Render for DraggedBranch {
     }
 }
 
+/// A branch name made from a title, such as `fix-the-sync-bar` for "Fix
+/// the sync bar": its first six words in lowercase, joined by hyphens,
+/// within `max` characters.
+#[must_use]
+pub fn branch_name_from_title(title: &str, max: usize) -> String {
+    let mut name = String::new();
+    for word in title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(6)
+    {
+        if !name.is_empty() && name.len() + 1 + word.len() > max {
+            break;
+        }
+        if !name.is_empty() {
+            name.push('-');
+        }
+        name.push_str(&word.to_ascii_lowercase());
+    }
+    name
+}
+
 /// What the panel asks its owner to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefsEvent {
@@ -207,6 +235,9 @@ pub enum RefsEvent {
     CreateRelease(String),
     /// Show this pull request in Pull Requests.
     ShowPullRequest(u64),
+    /// Push this new branch and open New Pull Request for it, titled
+    /// `title`.
+    CreatePullRequest { branch: String, title: String },
 }
 
 /// Something to switch to.
@@ -406,6 +437,9 @@ pub struct RefsPanel {
     follow_up: Arc<Mutex<Option<RefDialog>>>,
     /// A worktree to open once the operation creating it succeeds.
     open_after: Arc<Mutex<Option<PathBuf>>>,
+    /// The operation creating a branch for a pull request, by name, then
+    /// the branch and the pull request's title.
+    pull_after: Option<(SharedString, String, String)>,
     inputs: Option<Inputs>,
     checkout_new: bool,
     /// What a new branch starts with.
@@ -541,7 +575,16 @@ impl RefsPanel {
             if let RepositoryEvent::SnapshotChanged = event {
                 this.update_lookups(cx);
             }
-            if let RepositoryEvent::OperationFinished { error, .. } = event {
+            if let RepositoryEvent::OperationFinished { name, error, .. } = event {
+                if this
+                    .pull_after
+                    .as_ref()
+                    .is_some_and(|(operation, ..)| operation == name)
+                    && let Some((_, branch, title)) = this.pull_after.take()
+                    && error.is_none()
+                {
+                    cx.emit(RefsEvent::CreatePullRequest { branch, title });
+                }
                 let next = this.follow_up.lock().ok().and_then(|mut slot| slot.take());
                 if let Some(next) = next {
                     this.show(next, cx);
@@ -565,6 +608,7 @@ impl RefsPanel {
             open_requested: false,
             follow_up: Arc::new(Mutex::new(None)),
             open_after: Arc::new(Mutex::new(None)),
+            pull_after: None,
             inputs: None,
             checkout_new: true,
             new_history: NewHistory::Continue,
@@ -1532,6 +1576,10 @@ impl RefsPanel {
                 | RefDialog::CreateTag { .. }
                 | RefDialog::StashBranch { .. },
             ) => is_valid_ref_name(&self.name_value(cx)),
+            Some(RefDialog::PullFromHere { .. }) => {
+                let name = self.name_value(cx);
+                is_valid_ref_name(&name) && !self.lookups.local_branches.contains(&name)
+            }
             Some(RefDialog::RenameBranch { name } | RefDialog::RenameRemote { name }) => {
                 let new = self.name_value(cx);
                 is_valid_ref_name(&new) && new != *name
@@ -1742,6 +1790,16 @@ impl RefsPanel {
                         NewHistory::Empty => repository.create_orphan_branch(&value, false),
                         NewHistory::KeepFiles => repository.create_orphan_branch(&value, true),
                     },
+                    cx,
+                );
+            }
+            RefDialog::PullFromHere { start, summary } => {
+                let label: SharedString = format!("Create branch {value}").into();
+                self.pull_after = Some((label.clone(), value.clone(), summary));
+                let branch = value;
+                self.run(
+                    label.to_string(),
+                    move |repository| repository.create_branch(&branch, Some(&start), false),
                     cx,
                 );
             }
@@ -1994,6 +2052,9 @@ impl RefsPanel {
             Some(RefDialog::AddWorktree {
                 branch: Some(branch),
             }) => (branch.clone(), String::new()),
+            Some(RefDialog::PullFromHere { summary, .. }) => {
+                (branch_name_from_title(summary, 50), String::new())
+            }
             _ => (String::new(), String::new()),
         };
         for input in [
@@ -2899,6 +2960,17 @@ impl RefsPanel {
                     false,
                 )
             }
+            RefDialog::PullFromHere { start, .. } => {
+                let short: String = start.chars().take(7).collect();
+                (
+                    "Open Pull Request from Here".to_owned(),
+                    format!(
+                        "A new branch starts at {short}. It's pushed, then New Pull Request opens for it. You stay on {current}."
+                    ),
+                    "Create and Push",
+                    false,
+                )
+            }
             RefDialog::StashBranch { message, .. } => (
                 "New Branch from Stash".to_owned(),
                 format!(
@@ -3161,6 +3233,7 @@ impl RefsPanel {
         let with_name = matches!(
             open,
             RefDialog::CreateBranch { .. }
+                | RefDialog::PullFromHere { .. }
                 | RefDialog::StashBranch { .. }
                 | RefDialog::RenameBranch { .. }
                 | RefDialog::CreateTag { .. }
@@ -3174,6 +3247,8 @@ impl RefsPanel {
         );
         let name_value = self.name_value(cx);
         let invalid = with_name && !name_value.is_empty() && !is_valid_ref_name(&name_value);
+        let taken = matches!(open, RefDialog::PullFromHere { .. })
+            && self.lookups.local_branches.contains(&name_value);
         let can_confirm = self.can_confirm(cx);
         let inputs = self
             .inputs
@@ -3246,6 +3321,14 @@ impl RefsPanel {
                                     .text_xs()
                                     .text_color(c.destructive)
                                     .child("Names can't contain spaces, `..`, or ~ ^ : ? * [ \\."),
+                            )
+                        })
+                        .when(taken, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.destructive)
+                                    .child("A branch with this name already exists."),
                             )
                         })
                         .when(matches!(open, RefDialog::CreateTag { .. }), |this| {
@@ -4505,6 +4588,25 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     use super::*;
+
+    #[test]
+    fn names_a_branch_after_a_commit_title() {
+        let name = |title| branch_name_from_title(title, 50);
+        assert_eq!(name("Fix the sync bar"), "fix-the-sync-bar");
+        assert_eq!(
+            name("feat(api): Add `push --force` (#12)"),
+            "feat-api-add-push-force-12"
+        );
+        assert_eq!(name("  ...  "), "");
+        assert_eq!(
+            name("Read every account's inbox in the background"),
+            "read-every-account-s-inbox-in"
+        );
+        assert_eq!(
+            branch_name_from_title("Internationalization everywhere", 25),
+            "internationalization"
+        );
+    }
 
     fn worktree(path: &Path, branch: Option<&str>) -> Worktree {
         Worktree {

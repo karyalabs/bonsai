@@ -18,7 +18,7 @@ use bonsai_providers::CheckState;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, ElementId, Entity, EventEmitter, IntoElement,
-    ParentElement as _, Render, SharedString, Styled, Subscription, Task, Window, div,
+    ParentElement as _, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -26,6 +26,7 @@ use crate::{
     activity_panel::ago,
     avatar::avatar,
     blame_view::short_ago,
+    commit_pulls::CommitPulls,
     hosted::{HostedEnv, check_icon, read_session},
     refs::{Checkout, RefDialog, RefsPanel},
     repository::{RepositoryEvent, RepositoryModel},
@@ -73,6 +74,8 @@ pub enum HistoryEvent {
     ShowChanges,
     /// Show this diff in Changes, with this title.
     ShowDiff(bonsai_git::DiffTarget, SharedString),
+    /// Show this pull request, which holds a commit, in Pull Requests.
+    ShowPullRequest(u64),
 }
 
 /// An interactive rebase to plan: the commits after `base` (`None`: every
@@ -686,6 +689,8 @@ pub struct HistoryView {
     /// The unpushed commits, for the loaded page count and refs they were
     /// worked out for.
     unpushed: Option<(usize, String, Rc<HashSet<Oid>>)>,
+    /// The pull requests that hold each commit, for the menu.
+    commit_pulls: Option<Entity<CommitPulls>>,
 }
 
 /// How long CI marks stand before they are read again.
@@ -875,6 +880,7 @@ impl HistoryView {
             ci_read_at: None,
             ci_task: None,
             unpushed: None,
+            commit_pulls: None,
         }
     }
 
@@ -883,6 +889,14 @@ impl HistoryView {
         self.hosted = Some(env);
         self.ci_read_at = None;
         self.read_ci(true, cx);
+    }
+
+    /// Offers the pull requests that hold the selected commit in its menu,
+    /// as they are found.
+    pub fn set_commit_pulls(&mut self, pulls: Entity<CommitPulls>, cx: &mut Context<Self>) {
+        self.subscriptions
+            .push(cx.observe(&pulls, |this, _, cx| this.rebuild_menu(cx)));
+        self.commit_pulls = Some(pulls);
     }
 
     /// How CI went on `oid`, when it ran among the repository's latest runs.
@@ -2241,6 +2255,7 @@ impl HistoryView {
                     })
                 })),
         ];
+        items.extend(self.pull_items(&commit, &this, cx));
         items.extend(crate::custom_commands::submenu(
             crate::custom_commands::CommandTarget::Commit,
             &crate::custom_commands::CommandSubject::Commit(oid.as_str().to_owned()),
@@ -2375,6 +2390,80 @@ impl HistoryView {
             );
         }
         self.menu.update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// For a repository with a hosted remote: the pull requests that hold
+    /// `commit`, as far as they're found, and Open Pull Request from Here.
+    fn pull_items(
+        &self,
+        commit: &CommitInfo,
+        this: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> Vec<MenuItem> {
+        if !crate::hosted::has_hosted_remote(self.model.read(cx).snapshot()) {
+            return Vec::new();
+        }
+        let sha = commit.oid.as_str().to_owned();
+        let pulls = self.commit_pulls.as_ref().map_or_else(Vec::new, |pulls| {
+            pulls.update(cx, |pulls, cx| pulls.request(&sha, cx));
+            pulls.read(cx).pulls(&sha).to_vec()
+        });
+        let show = |id: SharedString, label: String, number: u64| {
+            let this = this.clone();
+            MenuItem::new(id, label).on_click(move |_, _, cx| {
+                let _ = this.update(cx, |_, cx| cx.emit(HistoryEvent::ShowPullRequest(number)));
+            })
+        };
+        let mut items = vec![MenuItem::separator()];
+        match pulls.as_slice() {
+            [] => {}
+            [pull] => items.push(
+                show(
+                    "history.pull".into(),
+                    format!("Show Pull Request #{}", pull.number),
+                    pull.number,
+                )
+                .icon(crate::hosted::pull_state_icon(pull.state))
+                .description(pull.title.clone()),
+            ),
+            several => items.push(
+                MenuItem::submenu(
+                    "history.pulls",
+                    "Show Pull Request",
+                    several
+                        .iter()
+                        .map(|pull| {
+                            show(
+                                format!("history.pull.{}", pull.number).into(),
+                                format!("#{} {}", pull.number, pull.title),
+                                pull.number,
+                            )
+                            .icon(crate::hosted::pull_state_icon(pull.state))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .icon(LucideIcon::GitPullRequest),
+            ),
+        }
+        let refs = self.refs.downgrade();
+        let start = sha.clone();
+        let summary = commit.summary.clone();
+        items.push(
+            MenuItem::new("history.pull-from-here", "Open Pull Request from Here…")
+                .icon(LucideIcon::GitPullRequestCreate)
+                .on_click(move |_, _, cx| {
+                    let _ = refs.update(cx, |refs, cx| {
+                        refs.show(
+                            RefDialog::PullFromHere {
+                                start: start.clone(),
+                                summary: summary.clone(),
+                            },
+                            cx,
+                        );
+                    });
+                }),
+        );
+        items
     }
 
     fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {

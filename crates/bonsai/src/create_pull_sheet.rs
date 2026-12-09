@@ -399,6 +399,9 @@ pub struct CreatePullSheet {
     error: Option<SharedString>,
     /// The push queued before creating, by its operation name.
     push: Option<SharedString>,
+    /// Whether the pull request is created once the push succeeds: not
+    /// for a branch pushed as the sheet opens.
+    create_after_push: bool,
     /// Which extras this provider can set, what is chosen, and what can be
     /// chosen from.
     pickers: Pickers,
@@ -424,19 +427,23 @@ pub struct CreatePullSheet {
 impl EventEmitter<CreatePullEvent> for CreatePullSheet {}
 
 impl CreatePullSheet {
+    /// For the current branch, or for `start`'s branch (titled with its
+    /// title) when given, such as one made from a commit in History.
     pub fn new(
         model: Entity<RepositoryModel>,
         target: Target,
         accounts: &Accounts,
         client: Arc<dyn HttpClient>,
+        start: Option<(String, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let snapshot = model.read(cx).snapshot().cloned();
-        let head = match snapshot.as_ref().map(|s| &s.head) {
+        let (start, start_title) = start.unzip();
+        let head = start.or_else(|| match snapshot.as_ref().map(|s| &s.head) {
             Some(Head::Branch { name, oid: Some(_) }) => Some(name.clone()),
             _ => None,
-        };
+        });
         let base_name = match (&snapshot, &head) {
             (Some(snapshot), Some(head)) => default_base(snapshot, &target.remote, head),
             _ => "main".to_owned(),
@@ -449,7 +456,9 @@ impl CreatePullSheet {
         let title = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("Title");
             input.set_value(
-                head.as_deref().map_or_default(title_from_branch),
+                start_title
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| head.as_deref().map_or_default(title_from_branch)),
                 window,
                 cx,
             );
@@ -483,7 +492,11 @@ impl CreatePullSheet {
                 {
                     this.push = None;
                     match error {
-                        None => this.create(cx),
+                        None if this.create_after_push => this.create(cx),
+                        None => {
+                            this.phase = Phase::Form;
+                            cx.notify();
+                        }
                         Some(error) => {
                             this.error = Some(error.clone());
                             this.phase = Phase::Form;
@@ -520,6 +533,7 @@ impl CreatePullSheet {
             phase: Phase::Form,
             error: None,
             push: None,
+            create_after_push: true,
             pickers,
             extras: Extras::default(),
             candidates: None,
@@ -1131,8 +1145,24 @@ impl CreatePullSheet {
             self.create(cx);
             return;
         }
+        self.queue_push(remote, head, true, cx);
+    }
+
+    /// Pushes the branch now, with its upstream set, without creating the
+    /// pull request: for a branch made to open one from. The form waits
+    /// until the push is done.
+    pub fn push_now(&mut self, cx: &mut Context<Self>) {
+        let Some(head) = self.head.clone() else {
+            return;
+        };
+        let remote = self.head_remote(cx).0;
+        self.queue_push(remote, head, false, cx);
+    }
+
+    fn queue_push(&mut self, remote: String, head: String, create: bool, cx: &mut Context<Self>) {
         let name: SharedString = format!("Push {head}").into();
         self.push = Some(name.clone());
+        self.create_after_push = create;
         self.phase = Phase::Pushing;
         self.model.update(cx, |model, cx| {
             model.run_network(

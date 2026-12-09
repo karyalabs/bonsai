@@ -50,6 +50,7 @@ use crate::{
     branch_pull::BranchPull,
     changes::{ChangesEvent, ChangesView},
     commands,
+    commit_pulls::CommitPulls,
     compare_view::{CompareEvent, CompareView, SinceReview},
     conflict_view::ConflictView,
     create_pull_sheet::{CreatePullEvent, CreatePullSheet},
@@ -166,6 +167,8 @@ struct RepositoryTab {
     insights: Entity<InsightsView>,
     compare: Entity<CompareView>,
     conflict: Entity<ConflictView>,
+    /// The pull requests that hold commits, for History and its details.
+    commit_pulls: Entity<CommitPulls>,
     /// Built the first time their section opens.
     pulls: Option<(Entity<HostedView>, Subscription)>,
     issues: Option<(Entity<HostedView>, Subscription)>,
@@ -245,6 +248,9 @@ pub struct Workspace {
     publish: Option<(Entity<PublishSheet>, Subscription)>,
     create_pull_handle: DialogHandle,
     create_pull: Option<(Entity<CreatePullSheet>, Subscription)>,
+    /// The branch and title the next New Pull Request opens for, instead
+    /// of the current branch: one made from a commit in History.
+    create_pull_request_for: Option<(String, String)>,
     new_issue_handle: DialogHandle,
     new_issue: Option<(Entity<NewIssueSheet>, Subscription)>,
     /// The Welcome screen's remote repositories, built on first show and
@@ -370,6 +376,7 @@ impl Workspace {
             publish: None,
             create_pull_handle: DialogHandle::new(false),
             create_pull: None,
+            create_pull_request_for: None,
             new_issue_handle: DialogHandle::new(false),
             new_issue: None,
             remote_browser: None,
@@ -548,9 +555,15 @@ impl Workspace {
                 changes.set_hosted_env(hosted_env.clone(), cx);
                 changes
             });
+            let commit_pulls = cx.new(|cx| {
+                let mut pulls = CommitPulls::new(model.clone());
+                pulls.set_hosted_env(hosted_env.clone(), cx);
+                pulls
+            });
             let diff = cx.new(|cx| {
                 let mut diff = DiffPane::new(model.clone(), cx);
                 diff.set_hosted_env(hosted_env.clone());
+                diff.set_commit_pulls(commit_pulls.clone(), cx);
                 diff
             });
             let branch_pull = cx.new(|cx| {
@@ -621,6 +634,7 @@ impl Workspace {
             let history = cx.new(|cx| {
                 let mut history = HistoryView::new(model.clone(), refs.clone(), cx);
                 history.set_hosted_env(self.hosted_env(), cx);
+                history.set_commit_pulls(commit_pulls.clone(), cx);
                 history
             });
             let diff_target = diff.downgrade();
@@ -644,6 +658,10 @@ impl Workspace {
                         }
                         HistoryEvent::ShowChanges => {
                             this.set_section(Section::Changes, cx);
+                            return;
+                        }
+                        HistoryEvent::ShowPullRequest(number) => {
+                            this.show_branch_pull(*number, cx);
                             return;
                         }
                         HistoryEvent::ShowDiff(target, title) => {
@@ -707,6 +725,10 @@ impl Workspace {
                         RefsEvent::ShowPullRequest(number) => {
                             this.show_branch_pull(*number, cx);
                         }
+                        RefsEvent::CreatePullRequest { branch, title } => {
+                            this.create_pull_request_for = Some((branch.clone(), title.clone()));
+                            this.sheet_request = Some(SheetRequest::CreatePull);
+                        }
                     }
                     cx.notify();
                 });
@@ -725,6 +747,10 @@ impl Workspace {
                     DiffPaneEvent::SearchHistory(search) => {
                         let _ =
                             history_target.update(cx, |history, cx| history.search_for(search, cx));
+                    }
+                    DiffPaneEvent::ShowPullRequest(number) => {
+                        this.show_branch_pull(*number, cx);
+                        return;
                     }
                 }
                 this.set_section(Section::History, cx);
@@ -849,6 +875,7 @@ impl Workspace {
                 insights,
                 compare,
                 conflict,
+                commit_pulls,
                 pulls: None,
                 issues: None,
                 runs: None,
@@ -2822,6 +2849,9 @@ impl Workspace {
     /// Opens New Pull Request for the active repository's hosted remote,
     /// showing Pull Requests behind it.
     pub fn show_create_pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A branch just made from a commit in History is pushed as the
+        // sheet opens.
+        let start = self.create_pull_request_for.take();
         if self.welcome || self.tabs.is_empty() {
             return;
         }
@@ -2836,8 +2866,21 @@ impl Workspace {
         let env = self.hosted_env();
         let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
         let model = self.tabs[self.active].model.clone();
+        let push = start.is_some();
         let sheet = cx.new(|cx| {
-            CreatePullSheet::new(model, target, &accounts, env.client.clone(), window, cx)
+            let mut sheet = CreatePullSheet::new(
+                model,
+                target,
+                &accounts,
+                env.client.clone(),
+                start,
+                window,
+                cx,
+            );
+            if push {
+                sheet.push_now(cx);
+            }
+            sheet
         });
         let list = view.downgrade();
         let events = cx.subscribe_in(
@@ -3419,6 +3462,8 @@ impl Workspace {
                 .update(cx, |changes, cx| changes.set_hosted_env(env.clone(), cx));
             tab.history
                 .update(cx, |history, cx| history.set_hosted_env(env.clone(), cx));
+            tab.commit_pulls
+                .update(cx, |pulls, cx| pulls.set_hosted_env(env.clone(), cx));
         }
         self.hosted_env = Some(env);
     }

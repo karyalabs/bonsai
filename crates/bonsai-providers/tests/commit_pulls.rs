@@ -74,7 +74,7 @@ fn github_finds_none_for_a_commit_it_hasnt_seen() {
         ),
     )]);
     let list = block_on(GitHub::new(&client).commit_pull_requests("t", "ada/engine", SHA)).unwrap();
-    assert!(list.is_empty());
+    assert_eq!(list, Vec::new());
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn gitlab_finds_none_for_an_unknown_commit() {
         json(404, r#"{"message":"404 Commit Not Found"}"#),
     )]);
     let list = block_on(GitLab::new(&client).commit_pull_requests("t", "ada/engine", SHA)).unwrap();
-    assert!(list.is_empty());
+    assert_eq!(list, Vec::new());
 }
 
 const BITBUCKET_URL: &str = "https://api.bitbucket.org/2.0/repositories/analytical/engine/commit/6dcb09b5b57875f334f61aebed695e2e4193db5e/pullrequests?pagelen=50";
@@ -171,7 +171,7 @@ fn bitbucket_finds_none_before_it_has_indexed_the_commits() {
     let list =
         block_on(Bitbucket::new(&client).commit_pull_requests("t", "analytical/engine", SHA))
             .unwrap();
-    assert!(list.is_empty());
+    assert_eq!(list, Vec::new());
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn gitea_finds_none_for_a_commit_no_pull_request_merged_as() {
     )]);
     let gitea = Gitea::new(&client, "codeberg.org");
     let list = block_on(gitea.commit_pull_requests("t", "ada/engine", SHA)).unwrap();
-    assert!(list.is_empty());
+    assert_eq!(list, Vec::new());
 }
 
 fn azure_pull(id: u64, title: &str, status: &str) -> String {

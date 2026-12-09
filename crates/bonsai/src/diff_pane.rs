@@ -27,6 +27,7 @@ use gpui_kit::{
 
 use crate::{
     blame_view::{BlameEvent, BlameView},
+    commit_pulls::CommitPulls,
     confirm::{self, Confirm},
     file_icon::file_icon,
     hosted::{Checks, HostedEnv, check_color, check_icon, checks_summary},
@@ -275,6 +276,8 @@ pub struct DiffPane {
     checks_stale: std::collections::HashSet<String>,
     /// The shown commit's first release and the branches that contain it.
     reach: Option<(Oid, CommitReach)>,
+    /// The pull requests that hold each commit, shared with History.
+    commit_pulls: Option<(Entity<CommitPulls>, Subscription)>,
     /// The note being written, and the commit it is for.
     pub(crate) note_editor: Option<(Oid, Entity<TextareaState>)>,
     /// The repository's site, read each frame, so a commit's lines can be
@@ -413,6 +416,7 @@ impl DiffPane {
             rerun_error: None,
             checks_stale: std::collections::HashSet::new(),
             reach: None,
+            commit_pulls: None,
             note_editor: None,
             web: None,
             notice: None,
@@ -425,6 +429,87 @@ impl DiffPane {
     /// Lets the pane read commits' CI checks from the repository's host.
     pub fn set_hosted_env(&mut self, env: HostedEnv) {
         self.hosted = Some(env);
+    }
+
+    /// Reads and shows the pull requests that hold the shown commit.
+    pub fn set_commit_pulls(&mut self, pulls: Entity<CommitPulls>, cx: &mut Context<Self>) {
+        let subscription = cx.observe(&pulls, |_, _, cx| cx.notify());
+        self.commit_pulls = Some((pulls, subscription));
+    }
+
+    /// Asks for the pull requests that hold `oid`.
+    fn load_pulls(&self, oid: &Oid, cx: &mut Context<Self>) {
+        if let Some((pulls, _)) = &self.commit_pulls {
+            pulls.update(cx, |pulls, cx| pulls.request(oid.as_str(), cx));
+        }
+    }
+
+    /// A row naming the pull requests that hold the shown commit, each
+    /// opening in Pull Requests.
+    fn render_pulls(
+        &self,
+        oid: &Oid,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let (pulls, _) = self.commit_pulls.as_ref()?;
+        let found = pulls.read(cx).pulls(oid.as_str()).to_vec();
+        if found.is_empty() {
+            return None;
+        }
+        let c = &theme.colors;
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child(if found.len() == 1 {
+                    "Pull request"
+                } else {
+                    "Pull requests"
+                })
+                .children(found.into_iter().enumerate().map(|(i, pull)| {
+                    let number = pull.number;
+                    let color = crate::hosted::pull_state_color(pull.state, cx);
+                    let state = crate::hosted::pull_state_label(pull.state);
+                    div()
+                        .id(("diff.commit.pull", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .min_w_0()
+                        .max_w(px(360.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(c.muted)
+                        .text_color(c.foreground)
+                        .cursor_pointer()
+                        .hover(|this| this.bg(c.accent))
+                        .tooltip(move |_, cx| {
+                            text_tooltip(format!("{state} · Show in Pull Requests").into(), cx)
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(DiffPaneEvent::ShowPullRequest(number));
+                        }))
+                        .child(
+                            lucide(crate::hosted::pull_state_icon(pull.state))
+                                .size(px(12.))
+                                .flex_none()
+                                .text_color(color),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(theme.fonts.mono.clone())
+                                .child(format!("#{number}")),
+                        )
+                        .child(div().min_w_0().truncate().child(pull.title))
+                })),
+        )
     }
 
     /// A commit's CI checks, once read.
@@ -605,6 +690,7 @@ impl DiffPane {
         let generation = self.generation;
         if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
             self.load_checks(&oid, cx);
+            self.load_pulls(&oid, cx);
             self.load_reach(oid, generation, cx);
         }
         let Some(target) = self.target.clone() else {
@@ -1360,6 +1446,7 @@ impl DiffPane {
         };
         let checks = self.render_checks(&details.oid, theme, cx);
         let reach = self.render_reach(theme, cx);
+        let pulls = self.render_pulls(&details.oid, theme, cx);
         let can_add_note = details.notes.is_none()
             && self
                 .note_editor
@@ -1657,6 +1744,7 @@ impl DiffPane {
                     }),
             )
             .children(reach)
+            .children(pulls)
             .children(checks)
             .when(files.len() > 1, |this| {
                 this.child(
@@ -2621,6 +2709,9 @@ pub enum DiffPaneEvent {
     /// Search History for this text, such as `code:` and the selected
     /// line, or `lines:` and a run of blamed lines.
     SearchHistory(String),
+    /// Show this pull request, which holds the shown commit, in Pull
+    /// Requests.
+    ShowPullRequest(u64),
 }
 
 impl EventEmitter<DiffPaneEvent> for DiffPane {}

@@ -378,6 +378,13 @@ pub fn read_session(
     Some((target.full_name, api, provider))
 }
 
+/// Whether the repository has a remote on a host Bonsai reads, with an
+/// account for it or not.
+#[must_use]
+pub fn has_hosted_remote(snapshot: Option<&Snapshot>) -> bool {
+    availability(snapshot, &[]) != Availability::NoRemote
+}
+
 /// The host of this repository's hosted remote when no account is
 /// connected for it, such as `github.com`: the pages that read the host
 /// have nothing to show until one is.
@@ -582,6 +589,24 @@ fn state_label(state: ItemState) -> &'static str {
         ItemState::Merged => "Merged",
         ItemState::Closed => "Closed",
     }
+}
+
+/// How a pull request's state reads, such as "Merged".
+#[must_use]
+pub fn pull_state_label(state: ItemState) -> &'static str {
+    state_label(state)
+}
+
+/// The icon Pull Requests marks a pull request in `state` with.
+#[must_use]
+pub fn pull_state_icon(state: ItemState) -> LucideIcon {
+    state_icon(HostedKind::PullRequests, state)
+}
+
+/// The color Pull Requests marks a pull request in `state` with.
+#[must_use]
+pub fn pull_state_color(state: ItemState, cx: &App) -> gpui_kit::Hsla {
+    state_color(state, cx)
 }
 
 fn state_icon(kind: HostedKind, state: ItemState) -> LucideIcon {
@@ -1608,6 +1633,12 @@ impl HostedView {
             Availability::Ready(target) => Some(target),
             _ => None,
         }
+    }
+
+    /// The selected pull request or issue's number, listed yet or not.
+    #[must_use]
+    pub fn selected_number(&self) -> Option<u64> {
+        self.selected
     }
 
     #[must_use]
@@ -8478,19 +8509,13 @@ fn suggested_change(comment: &LineComment) -> Option<SuggestedChange> {
 /// A branch name for work on an issue, such as `42-crash-on-empty-repo`:
 /// its number, then its title's first few words in lowercase.
 fn issue_branch(number: u64, title: &str) -> String {
-    let mut name = number.to_string();
-    for word in title
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .take(6)
-    {
-        if name.len() + word.len() > 48 {
-            break;
-        }
-        name.push('-');
-        name.push_str(&word.to_ascii_lowercase());
+    let number = number.to_string();
+    let words = crate::refs::branch_name_from_title(title, 48 - number.len());
+    if words.is_empty() {
+        number
+    } else {
+        format!("{number}-{words}")
     }
-    name
 }
 
 /// `folder`, or the first of `folder-2`, `folder-3`… that doesn't exist yet.
