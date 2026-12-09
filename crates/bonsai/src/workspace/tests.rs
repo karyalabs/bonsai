@@ -2700,6 +2700,97 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn approves_a_github_run_waiting_on_an_environment(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Sent::new(vec![
+            (
+                "/pending_deployments",
+                r#"[{"environment":{"id":161171787,"name":"production"},"wait_timer":0,
+  "current_user_can_approve":true,"reviewers":[{"type":"Team","reviewer":{"name":"Ops","slug":"ops"}}]}]"#
+                    .to_owned(),
+            ),
+            (
+                "/actions/runs/12/jobs",
+                r#"{"total_count":2,"jobs":[
+  {"id":1,"name":"build","status":"completed","conclusion":"success","html_url":null},
+  {"id":2,"name":"deploy","status":"waiting","conclusion":null,"html_url":null}]}"#
+                    .to_owned(),
+            ),
+            (
+                "/actions/runs/12/artifacts",
+                r#"{"total_count":0,"artifacts":[]}"#.to_owned(),
+            ),
+            (
+                "/actions/runs?",
+                r#"{"total_count":1,"workflow_runs":[
+  {"id":12,"name":"Deploy","display_title":"Ship 2.0","head_branch":"main","head_sha":"abc123",
+   "event":"push","status":"waiting","conclusion":null,"created_at":"2026-12-02T09:00:00Z",
+   "html_url":"https://github.com/ada/engine/actions/runs/12","actor":{"login":"grace"}}]}"#
+                    .to_owned(),
+            ),
+            ("/actions/workflows", r#"{"workflows":[]}"#.to_owned()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowRuns);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+        view.read_with(cx, |view, _| {
+            assert!(view.selected().unwrap().awaiting_approval);
+            let approvals = view.pending_approvals();
+            assert_eq!(approvals.len(), 1);
+            assert_eq!(approvals[0].environment, "production");
+            assert_eq!(approvals[0].reviewers, ["ops"]);
+        });
+        view.update(cx, |view, cx| {
+            view.review_deployments(true, "Ship it".into(), cx);
+        });
+        assert_eq!(view.read_with(cx, |view, _| view.reviewing()), Some(true));
+        cx.run_until_parked();
+        assert_eq!(
+            client.body("/pending_deployments"),
+            Some(serde_json::json!({
+                "environment_ids": [161_171_787],
+                "state": "approved",
+                "comment": "Ship it"
+            }))
+        );
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.reviewing(), None);
+            assert_eq!(
+                view.notice(),
+                Some("Approved. The deployment starts in a moment.")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn lists_releases_and_deletes_one(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -4962,6 +5053,75 @@ mod hosted {
         assert_eq!(git(&local, &["branch", "--show-current"]).trim(), "main");
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.clean_up_dialog().is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn delete_branch_starts_from_the_repositorys_setting(cx: &mut TestAppContext) {
+        use bonsai_providers::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let one = pull(7, "feature/sync", "ada/engine", false);
+        let client = Arc::new(Routes {
+            routes: vec![
+                (Method::Get, "/pulls?", format!("[{one}]")),
+                (Method::Get, "/issues/7/comments", "[]".into()),
+                (Method::Get, "/repos/ada/engine/pulls/7", one.clone()),
+                (
+                    Method::Get,
+                    "api.github.com/repos/ada/engine",
+                    r#"{"full_name":"ada/engine","delete_branch_on_merge":true}"#.into(),
+                ),
+            ],
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| {
+            view.select(7, cx);
+            view.load_conversation(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            // Ticked, as GitHub would delete it anyway.
+            assert!(view.deletes_branch(7));
+            let setting = view.branch_setting(7).unwrap();
+            assert_eq!(setting.deletes, Some(true));
+            assert!(!setting.keeps_when_asked);
+        });
+        view.update(cx, |view, cx| view.set_delete_branch(false, cx));
+        view.read_with(cx, |view, _| {
+            assert!(!view.deletes_branch(7));
+            // Another pull request starts from its own setting again.
+            assert!(!view.deletes_branch(8));
         });
     }
 

@@ -4,7 +4,10 @@
 //! that starts a workflow or pipeline on the current branch, asking first
 //! for the inputs its file declares (read at that branch) and, on GitLab,
 //! for pipeline variables (see [`crate::run_inputs_sheet`]). A GitLab job
-//! waiting to be run by hand has a Run button. A run's
+//! waiting to be run by hand has a Run button. A run waiting on a
+//! deployment approval says for which environments, and Approve and
+//! Reject send the decision with a comment (GitHub, GitLab and Azure
+//! DevOps). A run's
 //! artifacts can be downloaded, and a failed GitHub job's annotations open
 //! their file at the line. A job's whole log opens below the run (see
 //! [`crate::log_viewer`]). Read again every 20 seconds while a run is going.
@@ -18,7 +21,7 @@ use std::{
 use bonsai_git::{Head, Repository};
 use bonsai_providers::{
     AnnotationLevel, BITBUCKET_CUSTOM, Check, CheckState, CiAnnotation, CiArtifact, CiRun,
-    ProviderKind, RunInputs, Workflow,
+    PendingApproval, ProviderKind, RunInputs, Workflow,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -39,6 +42,7 @@ use crate::{
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
         dialog::{DialogHandle, dialog, dialog_popup},
+        input::{Input, InputState},
         menu::{Menu, MenuItem, MenuState},
         resizable::{PaneLimits, Resizable},
         switch::Switch,
@@ -124,6 +128,15 @@ pub struct RunsView {
     /// The artifact being downloaded, by id.
     downloading: Option<String>,
     download_task: Option<Task<()>>,
+    /// The deployments the selected run waits on someone to approve, by
+    /// its id.
+    approvals: Option<(u64, Result<Vec<PendingApproval>, SharedString>)>,
+    approvals_task: Option<Task<()>>,
+    /// The comment sent with an approval or rejection; made on the first
+    /// render, which has a window.
+    approval_comment: Option<Entity<InputState>>,
+    /// An approval (`true`) or rejection being sent.
+    reviewing: Option<bool>,
 }
 
 impl EventEmitter<RunsEvent> for RunsView {}
@@ -167,6 +180,10 @@ impl RunsView {
             annotations_task: None,
             downloading: None,
             download_task: None,
+            approvals: None,
+            approvals_task: None,
+            approval_comment: None,
+            reviewing: None,
         }
     }
 
@@ -218,6 +235,27 @@ impl RunsView {
             Some((id, annotations)) if Some(*id) == self.selected => annotations,
             _ => &[],
         }
+    }
+
+    /// The deployments the selected run waits on someone to approve, once
+    /// read.
+    #[must_use]
+    pub fn pending_approvals(&self) -> &[PendingApproval] {
+        match &self.approvals {
+            Some((id, Ok(approvals))) if Some(*id) == self.selected => approvals,
+            _ => &[],
+        }
+    }
+
+    /// Whether an approval (`Some(true)`) or rejection is being sent.
+    #[must_use]
+    pub fn reviewing(&self) -> Option<bool> {
+        self.reviewing
+    }
+
+    #[must_use]
+    pub fn approval_comment(&self) -> Option<&Entity<InputState>> {
+        self.approval_comment.as_ref()
     }
 
     #[must_use]
@@ -584,6 +622,7 @@ impl RunsView {
         };
         self.load_artifacts(id, cx);
         self.load_annotations(id, cx);
+        self.load_approvals(id, cx);
         let Some((full_name, api, provider)) =
             read_session(self.model.read(cx).snapshot(), &self.env)
         else {
@@ -607,6 +646,67 @@ impl RunsView {
                 cx.notify();
             });
         }));
+    }
+
+    /// Reads which deployments a run that hasn't finished waits on someone
+    /// to approve, where the host has approvals.
+    fn load_approvals(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some((full_name, api, provider)) =
+            read_session(self.model.read(cx).snapshot(), &self.env)
+        else {
+            return;
+        };
+        let waiting = self.selected().is_some_and(|run| {
+            run.awaiting_approval || matches!(run.state, CheckState::Pending | CheckState::Manual)
+        });
+        if !provider.can_approve_deployments() || !waiting {
+            self.approvals = None;
+            self.approvals_task = None;
+            return;
+        }
+        self.approvals_task = Some(cx.spawn(async move |this, cx| {
+            let result = provider.pending_approvals(&api, &full_name, id).await;
+            let _ = this.update(cx, |this, cx| {
+                this.approvals_task = None;
+                if this.selected == Some(id) {
+                    this.approvals = Some((id, result.map_err(|e| e.to_string().into())));
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Approves or rejects every deployment the selected run waits on that
+    /// this account may decide, with `comment`.
+    pub fn review_deployments(&mut self, approve: bool, comment: String, cx: &mut Context<Self>) {
+        let approvals: Vec<PendingApproval> = self
+            .pending_approvals()
+            .iter()
+            .filter(|a| a.can_approve != Some(false))
+            .cloned()
+            .collect();
+        if approvals.is_empty() {
+            return;
+        }
+        let gitlab = self.kind == Some(ProviderKind::GitLab);
+        let done = match (approve, gitlab) {
+            // GitLab leaves a manual deploy job waiting for its Run.
+            (true, true) => "Approved. A deploy job that waits to be run by hand still needs Run.",
+            (true, false) => "Approved. The deployment starts in a moment.",
+            (false, _) => "Rejected. The run won't deploy there.",
+        };
+        self.reviewing = Some(approve);
+        self.act(
+            move |provider, api, full_name, id| {
+                Box::pin(async move {
+                    provider
+                        .review_deployments(api, full_name, id, &approvals, approve, &comment)
+                        .await
+                })
+            },
+            done,
+            cx,
+        );
     }
 
     /// Reads a run's artifacts, unless they're read and the run is done.
@@ -937,8 +1037,12 @@ impl RunsView {
                 if matches!(this.play, Play::Starting(_)) {
                     this.play = Play::Idle;
                 }
+                let reviewed = this.reviewing.take().is_some();
                 match result {
                     Ok(()) => {
+                        if reviewed {
+                            this.approvals = None;
+                        }
                         this.notice = Some((true, done.into()));
                         this.load(cx);
                     }
@@ -991,7 +1095,13 @@ impl RunsView {
                     cx,
                 );
             };
-            let color = check_color(run.state, cx);
+            let approvals = this.pending_approvals().to_vec();
+            let waiting = run.awaiting_approval || !approvals.is_empty();
+            let color = if waiting {
+                c.info.into()
+            } else {
+                check_color(run.state, cx)
+            };
             let gitlab = this.kind == Some(ProviderKind::GitLab);
             // Bitbucket starts a whole new pipeline on the same commit.
             let bitbucket = this.kind == Some(ProviderKind::Bitbucket);
@@ -1258,9 +1368,13 @@ impl RunsView {
                             .items_center()
                             .gap(px(10.))
                             .child(
-                                lucide(check_icon(run.state))
-                                    .size(px(20.))
-                                    .text_color(color),
+                                lucide(if waiting {
+                                    LucideIcon::ShieldAlert
+                                } else {
+                                    check_icon(run.state)
+                                })
+                                .size(px(20.))
+                                .text_color(color),
                             )
                             .child(
                                 div()
@@ -1275,7 +1389,7 @@ impl RunsView {
                             .flex()
                             .flex_col()
                             .gap(px(6.))
-                            .child(meta("Status", state_label(run.state).to_owned()))
+                            .child(meta("Status", run_label(&run, &approvals)))
                             .child(meta(
                                 if gitlab { "Pipeline" } else { "Workflow" },
                                 run.name.clone(),
@@ -1288,6 +1402,16 @@ impl RunsView {
                             })
                             .child(meta("Started", when(&run.created_at))),
                     )
+                    .when(!approvals.is_empty(), |page| {
+                        page.child(render_approvals(
+                            &entity,
+                            &approvals,
+                            this.approval_comment.as_ref(),
+                            this.reviewing,
+                            this.acting,
+                            &theme,
+                        ))
+                    })
                     .child(actions)
                     .when_some(this.notice.clone(), |this, (ok, text)| {
                         this.child(
@@ -1348,6 +1472,145 @@ impl RunsView {
             }
         })
     }
+}
+
+/// The deployments a run waits on someone to approve, who may, and Approve
+/// and Reject with a comment for an account that may decide.
+fn render_approvals(
+    entity: &Entity<RunsView>,
+    approvals: &[PendingApproval],
+    comment: Option<&Entity<InputState>>,
+    reviewing: Option<bool>,
+    acting: bool,
+    theme: &UiTheme,
+) -> AnyElement {
+    let c = &theme.colors;
+    let mut environments: Vec<&str> = approvals
+        .iter()
+        .map(|a| a.environment.as_str())
+        .filter(|e| !e.is_empty())
+        .collect();
+    environments.dedup();
+    let title = if environments.is_empty() {
+        "Waiting for approval".to_owned()
+    } else {
+        format!("Waiting for approval: {}", environments.join(", "))
+    };
+    let mut reviewers: Vec<&str> = approvals
+        .iter()
+        .flat_map(|a| a.reviewers.iter().map(String::as_str))
+        .collect();
+    reviewers.sort_unstable();
+    reviewers.dedup();
+    let can_decide = approvals.iter().any(|a| a.can_approve != Some(false));
+    let unknown = approvals.iter().all(|a| a.can_approve.is_none());
+    let note = if !can_decide {
+        Some("You aren't one of the reviewers for this deployment.")
+    } else if unknown {
+        Some("The host checks whether you may approve when you decide.")
+    } else {
+        None
+    };
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .p(px(12.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c.info.opacity(0.4))
+        .bg(c.info.opacity(0.08))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    lucide(LucideIcon::ShieldAlert)
+                        .size(px(15.))
+                        .text_color(c.info),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(title),
+                ),
+        )
+        .when(!reviewers.is_empty(), |block| {
+            block.child(
+                div()
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .child(format!("Reviewers: {}", reviewers.join(", "))),
+            )
+        })
+        .when_some(note, |block, note| {
+            block.child(div().text_xs().text_color(c.muted_foreground).child(note))
+        });
+    if can_decide {
+        let busy = acting || reviewing.is_some();
+        let comment = comment.cloned();
+        let read = comment.clone();
+        let approve = entity.clone();
+        let reject = entity.clone();
+        let reject_comment = read.clone();
+        block = block
+            .when_some(comment, |block, comment| {
+                block.child(
+                    Input::new(&comment).aria_label("Comment for the deployment's reviewers"),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("runs.approve")
+                            .size(ButtonSize::Sm)
+                            .child(
+                                lucide(LucideIcon::Check)
+                                    .size(px(14.))
+                                    .text_color(c.primary_foreground),
+                            )
+                            .label(if reviewing == Some(true) {
+                                "Approving…"
+                            } else {
+                                "Approve and Deploy"
+                            })
+                            .disabled(busy)
+                            .on_click(move |_, _, cx| {
+                                let text = read
+                                    .as_ref()
+                                    .map_or_default(|c| c.read(cx).value().to_string());
+                                approve.update(cx, |this, cx| {
+                                    this.review_deployments(true, text, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("runs.reject")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label(if reviewing == Some(false) {
+                                "Rejecting…"
+                            } else {
+                                "Reject"
+                            })
+                            .disabled(busy)
+                            .on_click(move |_, _, cx| {
+                                let text = reject_comment
+                                    .as_ref()
+                                    .map_or_default(|c| c.read(cx).value().to_string());
+                                reject.update(cx, |this, cx| {
+                                    this.review_deployments(false, text, cx);
+                                });
+                            }),
+                    ),
+            );
+    }
+    block.into_any_element()
 }
 
 /// The open job's log: its name and a close button over the log, or a
@@ -1637,6 +1900,24 @@ fn when(text: &str) -> String {
     parse_time(text).map_or_else(|| text.get(..10).unwrap_or(text).to_owned(), ago)
 }
 
+/// A run's status in words: for one waiting on an approval, which
+/// environments it waits for, once they're read.
+fn run_label(run: &CiRun, approvals: &[PendingApproval]) -> String {
+    let mut environments: Vec<&str> = approvals
+        .iter()
+        .map(|a| a.environment.as_str())
+        .filter(|e| !e.is_empty())
+        .collect();
+    environments.dedup();
+    if !approvals.is_empty() && !environments.is_empty() {
+        format!("Waiting for approval: {}", environments.join(", "))
+    } else if !approvals.is_empty() || run.awaiting_approval {
+        "Waiting for approval".to_owned()
+    } else {
+        state_label(run.state).to_owned()
+    }
+}
+
 fn state_label(state: CheckState) -> &'static str {
     match state {
         CheckState::Pending => "In progress",
@@ -1649,6 +1930,10 @@ fn state_label(state: CheckState) -> &'static str {
 
 impl Render for RunsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.approval_comment.is_none() {
+            self.approval_comment =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder("Comment (optional)")));
+        }
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let going = self
@@ -1693,13 +1978,22 @@ impl Render for RunsView {
                 for run in &self.runs {
                     let id = run.id;
                     let is_selected = self.selected == Some(id);
-                    let color = check_color(run.state, cx);
+                    let waiting = run.awaiting_approval
+                        || (is_selected && !self.pending_approvals().is_empty());
+                    let color = if waiting {
+                        c.info.into()
+                    } else {
+                        check_color(run.state, cx)
+                    };
                     let mut details = vec![run.name.clone()];
                     if !run.branch.is_empty() {
                         details.push(run.branch.clone());
                     }
                     if !run.event.is_empty() {
                         details.push(trigger(&run.event).to_lowercase());
+                    }
+                    if waiting {
+                        details.insert(0, "Waiting for approval".to_owned());
                     }
                     list = list.child(
                         div()
@@ -1726,9 +2020,13 @@ impl Render for RunsView {
                                     .justify_center()
                                     .bg(color.opacity(0.14))
                                     .child(
-                                        lucide(check_icon(run.state))
-                                            .size(px(14.))
-                                            .text_color(color),
+                                        lucide(if waiting {
+                                            LucideIcon::ShieldAlert
+                                        } else {
+                                            check_icon(run.state)
+                                        })
+                                        .size(px(14.))
+                                        .text_color(color),
                                     ),
                             )
                             .child(
@@ -1867,7 +2165,46 @@ impl Render for RunsView {
 
 #[cfg(test)]
 mod tests {
-    use super::trigger;
+    use bonsai_providers::{CheckState, CiRun, PendingApproval};
+
+    use super::{run_label, trigger};
+
+    #[test]
+    fn says_which_environments_a_run_waits_for() {
+        let mut run = CiRun {
+            id: 1,
+            name: "Deploy".into(),
+            title: "Ship".into(),
+            branch: "main".into(),
+            sha: "abc".into(),
+            event: "push".into(),
+            state: CheckState::Pending,
+            created_at: String::new(),
+            url: String::new(),
+            actor: None,
+            awaiting_approval: false,
+        };
+        assert_eq!(run_label(&run, &[]), "In progress");
+        run.awaiting_approval = true;
+        assert_eq!(run_label(&run, &[]), "Waiting for approval");
+        let approval = |environment: &str| PendingApproval {
+            id: "1".into(),
+            environment: environment.into(),
+            can_approve: Some(true),
+            reviewers: Vec::new(),
+        };
+        assert_eq!(
+            run_label(&run, &[approval("production"), approval("staging")]),
+            "Waiting for approval: production, staging"
+        );
+        // GitLab's manual jobs wait too, once a deployment is found.
+        run.awaiting_approval = false;
+        run.state = CheckState::Manual;
+        assert_eq!(
+            run_label(&run, &[approval("production")]),
+            "Waiting for approval: production"
+        );
+    }
 
     #[test]
     fn names_what_started_a_run() {

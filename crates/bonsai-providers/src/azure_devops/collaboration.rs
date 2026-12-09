@@ -451,9 +451,9 @@ pub(super) fn completion_options(
     {
         completion["mergeCommitMessage"] = json!(message);
     }
-    if options.delete_branch && !fork {
-        completion["deleteSourceBranch"] = json!(true);
-    }
+    // Set either way: a pull request set to auto-complete may already
+    // ask to delete it.
+    completion["deleteSourceBranch"] = json!(options.delete_branch && !fork);
     completion
 }
 

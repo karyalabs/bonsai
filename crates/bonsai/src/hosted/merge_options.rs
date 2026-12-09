@@ -21,13 +21,15 @@ use crate::ui::{
     theme::UiTheme,
 };
 
-/// What happens to a pull request's branch once it merges.
+/// What a pull request's host does with its branch when it merges, by
+/// its own setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AfterMerge {
-    /// The host's own setting decides.
-    #[default]
-    KeepBranch,
-    DeleteBranch,
+pub struct BranchSetting {
+    /// Whether it deletes it; `None` when the host doesn't say.
+    pub deletes: Option<bool>,
+    /// Whether a merge that asks to keep it keeps it: GitHub's repository
+    /// setting deletes it whatever the merge asks.
+    pub keeps_when_asked: bool,
 }
 
 /// The most branches the base menu lists.
@@ -252,13 +254,57 @@ impl HostedView {
         cx.notify();
     }
 
+    /// Ticks or unticks Delete branch for the selected pull request.
     pub fn set_delete_branch(&mut self, delete: bool, cx: &mut Context<Self>) {
-        self.branch_after_merge = if delete {
-            AfterMerge::DeleteBranch
-        } else {
-            AfterMerge::KeepBranch
-        };
+        self.delete_choice = self.selected.map(|number| (number, delete));
         cx.notify();
+    }
+
+    /// Whether Delete branch is ticked for pull request `number`: as
+    /// someone ticked it, else as the host's own setting would do.
+    #[must_use]
+    pub fn deletes_branch(&self, number: u64) -> bool {
+        match self.delete_choice {
+            Some((n, delete)) if n == number => delete,
+            _ => self
+                .branch_settings
+                .get(&number)
+                .and_then(|s| s.deletes)
+                .unwrap_or(false),
+        }
+    }
+
+    /// What pull request `number`'s host does with its branch by its own
+    /// setting, once read.
+    #[must_use]
+    pub fn branch_setting(&self, number: u64) -> Option<BranchSetting> {
+        self.branch_settings.get(&number).copied()
+    }
+
+    /// Reads what the host does with pull request `number`'s branch by its
+    /// own setting, so Delete branch starts there.
+    pub(super) fn load_branch_setting(&mut self, number: u64, cx: &mut Context<Self>) {
+        if self.branch_settings.contains_key(&number) {
+            return;
+        }
+        let Ok((target, api, provider)) = self.session() else {
+            return;
+        };
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let deletes = provider
+                .deletes_branch_on_merge(&api, &target.full_name, number)
+                .await
+                .ok()
+                .flatten();
+            let setting = BranchSetting {
+                deletes,
+                keeps_when_asked: provider.keeps_branch_when_asked(),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.branch_settings.insert(number, setting);
+                cx.notify();
+            });
+        }));
     }
 
     /// What merging `item` sends: the chosen method, the head commit
@@ -268,8 +314,8 @@ impl HostedView {
         let mut options = MergeOptions::new(self.merge_method);
         let pull = item.pull.as_ref();
         options.expected_head = pull.and_then(|p| p.head_sha.clone());
-        options.delete_branch = self.branch_after_merge == AfterMerge::DeleteBranch
-            && pull.is_some_and(|p| p.head_fork.is_none());
+        options.delete_branch =
+            self.deletes_branch(item.number) && pull.is_some_and(|p| p.head_fork.is_none());
         if let Some(message) = self
             .merge_message
             .as_ref()
@@ -538,7 +584,20 @@ pub fn render(view: &Entity<HostedView>, item: &Item, cx: &App) -> AnyElement {
     let fork = item.pull.as_ref().is_some_and(|p| p.head_fork.is_some());
     let writes_commit = this.merge_method != MergeMethod::Rebase;
     let message = this.merge_message().filter(|_| writes_commit);
-    let delete = this.branch_after_merge == AfterMerge::DeleteBranch;
+    let delete = this.deletes_branch(item.number);
+    // GitHub's repository setting deletes the branch whatever the merge
+    // asks; say so beside an unticked box.
+    let deleted_anyway = this
+        .branch_setting(item.number)
+        .filter(|s| !s.keeps_when_asked && !delete)
+        .map(|s| match s.deletes {
+            Some(true) => {
+                "This repository deletes branches after merging, so GitHub still deletes it."
+            }
+            Some(false) => "",
+            None => "GitHub still deletes it if the repository deletes branches after merging.",
+        })
+        .filter(|note| !note.is_empty());
     let head = item.pull.as_ref().map_or_default(|p| p.head.clone());
     let on_delete = view.clone();
     let on_message = view.clone();
@@ -582,7 +641,12 @@ pub fn render(view: &Entity<HostedView>, item: &Item, cx: &App) -> AnyElement {
                                         });
                                     }),
                             )
-                            .child(div().text_xs().child("Delete branch")),
+                            .child(div().text_xs().child("Delete branch"))
+                            .when_some(deleted_anyway, |row, note| {
+                                row.child(
+                                    div().text_xs().text_color(c.muted_foreground).child(note),
+                                )
+                            }),
                     )
                 })
                 .when(writes_commit, |row| {

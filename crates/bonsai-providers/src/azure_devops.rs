@@ -23,9 +23,9 @@ use crate::{
     Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
     Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
     ItemQuery, ItemState, Label, LineComment, LineTarget, MergeOptions, NewIssue, NewPullRequest,
-    NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, RunInputs, StateFilter, Verdict, Workflow,
-    attachment_markdown, commit_title, path_on_host, percent_encode, remote_url,
+    NewRepository, Page, PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, RunInputs, StateFilter, Verdict,
+    Workflow, attachment_markdown, commit_title, path_on_host, percent_encode, remote_url,
     types::{image_bytes, image_request},
 };
 
@@ -1338,6 +1338,26 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         })
     }
 
+    /// The pull request's own completion options, which auto-complete
+    /// sets: left unset, completing keeps the branch.
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async move {
+            let pull = self.pull(token, full_name, number).await?;
+            Ok(Some(
+                pull.completion_options
+                    .as_ref()
+                    .and_then(|c| c.get("deleteSourceBranch"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            ))
+        })
+    }
+
     fn can_find_commit_pulls(&self) -> bool {
         true
     }
@@ -1653,6 +1673,104 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                     token,
                     format!("{}?{VERSION}", self.build_url(full_name, id)?),
                     &json!({ "status": "cancelling" }),
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn can_approve_deployments(&self) -> bool {
+        true
+    }
+
+    /// The run's approval checks still waiting, from its timeline's
+    /// `Checkpoint.Approval` records (whose ids are the approvals'), read
+    /// with their approvers and this account's permissions
+    /// (`GET _apis/pipelines/approvals`).
+    fn pending_approvals<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<PendingApproval>>> {
+        Box::pin(async move {
+            let timeline: Timeline = self
+                .get(
+                    token,
+                    format!("{}/timeline?{VERSION}", self.build_url(full_name, run)?),
+                )
+                .await?;
+            let waiting: Vec<(String, String)> = timeline
+                .records
+                .iter()
+                .filter(|r| {
+                    r.kind == "Checkpoint.Approval" && r.state.as_deref() != Some("completed")
+                })
+                .filter_map(|r| Some((r.id.clone()?, stage_of(&timeline.records, r))))
+                .collect();
+            if waiting.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids: Vec<&str> = waiting.iter().map(|(id, _)| id.as_str()).collect();
+            let approvals: List<Approval> = self
+                .get(
+                    token,
+                    format!(
+                        "{}/pipelines/approvals?approvalIds={}&$expand=steps,permissions&{VERSION}",
+                        self.project_api(full_name)?,
+                        ids.join(",")
+                    ),
+                )
+                .await?;
+            Ok(approvals
+                .value
+                .into_iter()
+                .filter(|a| a.status.as_deref().is_none_or(|s| s == "pending"))
+                .map(|a| PendingApproval {
+                    environment: waiting
+                        .iter()
+                        .find(|(id, _)| id.eq_ignore_ascii_case(&a.id))
+                        .map_or_default(|(_, stage)| stage.clone()),
+                    can_approve: a
+                        .permissions
+                        .as_deref()
+                        .map(|p| p.split(',').any(|p| p.trim() == "update")),
+                    reviewers: a
+                        .steps
+                        .into_iter()
+                        .filter_map(|step| step.assigned_approver?.display_name)
+                        .collect(),
+                    id: a.id,
+                })
+                .collect())
+        })
+    }
+
+    /// `PATCH _apis/pipelines/approvals` with each approval's new status.
+    fn review_deployments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _run: u64,
+        approvals: &'a [PendingApproval],
+        approve: bool,
+        comment: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let status = if approve { "approved" } else { "rejected" };
+            let body: Vec<serde_json::Value> = approvals
+                .iter()
+                .map(|a| json!({ "approvalId": a.id, "status": status, "comment": comment.trim() }))
+                .collect();
+            let _: serde_json::Value = self
+                .send_json(
+                    Request::patch,
+                    token,
+                    format!(
+                        "{}/pipelines/approvals?{VERSION}",
+                        self.project_api(full_name)?
+                    ),
+                    &serde_json::Value::Array(body),
                 )
                 .await?;
             Ok(())
@@ -2383,6 +2501,7 @@ impl Build {
 
     fn into_run(self, home: &str) -> CiRun {
         CiRun {
+            awaiting_approval: false,
             id: self.id,
             name: self.name(),
             url: self.web_url(home),
@@ -2439,6 +2558,10 @@ struct LogRef {
 
 #[derive(Deserialize)]
 struct TimelineRecord {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(rename = "parentId", default)]
+    parent_id: Option<String>,
     #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
@@ -2453,6 +2576,48 @@ struct TimelineRecord {
 struct Timeline {
     #[serde(default)]
     records: Vec<TimelineRecord>,
+}
+
+/// The name of the stage a timeline record is in, through its parents;
+/// empty when it isn't in one.
+fn stage_of(records: &[TimelineRecord], record: &TimelineRecord) -> String {
+    let mut parent = record.parent_id.as_deref();
+    // A timeline is shallow; the bound only guards against a cycle.
+    for _ in 0..8 {
+        let Some(found) =
+            parent.and_then(|id| records.iter().find(|r| r.id.as_deref() == Some(id)))
+        else {
+            break;
+        };
+        if found.kind == "Stage" {
+            return found.name.clone();
+        }
+        parent = found.parent_id.as_deref();
+    }
+    String::new()
+}
+
+/// An approval check (`_apis/pipelines/approvals`).
+#[derive(Deserialize)]
+struct Approval {
+    id: String,
+    status: Option<String>,
+    /// This account's permissions on it, such as `view, update`.
+    permissions: Option<String>,
+    #[serde(default)]
+    steps: Vec<ApprovalStep>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalStep {
+    assigned_approver: Option<Approver>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Approver {
+    display_name: Option<String>,
 }
 
 #[cfg(test)]

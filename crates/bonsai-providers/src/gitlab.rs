@@ -12,10 +12,11 @@ use crate::{
     CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient,
     InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
     LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
-    NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs,
-    StateFilter, TimelineEvent, Verdict, Workflow, draft_title, form_encode,
+    NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page,
+    PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
+    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
+    Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow, draft_title,
+    form_encode,
     github::next_link,
     oauth::Tokens,
     path_on_host, percent_encode,
@@ -367,9 +368,9 @@ fn merge_body(options: &MergeOptions) -> Value {
         };
         body[field] = json!(message);
     }
-    if options.delete_branch {
-        body["should_remove_source_branch"] = json!(true);
-    }
+    // Sent either way: left out, the merge request's own "Delete source
+    // branch" (`force_remove_source_branch`) decides.
+    body["should_remove_source_branch"] = json!(options.delete_branch);
     if let Some(sha) = &options.expected_head {
         body["sha"] = json!(sha);
     }
@@ -1791,6 +1792,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
             Ok(pipelines
                 .into_iter()
                 .map(|pipeline| CiRun {
+                    awaiting_approval: false,
                     id: pipeline.id,
                     state: status_state(&pipeline.status),
                     name: pipeline.name.unwrap_or_else(|| "Pipeline".into()),
@@ -1937,6 +1939,74 @@ impl<C: HttpClient> Provider for GitLab<C> {
         Box::pin(async move {
             let url = format!("{}/pipelines/{id}/cancel", self.project_url(full_name));
             self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
+        })
+    }
+
+    /// Deployment approvals are GitLab Premium's; elsewhere no deployment
+    /// is ever blocked, so none is listed.
+    fn can_approve_deployments(&self) -> bool {
+        true
+    }
+
+    /// The pipeline's deployments blocked on an approval
+    /// (`GET /projects/:id/deployments?status=blocked`), newest first.
+    /// GitLab doesn't say who may approve until someone tries.
+    fn pending_approvals<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<PendingApproval>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/deployments?status=blocked&order_by=id&sort=desc&per_page=100",
+                self.project_url(full_name)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let deployments: Vec<BlockedDeployment> = self.parse(&response.body)?;
+            Ok(deployments
+                .into_iter()
+                .filter(|d| {
+                    d.deployable
+                        .as_ref()
+                        .and_then(|job| job.pipeline.as_ref())
+                        .is_some_and(|pipeline| pipeline.id == run)
+                })
+                .map(|d| PendingApproval {
+                    id: d.id.to_string(),
+                    environment: d.environment.map_or_default(|e| e.name),
+                    can_approve: None,
+                    reviewers: Vec::new(),
+                })
+                .collect())
+        })
+    }
+
+    /// `POST /projects/:id/deployments/:deployment_id/approval` for each.
+    fn review_deployments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _run: u64,
+        approvals: &'a [PendingApproval],
+        approve: bool,
+        comment: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            for approval in approvals {
+                let id: u64 = approval.id.parse().map_err(|_| Error::NotFound)?;
+                let url = format!("{}/deployments/{id}/approval", self.project_url(full_name));
+                let mut body = json!({ "status": if approve { "approved" } else { "rejected" } });
+                if !comment.trim().is_empty() {
+                    body["comment"] = json!(comment.trim());
+                }
+                self.send(
+                    Request::post(url, body.to_string()).header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            }
             Ok(())
         })
     }
@@ -2121,6 +2191,29 @@ impl<C: HttpClient> Provider for GitLab<C> {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    /// The merge request's "Delete source branch when merge request is
+    /// accepted" (`force_remove_source_branch`), which starts from the
+    /// project's setting.
+    fn deletes_branch_on_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(async move {
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let merge: serde_json::Value = self.parse(&response.body)?;
+            // Unset (null) keeps the branch.
+            Ok(Some(
+                merge
+                    .get("force_remove_source_branch")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            ))
         })
     }
 
@@ -3018,6 +3111,30 @@ fn file_name(name: &str) -> String {
     } else {
         name.to_owned()
     }
+}
+
+/// A deployment waiting on an approval, and the pipeline it is in.
+#[derive(Deserialize)]
+struct BlockedDeployment {
+    id: u64,
+    environment: Option<DeploymentEnvironment>,
+    deployable: Option<DeploymentJob>,
+}
+
+#[derive(Deserialize)]
+struct DeploymentEnvironment {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct DeploymentJob {
+    pipeline: Option<DeploymentPipeline>,
+}
+
+#[derive(Deserialize)]
+struct DeploymentPipeline {
+    id: u64,
 }
 
 /// How far a pipeline, job or commit status has got.
