@@ -1470,7 +1470,15 @@ impl DiffPane {
             self.partial(range, ApplyMode::Stage),
             self.partial(range, ApplyMode::Discard),
         ) else {
-            self.error = Some("Select at least one added or removed line.".into());
+            let split = self
+                .patch
+                .as_deref()
+                .is_some_and(|patch| ends_in_two_sections(patch, range, ApplyMode::Stage));
+            self.error = Some(if split {
+                "Select lines from one file at a time.".into()
+            } else {
+                "Select at least one added or removed line.".into()
+            });
             cx.notify();
             return;
         };
@@ -1481,10 +1489,17 @@ impl DiffPane {
             |name| name.to_string_lossy().into_owned(),
         );
         let message = format!("Lines from {file}");
-        // Undo pops the new stash, which puts the lines back.
+        // Undo writes the file back as it was and drops the new stash:
+        // Git won't pop a stash into a file with other changes.
+        let hints = UndoHints {
+            backup: vec![path],
+            reset: None,
+            irreversible: false,
+        };
         self.model.update(cx, |model, cx| {
-            model.run(
+            model.run_with(
                 "Stash lines",
+                hints,
                 move |repository| repository.stash_lines(&message, &stage, &discard),
                 cx,
             );

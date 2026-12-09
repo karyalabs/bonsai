@@ -107,15 +107,45 @@ impl Repository {
                 .trim()
                 .to_owned())
         };
+        if stage
+            .lines()
+            .chain(discard.lines())
+            .any(|line| line.starts_with("new file mode") || line.starts_with("deleted file mode"))
+        {
+            return Err(Error::Refused(
+                "Lines of a new or deleted file can't be stashed on their own. Stash the whole file instead.".to_owned(),
+            ));
+        }
         let head = run(&["rev-parse", "--verify", "-q", "HEAD"])
             .map_err(|_| Error::Refused("Make a first commit before stashing lines.".to_owned()))?;
+        let work_tree = self.work_tree()?.to_path_buf();
+        // Check the lines can come out of the file before storing anything.
+        let take_out = |check: bool| {
+            let mut args = vec!["apply", "--reverse", "--whitespace=nowarn", "--recount"];
+            if check {
+                args.push("--check");
+            }
+            args.push("-");
+            git.run(
+                &git.command(args)
+                    .cwd(&work_tree)
+                    .stdin(discard.as_bytes().to_vec()),
+            )
+        };
+        take_out(true).map_err(|_| {
+            Error::Refused(
+                "Those lines don't match the file any more. Refresh and try again.".to_owned(),
+            )
+        })?;
         let branch = run(&["symbolic-ref", "-q", "--short", "HEAD"])
             .unwrap_or_else(|_| "(no branch)".to_owned());
         let subject = run(&["log", "-1", "--format=%h %s", "HEAD"])?;
         let index = self
             .git_dir()
             .join(format!("bonsai-stash-lines-{}.index", std::process::id()));
-        let with_lines = |base: &str| -> Result<String> {
+        // The tree with the lines added onto `base`; None when they don't
+        // apply there.
+        let with_lines = |base: &str| -> Result<Option<String>> {
             let scratch = |command: crate::GitCommand| {
                 git.run(
                     &command
@@ -124,34 +154,50 @@ impl Repository {
                 )
             };
             scratch(git.command(["read-tree", base]))?;
-            scratch(
+            match scratch(
                 git.command(["apply", "--cached", "--whitespace=nowarn", "--recount", "-"])
                     .stdin(stage.as_bytes().to_vec()),
-            )?;
-            Ok(scratch(git.command(["write-tree"]))?
-                .stdout_lossy()
-                .trim()
-                .to_owned())
+            ) {
+                Ok(_) => Ok(Some(
+                    scratch(git.command(["write-tree"]))?
+                        .stdout_lossy()
+                        .trim()
+                        .to_owned(),
+                )),
+                Err(Error::Failed { .. }) => Ok(None),
+                Err(error) => Err(error),
+            }
         };
         let head_tree = run(&["rev-parse", "HEAD^{tree}"])?;
-        let built = match with_lines(&head_tree) {
-            Ok(tree) => Ok((head_tree.clone(), tree)),
-            Err(_) => run(&["write-tree"]).and_then(|staged| {
-                let tree = with_lines(&staged)?;
-                Ok((staged, tree))
-            }),
-        };
+        let built = (|| -> Result<(String, String, String)> {
+            if let Some(tree) = with_lines(&head_tree)? {
+                return Ok((head.clone(), head_tree.clone(), tree));
+            }
+            // The lines only fit the staged version: base the stash on a
+            // commit of it, so applying the stash brings back just them.
+            let staged = run(&["write-tree"])?;
+            let Some(tree) = with_lines(&staged)? else {
+                return Err(Error::Refused(
+                    "Those lines don't match the file any more. Refresh and try again.".to_owned(),
+                ));
+            };
+            let base = run(&[
+                "commit-tree",
+                &staged,
+                "-p",
+                &head,
+                "-m",
+                &format!("staged on {branch}: {subject}"),
+            ])?;
+            Ok((base, staged, tree))
+        })();
         let _ = std::fs::remove_file(&index);
-        let (index_tree, work_tree) = built.map_err(|_| {
-            Error::Refused(
-                "Those lines don't match the file any more. Refresh and try again.".to_owned(),
-            )
-        })?;
+        let (base, index_tree, lines_tree) = built?;
         let index_commit = run(&[
             "commit-tree",
             &index_tree,
             "-p",
-            &head,
+            &base,
             "-m",
             &format!("index on {branch}: {subject}"),
         ])?;
@@ -162,27 +208,16 @@ impl Repository {
         };
         let stash = run(&[
             "commit-tree",
-            &work_tree,
+            &lines_tree,
             "-p",
-            &head,
+            &base,
             "-p",
             &index_commit,
             "-m",
             &title,
         ])?;
         run(&["stash", "store", "-m", &title, &stash])?;
-        let removed = git.run(
-            &git.command([
-                "apply",
-                "--reverse",
-                "--whitespace=nowarn",
-                "--recount",
-                "-",
-            ])
-            .cwd(self.work_tree()?)
-            .stdin(discard.as_bytes().to_vec()),
-        );
-        if let Err(error) = removed {
+        if let Err(error) = take_out(false) {
             // Keep the work tree and the stash list as they were.
             if run(&["rev-parse", "stash@{0}"]).is_ok_and(|top| top == stash) {
                 let _ = run(&["stash", "drop", "-q", "stash@{0}"]);
