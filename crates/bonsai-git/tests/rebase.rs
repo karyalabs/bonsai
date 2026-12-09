@@ -761,3 +761,48 @@ fn rearranges_the_rest_of_a_paused_rebase() {
     assert_eq!(f.run(&["show", "HEAD:three.txt"]), "three");
     assert_eq!(f.run(&["ls-files", "four.txt"]), "");
 }
+
+#[test]
+fn stacked_branches_move_along_with_update_refs() {
+    if git().version() < bonsai_git::UPDATE_REFS_SINCE {
+        eprintln!("Git is older than 2.38; skipping");
+        return;
+    }
+    let f = Fixture::new();
+    f.run(&["config", "rebase.updateRefs", "true"]);
+    // part-1 ends at two, part-2 at three (which gets dropped), and a
+    // branch checked out in another worktree stays where it is.
+    f.run(&["branch", "part-1", "HEAD~3"]);
+    f.run(&["branch", "part-2", "HEAD~2"]);
+    f.run(&["branch", "elsewhere", "HEAD~3"]);
+    let other = f.root.with_file_name("other");
+    f.run(&[
+        "worktree",
+        "add",
+        "-q",
+        other.to_str().unwrap(),
+        "elsewhere",
+    ]);
+    let elsewhere = f.run(&["rev-parse", "elsewhere"]);
+    let base = f.run(&["rev-parse", "HEAD~5"]).trim().to_owned();
+    let mut steps = f.repository.rebase_steps(Some(&base)).unwrap();
+    steps[0].action = RebaseAction::Reword;
+    steps[0].new_message = Some("One, reworded".into());
+    steps[2].action = RebaseAction::Drop;
+
+    let result = f
+        .repository
+        .rebase_interactive(Some(&base), &steps)
+        .unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    let subject = |rev: &str| f.run(&["log", "-1", "--format=%s", rev]).trim().to_owned();
+    assert_eq!(subject("part-1"), "two");
+    assert_eq!(subject("part-2"), "two");
+    assert_eq!(
+        f.run(&["rev-parse", "part-1~1"]),
+        f.run(&["rev-parse", "main~3"])
+    );
+    assert_eq!(subject("part-1~1"), "One, reworded");
+    assert_eq!(f.run(&["rev-parse", "elsewhere"]), elsewhere);
+}
