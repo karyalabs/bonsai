@@ -203,3 +203,55 @@ fn lists_recently_used_branches_newest_first() {
         ["alpha", "main", "beta"]
     );
 }
+
+#[test]
+fn lists_where_a_remote_branch_has_been_across_a_force_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = dir.path().join("upstream");
+    let clone = dir.path().join("clone");
+    std::fs::create_dir(&upstream).unwrap();
+    Repository::init(&git(), &upstream, Some("main")).unwrap();
+    let identity = [
+        &["config", "user.name", "Ada Lovelace"][..],
+        &["config", "user.email", "ada@example.com"],
+        &["config", "commit.gpgsign", "false"],
+    ];
+    for args in identity {
+        run(&upstream, args);
+    }
+    run(&upstream, &["commit", "-q", "--allow-empty", "-m", "One"]);
+    run(&upstream, &["commit", "-q", "--allow-empty", "-m", "Two"]);
+    run(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            upstream.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    let repository = Repository::open(&git(), &clone).unwrap();
+    // Someone rewrites the upstream branch, and the clone fetches it.
+    run(&upstream, &["reset", "-q", "--hard", "HEAD~1"]);
+    run(
+        &upstream,
+        &["commit", "-q", "--allow-empty", "-m", "Two again"],
+    );
+    run(&clone, &["fetch", "-q"]);
+    run(&clone, &["reset", "-q", "--hard", "origin/main"]);
+
+    let entries = repository
+        .reflog_of("refs/remotes/origin/main", 50)
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].describe(), "Fetched after a force push");
+    assert_eq!(entries[0].summary, "Two again");
+    // The clone recorded no move, so the old Two is the force push's old value.
+    assert_eq!(entries[1].describe(), "Where it was before that");
+    assert_eq!(entries[1].summary, "Two");
+    assert!(entries[1].lost, "the old Two is only in the reflogs");
+    let branch = repository.reflog_of("refs/heads/main", 50).unwrap();
+    assert_eq!(branch[0].describe(), "Reset to origin/main");
+    assert!(repository.reflog_of("main", 50).is_err());
+    assert_eq!(repository.reflog_of("refs/heads/none", 50).unwrap(), []);
+}

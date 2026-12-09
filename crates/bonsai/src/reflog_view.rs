@@ -1,4 +1,4 @@
-//! The Reflog view: everywhere HEAD has been, newest first, so a commit
+//! The Reflog view: everywhere HEAD (or a branch) has been, newest first, so a commit
 //! lost to a reset, an amend, a rebase or a deleted branch can be found and
 //! restored as a branch.
 
@@ -20,7 +20,7 @@ use crate::{
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         context_menu::context_menu,
-        menu::{MenuItem, MenuState},
+        menu::{Menu, MenuItem, MenuState},
         switch::Switch,
         theme::UiTheme,
         tooltip::text_tooltip,
@@ -76,6 +76,10 @@ pub struct ReflogView {
     /// changes.
     restoring: Vec<Oid>,
     search: Option<Task<()>>,
+    /// Whose moves the list shows: `HEAD`, or a branch or remote branch
+    /// by full ref name.
+    target: String,
+    target_menu: Entity<MenuState>,
     _model: Subscription,
 }
 
@@ -113,6 +117,8 @@ impl ReflogView {
             dropped: Dropped::NotSearched,
             restoring: Vec::new(),
             search: None,
+            target: "HEAD".to_owned(),
+            target_menu: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(240.))),
             _model: subscription,
         }
     }
@@ -138,7 +144,9 @@ impl ReflogView {
             self.status = Status::Loading;
         }
         let repository = self.model.read(cx).repository().clone();
-        let task = cx.background_spawn(async move { repository.reflog(LIMIT) });
+        let target = self.target.clone();
+        let task = cx.background_spawn(async move { repository.reflog_of(&target, LIMIT) });
+        self.rebuild_target_menu(cx);
         self.load = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -160,6 +168,128 @@ impl ReflogView {
                 cx.notify();
             });
         }));
+    }
+
+    /// Shows the moves of `target`: `HEAD`, or a branch or remote branch
+    /// by full ref name, such as `refs/remotes/origin/main`.
+    pub fn show_ref(&mut self, target: String, cx: &mut Context<Self>) {
+        if target == self.target {
+            return;
+        }
+        self.target = target;
+        self.entries.clear();
+        self.status = Status::Loading;
+        self.select(None, cx);
+        if self.active {
+            self.load(cx);
+        } else {
+            self.stale = true;
+            self.rebuild_target_menu(cx);
+        }
+        cx.notify();
+    }
+
+    /// The ref the list shows, as `HEAD` or a full ref name.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// HEAD, the local branches and the remote branches, to pick whose
+    /// moves to show.
+    fn rebuild_target_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.model.read(cx).snapshot().cloned() else {
+            return;
+        };
+        // A branch deleted or renamed since: back to HEAD.
+        let gone = self
+            .target
+            .strip_prefix("refs/heads/")
+            .is_some_and(|name| !snapshot.branches.iter().any(|b| b.name == name))
+            || self
+                .target
+                .strip_prefix("refs/remotes/")
+                .is_some_and(|name| {
+                    !snapshot
+                        .remote_branches
+                        .iter()
+                        .any(|r| format!("{}/{}", r.remote, r.name) == name)
+                });
+        if gone {
+            "HEAD".clone_into(&mut self.target);
+            self.entries.clear();
+            self.selected = None;
+            if self.active {
+                self.load(cx);
+                return;
+            }
+            self.stale = true;
+        }
+        let mut branches: Vec<String> = snapshot.branches.iter().map(|b| b.name.clone()).collect();
+        branches.sort_unstable();
+        let mut remotes: Vec<String> = snapshot
+            .remote_branches
+            .iter()
+            .filter(|r| r.name != "HEAD")
+            .map(|r| format!("{}/{}", r.remote, r.name))
+            .collect();
+        remotes.sort_unstable();
+        let this = cx.entity().downgrade();
+        let current = self.target.clone();
+        let item = |id: String, label: String, target: String, icon: LucideIcon| {
+            let this = this.clone();
+            MenuItem::new(SharedString::from(id), label)
+                .icon(icon)
+                .checked(current == target)
+                .on_click(move |_, _, cx| {
+                    let target = target.clone();
+                    let _ = this.update(cx, |view, cx| view.show_ref(target, cx));
+                })
+        };
+        let mut items = vec![
+            item(
+                "reflog.target.head".into(),
+                "HEAD".into(),
+                "HEAD".into(),
+                LucideIcon::Crosshair,
+            )
+            .description("Every switch, commit and reset"),
+        ];
+        if !branches.is_empty() {
+            items.push(MenuItem::separator());
+            items.push(MenuItem::label("reflog.target.branches", "Branches"));
+        }
+        for name in branches {
+            items.push(item(
+                format!("reflog.target.branch.{name}"),
+                name.clone(),
+                format!("refs/heads/{name}"),
+                LucideIcon::GitBranch,
+            ));
+        }
+        if !remotes.is_empty() {
+            items.push(MenuItem::separator());
+            items.push(MenuItem::label("reflog.target.remotes", "Remote branches"));
+        }
+        for name in remotes {
+            items.push(item(
+                format!("reflog.target.remote.{name}"),
+                name.clone(),
+                format!("refs/remotes/{name}"),
+                LucideIcon::Cloud,
+            ));
+        }
+        self.target_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// The target as the view names it: `HEAD`, `main`, `origin/main`.
+    fn target_label(&self) -> String {
+        self.target
+            .strip_prefix("refs/heads/")
+            .or_else(|| self.target.strip_prefix("refs/remotes/"))
+            .unwrap_or(&self.target)
+            .to_owned()
     }
 
     /// Looks for stashes that were dropped or cleared but are still in the
@@ -555,6 +685,7 @@ impl Render for ReflogView {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let lost_count = self.entries.iter().filter(|e| e.lost).count();
+        let label = self.target_label();
         let mut list = div()
             .id("reflog.list")
             .size_full()
@@ -668,11 +799,11 @@ impl Render for ReflogView {
                             .gap(px(1.))
                             .text_xs()
                             .text_color(c.muted_foreground)
-                            .child(ago(time(entry.time)))
+                            .when(entry.time > 0, |this| this.child(ago(time(entry.time))))
                             .child(
                                 div()
                                     .font_family(theme.fonts.mono.clone())
-                                    .child(format!("HEAD@{{{index}}}")),
+                                    .child(format!("{label}@{{{index}}}")),
                             ),
                     ),
             );
@@ -680,15 +811,21 @@ impl Render for ReflogView {
         let empty = match &self.status {
             Status::Idle | Status::Loading => Some(("Reading the reflog…".to_owned(), None)),
             Status::Failed(error) => Some((error.to_string(), None)),
-            Status::Ready if self.entries.is_empty() => Some((
+            Status::Ready if self.entries.is_empty() && self.target == "HEAD" => Some((
                 "Nothing yet".to_owned(),
                 Some(
                     "Every commit, switch, reset and rebase appears here, so work they replace can be found again.",
                 ),
             )),
+            Status::Ready if self.entries.is_empty() => Some((
+                format!("No moves of {label} recorded"),
+                Some(
+                    "Git records where a branch has been from when it is made or first fetched, unless core.logAllRefUpdates is off.",
+                ),
+            )),
             Status::Ready if self.only_lost && lost_count == 0 => Some((
                 "No lost commits".to_owned(),
-                Some("Every commit HEAD has been on is still on a branch, tag or remote."),
+                Some("Every commit it has been on is still on a branch, tag or remote."),
             )),
             Status::Ready => None,
         };
@@ -728,24 +865,53 @@ impl Render for ReflogView {
                 .into_any_element(),
         };
         let restore = self.selected().map(|e| e.lost);
+        // Wraps onto a second line when the pane is too narrow for a long
+        // branch name beside the buttons.
         let toolbar = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .h(px(44.))
+            .gap_x(px(12.))
+            .gap_y(px(4.))
+            .min_h(px(44.))
+            .py(px(6.))
             .px(px(12.))
             .border_b_1()
             .border_color(c.border)
             .child(
                 div()
                     .flex()
-                    .items_baseline()
+                    .min_w_0()
+                    .items_center()
                     .gap(px(8.))
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Everywhere HEAD has been"),
+                        Menu::new(&self.target_menu, "Show where it has been")
+                            .trigger_style_with(crate::workspace::title_bar::ghost_trigger(
+                                &theme,
+                                ButtonSize::Sm,
+                            ))
+                            .trigger(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(format!("Everywhere {label} has been")),
+                                    )
+                                    .child(
+                                        lucide(LucideIcon::ChevronDown)
+                                            .size(px(12.))
+                                            .flex_none()
+                                            .text_color(c.muted_foreground),
+                                    ),
+                            ),
                     )
                     .when(lost_count > 0, |this| {
                         this.child(div().text_xs().text_color(c.muted_foreground).child(
@@ -760,6 +926,7 @@ impl Render for ReflogView {
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(12.))
                     .child(
