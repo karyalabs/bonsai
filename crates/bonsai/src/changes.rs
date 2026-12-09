@@ -9,7 +9,7 @@ use std::{
 
 use bonsai_git::{
     Change, ChangeKind, DiffTarget, EntryStatus, IgnoreRule, InProgress, LineCount, LineCounts,
-    OperationAction, Side, Snapshot, sensitive_name,
+    LineEndings, OperationAction, Side, Snapshot, sensitive_name,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -1006,6 +1006,70 @@ impl ChangesView {
         Some((remove, staged, rest))
     }
 
+    /// Rewrites `files` on disk with `to` line endings.
+    fn set_line_endings(&mut self, files: Vec<PathBuf>, to: LineEndings, cx: &mut Context<Self>) {
+        let name = describe(&format!("Use {} line endings in", to.name()), &files);
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.set_line_endings(&files, to).map(|_| ()),
+                cx,
+            );
+        });
+    }
+
+    /// The selected text files on disk, with the line endings they share
+    /// (`None` when they differ or mix). `None` when no file fits, or the
+    /// selection is too large to read on each menu.
+    fn ending_targets(
+        &self,
+        targets: &Targets,
+        cx: &gpui_kit::App,
+    ) -> Option<(Option<LineEndings>, Vec<PathBuf>)> {
+        const MOST: usize = 20;
+        let mut paths: Vec<&PathBuf> = targets
+            .staged
+            .iter()
+            .chain(&targets.unstaged)
+            .chain(&targets.untracked)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() || paths.len() > MOST {
+            return None;
+        }
+        let model = self.model.read(cx);
+        let root = model.repository().root();
+        let submodules: HashSet<&Path> = model
+            .snapshot()?
+            .changes
+            .iter()
+            .filter(|change| change.submodule)
+            .map(|change| change.path.as_path())
+            .collect();
+        let mut shared: Option<Option<LineEndings>> = None;
+        let mut files = Vec::new();
+        for path in paths {
+            if submodules.contains(path.as_path()) {
+                continue;
+            }
+            let full = root.join(path);
+            if !full.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let Some(endings) = bonsai_git::line_endings_of_file(&full) else {
+                continue;
+            };
+            shared = Some(match shared {
+                None => Some(endings),
+                Some(seen) => seen.filter(|seen| *seen == endings),
+            });
+            files.push(path.clone());
+        }
+        let now = shared?.filter(|endings| *endings != LineEndings::Mixed);
+        Some((now, files))
+    }
+
     /// The selected files Git can skip: tracked, edited only in the work
     /// tree, and not submodules.
     fn skippable(&self, targets: &Targets, cx: &gpui_kit::App) -> Vec<PathBuf> {
@@ -1532,6 +1596,42 @@ impl ChangesView {
                             });
                         }
                     }),
+            );
+        }
+        if let Some((now, files)) = self.ending_targets(&targets, cx) {
+            let count = files.len();
+            let item = |id: &'static str, label: &'static str, to: LineEndings| {
+                let this = this.clone();
+                let files = files.clone();
+                MenuItem::new(id, label)
+                    .checked(now == Some(to))
+                    .on_click(move |_, _, cx| {
+                        let files = files.clone();
+                        let _ = this.update(cx, |view, cx| view.set_line_endings(files, to, cx));
+                    })
+            };
+            items.push(
+                MenuItem::submenu(
+                    "changes.line-endings",
+                    if count == 1 {
+                        "Line Endings".to_owned()
+                    } else {
+                        format!("Line Endings of {count} Files")
+                    },
+                    vec![
+                        item(
+                            "changes.line-endings.lf",
+                            "LF (macOS, Linux)",
+                            LineEndings::Lf,
+                        ),
+                        item(
+                            "changes.line-endings.crlf",
+                            "CRLF (Windows)",
+                            LineEndings::Crlf,
+                        ),
+                    ],
+                )
+                .icon(LucideIcon::CornerDownLeft),
             );
         }
         let skippable = self.skippable(&targets, cx);
