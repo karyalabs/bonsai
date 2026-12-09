@@ -154,6 +154,21 @@ fn versions(target: &DiffTarget) -> (Option<FileVersion>, FileVersion) {
 /// The whole-hunk ranges of every file in `patch`, for the gutter buttons.
 /// One pass over the patch, however many files it has. A file whose type
 /// changed is listed twice under one path, and its ranges are added once.
+/// The lines `patch` moves without changing, as decorations still to be
+/// given a color.
+fn moved_decorations(patch: &str, ignore_indent: bool) -> Vec<DiffDecoration> {
+    bonsai_git::moved_lines(patch, ignore_indent)
+        .into_iter()
+        .map(|run| {
+            let side = match run.side {
+                LineSide::Old => DiffSide::Original,
+                LineSide::New => DiffSide::Modified,
+            };
+            DiffDecoration::new(DiffLineRange::new(run.path, side, run.start, run.end))
+        })
+        .collect()
+}
+
 fn hunk_ranges(patch: &str, files: &[DiffFile]) -> DiffHunks {
     let hunks = PatchHunks::new(patch);
     let side = |side: LineSide| match side {
@@ -244,7 +259,10 @@ pub struct DiffPane {
     hunks: DiffHunks,
     /// Code the shown diff moves without changing, marked when the
     /// setting is on.
-    moved: Arc<Vec<bonsai_git::MovedLines>>,
+    /// Built once per diff; the theme's color goes on as it renders.
+    moved: Arc<Vec<DiffDecoration>>,
+    /// Bumped by each search for moved lines, so only the latest lands.
+    moved_generation: u64,
     /// The shown image's two sides, instead of a binary patch.
     preview: Option<ImagePreview>,
     /// The commits a submodule moved across, instead of its one-line patch.
@@ -400,6 +418,7 @@ impl DiffPane {
             error: None,
             hunks: DiffHunks::default(),
             moved: Arc::default(),
+            moved_generation: 0,
             preview: None,
             submodule: None,
             lfs: None,
@@ -659,6 +678,8 @@ impl DiffPane {
         let preview_repository = repository.clone();
         let preview_target = target.clone();
         let mark_moved = crate::settings::get(cx).diff_mark_moved;
+        let ignore_indent = self.whitespace != Whitespace::Show;
+        self.moved_generation += 1;
         let task = cx.background_spawn(async move {
             repository
                 .diff(&target, options)
@@ -677,7 +698,7 @@ impl DiffPane {
                         let lfs = LfsDiff::read(&files, &patch);
                         let hunks = hunk_ranges(&patch, &files);
                         let moved = if mark_moved {
-                            bonsai_git::moved_lines(&patch)
+                            moved_decorations(&patch, ignore_indent)
                         } else {
                             Vec::new()
                         };
@@ -1033,7 +1054,7 @@ impl DiffPane {
         let pane = cx.entity().downgrade();
         items.push(
             MenuItem::new("diff.more.mark-moved", "Mark Moved Lines")
-                .description("Code that only moved, in blue")
+                .description("Tints code that only moved")
                 .checked(mark_moved)
                 .on_click(move |_, _, cx| {
                     let _ = pane.update(cx, |pane, cx| pane.set_mark_moved(!mark_moved, cx));
@@ -1042,34 +1063,40 @@ impl DiffPane {
         self.more.update(cx, |menu, cx| menu.set_items(items, cx));
     }
 
-    /// Marks the moved lines in their own color: blue, over the red or
-    /// green bar that still says which side each line is on.
+    /// The moved lines, in the theme's info color over the red or green
+    /// bar that still says which side each line is on.
     fn moved_decorations(&self, theme: &UiTheme) -> Vec<DiffDecoration> {
         let background = theme.colors.info.opacity(0.18);
         self.moved
             .iter()
-            .map(|run| {
-                let side = match run.side {
-                    LineSide::Old => DiffSide::Original,
-                    LineSide::New => DiffSide::Modified,
-                };
-                DiffDecoration::new(DiffLineRange::new(
-                    run.path.clone(),
-                    side,
-                    run.start,
-                    run.end,
-                ))
-                .with_background(background)
-            })
+            .map(|decoration| decoration.clone().with_background(background))
             .collect()
     }
 
     /// Marks code that moved without changing from now on, in every
-    /// repository, or stops, and shows this diff again.
+    /// repository, or stops. The diff on screen is searched again, not
+    /// loaded again.
     pub fn set_mark_moved(&mut self, mark: bool, cx: &mut Context<Self>) {
         let _ = crate::settings::update(cx, |settings| settings.diff_mark_moved = mark);
-        self.load(false, cx);
+        self.moved_generation += 1;
+        self.moved = Arc::default();
+        if mark && let Some(patch) = self.patch.clone() {
+            let generation = self.moved_generation;
+            let ignore_indent = self.whitespace != Whitespace::Show;
+            let task = cx.background_spawn(async move { moved_decorations(&patch, ignore_indent) });
+            cx.spawn(async move |this, cx| {
+                let moved = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.moved_generation == generation {
+                        this.moved = Arc::new(moved);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         self.rebuild_more(cx);
+        cx.notify();
     }
 
     /// Shows the whole function around each change from now on, in every
@@ -3321,9 +3348,27 @@ index 0000000..2222222
         });
         cx.run_until_parked();
         pane.read_with(cx, |pane, cx| {
-            assert_eq!(pane.moved.len(), 2, "{:?}", pane.moved);
             let theme = crate::ui::theme::UiTheme::read(cx).clone();
-            assert_eq!(pane.moved_decorations(&theme).len(), 2);
+            let marks: Vec<_> = pane
+                .moved_decorations(&theme)
+                .iter()
+                .map(|mark| {
+                    let range = mark.range();
+                    (
+                        range.path().to_string(),
+                        range.side(),
+                        range.start(),
+                        range.end(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                marks,
+                [
+                    ("a.rs".to_owned(), DiffSide::Original, 1, 3),
+                    ("a.rs".to_owned(), DiffSide::Modified, 4, 6)
+                ]
+            );
         });
 
         pane.update(cx, |pane, cx| pane.set_mark_moved(false, cx));

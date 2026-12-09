@@ -21,6 +21,9 @@ pub struct MovedLines {
 /// moved, so stray braces and blank lines that happen to repeat aren't
 /// marked; Git uses the same bar.
 const MIN_ALNUM: usize = 20;
+/// The most places one line's text is tried at, so thousands of blank
+/// lines or braces don't make the search crawl.
+const MAX_CANDIDATES: usize = 500;
 /// Past this many changed lines on either side, nothing is marked: the
 /// search would cost more than the marks are worth.
 const MAX_CHANGED: usize = 20_000;
@@ -38,11 +41,14 @@ impl Changed<'_> {
     }
 }
 
-/// The moved lines of `patch`: each block of at least three removed lines
-/// that's added again, in the same order and unchanged (in this file or
-/// another), longest blocks first, each line counted once.
+/// The moved lines of `patch`: each block of removed lines that's added
+/// again in the same order and unchanged (in this file or another), with
+/// at least [`MIN_ALNUM`] letters and digits. Going down the removed lines,
+/// each takes the longest block that starts with it; each line counts once.
+/// With `ignore_indent`, lines that differ only in surrounding whitespace
+/// match, so code moved into or out of a block is marked too.
 #[must_use]
-pub fn moved_lines(patch: &str) -> Vec<MovedLines> {
+pub fn moved_lines(patch: &str, ignore_indent: bool) -> Vec<MovedLines> {
     let sections: Vec<(String, &str)> = split_sections(patch)
         .into_iter()
         .filter_map(|section| {
@@ -55,7 +61,9 @@ pub fn moved_lines(patch: &str) -> Vec<MovedLines> {
     for (path, body) in &sections {
         for hunk in parse_hunks(body).unwrap_or_default() {
             for line in hunk.lines {
-                let text = line.text.trim_end_matches(['\n', '\r']);
+                // A `\r` stays, so a change of line endings isn't a move.
+                let text = line.text.strip_suffix('\n').unwrap_or(line.text);
+                let text = if ignore_indent { text.trim() } else { text };
                 match line.kind {
                     Kind::Removed => removed.push(Changed {
                         path,
@@ -89,7 +97,7 @@ pub fn moved_lines(patch: &str) -> Vec<MovedLines> {
             .map_or(&[][..], Vec::as_slice);
         // The longest run from here that some added block repeats.
         let mut best: Option<(usize, usize)> = None;
-        for &to in candidates {
+        for &to in candidates.iter().take(MAX_CANDIDATES) {
             if added_moved[to] {
                 continue;
             }
@@ -115,7 +123,7 @@ pub fn moved_lines(patch: &str) -> Vec<MovedLines> {
             .iter()
             .map(|line| line.text.chars().filter(|c| c.is_alphanumeric()).count())
             .sum();
-        if length < 3 || alnum < MIN_ALNUM {
+        if alnum < MIN_ALNUM {
             from += 1;
             continue;
         }
@@ -181,7 +189,7 @@ diff --git a/a.rs b/a.rs
 +}
 ";
         assert_eq!(
-            moved_lines(patch),
+            moved_lines(patch, false),
             [
                 run("a.rs", LineSide::Old, 1, 3),
                 run("a.rs", LineSide::New, 4, 6)
@@ -206,7 +214,7 @@ diff --git a/b.rs b/b.rs
 +++ b/b.rs
 @@ -1,2 +1,7 @@
  use std::fmt;
--let total = price * count;
+-let total = unit_price * count;
 +let total = price * count * tax;
 +
 +pub fn parse(text: &str) -> Value {
@@ -215,7 +223,7 @@ diff --git a/b.rs b/b.rs
 +}
 ";
         assert_eq!(
-            moved_lines(patch),
+            moved_lines(patch, false),
             [
                 run("a.rs", LineSide::Old, 2, 5),
                 run("b.rs", LineSide::New, 4, 7)
@@ -224,8 +232,8 @@ diff --git a/b.rs b/b.rs
     }
 
     #[test]
-    fn skips_short_or_trivial_repeats() {
-        // Braces and blank lines repeat everywhere; two lines are too few.
+    fn skips_trivial_repeats_but_not_one_real_line() {
+        // Braces, blank lines and short lines repeat everywhere.
         let patch = "\
 diff --git a/a.rs b/a.rs
 --- a/a.rs
@@ -234,16 +242,73 @@ diff --git a/a.rs b/a.rs
 -    }
 -}
 -
--let first_value = compute_something();
--let second_value = compute_other();
-+let first_value = compute_something();
-+let second_value = compute_other();
+-x += 1;
+-use std::collections::HashMap as Map;
++use std::collections::HashMap as Map;
++x += 1;
 +
 +    }
 +}
-+
 ";
-        assert_eq!(moved_lines(patch), Vec::new());
+        assert_eq!(
+            moved_lines(patch, false),
+            [
+                run("a.rs", LineSide::Old, 5, 5),
+                run("a.rs", LineSide::New, 1, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_change_of_line_endings_is_no_move() {
+        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-first line of the file\r\n-second line of the file\r\n+first line of the file\n+second line of the file\n";
+        assert_eq!(moved_lines(patch, false), Vec::new());
+    }
+
+    #[test]
+    fn matches_reindented_code_when_whitespace_is_ignored() {
+        let patch = "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,3 +1,5 @@
+-let total = unit_price * count;
+ run();
++if ready {
++    let total = unit_price * count;
++}
+";
+        assert_eq!(moved_lines(patch, false), Vec::new());
+        assert_eq!(
+            moved_lines(patch, true),
+            [
+                run("a.rs", LineSide::Old, 1, 1),
+                run("a.rs", LineSide::New, 3, 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn names_a_renamed_file_by_its_new_path() {
+        let patch = "\
+diff --git a/old.rs b/new.rs
+similarity index 80%
+rename from old.rs
+rename to new.rs
+--- a/old.rs
++++ b/new.rs
+@@ -1,3 +1,3 @@
+-let first_value = compute_something();
+ middle();
++let first_value = compute_something();
+";
+        assert_eq!(
+            moved_lines(patch, false),
+            [
+                run("new.rs", LineSide::Old, 1, 1),
+                run("new.rs", LineSide::New, 2, 2)
+            ]
+        );
     }
 
     #[test]
@@ -268,7 +333,7 @@ diff --git a/a.rs b/a.rs
 +alpha_line_number_three();
 ";
         assert_eq!(
-            moved_lines(patch),
+            moved_lines(patch, false),
             [
                 run("a.rs", LineSide::Old, 1, 6),
                 run("a.rs", LineSide::New, 1, 3),
