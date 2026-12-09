@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 mod branch_picker;
 mod branch_versions;
+mod check;
 mod clean_up;
 mod clone;
 mod file_picker;
@@ -23,6 +24,7 @@ mod tools_hub;
 use bonsai_git::{DiffTarget, Git, Oid, Repository, Snapshot, Summary};
 pub use branch_picker::{BranchChoice, branch_items, parse_choice};
 pub use branch_versions::{BranchVersionsDialog, BranchVersionsEvent, tally};
+pub use check::{CheckDialog, CheckEvent, CheckStatus};
 pub use clean_up::{CleanUpDialog, CleanUpEvent};
 pub use clone::{CloneDialog, CloneEvent};
 pub use file_picker::file_items;
@@ -239,6 +241,8 @@ pub struct Workspace {
     branch_versions_handle: DialogHandle,
     branch_versions: Option<(Entity<BranchVersionsDialog>, Subscription)>,
     optimize_handle: DialogHandle,
+    check_handle: DialogHandle,
+    check: Option<(Entity<CheckDialog>, Subscription)>,
     optimize: Option<(Entity<OptimizeDialog>, Subscription)>,
     git_flow_handle: DialogHandle,
     git_flow: Option<(Entity<GitFlowDialog>, Subscription)>,
@@ -370,6 +374,8 @@ impl Workspace {
             branch_versions_handle: DialogHandle::new(false),
             branch_versions: None,
             optimize_handle: DialogHandle::new(false),
+            check_handle: DialogHandle::new(false),
+            check: None,
             optimize: None,
             git_flow_handle: DialogHandle::new(false),
             git_flow: None,
@@ -1642,6 +1648,66 @@ impl Workspace {
         self.optimize = Some((dialog, events));
         self.optimize_handle.open(window, cx);
         cx.notify();
+    }
+
+    /// Opens Check for Damage for the active repository, which starts
+    /// checking right away.
+    pub fn show_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| CheckDialog::new(model, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &CheckEvent, window, cx| match event {
+                CheckEvent::Done => {
+                    this.check_handle.close(window, cx);
+                    this.check = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.check = Some((dialog, events));
+        self.check_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn check_dialog(&self) -> Option<&Entity<CheckDialog>> {
+        self.check.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_check(
+        &mut self,
+        _: &commands::CheckRepository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_check(window, cx);
+    }
+
+    fn render_check(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.check.popup", "Check for Damage", cx)
+            .max_w(px(520.))
+            .when_some(
+                self.check.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog("workspace.check", &self.check_handle, popup, window, cx).on_cancel(
+            move |_, _, cx| {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.check = None;
+                    cx.notify();
+                });
+                true
+            },
+        )
     }
 
     /// Opens Git Flow for the active repository.
@@ -5627,6 +5693,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_restore_deleted))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
+            .on_action(cx.listener(Self::on_check))
             .on_action(cx.listener(Self::on_git_flow))
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_save_bundle))
@@ -5701,6 +5768,7 @@ impl Render for Workspace {
             .child(self.render_restore_deleted(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))
+            .child(self.render_check(window, cx))
             .child(self.render_git_flow(window, cx))
             .child(self.render_publish(window, cx))
             .child(self.render_create_pull(window, cx))
