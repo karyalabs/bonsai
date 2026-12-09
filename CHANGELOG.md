@@ -5,6 +5,192 @@ notes come from its section here, so a version bump must add one (see
 docs/releasing.md). Write for people using Bonsai: what they can do now and
 what got fixed, grouped by feature, with the pull requests in brackets.
 
+## 0.32.0 (2026-12-09)
+
+History gets new ways to put things right: move a branch's commits onto
+another branch, sign commits after the fact, change a commit's author, and
+fix a name or email everywhere it appears. Conflicts can be resolved by
+editing the text by hand. Azure DevOps joins GitHub, GitLab, Bitbucket and
+Gitea as a fifth host, CI Runs come to Gitea and Forgejo, and Bitbucket
+Cloud gains reviewers, drafts and forks. A repository can be saved as one
+bundle file and cloned from it. Big repositories stop stalling:
+selecting 10,000 changes went from 953 ms to 17 ms, and a 10,000-file
+diff from 16 s to 7 ms. A polish pass over the redesign shows the next
+step on every screen.
+
+### History
+
+- **Move Commits from Here onto ›.** Right-click a commit to move it, and
+  every later commit on your branch, onto another branch. Earlier commits
+  stay where they were. Use it when a branch was started from the wrong
+  place, or when the branch yours was stacked on was squash-merged and a
+  plain rebase would replay its commits again. Uncommitted changes are
+  kept, and ⌘Z undoes the move. (#239)
+- **Sign Commits from Here.** Re-creates a commit and every later one on
+  your branch, signed with the key Git is set up with (OpenPGP, SSH or
+  X.509), so they show as Verified. Use it when signing was off, or when a
+  repository starts requiring signed commits. Bonsai checks that signing
+  works before anything moves. If it fails partway, the branch is put back
+  as it was. Branches stacked on it move along. (#247)
+- **Fix Authors in History** (Tools › Rewrite and secure) changes a name
+  or email on every commit and tag, such as a work email used in a
+  personal project. Pick from every identity in the history, with its
+  commit and tag counts, review what will change and type the
+  repository's name to confirm. Commits before the first change keep
+  their hashes and signatures. A backup is made first, with Restore
+  Original History, and pushed branches can be force pushed from the same
+  sheet. (#244)
+- **Change a commit's author.** Edit Commits (and "Change its message or
+  author" in History's menu) has an Author field above the message,
+  prefilled with `Name <email>`. Leave it as it is to keep the author.
+  (#258)
+- **Search filters.** History's search now says "Search commits". A filter
+  button beside it lists `author:`, `path:`, `since:` and `code:`, and
+  adds the one you pick to the search. (#253)
+
+### Bundles
+
+- **Save as Bundle…** (Tools › Workflow, the Repository menu and ⌘K)
+  writes every local branch and tag, with all their history, into one
+  `.bundle` file and checks it. Use it for a backup, or to move a
+  repository to another Mac without a server. Remote-tracking branches,
+  stashes and notes aren't included. (#252)
+- **Clone from a bundle.** Clone Repository takes a `.bundle` file as its
+  URL, with Choose Bundle… to pick one. (#252)
+
+### Changes and committing
+
+- **Edit a conflict by hand.** When neither side is right, Edit… beside
+  Ours, Theirs and Both opens the conflict's text. Use This Text resolves
+  it with exactly what you typed, and the region reads "Edited by hand".
+  Line endings are kept, and text that still has conflict markers is
+  refused. (#255)
+
+- **Commit says what's missing.** The Commit button no longer just greys
+  out. Its tooltip says "Stage a file to commit" or "Write a summary to
+  commit", and clicking it without a summary takes you to the summary.
+  (#253)
+- **Stage and Unstage are always on the row.** Discard appears when you
+  hover over or select a file. (#253)
+- **Secrets files stand out.** An unstaged or untracked file that looks
+  like it holds secrets (`.env`, private keys, keystores, credentials
+  files, Terraform state) shows a warning shield. An untracked one's menu
+  starts with Add to .gitignore. A tracked one's tooltip points to Purge
+  from History, in case it was ever pushed. (#254)
+- **Stashes you can act on.** A stash's diff says where and when it was
+  stashed ("Stashed on main · 49 s ago"), with Apply and Apply and Drop
+  buttons. It's titled with the stash's message instead of Git's "On
+  main: …". Pop in the stash menu is now called Apply and Drop. (#251,
+  #253)
+- The icon buttons beside Commit (Absorb, Add co-author, Close an issue
+  and Recent messages) now say what they do when you hover over them.
+  (#251)
+
+### Diffs
+
+- **Clearer file headers** in History, Compare, stashes and Changes: the
+  file's name, its folder, whether it was added, deleted or renamed, and
+  its +/− line counts, with the full path on hover. A rename reads old →
+  new. A long name is shortened so the counts and file actions stay in
+  view. (#254)
+- The diff pane shows a focus ring when you reach it with the keyboard.
+  (#254)
+
+### Pull requests and hosting
+
+- **Azure DevOps.** Connect an organization on dev.azure.com (or
+  `{org}.visualstudio.com`) with a personal access token. Browse and clone
+  its repositories, and work with pull requests: create (also as drafts),
+  review with line comments, approve or request changes, and complete with
+  merge, squash or rebase. CI Runs shows Azure Pipelines builds with their
+  jobs and logs, and Issues shows Azure Boards work items. `#123` links to
+  work item 123. (#257)
+- **CI artifacts and annotations.** A run lists its artifacts with their
+  size and how long they're kept, and Download saves one and shows it in
+  Finder (GitHub and GitLab). A failed GitHub job lists its annotations;
+  click one to open the file at that line. (#250)
+- **Edit releases.** Change a release's title and notes, and on GitHub
+  and Gitea its Draft and Pre-release state, so turning Draft off
+  publishes it. Generate Notes fills in the notes, and Attach Files
+  uploads files to a GitHub or Gitea release. (#250)
+
+- **CI Runs on Gitea and Forgejo**, including Codeberg and self-hosted
+  servers. See runs, their jobs and each job's log, re-run a run, and
+  start a workflow on the current branch from the Run menu. Cancel works
+  on Forgejo; Gitea has no way to cancel yet. History's CI marks show on
+  these hosts too. (#243)
+- **Bitbucket Cloud catches up.** Request reviewers from the workspace's
+  members, use Convert to Draft and Ready for Review, fork a repository
+  into your workspace, and see your pull requests on Welcome. (#245)
+- **Keeping up with Bitbucket's changes.** Browsing your Bitbucket
+  repositories to clone works again, after Bitbucket retired the API it
+  used. Bitbucket removed its issue tracker, so Issues now says the
+  repository has none. Review Requests on Welcome and the To Review
+  filter are hidden for Bitbucket, which offers no way to list them.
+  (#245)
+
+### Performance
+
+- **Selecting all 10,000 changes:** 953 ms → 17 ms. In a repository with
+  100,000 commits and 10,000 changes, opening went from 78 ms to 64 ms
+  and refreshing from 78 ms to 44 ms. (#246)
+- **Diff hunks:** working them out for a 10,000-file diff went from about
+  16 s to 7 ms (a 500-file diff took 160 ms), and it happens off the main
+  thread, so the window stays responsive. (#242)
+- **A pull request's Files tab:** 6.9 ms → 0.33 ms a frame for 100 files
+  of 500 lines, and 6.5 ms → 0.005 ms for one 50,000-line file. Lists of
+  1,000 pull requests or issues: 0.28 ms → 0.0001 ms a frame. (#248)
+- **History's ↑ unpushed marks** no longer walk the upstream's whole
+  history each time a page loads. With all of a 100,000-commit history
+  loaded they take 6 µs. (#246)
+- **Less waiting on the main thread.** Selecting many commits in History
+  is a lookup instead of a scan of every loaded commit. Typing in the
+  Files filter no longer rebuilds the tree in the foreground. Repository
+  Settings opens at once, and switching period in Insights is instant.
+  (#241)
+- The sidebar no longer copies the whole repository state every frame.
+  (#240)
+
+### Fixes
+
+- **Staging lines and hunks during a merge** works again for the file
+  listed before a conflicted one, whose hunks were hidden. Staging part
+  of a file whose type changed, or of swapped renames, picks the right
+  part. (#249)
+- Git settings such as `diff.noprefix`, `diff.mnemonicPrefix` and
+  `diff.submodule` no longer break staging lines, Absorb or the commit
+  guard. Absorb skips submodule changes instead of failing, and file
+  names with quotes or control characters are read correctly. (#249)
+- **Purge from History** refuses a shallow clone, where a force push
+  would cut the remote's history short, and no longer offers an Undo that
+  points at commits it removed. Its backup is the way back. (#244)
+- Requests to hosting services are stricter: a request body is never read
+  as a file name, and a token is never sent on to another host when a
+  request is redirected. (#250)
+- Editing a Bitbucket pull request's title, description, reviewers or
+  draft state can no longer clear its other fields. (#245)
+
+### Look and feel
+
+- **Settings stays in view.** The title and Done stay put while the
+  sections scroll, so the sheet fits short windows, and it's placed like
+  Accounts. Settings › Git says which Git Bonsai uses and where it was
+  found. (#251, #254)
+- **Clearer dark mode.** Menus and the command palette stand apart from
+  the window behind them. (#254)
+- **One name per page.** Command Log drops its second "Activity" heading
+  and shows the command count instead ("No commands yet" when empty, and
+  no more "1 commands"). Recover Lost Commits is headed "Everywhere HEAD
+  has been", with an "Only lost commits" switch. (#253)
+- **Empty panes look alike.** Command Log and Recover Lost Commits say
+  what to pick when nothing is selected, the same way Files and diffs do.
+  (#251, #253)
+- On Welcome, with no account yet, a Connect an Account… button sits
+  under the sentence that explains it. (#253)
+- The Pull menu marks the chosen mode with a check like other menus, the
+  palette's Go to heading is in sentence case, and the Compare summary
+  is a quieter card. (#251, #254)
+
 ## 0.31.0 (2026-12-03)
 
 A redesign from the ground up. Bonsai has its own look, a sidebar built
