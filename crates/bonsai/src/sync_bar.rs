@@ -387,6 +387,51 @@ impl SyncBar {
         }
     }
 
+    /// Pushes to several remotes one after another, trying every one even
+    /// when one refuses, and reports the ones that failed.
+    pub fn push_everywhere(&mut self, requests: Vec<PushRequest>, cx: &mut Context<Self>) {
+        let Some(first) = requests.first() else {
+            return;
+        };
+        let name = format!("Push {} to {} remotes", first.branch, requests.len());
+        self.last_force = None;
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                name,
+                move |repository, progress, cancel| {
+                    let mut failed = Vec::new();
+                    for request in &requests {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        if let Err(error) =
+                            repository.push(request, Some(progress.clone()), Some(cancel.clone()))
+                        {
+                            let reason = error.sync_failure().map_or_else(
+                                || error.to_string(),
+                                |failure| failure.message().to_owned(),
+                            );
+                            failed.push(format!("{}: {reason}", request.remote));
+                        }
+                    }
+                    match failed.as_slice() {
+                        [] => Ok(()),
+                        [one] if requests.len() == 1 => {
+                            Err(bonsai_git::Error::Refused(one.clone()))
+                        }
+                        _ => Err(bonsai_git::Error::Refused(format!(
+                            "Pushed to {} of {} remotes.\n{}",
+                            requests.len() - failed.len(),
+                            requests.len(),
+                            failed.join("\n")
+                        ))),
+                    }
+                },
+                cx,
+            );
+        });
+    }
+
     /// Force pushes several branches in one atomic push.
     pub fn push_stack(&mut self, requests: Vec<PushRequest>, cx: &mut Context<Self>) {
         let Some(first) = requests.first() else {
@@ -460,13 +505,58 @@ impl SyncBar {
                     request.remote,
                     request.remote_branch.as_deref().unwrap_or(&request.branch)
                 );
+                let others: Vec<String> = self.snapshot(cx).map_or_default(|s| {
+                    s.remotes
+                        .iter()
+                        .map(|r| r.name.clone())
+                        .filter(|r| *r != request.remote)
+                        .collect()
+                });
+                let branch = request.branch.clone();
+                let upstream = request.clone();
                 push.push(
                     MenuItem::new("sync.push.upstream", format!("Push to {target}"))
                         .icon(LucideIcon::ArrowUp)
                         .on_click(with(&this, move |bar, _, cx| {
-                            bar.run_push(request.clone(), cx);
+                            bar.run_push(upstream.clone(), cx);
                         })),
                 );
+                // Mirrors: the same branch name on each other remote, without
+                // changing the upstream.
+                for (i, remote) in others.iter().enumerate() {
+                    let mirror = PushRequest::new(remote.clone(), branch.clone());
+                    push.push(
+                        MenuItem::new(
+                            SharedString::from(format!("sync.push.other.{i}")),
+                            format!("Push to {remote}/{branch}"),
+                        )
+                        .icon(LucideIcon::Upload)
+                        .on_click(with(&this, move |bar, _, cx| {
+                            bar.run_push(mirror.clone(), cx);
+                        })),
+                    );
+                }
+                if !others.is_empty() {
+                    let mut requests = vec![request.clone()];
+                    requests.extend(
+                        others
+                            .iter()
+                            .map(|remote| PushRequest::new(remote.clone(), branch.clone())),
+                    );
+                    push.push(
+                        MenuItem::new(
+                            "sync.push.all",
+                            format!("Push to All {} Remotes", requests.len()),
+                        )
+                        .description(
+                            "One after another; a remote that refuses doesn't stop the rest",
+                        )
+                        .icon(LucideIcon::Network)
+                        .on_click(with(&this, move |bar, _, cx| {
+                            bar.push_everywhere(requests.clone(), cx);
+                        })),
+                    );
+                }
                 push.push(MenuItem::separator());
                 push.push(
                     MenuItem::new("sync.push.force", "Force Push with Lease…")
