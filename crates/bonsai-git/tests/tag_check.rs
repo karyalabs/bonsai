@@ -60,7 +60,7 @@ fn reads_unsigned_and_lightweight_tags() {
         check.commit.as_ref().map(bonsai_git::Oid::as_str),
         Some(head.trim())
     );
-    assert!(check.notes.is_empty());
+    assert_eq!(check.notes, Vec::<String>::new());
 
     // Through a tag of a tag to the commit; a tree has none.
     let outer = repository.check_tag("outer").unwrap();
@@ -120,13 +120,13 @@ fn checks_ssh_signatures_against_allowed_signers() {
     let check = repository.check_tag("v1").unwrap();
     assert_eq!(check.signature.status, SignatureStatus::Good, "{check:?}");
     assert_eq!(check.signature.signer.as_deref(), Some("ada@example.com"));
-    assert!(check.notes.is_empty());
+    assert_eq!(check.notes, Vec::<String>::new());
 
     // Trusted for a pattern that fits the tagger.
     std::fs::write(&signers, format!("*@example.com {public}")).unwrap();
     let check = repository.check_tag("v1").unwrap();
     assert_eq!(check.signature.status, SignatureStatus::Good);
-    assert!(check.notes.is_empty(), "{check:?}");
+    assert_eq!(check.notes, Vec::<String>::new(), "{check:?}");
 
     // Trusted, but for someone else.
     std::fs::write(&signers, format!("bob@example.com {public}")).unwrap();
