@@ -221,6 +221,8 @@ pub enum PaneStatus {
 
 pub struct DiffPane {
     model: Entity<RepositoryModel>,
+    /// The algorithm the shown diff was lined up with.
+    algorithm: bonsai_git::DiffAlgorithm,
     state: Entity<DiffState>,
     target: Option<DiffTarget>,
     title: SharedString,
@@ -377,6 +379,7 @@ impl DiffPane {
             }
         });
         Self {
+            algorithm: crate::settings::get(cx).diff_algorithm,
             model,
             state,
             target: None,
@@ -611,9 +614,10 @@ impl DiffPane {
             self.status = PaneStatus::Loading;
         }
         let repository = self.model.read(cx).repository().clone();
+        self.algorithm = crate::settings::get(cx).diff_algorithm;
         let options = DiffOptions {
             whitespace: self.whitespace,
-            algorithm: crate::settings::get(cx).diff_algorithm,
+            algorithm: self.algorithm,
             max_bytes: if any_size {
                 None
             } else {
@@ -973,6 +977,8 @@ impl DiffPane {
         if !items.is_empty() {
             items.push(MenuItem::separator());
         }
+        // What the next load uses, so the menu agrees with the diff even
+        // when another window changed it.
         let current = crate::settings::get(cx).diff_algorithm;
         let pane = cx.entity().downgrade();
         items.push(MenuItem::submenu(
@@ -997,11 +1003,12 @@ impl DiffPane {
     /// Lines up diffs with `algorithm` from now on, in every repository,
     /// and shows this one again with it.
     pub fn set_algorithm(&mut self, algorithm: bonsai_git::DiffAlgorithm, cx: &mut Context<Self>) {
-        if crate::settings::get(cx).diff_algorithm == algorithm {
+        if self.algorithm == algorithm {
             return;
         }
         let _ = crate::settings::update(cx, |settings| settings.diff_algorithm = algorithm);
         self.load(false, cx);
+        self.rebuild_more(cx);
     }
 
     /// The line actions the shown diff offers: none for untracked
@@ -3106,15 +3113,14 @@ index 0000000..2222222
             full.extend_from_slice(args);
             git.run(&git.command(full).cwd(dir.path())).unwrap();
         };
-        let block = |name: &str| format!("fn {name}() {{\n    {name}_body();\n}}\n\n");
-        std::fs::write(dir.path().join("a.rs"), block("frob") + &block("main")).unwrap();
+        // Myers pairs `frob`'s lines with `fib`'s; patience keeps `frob`
+        // whole and adds `fib` above it.
+        let frob = "#include <stdio.h>\n\n// Frobs foo heartily\nint frobnitz(int foo)\n{\n    int i;\n    for(i = 0; i < 10; i++)\n    {\n        printf(\"Your answer is: \");\n        printf(\"%d\\n\", foo);\n    }\n}\n\nint fact(int n)\n{\n    if(n > 1)\n    {\n        return fact(n-1) * n;\n    }\n    return 1;\n}\n\nint main(int argc, char **argv)\n{\n    frobnitz(fact(10));\n}\n";
+        let fib = "#include <stdio.h>\n\nint fib(int n)\n{\n    if(n > 2)\n    {\n        return fib(n-1) + fib(n-2);\n    }\n    return 1;\n}\n\n// Frobs foo heartily\nint frobnitz(int foo)\n{\n    int i;\n    for(i = 0; i < 10; i++)\n    {\n        printf(\"%d\\n\", foo);\n    }\n}\n\nint main(int argc, char **argv)\n{\n    frobnitz(fib(10));\n}\n";
+        std::fs::write(dir.path().join("a.rs"), frob).unwrap();
         run(&["add", "."]);
         run(&["commit", "-qm", "Start"]);
-        std::fs::write(
-            dir.path().join("a.rs"),
-            block("fib") + &block("frob") + &block("main"),
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("a.rs"), fib).unwrap();
         let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
         let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
         pane.update(cx, |pane, cx| {
@@ -3125,11 +3131,13 @@ index 0000000..2222222
             );
         });
         cx.run_until_parked();
-        let changed = |pane: &DiffPane, cx: &gpui_kit::App| {
-            let file = &pane.state().read(cx).files()[0];
-            (file.additions(), file.deletions())
+        let frob_moved = |pane: &DiffPane| {
+            pane.patch
+                .as_deref()
+                .unwrap()
+                .contains("-// Frobs foo heartily")
         };
-        pane.read_with(cx, |pane, cx| assert_eq!(changed(pane, cx), (4, 0)));
+        pane.read_with(cx, |pane, _| assert!(frob_moved(pane)));
 
         pane.update(cx, |pane, cx| {
             pane.set_algorithm(bonsai_git::DiffAlgorithm::Patience, cx);
@@ -3137,7 +3145,7 @@ index 0000000..2222222
         cx.run_until_parked();
         pane.read_with(cx, |pane, cx| {
             assert_eq!(pane.status(), &PaneStatus::Ready);
-            assert_eq!(changed(pane, cx), (4, 0));
+            assert!(!frob_moved(pane), "{:?}", pane.patch);
             assert_eq!(
                 crate::settings::get(cx).diff_algorithm,
                 bonsai_git::DiffAlgorithm::Patience,

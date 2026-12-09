@@ -309,8 +309,9 @@ pub fn parse_numstat(output: &[u8]) -> HashMap<PathBuf, LineCount> {
 
 impl Repository {
     /// Counts the lines each changed file adds and removes, staged and
-    /// unstaged. Untracked files are not counted.
-    pub fn line_counts(&self) -> Result<LineCounts> {
+    /// unstaged, lined up by `algorithm` so the counts match the diffs.
+    /// Untracked files are not counted.
+    pub fn line_counts(&self, algorithm: DiffAlgorithm) -> Result<LineCounts> {
         let read = |cached: bool| -> Result<HashMap<PathBuf, LineCount>> {
             let mut args = vec![
                 "diff",
@@ -320,6 +321,7 @@ impl Repository {
                 "-z",
                 "--find-renames",
             ];
+            args.extend(algorithm.arg());
             if cached {
                 args.insert(1, "--cached");
             }
