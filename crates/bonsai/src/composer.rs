@@ -1108,11 +1108,19 @@ impl CommitComposer {
     ) -> gpui_kit::Div {
         const SHOWN: usize = 4;
         let c = &theme.colors;
-        let secret = warnings
+        let secret = warnings.iter().any(|w| {
+            matches!(
+                w,
+                CommitWarning::SensitiveFile { .. } | CommitWarning::Credential { .. }
+            )
+        });
+        let markers = warnings
             .iter()
-            .any(|w| !matches!(w, CommitWarning::LargeFile { .. }));
+            .any(|w| matches!(w, CommitWarning::ConflictMarkers { .. }));
         let title = if secret {
             "This commit may include secrets"
+        } else if markers {
+            "This commit still has conflict markers"
         } else {
             "This commit includes very large files"
         };
@@ -1132,6 +1140,13 @@ impl CommitComposer {
                     "is {}; GitHub refuses files over 100 MB",
                     crate::releases_view::file_size(*bytes)
                 ),
+                CommitWarning::ConflictMarkers { line, count, .. } => {
+                    if *count == 1 {
+                        format!("has a conflict marker at line {line}")
+                    } else {
+                        format!("has {count} conflict marker lines, from line {line}")
+                    }
+                }
             };
             list = list.child(
                 div()

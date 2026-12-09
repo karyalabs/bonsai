@@ -124,3 +124,34 @@ fn checks_this_repository_s_paths_whatever_diff_submodule_says() {
         }]
     );
 }
+
+#[test]
+fn warns_about_conflict_markers_left_in_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    config(root, "user.name", "Bonsai");
+    config(root, "user.email", "bonsai@example.com");
+    config(root, "commit.gpgsign", "false");
+    std::fs::write(root.join("app.py"), "print('hi')\n").unwrap();
+    repository.stage_all().unwrap();
+    repository.commit("First", false).unwrap();
+
+    std::fs::write(
+        root.join("app.py"),
+        "print('hi')\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n",
+    )
+    .unwrap();
+    let markers = CommitWarning::ConflictMarkers {
+        path: "app.py".to_owned(),
+        line: 2,
+        count: 3,
+    };
+    assert_eq!(repository.commit_warnings(false).unwrap(), []);
+    assert_eq!(
+        repository.commit_warnings(true).unwrap(),
+        std::slice::from_ref(&markers)
+    );
+    repository.stage(&[PathBuf::from("app.py")]).unwrap();
+    assert_eq!(repository.commit_warnings(false).unwrap(), [markers]);
+}

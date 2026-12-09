@@ -20,6 +20,12 @@ pub enum CommitWarning {
     Credential { path: String, kind: &'static str },
     /// A file big enough that hosts warn about or refuse it.
     LargeFile { path: String, bytes: u64 },
+    /// Conflict markers left in a file, from the first one's line on.
+    ConflictMarkers {
+        path: String,
+        line: u32,
+        count: usize,
+    },
 }
 
 impl CommitWarning {
@@ -28,7 +34,8 @@ impl CommitWarning {
         match self {
             Self::SensitiveFile { path }
             | Self::Credential { path, .. }
-            | Self::LargeFile { path, .. } => path,
+            | Self::LargeFile { path, .. }
+            | Self::ConflictMarkers { path, .. } => path,
         }
     }
 }
@@ -56,7 +63,7 @@ impl Repository {
             .filter(|p| !p.is_empty())
             .map(str::to_owned)
             .collect();
-        let mut warnings = Vec::new();
+        let mut warnings = self.conflict_markers(base)?;
         for path in &paths {
             if sensitive_name(path.as_bytes()) {
                 warnings.push(CommitWarning::SensitiveFile { path: path.clone() });
@@ -110,6 +117,57 @@ impl Repository {
     }
 }
 
+impl Repository {
+    /// Conflict markers that committing would add, from `git diff --check`,
+    /// one warning per file.
+    fn conflict_markers(&self, base: &[&str]) -> Result<Vec<CommitWarning>> {
+        let git = self.git();
+        let mut args = vec![
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--check",
+            "--no-color",
+            "--no-ext-diff",
+            "--submodule=short",
+        ];
+        args.extend(base);
+        // Exit code 2 is how --check says it found something.
+        let output = git.run_unchecked(&git.command(args).cwd(self.root()))?;
+        Ok(parse_conflict_markers(&output.stdout_lossy()))
+    }
+}
+
+/// The `leftover conflict marker` lines of `git diff --check` output, one
+/// warning per file with its first marker's line and how many it has.
+fn parse_conflict_markers(output: &str) -> Vec<CommitWarning> {
+    let mut warnings: Vec<CommitWarning> = Vec::new();
+    for line in output.lines() {
+        // The offending lines themselves follow each report, after a sign.
+        if line.starts_with(['+', '-', ' ']) {
+            continue;
+        }
+        let Some(place) = line.strip_suffix(": leftover conflict marker") else {
+            continue;
+        };
+        let Some((path, number)) = place.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(number) = number.parse::<u32>() else {
+            continue;
+        };
+        match warnings.iter_mut().find(|w| w.path() == path) {
+            Some(CommitWarning::ConflictMarkers { count, .. }) => *count += 1,
+            _ => warnings.push(CommitWarning::ConflictMarkers {
+                path: path.to_owned(),
+                line: number,
+                count: 1,
+            }),
+        }
+    }
+    warnings
+}
+
 /// The added lines of each file in a `-U0` patch, up to [`SCAN_LIMIT`]
 /// bytes in all.
 #[must_use]
@@ -134,4 +192,29 @@ pub fn added_lines(diff: &str) -> Vec<(String, String)> {
         }
     }
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_conflict_markers_from_diff_check() {
+        let output = "src/a.rs:3: leftover conflict marker\nsrc/a.rs:5: leftover conflict marker\nnotes.md:9: trailing whitespace.\n+hello \nb:c.txt:1: leftover conflict marker\n";
+        assert_eq!(
+            parse_conflict_markers(output),
+            [
+                CommitWarning::ConflictMarkers {
+                    path: "src/a.rs".into(),
+                    line: 3,
+                    count: 2
+                },
+                CommitWarning::ConflictMarkers {
+                    path: "b:c.txt".into(),
+                    line: 1,
+                    count: 1
+                },
+            ]
+        );
+    }
 }
