@@ -337,9 +337,10 @@ pub fn head_remote(snapshot: &Snapshot, target: &Target, head: &str) -> (String,
         .remotes
         .iter()
         .filter_map(|remote| {
+            // Where the branch goes when pushed, which a push URL can
+            // point at a fork while fetches come from the repository.
             let (host, full_name) = remote
-                .fetch_url
-                .as_deref()
+                .push_destination()
                 .and_then(bonsai_providers::hosted_repository)?;
             let (owner, _) = full_name.split_once('/')?;
             (host.eq_ignore_ascii_case(&target.host)

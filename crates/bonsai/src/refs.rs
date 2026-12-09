@@ -75,6 +75,10 @@ pub enum RefDialog {
     EditRemoteUrl {
         name: String,
         url: String,
+        /// Where pushes go instead, when the remote has a push URL.
+        push_url: Option<String>,
+        /// Push URLs past that one, which a new push URL replaces.
+        more_push_urls: usize,
     },
     RenameRemote {
         name: String,
@@ -283,6 +287,8 @@ impl Checkout {
 struct Inputs {
     name: Entity<InputState>,
     url: Entity<InputState>,
+    /// Edit URL: where pushes go, when not to the URL.
+    push_url: Entity<InputState>,
     message: Entity<TextareaState>,
     stash_message: Entity<InputState>,
     folder: Entity<InputState>,
@@ -291,6 +297,20 @@ struct Inputs {
     subtree_branch: Entity<InputState>,
     subtree_folder: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A dialog field with a small caption above it.
+fn labelled_field(
+    label: &'static str,
+    field: impl IntoElement,
+    color: gpui_kit::Rgba,
+) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(div().text_xs().text_color(color).child(label))
+        .child(field)
 }
 
 /// Check Tag's findings: the signature's verdict, who signed and who
@@ -2061,14 +2081,32 @@ impl RefsPanel {
             .map_or_default(|i| i.url.read(cx).value().trim().to_owned())
     }
 
+    /// Edit URL's push URL; `None` when left empty, so pushes use the
+    /// fetch URL.
+    fn push_url_value(&self, cx: &gpui_kit::App) -> Option<String> {
+        // The same as the URL means none, so `pushInsteadOf` still applies.
+        let url = self.url_value(cx);
+        self.inputs
+            .as_ref()
+            .map(|i| i.push_url.read(cx).value().trim().to_owned())
+            .filter(|push| !push.is_empty() && *push != url)
+    }
+
     fn can_confirm(&self, cx: &gpui_kit::App) -> bool {
         match &self.dialog {
             Some(RefDialog::AddRemote) => {
                 is_valid_ref_name(&self.name_value(cx)) && !self.url_value(cx).is_empty()
             }
-            Some(RefDialog::EditRemoteUrl { url, .. }) => {
+            Some(RefDialog::EditRemoteUrl { url, push_url, .. }) => {
                 let new = self.url_value(cx);
-                !new.is_empty() && new != *url
+                let new_push = self.push_url_value(cx);
+                let url_changed = new != *url;
+                let push_changed = new_push.as_deref() != push_url.as_deref();
+                // A remote may have no URL of its own (one from
+                // `insteadOf`), so only a changed one has to be filled in.
+                (url_changed && !new.is_empty() || !url_changed && push_changed)
+                    && !new.starts_with('-')
+                    && !new_push.as_deref().is_some_and(|p| p.starts_with('-'))
             }
             Some(
                 RefDialog::CreateBranch { .. }
@@ -2462,11 +2500,33 @@ impl RefsPanel {
                     cx,
                 );
             }
-            RefDialog::EditRemoteUrl { name, .. } => {
+            RefDialog::EditRemoteUrl {
+                name,
+                url: old_url,
+                push_url: old_push_url,
+                ..
+            } => {
                 let url = self.url_value(cx);
+                let push_url = self.push_url_value(cx);
+                let (url_changed, push_changed) = (url != old_url, push_url != old_push_url);
+                let what = match (url_changed, push_changed) {
+                    (true, false) => "URL",
+                    (false, true) => "push URL",
+                    _ => "URLs",
+                };
                 self.run(
-                    format!("Change the URL of {name}"),
-                    move |repository| repository.set_remote_url(&name, &url),
+                    format!("Change the {what} of {name}"),
+                    move |repository| {
+                        // The push URL first: it is the one that can be
+                        // refused, and then nothing has changed.
+                        if push_changed {
+                            repository.set_remote_push_url(&name, push_url.as_deref())?;
+                        }
+                        if url_changed {
+                            repository.set_remote_url(&name, &url)?;
+                        }
+                        Ok(())
+                    },
                     cx,
                 );
             }
@@ -2577,6 +2637,10 @@ impl RefsPanel {
         let Some(inputs) = &self.inputs else {
             return;
         };
+        let initial_push_url = match &self.dialog {
+            Some(RefDialog::EditRemoteUrl { push_url, .. }) => push_url.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
         let (initial, initial_url) = match &self.dialog {
             Some(RefDialog::RenameBranch { name } | RefDialog::RenameRemote { name }) => {
                 (name.clone(), String::new())
@@ -2590,6 +2654,9 @@ impl RefsPanel {
             }
             _ => (String::new(), String::new()),
         };
+        inputs.push_url.update(cx, |input, cx| {
+            input.set_value(initial_push_url, window, cx);
+        });
         for input in [
             &inputs.folder,
             &inputs.subtree_repository,
@@ -2684,9 +2751,12 @@ impl RefsPanel {
         let subtree_branch =
             cx.new(|cx| InputState::new(window, cx).placeholder("Branch, such as main"));
         let subtree_folder = cx.new(|cx| InputState::new(window, cx).placeholder("Folder"));
+        let push_url =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Same as the fetch URL"));
         let subscriptions = [
             &name,
             &url,
+            &push_url,
             &stash_message,
             &folder,
             &subtree_repository,
@@ -2705,6 +2775,7 @@ impl RefsPanel {
         self.inputs = Some(Inputs {
             name,
             url,
+            push_url,
             message,
             stash_message,
             folder,
@@ -3067,12 +3138,28 @@ impl RefsPanel {
     fn remote_header_menu(&self, remote: &str, cx: &mut Context<Self>) -> Vec<MenuItem> {
         let this = cx.entity().downgrade();
         let name = remote.to_owned();
-        let url = self
+        let found = self
             .snapshot(cx)
-            .and_then(|s| s.remotes.iter().find(|r| r.name == remote))
+            .and_then(|s| s.remotes.iter().find(|r| r.name == remote).cloned());
+        let url = found
+            .as_ref()
             .and_then(|r| r.fetch_url.clone())
             .unwrap_or_default();
-        vec![
+        let more_push_urls = found.as_ref().map_or(0, |r| r.more_push_urls);
+        let push_url = found.and_then(|r| r.push_url);
+        let copy_url_label = if push_url.is_some() {
+            "Copy Fetch URL"
+        } else {
+            "Copy URL"
+        };
+        let copy_push_url = push_url.clone().map(|push_url| {
+            MenuItem::new("refs.remote.copy-push-url", "Copy Push URL")
+                .icon(LucideIcon::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(push_url.clone()));
+                })
+        });
+        let mut items = vec![
             MenuItem::new("refs.remote.fetch", format!("Fetch {name}"))
                 .icon(LucideIcon::RefreshCw)
                 .on_click(with(&this, {
@@ -3096,13 +3183,15 @@ impl RefsPanel {
                     }
                 })),
             MenuItem::separator(),
-            MenuItem::new("refs.remote.edit-url", "Edit URL…")
+            MenuItem::new("refs.remote.edit-url", "Edit URLs…")
                 .icon(LucideIcon::Link)
                 .on_click(show(
                     &this,
                     RefDialog::EditRemoteUrl {
                         name: name.clone(),
                         url: url.clone(),
+                        push_url,
+                        more_push_urls,
                     },
                 )),
             MenuItem::new("refs.remote.rename", "Rename…")
@@ -3112,13 +3201,15 @@ impl RefsPanel {
                 .icon(LucideIcon::Trash)
                 .on_click(show(&this, RefDialog::RemoveRemote { name: name.clone() })),
             MenuItem::separator(),
-            MenuItem::new("refs.remote.copy-url", "Copy URL")
+            MenuItem::new("refs.remote.copy-url", copy_url_label)
                 .icon(LucideIcon::Copy)
                 .disabled(url.is_empty())
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
                 }),
-        ]
+        ];
+        items.extend(copy_push_url);
+        items
     }
 
     /// Switching to a remote branch checks out a local branch of the same
@@ -4001,9 +4092,23 @@ impl RefsPanel {
                 "Add Remote",
                 false,
             ),
-            RefDialog::EditRemoteUrl { name, .. } => (
-                format!("Edit {name} URL"),
-                "Fetches and pushes use the new URL.".to_owned(),
+            RefDialog::EditRemoteUrl {
+                name,
+                more_push_urls,
+                ..
+            } => (
+                format!("Edit {name} URLs"),
+                match more_push_urls {
+                    0 => "Pushes can go to a URL of their own, such as SSH for a repository \
+                          you fetch over HTTPS."
+                        .to_owned(),
+                    more => format!(
+                        "Pushes also go to {more} more {}, not shown here. Changing the push \
+                         URL replaces {}.",
+                        if *more == 1 { "URL" } else { "URLs" },
+                        if *more == 1 { "it" } else { "them" },
+                    ),
+                },
                 "Save",
                 false,
             ),
@@ -4243,6 +4348,12 @@ impl RefsPanel {
             .as_ref()
             .map(|i| i.url.clone())
             .filter(|_| with_url);
+        let editing_urls = matches!(open, RefDialog::EditRemoteUrl { .. });
+        let push_url_input = self
+            .inputs
+            .as_ref()
+            .map(|i| i.push_url.clone())
+            .filter(|_| editing_urls);
         let stashing = matches!(open, RefDialog::StashChanges);
         let offer_only_staged = stashing && self.only_staged_offered(cx);
         let only_staged = offer_only_staged && self.stash_options.only_staged;
@@ -4452,7 +4563,19 @@ impl RefsPanel {
                 )
             })
             .when_some(url_input, |this, url| {
-                this.child(Input::new(&url).aria_label("Remote URL"))
+                let input = Input::new(&url).aria_label("Remote URL");
+                if editing_urls {
+                    this.child(labelled_field("Fetch from", input, c.muted_foreground))
+                } else {
+                    this.child(input)
+                }
+            })
+            .when_some(push_url_input, |this, url| {
+                this.child(labelled_field(
+                    "Push to (optional)",
+                    Input::new(&url).aria_label("Push URL"),
+                    c.muted_foreground,
+                ))
             })
             .when_some(submodule, |this, (folder, path, problem)| {
                 this.child(
@@ -5760,6 +5883,7 @@ mod tests {
                 name: name.to_owned(),
                 fetch_url: None,
                 push_url: None,
+                more_push_urls: 0,
             })
             .to_vec();
         // `origin/team` is a remote only its branch names.
@@ -6102,6 +6226,65 @@ mod tests {
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.merge_options, bonsai_git::MergeOptions::default());
         });
+    }
+
+    #[gpui_kit::test]
+    fn edits_a_remotes_push_url_apart_from_its_url(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        git(
+            root,
+            &["remote", "add", "origin", "https://example.com/a.git"],
+        );
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+        let config = |key: &str| {
+            let output = std::process::Command::new("git")
+                .args(["config", "--get-all", key])
+                .current_dir(root)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let edit = |push_url: Option<&str>| RefDialog::EditRemoteUrl {
+            name: "origin".into(),
+            url: "https://example.com/a.git".into(),
+            push_url: push_url.map(str::to_owned),
+            more_push_urls: 0,
+        };
+
+        panel.update(cx, |panel, cx| panel.show(edit(None), cx));
+        cx.run_until_parked();
+        let push = panel.read_with(cx, |panel, _| {
+            panel.inputs.as_ref().unwrap().push_url.clone()
+        });
+        // Nothing changed yet.
+        panel.read_with(cx, |panel, cx| assert!(!panel.can_confirm(cx)));
+        push.update_in(cx, |input, window, cx| {
+            input.set_value(" git@example.com:a.git ", window, cx);
+        });
+        panel.read_with(cx, |panel, cx| assert!(panel.can_confirm(cx)));
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert_eq!(config("remote.origin.pushurl"), "git@example.com:a.git");
+        assert_eq!(config("remote.origin.url"), "https://example.com/a.git");
+
+        // Opening it again shows the push URL; clearing it pushes to the
+        // URL again.
+        panel.update(cx, |panel, cx| {
+            panel.show(edit(Some("git@example.com:a.git")), cx);
+        });
+        cx.run_until_parked();
+        push.read_with(cx, |input, _| {
+            assert_eq!(input.value().as_ref(), "git@example.com:a.git");
+        });
+        push.update_in(cx, |input, window, cx| input.set_value("", window, cx));
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        assert_eq!(config("remote.origin.pushurl"), "");
     }
 
     #[gpui_kit::test]

@@ -205,8 +205,19 @@ pub struct Tag {
 pub struct Remote {
     pub name: String,
     pub fetch_url: Option<String>,
-    /// Only when a separate push URL is configured.
+    /// Only when a separate push URL is configured: the first one.
     pub push_url: Option<String>,
+    /// How many push URLs past [`Remote::push_url`] it has; Git pushes
+    /// to every one.
+    pub more_push_urls: usize,
+}
+
+impl Remote {
+    /// Where pushes to this remote go: its push URL, else its URL.
+    #[must_use]
+    pub fn push_destination(&self) -> Option<&str> {
+        self.push_url.as_deref().or(self.fetch_url.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -470,6 +481,7 @@ fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
                     name: name.to_owned(),
                     fetch_url: None,
                     push_url: None,
+                    more_push_urls: 0,
                 });
                 remotes.len() - 1
             });
@@ -477,7 +489,9 @@ fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
         // The first URL is the one Git fetches from.
         match field {
             "url" if remote.fetch_url.is_none() => remote.fetch_url = Some(value.to_owned()),
+            "pushurl" if value.is_empty() => {}
             "pushurl" if remote.push_url.is_none() => remote.push_url = Some(value.to_owned()),
+            "pushurl" => remote.more_push_urls += 1,
             _ => {}
         }
     }
@@ -508,11 +522,14 @@ mod tests {
     fn parses_remotes_with_push_urls() {
         let input = b"remote.origin.url\nhttps://github.com/a/b.git\0\
 remote.my.fork.url\ngit@github.com:me/b.git\0\
-remote.origin.pushurl\nssh://push/b\0";
+remote.origin.pushurl\nssh://push/b\0\
+remote.origin.pushurl\nssh://mirror/b\0remote.my.fork.pushurl\n\0";
         let remotes = parse_remotes(input);
         assert_eq!(remotes.len(), 2);
         assert_eq!(remotes[0].name, "origin");
         assert_eq!(remotes[0].push_url.as_deref(), Some("ssh://push/b"));
+        assert_eq!(remotes[0].more_push_urls, 1);
+        assert_eq!(remotes[1].push_url, None);
         assert_eq!(remotes[1].name, "my.fork");
     }
 
