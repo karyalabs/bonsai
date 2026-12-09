@@ -2027,7 +2027,7 @@ impl HistoryView {
                 })),
             MenuItem::new("history.reword", "Reword…")
                 .icon(LucideIcon::PencilLine)
-                .description("Change its message or author")
+                .description("Change its message, author or date")
                 .on_click(edit(preset(RebaseAction::Reword))),
             MenuItem::new("history.amend", "Amend with Staged Changes")
                 .icon(LucideIcon::GitCommitVertical)
