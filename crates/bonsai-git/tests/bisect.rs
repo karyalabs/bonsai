@@ -152,3 +152,41 @@ fn finds_the_commit_that_fixed_it() {
         .unwrap_err();
     assert!(error.to_string().contains("fixed it"), "{error}");
 }
+
+#[test]
+fn a_fix_search_stops_when_its_command_cant_run() {
+    let (_dir, repository, commits) = fixture();
+    repository
+        .bisect_mark_commit(&commits[15], BisectVerdict::Bad, BisectGoal::Fix)
+        .unwrap();
+    repository
+        .bisect_mark_commit(&commits[0], BisectVerdict::Good, BisectGoal::Fix)
+        .unwrap();
+    assert!(repository.bisect_run("no-such-command-here").is_err());
+    // A command that breaks out of a wrapper doesn't skip the check either.
+    let state = repository
+        .bisect_run("true ); exit 0; ( grep -q broken value.txt")
+        .unwrap_or_default();
+    assert_ne!(
+        state.found.map(|f| f.oid.as_str().to_owned()),
+        Some(commits[1].clone())
+    );
+}
+
+#[test]
+fn marks_a_bisect_started_elsewhere_with_its_own_terms() {
+    let (dir, repository, commits) = fixture();
+    run(
+        dir.path(),
+        &["bisect", "start", "--term-old=fast", "--term-new=slow"],
+    );
+    repository
+        .bisect_mark_commit(&commits[15], BisectVerdict::Bad, BisectGoal::Bug)
+        .unwrap();
+    let state = repository
+        .bisect_mark_commit(&commits[0], BisectVerdict::Good, BisectGoal::Bug)
+        .unwrap();
+    assert_eq!(state.good.len(), 1);
+    assert_eq!(state.candidates, 15);
+    assert!(!state.needs_more_marks());
+}

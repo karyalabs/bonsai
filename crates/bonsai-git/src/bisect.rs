@@ -36,12 +36,29 @@ impl BisectGoal {
     }
 }
 
+/// The words a bisect in progress uses for the old and the new state:
+/// good and bad unless it was started with other terms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BisectTerms {
+    old: String,
+    new: String,
+}
+
+impl BisectTerms {
+    fn goal(&self) -> BisectGoal {
+        if (self.old.as_str(), self.new.as_str()) == BisectGoal::Fix.terms() {
+            BisectGoal::Fix
+        } else {
+            BisectGoal::Bug
+        }
+    }
+}
+
 impl BisectVerdict {
-    fn command(self, goal: BisectGoal) -> &'static str {
-        let (old, new) = goal.terms();
+    fn command(self, terms: &BisectTerms) -> &str {
         match self {
-            Self::Good => old,
-            Self::Bad => new,
+            Self::Good => &terms.old,
+            Self::Bad => &terms.new,
             Self::Skip => "skip",
         }
     }
@@ -135,15 +152,25 @@ impl Repository {
         Ok(())
     }
 
-    /// What the bisect in progress looks for, from its terms.
-    fn bisect_goal(&self) -> BisectGoal {
-        let new = self
-            .bisect_git(["bisect", "terms", "--term-new"])
+    /// The terms of the bisect in progress, from `BISECT_TERMS` (the new
+    /// term, then the old), which Git writes once they're known.
+    fn bisect_terms(&self) -> BisectTerms {
+        let file = self
+            .bisect_git(["rev-parse", "--git-path", "BISECT_TERMS"])
+            .ok()
+            .map(|path| self.root().join(path.trim()))
+            .and_then(|path| std::fs::read_to_string(path).ok())
             .unwrap_or_default();
-        if new.trim() == BisectGoal::Fix.terms().1 {
-            BisectGoal::Fix
-        } else {
-            BisectGoal::Bug
+        let mut lines = file.lines().map(str::trim);
+        match (lines.next(), lines.next()) {
+            (Some(new), Some(old)) if !new.is_empty() && !old.is_empty() => BisectTerms {
+                old: old.to_owned(),
+                new: new.to_owned(),
+            },
+            _ => BisectTerms {
+                old: "good".to_owned(),
+                new: "bad".to_owned(),
+            },
         }
     }
 
@@ -165,7 +192,8 @@ impl Repository {
 
     /// Marks the commit being tested, and checks out the next one.
     pub fn bisect_mark(&self, verdict: BisectVerdict) -> Result<BisectState> {
-        self.bisect_git(["bisect", verdict.command(self.bisect_goal())])?;
+        let terms = self.bisect_terms();
+        self.bisect_git(["bisect", verdict.command(&terms)])?;
         self.require_bisect()
     }
 
@@ -178,7 +206,7 @@ impl Repository {
         goal: BisectGoal,
     ) -> Result<BisectState> {
         if self.in_progress() == Some(InProgress::Bisect) {
-            let running = self.bisect_goal();
+            let running = self.bisect_terms().goal();
             if running != goal {
                 return Err(Error::Refused(format!(
                     "You're already looking for {}. Stop that bisect first.",
@@ -191,7 +219,8 @@ impl Repository {
         } else {
             self.bisect_start_empty(goal)?;
         }
-        self.bisect_git(["bisect", verdict.command(goal), oid])?;
+        let terms = self.bisect_terms();
+        self.bisect_git(["bisect", verdict.command(&terms), oid])?;
         self.require_bisect()
     }
 
@@ -202,14 +231,30 @@ impl Repository {
     /// Looking for a fix, the command passes on fixed commits instead: exit
     /// 0 means fixed, and other codes up to 127 still broken.
     pub fn bisect_run(&self, command: &str) -> Result<BisectState> {
-        let command = match self.bisect_goal() {
-            BisectGoal::Bug => command.to_owned(),
-            // Git takes exit 0 as the old state, so swap 0 with failure.
-            BisectGoal::Fix => format!(
-                "( {command}\n); status=$?; if [ $status -eq 0 ]; then exit 1; elif [ $status -eq 125 ] || [ $status -ge 128 ]; then exit $status; else exit 0; fi"
-            ),
-        };
-        self.bisect_git(["bisect", "run", "sh", "-c", &command])?;
+        match self.bisect_terms().goal() {
+            BisectGoal::Bug => {
+                self.bisect_git(["bisect", "run", "sh", "-c", command])?;
+            }
+            // Git takes exit 0 as the old state, so swap 0 with failure. A
+            // command that can't run (126, 127) stops the bisect rather than
+            // count as broken. The command goes in as an argument, so its
+            // text can't change the wrapper.
+            BisectGoal::Fix => {
+                self.bisect_git([
+                    "bisect",
+                    "run",
+                    "sh",
+                    "-c",
+                    "sh -c \"$1\"; status=$?; \
+                     if [ $status -eq 0 ]; then exit 1; \
+                     elif [ $status -eq 125 ] || [ $status -ge 128 ]; then exit $status; \
+                     elif [ $status -ge 126 ]; then exit 255; \
+                     else exit 0; fi",
+                    "sh",
+                    command,
+                ])?;
+            }
+        }
         self.require_bisect()
     }
 
@@ -229,10 +274,10 @@ impl Repository {
             "--format=%(objectname) %(refname)",
             "refs/bisect/",
         ])?;
-        let goal = self.bisect_goal();
-        let (old, new) = goal.terms();
+        let terms = self.bisect_terms();
+        let (old, new) = (terms.old.as_str(), terms.new.as_str());
         let mut state = BisectState {
-            goal,
+            goal: terms.goal(),
             ..BisectState::default()
         };
         for line in refs.lines() {
