@@ -805,7 +805,7 @@ impl FilesView {
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                 }),
-            MenuItem::new("files.folder.reveal", "Reveal in Finder")
+            MenuItem::new("files.folder.reveal", "Show in Finder")
                 .icon(LucideIcon::FolderOpen)
                 .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
             MenuItem::new("files.folder.split", "Split into New Repository…")
@@ -955,7 +955,7 @@ impl FilesView {
                 );
             }
             items.push(
-                MenuItem::new("files.reveal", "Reveal in Finder")
+                MenuItem::new("files.reveal", "Show in Finder")
                     .icon(LucideIcon::FolderOpen)
                     .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
             );
@@ -1618,7 +1618,7 @@ impl FilesView {
                     icon_button(
                         "files.header.reveal",
                         LucideIcon::FolderOpen,
-                        "Reveal in Finder",
+                        "Show in Finder",
                         theme,
                     )
                     .on_click(move |_, _, cx| cx.reveal_path(&reveal)),

@@ -503,6 +503,7 @@ impl Workspace {
                             this.message = None;
                         }
                         let id = model.entity_id();
+                        let mut notice = finished_notice(name, undo, &model, cx);
                         if let Some(index) = this
                             .open_after
                             .iter()
@@ -512,8 +513,15 @@ impl Workspace {
                             if let Err(error) = this.open_path(&path, true, cx) {
                                 this.message = Some(error);
                             }
+                            // The window now shows another repository, so
+                            // say so, and where it is.
+                            notice = Some(
+                                Notice::new(past_tense(name))
+                                    .timeout(std::time::Duration::from_secs(8))
+                                    .action("Show in Finder", move |_, cx| cx.reveal_path(&path)),
+                            );
                         }
-                        if let Some(notice) = finished_notice(name, undo, &model, cx) {
+                        if let Some(notice) = notice {
                             this.toasts.update(cx, |toasts, cx| {
                                 toasts.dismiss(&SharedString::from("workspace.done"), cx);
                                 toasts.push("workspace.done", notice, cx);
@@ -1025,7 +1033,7 @@ impl Workspace {
                     let _ = this.update(cx, |this, cx| this.toggle_pin(&pin, cx));
                 }
             }),
-            MenuItem::new("tab.reveal", "Reveal in Finder")
+            MenuItem::new("tab.reveal", "Show in Finder")
                 .icon(LucideIcon::FolderOpen)
                 .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
             MenuItem::new("tab.copy-path", "Copy Path")
@@ -1437,6 +1445,11 @@ impl Workspace {
             |this, _, event: &AccountsEvent, window, cx| match event {
                 AccountsEvent::Dismissed => {
                     this.load_account_hosts(cx);
+                    // A repository that wasn't found may be private, and
+                    // visible to an account just added or signed in again.
+                    if let Some(clone) = &this.clone {
+                        clone.update(cx, |clone, cx| clone.recheck_not_found(window, cx));
+                    }
                     this.accounts_handle.close(window, cx);
                     this.accounts = None;
                     this.remote_browser = None;
@@ -4869,6 +4882,8 @@ fn message_panel(
 
 /// The toast for a finished operation: one that can be undone or redone
 /// offers it, and others worth confirming, such as a push, say they're done.
+/// The title says what happened, and the shortcut goes on the same line,
+/// since the button under it already says Undo.
 fn finished_notice(
     name: &str,
     undo: &UndoNote,
@@ -4876,9 +4891,9 @@ fn finished_notice(
     cx: &gpui_kit::App,
 ) -> Option<Notice> {
     let weak = model.downgrade();
-    let (label, description): (&str, &str) = match undo {
-        UndoNote::Undoable => ("Undo", "Done. Undo with ⌘Z."),
-        UndoNote::Redoable => ("Redo", "Done. Redo with ⇧⌘Z."),
+    let (label, hint): (&str, &str) = match undo {
+        UndoNote::Undoable => ("Undo", "Undo with ⌘Z"),
+        UndoNote::Redoable => ("Redo", "Redo with ⇧⌘Z"),
         UndoNote::None => {
             return success_title(name).map(|title| {
                 Notice::new(past_tense(&title)).timeout(std::time::Duration::from_secs(3))
@@ -4886,15 +4901,12 @@ fn finished_notice(
         }
     };
     let redo = *undo == UndoNote::Redoable;
-    let (title, description) = commit_notice(name, model, description, cx).unwrap_or_else(|| {
-        (
-            past_tense(name),
-            description.trim_start_matches("Done. ").to_owned(),
-        )
-    });
+    let notice = match commit_notice(name, model, hint, cx) {
+        Some((title, description)) => Notice::new(title).description(description),
+        None => Notice::new(with_hint(&past_tense(name), hint)),
+    };
     Some(
-        Notice::new(title)
-            .description(description)
+        notice
             .timeout(std::time::Duration::from_secs(6))
             .action(label, move |_, cx| {
                 let _ = weak.update(
@@ -4905,6 +4917,17 @@ fn finished_notice(
                 );
             }),
     )
+}
+
+/// "Moved 2 commits onto main · Undo with ⌘Z". A title that is already a
+/// whole sentence, with what to do next, stands alone.
+#[must_use]
+pub fn with_hint(title: &str, hint: &str) -> String {
+    if title.ends_with('.') {
+        title.to_owned()
+    } else {
+        format!("{title} · {hint}")
+    }
 }
 
 /// Says where a commit went and which it is, instead of "Commit · Done".
@@ -4926,7 +4949,6 @@ fn commit_notice(
     else {
         return None;
     };
-    let hint = hint.trim_start_matches("Done. ");
     Some((
         format!("{verb} to {branch}"),
         format!("{} · {hint}", oid.short()),
@@ -4985,6 +5007,8 @@ pub fn past_tense(operation: &str) -> String {
         ("Restore", "Restored"),
         ("Test", "Tested"),
         ("Drop", "Dropped"),
+        ("Move", "Moved"),
+        ("Sign", "Signed"),
         ("Reset", "Reset"),
         ("Fetch all remotes", "Fetched all remotes"),
         ("Fetch", "Fetched"),
@@ -4993,6 +5017,10 @@ pub fn past_tense(operation: &str) -> String {
         ("Publish", "Published"),
         ("Force push", "Force pushed"),
     ];
+    // Applying without committing leaves work to do, so say what's next.
+    if let Some(what) = operation.strip_prefix("Apply the changes of ") {
+        return format!("Changes from {what} are staged. Edit them, then commit.");
+    }
     VERBS
         .iter()
         .find_map(|(verb, done)| {
