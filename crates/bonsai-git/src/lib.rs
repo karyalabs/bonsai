@@ -29,6 +29,7 @@ mod ignored;
 mod insights;
 mod integrate;
 mod lfs;
+mod line_endings;
 mod log;
 mod maintenance;
 mod merge_preview;
@@ -103,6 +104,9 @@ pub use integrate::{
 pub use lfs::{
     LfsLock, LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_locks, parse_lfs_patch,
     parse_lfs_pointer,
+};
+pub use line_endings::{
+    LineEndings, convert_line_endings, line_ending_only_change, line_endings_of_file,
 };
 pub use log::{
     CommitDetails, CommitInfo, LineRange, LogFilter, LogReader, LogScope, SignatureStatus,

@@ -19,7 +19,9 @@ use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task, Window,
-    component::diff::{DiffDecoration, DiffFile, DiffLineRange, DiffMode, DiffSide, DiffState},
+    component::diff::{
+        DiffDecoration, DiffFile, DiffFileStatus, DiffLineRange, DiffMode, DiffSide, DiffState,
+    },
     div, img,
     prelude::FluentBuilder as _,
     px,
@@ -285,6 +287,12 @@ pub struct DiffPane {
     /// whether that is all that changed. The pane hides a single file's
     /// header, where a mode change is named otherwise.
     mode_change: Option<(SharedString, bool)>,
+    /// A single file's line endings before and after, when they are all
+    /// that changed.
+    endings_only: Option<(bonsai_git::LineEndings, bonsai_git::LineEndings)>,
+    /// Whether the person asked to see the lines of an ending-only change,
+    /// kept until another target is shown.
+    show_ending_lines: bool,
     /// The commits a submodule moved across, instead of its one-line patch.
     submodule: Option<SubmoduleMove>,
     /// A Git LFS file's pointers, instead of their text.
@@ -452,6 +460,8 @@ impl DiffPane {
             moved_generation: 0,
             preview: None,
             mode_change: None,
+            endings_only: None,
+            show_ending_lines: false,
             submodule: None,
             lfs: None,
             wrap: false,
@@ -734,6 +744,7 @@ impl DiffPane {
         self.pattern_error = None;
         // The old stash's time would show under the new one until it loads.
         self.stash_time = None;
+        self.show_ending_lines = false;
         self.target = target;
         self.title = title;
         self.rebuild_more(cx);
@@ -845,6 +856,7 @@ impl DiffPane {
                 this.submodule = None;
                 this.lfs = None;
                 this.mode_change = None;
+                this.endings_only = None;
                 this.status = match result {
                     Ok(Ok((files, _, _))) if files.is_empty() => {
                         this.state
@@ -862,6 +874,21 @@ impl DiffPane {
                             [file] if this.target.as_ref().and_then(single_path).is_some() => {
                                 crate::ui::diff::mode_label(file.extended_headers())
                                     .map(|label| (label, mode_only(file)))
+                            }
+                            _ => None,
+                        };
+                        this.endings_only = match files.as_slice() {
+                            // Hidden lines could leave only ending changes in view.
+                            [file]
+                                if this.target.as_ref().and_then(single_path).is_some()
+                                    && file.status() == DiffFileStatus::Modified
+                                    && !this.show_ending_lines
+                                    && !this.hide_blank
+                                    && this.hide_pattern.is_none() =>
+                            {
+                                bonsai_git::line_ending_only_change(
+                                    this.patch.as_deref().unwrap_or_default(),
+                                )
                             }
                             _ => None,
                         };
@@ -3451,6 +3478,33 @@ impl Render for DiffPane {
                 )
                 .into_any_element()
             }
+            PaneStatus::Ready if self.endings_only.is_some() => {
+                let (before, after) = self.endings_only.expect("checked above");
+                Self::render_message(
+                    LucideIcon::CornerDownLeft,
+                    "Only line endings changed",
+                    Some(format!(
+                        "Line endings changed from {} to {}.{} Nothing else changed.",
+                        endings_name(before),
+                        endings_name(after),
+                        self.mode_change
+                            .as_ref()
+                            .map_or_default(|(label, _)| format!(" {label}.")),
+                    )),
+                    &theme,
+                )
+                .child(
+                    Button::new("diff.show-ending-lines")
+                        .variant(ButtonVariant::Outline)
+                        .label("Show Changed Lines")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.endings_only = None;
+                            this.show_ending_lines = true;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+            }
             PaneStatus::Ready if self.preview.is_some() => {
                 Self::render_preview(self.preview.as_ref().expect("checked above"), &theme)
                     .into_any_element()
@@ -3563,6 +3617,15 @@ impl Render for DiffPane {
     }
 }
 
+/// Line endings as the diff pane names them, with the systems that use them.
+fn endings_name(endings: bonsai_git::LineEndings) -> &'static str {
+    match endings {
+        bonsai_git::LineEndings::Lf => "LF (macOS, Linux)",
+        bonsai_git::LineEndings::Crlf => "CRLF (Windows)",
+        bonsai_git::LineEndings::Mixed => "a mix of LF and CRLF",
+    }
+}
+
 /// Whether a file's change is its mode alone. Git names the blobs on an
 /// `index` line only when the contents differ, which also holds when hidden
 /// whitespace leaves no lines to show.
@@ -3574,7 +3637,7 @@ fn mode_only(file: &DiffFile) -> bool {
         && file.additions() == 0
         && file.deletions() == 0
         && !file.is_binary()
-        && file.status() == gpui_kit::component::diff::DiffFileStatus::Modified
+        && file.status() == DiffFileStatus::Modified
 }
 
 /// A link to lines of `oid`'s diff on the repository's site: added and

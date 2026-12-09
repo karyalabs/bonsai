@@ -9,7 +9,7 @@ use std::{
 
 use bonsai_git::{
     Change, ChangeKind, DiffTarget, EntryStatus, IgnoreRule, InProgress, LineCount, LineCounts,
-    OperationAction, Side, Snapshot, sensitive_name,
+    LineEndings, OperationAction, Side, Snapshot, sensitive_name,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -1006,6 +1006,53 @@ impl ChangesView {
         Some((remove, staged, rest))
     }
 
+    /// Rewrites `files` on disk with `to` line endings.
+    fn set_line_endings(&mut self, files: Vec<PathBuf>, to: LineEndings, cx: &mut Context<Self>) {
+        let name = describe(&format!("Convert to {} line endings:", to.name()), &files);
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.set_line_endings(&files, to).map(|_| ()),
+                cx,
+            );
+        });
+    }
+
+    /// The selected files whose line endings could be converted: on disk
+    /// and not submodules. Reading them waits for the conversion itself, off
+    /// the main thread, which skips any that don't need it.
+    fn ending_targets(&self, targets: &Targets, cx: &gpui_kit::App) -> Vec<PathBuf> {
+        let Some(snapshot) = self.model.read(cx).snapshot() else {
+            return Vec::new();
+        };
+        let gone: HashSet<&Path> = snapshot
+            .changes
+            .iter()
+            .filter(|change| {
+                change.submodule
+                    || matches!(
+                        change.kind,
+                        ChangeKind::Tracked {
+                            work_tree: Some(EntryStatus::Deleted),
+                            ..
+                        }
+                    )
+            })
+            .map(|change| change.path.as_path())
+            .collect();
+        let mut paths: Vec<PathBuf> = targets
+            .staged
+            .iter()
+            .chain(&targets.unstaged)
+            .chain(&targets.untracked)
+            .filter(|path| !gone.contains(path.as_path()))
+            .cloned()
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     /// The selected files Git can skip: tracked, edited only in the work
     /// tree, and not submodules.
     fn skippable(&self, targets: &Targets, cx: &gpui_kit::App) -> Vec<PathBuf> {
@@ -1532,6 +1579,41 @@ impl ChangesView {
                             });
                         }
                     }),
+            );
+        }
+        let ending_files = self.ending_targets(&targets, cx);
+        if !ending_files.is_empty() {
+            let count = ending_files.len();
+            let item = |id: &'static str, label: &'static str, to: LineEndings| {
+                let this = this.clone();
+                let files = ending_files.clone();
+                MenuItem::new(id, label).on_click(move |_, _, cx| {
+                    let files = files.clone();
+                    let _ = this.update(cx, |view, cx| view.set_line_endings(files, to, cx));
+                })
+            };
+            items.push(
+                MenuItem::submenu(
+                    "changes.line-endings",
+                    if count == 1 {
+                        "Convert Line Endings".to_owned()
+                    } else {
+                        format!("Convert Line Endings of {count} Files")
+                    },
+                    vec![
+                        item(
+                            "changes.line-endings.lf",
+                            "To LF (macOS, Linux)",
+                            LineEndings::Lf,
+                        ),
+                        item(
+                            "changes.line-endings.crlf",
+                            "To CRLF (Windows)",
+                            LineEndings::Crlf,
+                        ),
+                    ],
+                )
+                .icon(LucideIcon::CornerDownLeft),
             );
         }
         let skippable = self.skippable(&targets, cx);
