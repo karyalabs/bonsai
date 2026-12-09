@@ -75,3 +75,49 @@ fn finds_conflicts_and_how_far_behind_a_branch_is() {
     let odd = repository.merge_preview("main", "feature").unwrap();
     assert_eq!(odd.conflicts, ["a", "sp ace\"q.txt"]);
 }
+
+#[test]
+fn replays_a_branch_commit_by_commit_to_find_where_a_rebase_stops() {
+    use bonsai_git::REBASE_PREVIEW_SINCE;
+    if git().version() < REBASE_PREVIEW_SINCE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    commit(root, "a", "one\n");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "b", "new\n");
+    // Changes a, then changes it back: merging the branch whole is
+    // clean, but replaying its commits stops at the first change.
+    commit(root, "a", "feature\n");
+    commit(root, "a", "one\n");
+    commit(root, "c", "more\n");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "a", "main\n");
+    run(root, &["switch", "-q", "feature"]);
+
+    let merged = repository.merge_preview("main", "feature").unwrap();
+    assert_eq!(merged.conflicts, Vec::<String>::new());
+    let preview = repository.rebase_preview("main").unwrap();
+    assert_eq!(preview.commits, 4);
+    assert!(preview.complete);
+    let stop = preview.stop.unwrap();
+    assert_eq!(stop.position, 2);
+    assert_eq!(stop.summary, "feature");
+    assert_eq!(stop.files, ["a"]);
+
+    // A clean rebase, leaving out a commit main already has.
+    run(root, &["switch", "-q", "-c", "clean", "main"]);
+    commit(root, "d", "d\n");
+    run(root, &["switch", "-q", "main"]);
+    run(root, &["cherry-pick", "clean"]);
+    commit(root, "e", "e\n");
+    run(root, &["switch", "-q", "clean"]);
+    commit(root, "f", "f\n");
+    let clean = repository.rebase_preview("main").unwrap();
+    assert_eq!(clean.commits, 1);
+    assert_eq!(clean.stop, None);
+    // Nothing moved.
+    assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "main\n");
+}

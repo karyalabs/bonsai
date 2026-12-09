@@ -455,6 +455,8 @@ struct MergePreviewState {
     /// the commits might still be refused.
     dirty: bool,
     result: Option<Result<bonsai_git::MergePreview, String>>,
+    /// Rebasing onto it instead, commit by commit, once worked out.
+    rebase: Option<Result<bonsai_git::RebasePreview, String>>,
 }
 
 /// What merging a revision into the current branch would meet.
@@ -554,6 +556,76 @@ fn outlook_badge(
                 .into_any_element(),
             None => div().into_any_element(),
         }
+    })
+}
+
+/// Rebase's badge: where replaying the branch's commits would first stop,
+/// or, when Git can't replay them one by one, whether merging would
+/// conflict.
+fn rebase_badge(item: MenuItem, panel: WeakEntity<RefsPanel>, revision: String) -> MenuItem {
+    item.trailing(move |_, cx| {
+        let shown = panel.upgrade().and_then(|panel| {
+            let panel = panel.read(cx);
+            match panel.rebase_outlook(&revision) {
+                Some(RebaseOutlook::Checking) => Some(("Checking…".to_owned(), false)),
+                Some(RebaseOutlook::Ready(preview)) => Some(match &preview.stop {
+                    Some(stop) => (
+                        format!("Stops at {} of {}", stop.position, preview.commits),
+                        true,
+                    ),
+                    None if preview.commits == 0 => ("Up to date".to_owned(), false),
+                    None if preview.complete => ("No conflicts".to_owned(), false),
+                    None => return None,
+                }),
+                None => panel
+                    .merge_outlook(&revision)
+                    .and_then(|outlook| outlook.rebase_badge()),
+            }
+        });
+        let c = UiTheme::read(cx).colors;
+        match shown {
+            Some((text, warns)) => div()
+                .text_xs()
+                .text_color(if warns { c.warning } else { c.muted_foreground })
+                .child(text)
+                .into_any_element(),
+            None => div().into_any_element(),
+        }
+    })
+}
+
+/// What replaying the current branch onto a revision would meet.
+enum RebaseOutlook<'a> {
+    Checking,
+    Ready(&'a bonsai_git::RebasePreview),
+}
+
+/// The Integrate dialog's line for a rebase, and whether it warns.
+fn rebase_note(preview: &bonsai_git::RebasePreview) -> Option<(String, bool)> {
+    let commits = |n: usize| {
+        if n == 1 {
+            "1 commit".to_owned()
+        } else {
+            format!("{n} commits")
+        }
+    };
+    Some(match &preview.stop {
+        Some(stop) => (
+            format!(
+                "Stops at commit {} of {}, “{}”, for conflicts in {}",
+                stop.position,
+                preview.commits,
+                stop.summary,
+                file_list(&stop.files)
+            ),
+            true,
+        ),
+        None if preview.commits == 0 => return None,
+        None if preview.complete => (
+            format!("Replays {} without conflicts", commits(preview.commits)),
+            false,
+        ),
+        None => return None,
     })
 }
 
@@ -1770,12 +1842,11 @@ impl RefsPanel {
                 let rev = rev.clone();
                 move |view, _, cx| view.merge_several(Some(rev.clone()), cx)
             })),
-            outlook_badge(
+            rebase_badge(
                 MenuItem::new("refs.rebase", format!("Rebase {current} onto {rev}"))
                     .icon(LucideIcon::GitPullRequestArrow),
                 this.clone(),
                 rev.clone(),
-                MergeOutlook::rebase_badge,
             )
             .on_click(with(&this, {
                 let rev = rev.clone();
@@ -3052,8 +3123,32 @@ impl RefsPanel {
             generation,
             dirty,
             result: None,
+            rebase: None,
         });
         let repository = self.model.read(cx).repository().clone();
+        let rebase_repository = repository.clone();
+        let rebase_spec = spec.clone();
+        let rebase_task = cx.background_spawn(async move {
+            rebase_repository
+                .rebase_preview(&rebase_spec)
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rebase_task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(preview) = this
+                    .merge_preview
+                    .as_mut()
+                    .filter(|p| p.generation == generation)
+                else {
+                    return;
+                };
+                preview.rebase = Some(result);
+                this.menu.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+        })
+        .detach();
         let task = cx.background_spawn(async move {
             repository
                 .merge_preview("HEAD", &spec)
@@ -3084,8 +3179,20 @@ impl RefsPanel {
         let RefDialog::Integrate { revision } = open else {
             return None;
         };
-        let outlook = self.merge_outlook(revision)?;
         let mode = self.integrate_mode;
+        // Keeping merges replays them too, which the preview leaves out.
+        if mode == IntegrateMode::Rebase
+            && self.keep_merges_for(revision) != Some(true)
+            && let Some(outlook) = self.rebase_outlook(revision)
+        {
+            return match outlook {
+                RebaseOutlook::Checking => {
+                    Some(("Checking each commit for conflicts…".to_owned(), false))
+                }
+                RebaseOutlook::Ready(preview) => rebase_note(preview),
+            };
+        }
+        let outlook = self.merge_outlook(revision)?;
         if mode != IntegrateMode::Rebase {
             let options = self.merge_options;
             match (&outlook, options.prefer) {
@@ -3125,6 +3232,21 @@ impl RefsPanel {
             }
         }
         outlook.note(mode)
+    }
+
+    /// What replaying the current branch onto `revision` commit by commit
+    /// would meet: `None` when it wasn't asked or Git can't tell, such as
+    /// before 2.40.
+    fn rebase_outlook(&self, revision: &str) -> Option<RebaseOutlook<'_>> {
+        let preview = self
+            .merge_preview
+            .as_ref()
+            .filter(|p| p.revision == revision)?;
+        match &preview.rebase {
+            None => Some(RebaseOutlook::Checking),
+            Some(Ok(found)) => Some(RebaseOutlook::Ready(found)),
+            Some(Err(_)) => None,
+        }
     }
 
     /// What the merge preview says about `revision`: `None` when it wasn't
@@ -5792,7 +5914,10 @@ mod tests {
             let open = panel.dialog().unwrap().clone();
             assert_eq!(
                 panel.integrate_note(&open),
-                Some(("May stop for conflicts in a.txt".to_owned(), true))
+                Some((
+                    "Stops at commit 1 of 1, “mine”, for conflicts in a.txt".to_owned(),
+                    true
+                ))
             );
         });
 
