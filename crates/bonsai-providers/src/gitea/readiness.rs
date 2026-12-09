@@ -104,10 +104,11 @@ fn readiness(
     if pull.draft {
         blockers.push(MergeBlocker::Draft);
     } else if !pull.mergeable {
-        // Gitea's `mergeable` is false while it checks, on a conflict,
-        // or when the branches are unrelated: a conflict is the one a
-        // person can act on.
-        blockers.push(MergeBlocker::Conflicts);
+        // Gitea's `mergeable` is false while it checks, as it does after
+        // every push, as well as on a conflict or when the branches are
+        // unrelated, and one answer doesn't say which. Asked again a
+        // moment later, a lasting "no" is a conflict.
+        blockers.push(MergeBlocker::Checking);
     }
     if let Some(branch) = branch {
         if branch.enable_status_check {
@@ -168,6 +169,7 @@ fn readiness(
         blockers,
         merge_queue: None,
         fork: None,
+        bypass: None,
     }
 }
 

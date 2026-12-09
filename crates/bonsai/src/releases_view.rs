@@ -880,12 +880,22 @@ impl Render for ReleasesView {
             .px(px(12.))
             .border_b_1()
             .border_color(c.border)
+            .gap(px(6.))
+            .items_baseline()
             .child(
                 div()
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child("Releases"),
-            );
+            )
+            .when(!self.releases.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(format!("· {}", self.releases.len())),
+                )
+            });
         div()
             .size_full()
             .flex()

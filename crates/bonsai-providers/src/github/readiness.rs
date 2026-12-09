@@ -9,14 +9,14 @@ use serde_json::json;
 
 use super::GitHub;
 use crate::{
-    Error, ForkHead, HttpClient, MergeBlocker, MergeQueue, MergeReadiness, Request, Result,
+    Bypass, Error, ForkHead, HttpClient, MergeBlocker, MergeQueue, MergeReadiness, Request, Result,
     percent_encode,
 };
 
 /// One query for everything GitHub knows about the merge. Branch rules
 /// that non-admins may read come from `refUpdateRule`; which checks are
 /// required from each check's `isRequired`.
-const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { isDraft isCrossRepository maintainerCanModify headRepository { url sshUrl owner { login } } mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
+const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { isDraft viewerCanMergeAsAdmin isCrossRepository maintainerCanModify headRepository { url sshUrl owner { login } } mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
 
 impl<C: HttpClient> GitHub<C> {
     pub(super) async fn readiness(
@@ -271,6 +271,19 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
         blockers,
         merge_queue,
         fork,
+        bypass: bypass(state, pull.viewer_can_merge_as_admin),
+    }
+}
+
+/// Whether GitHub lets this viewer merge whatever the rules Bonsai read
+/// say: its merge state is worked out for the viewer, so a clean one means
+/// the rules don't bind them; and admins, or bypass actors, may merge past
+/// them.
+fn bypass(state: &str, as_admin: bool) -> Option<Bypass> {
+    match state {
+        "CLEAN" | "HAS_HOOKS" | "UNSTABLE" => Some(Bypass::HostAllows),
+        _ if as_admin => Some(Bypass::Admin),
+        _ => None,
     }
 }
 
@@ -286,11 +299,15 @@ struct Repository {
     pull_request: Option<Pull>,
 }
 
+/// GitHub's answer, field for field: its flags are its own.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Pull {
     #[serde(default)]
     is_draft: bool,
+    #[serde(default)]
+    viewer_can_merge_as_admin: bool,
     is_cross_repository: Option<bool>,
     maintainer_can_modify: Option<bool>,
     head_repository: Option<HeadRepository>,

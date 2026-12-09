@@ -14,8 +14,8 @@ use bonsai_providers::{
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -228,6 +228,14 @@ impl RemoteBrowser {
         self.accounts.list().get(self.selected)
     }
 
+    /// The selected account's host by its name, such as GitHub.
+    fn host_name(&self) -> String {
+        self.account().map_or_else(
+            || "the host".to_owned(),
+            |c| crate::hosted::host_name(&c.account.host),
+        )
+    }
+
     pub fn select_account(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = index;
         if !self.can_list_pulls() {
@@ -279,11 +287,7 @@ impl RemoteBrowser {
         let placeholder = match &self.scope {
             RepositoryScope::Mine => "Search repositories".to_owned(),
             RepositoryScope::Starred => "Search starred repositories".to_owned(),
-            RepositoryScope::Everywhere => format!(
-                "Search all of {}",
-                self.account()
-                    .map_or("the host", |c| c.account.host.as_str())
-            ),
+            RepositoryScope::Everywhere => format!("Search {} repositories", self.host_name()),
             RepositoryScope::Organization(org) => format!("Search {org}"),
         };
         self.search.update(cx, |search, cx| {
@@ -548,7 +552,10 @@ impl RemoteBrowser {
         if repository.archived {
             meta.push("Archived".to_owned());
         }
-        if let Some(updated) = &repository.updated_at {
+        let updated = repository.updated_at.clone();
+        if let Some(at) = updated.as_deref().and_then(crate::hosted::parse_time) {
+            meta.push(format!("Updated {}", crate::activity_panel::ago(at)));
+        } else if let Some(updated) = &updated {
             meta.push(format!("Updated {}", updated.get(..10).unwrap_or(updated)));
         }
         div()
@@ -592,9 +599,20 @@ impl RemoteBrowser {
                     })
                     .child(
                         div()
+                            .id(("remote.row.meta", index))
                             .text_xs()
                             .text_color(c.muted_foreground)
-                            .child(meta.join(" · ")),
+                            .child(meta.join(" · "))
+                            // The exact day the relative time stands for.
+                            .when_some(
+                                updated.map(|u| u.get(..10).unwrap_or(&u).to_owned()),
+                                |this, day| {
+                                    let tip = SharedString::from(format!("Updated {day}"));
+                                    this.tooltip(move |_, cx| {
+                                        crate::ui::tooltip::text_tooltip(tip.clone(), cx)
+                                    })
+                                },
+                            ),
                     ),
             )
             .child(match local {
@@ -752,48 +770,55 @@ impl RemoteBrowser {
                         let _ = view.update(cx, |this, cx| this.set_scope(scope, window, cx));
                     }),
             )
-            .when(!self.organizations.is_empty(), |this| {
-                let active = organization.is_some();
-                this.child(
-                    Menu::new(&self.organization_menu, "Organization")
-                        .trigger_style_with(move |button| {
-                            style_button(
-                                button,
-                                false,
-                                if active {
-                                    ButtonVariant::Secondary
-                                } else {
-                                    ButtonVariant::Ghost
-                                },
-                                ButtonSize::Sm,
-                                &style,
-                            )
-                        })
-                        .trigger(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_xs()
-                                .text_color(if active {
-                                    c.foreground
-                                } else {
-                                    c.muted_foreground
-                                })
-                                .child(
-                                    lucide(LucideIcon::Users)
-                                        .size(px(13.))
-                                        .text_color(c.muted_foreground),
+            // An organization narrows your own repositories; a search of
+            // the whole host has nothing for it to narrow.
+            .when(
+                !self.organizations.is_empty() && self.scope != RepositoryScope::Everywhere,
+                |this| {
+                    let active = organization.is_some();
+                    this.child(
+                        Menu::new(&self.organization_menu, "Organization")
+                            .trigger_style_with(move |button| {
+                                style_button(
+                                    button,
+                                    false,
+                                    if active {
+                                        ButtonVariant::Secondary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    },
+                                    ButtonSize::Sm,
+                                    &style,
                                 )
-                                .child(organization.unwrap_or_else(|| "Organization".to_owned()))
-                                .child(
-                                    lucide(LucideIcon::ChevronDown)
-                                        .size(px(12.))
-                                        .text_color(c.muted_foreground),
-                                ),
-                        ),
-                )
-            })
+                            })
+                            .trigger(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_xs()
+                                    .text_color(if active {
+                                        c.foreground
+                                    } else {
+                                        c.muted_foreground
+                                    })
+                                    .child(
+                                        lucide(LucideIcon::Users)
+                                            .size(px(13.))
+                                            .text_color(c.muted_foreground),
+                                    )
+                                    .child(
+                                        organization.unwrap_or_else(|| "Organization".to_owned()),
+                                    )
+                                    .child(
+                                        lucide(LucideIcon::ChevronDown)
+                                            .size(px(12.))
+                                            .text_color(c.muted_foreground),
+                                    ),
+                            ),
+                    )
+                },
+            )
     }
 }
 
@@ -802,6 +827,15 @@ impl Render for RemoteBrowser {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let connected = !self.accounts.list().is_empty();
+        // The heading follows what the list holds.
+        let heading = if connected
+            && self.showing == Showing::Repositories
+            && self.scope == RepositoryScope::Everywhere
+        {
+            format!("All of {}", self.host_name())
+        } else {
+            "Your repositories".to_owned()
+        };
         let header = div()
             .flex()
             .items_center()
@@ -811,7 +845,7 @@ impl Render for RemoteBrowser {
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(c.muted_foreground)
-                    .child("Your repositories"),
+                    .child(heading),
             )
             // With no account yet, Connect sits under the sentence that
             // explains it instead.
@@ -934,9 +968,12 @@ impl Render for RemoteBrowser {
             Some(match showing {
                 Showing::Repositories => match &self.scope {
                     RepositoryScope::Everywhere if !searching => format!(
-                        "Type to search every repository on {}.",
-                        self.account()
-                            .map_or("the host", |c| c.account.host.as_str())
+                        "Type to search every public repository on {}.",
+                        self.host_name()
+                    ),
+                    RepositoryScope::Everywhere => format!(
+                        "No repositories match \u{201c}{}\u{201d}.",
+                        self.search.read(cx).value().trim()
                     ),
                     RepositoryScope::Starred if !searching => {
                         "You haven't starred any repositories.".to_owned()
@@ -978,6 +1015,13 @@ impl Render for RemoteBrowser {
                                 .items_center()
                                 .gap(px(6.))
                                 .text_xs()
+                                .id("remote.ssh.tip")
+                                .tooltip(|_, cx| {
+                                    crate::ui::tooltip::text_tooltip(
+                                        "Use the SSH address instead of HTTPS".into(),
+                                        cx,
+                                    )
+                                })
                                 .child(
                                     Checkbox::new("remote.ssh")
                                         .checked(self.use_ssh)
@@ -987,12 +1031,53 @@ impl Render for RemoteBrowser {
                                             cx.notify();
                                         })),
                                 )
-                                .child("SSH"),
+                                .child("Clone with SSH"),
                         ),
                 )
             })
             .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_sm().text_color(c.destructive).child(error))
+                // A failed search of the whole host is most likely the
+                // connection; the host's own words are in the tooltip.
+                let searching_everywhere =
+                    showing == Showing::Repositories && self.scope == RepositoryScope::Everywhere;
+                let message: SharedString = if searching_everywhere {
+                    format!(
+                        "Couldn't search {}. Check your connection.",
+                        self.host_name()
+                    )
+                    .into()
+                } else {
+                    error.clone()
+                };
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("remote.error")
+                                .flex_1()
+                                .text_sm()
+                                .text_color(c.destructive)
+                                .child(message)
+                                .when(searching_everywhere, |this| {
+                                    this.tooltip(move |_, cx| {
+                                        crate::ui::tooltip::text_tooltip(error.clone(), cx)
+                                    })
+                                }),
+                        )
+                        .child(
+                            Button::new("remote.retry")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .label("Try Again")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.error = None;
+                                    this.reload(cx);
+                                })),
+                        ),
+                )
             })
             .child(list)
             .when_some(status, |this, status| {

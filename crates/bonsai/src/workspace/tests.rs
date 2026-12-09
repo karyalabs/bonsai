@@ -4396,7 +4396,7 @@ mod hosted {
         // Changes since the last review open in Compare.
         view.update(cx, |view, cx| {
             let (base, head) = view.since_last_review(7).unwrap();
-            view.compare_since_review(base, head, cx);
+            view.compare_since_review(7, base, head, cx);
         });
         cx.run_until_parked();
         let compare = workspace
@@ -4405,6 +4405,7 @@ mod hosted {
         compare.read_with(cx, |compare, _| {
             assert_eq!(compare.base(), Some(&reviewed[..12]));
             assert_eq!(compare.head(), Some(&head[..12]));
+            assert_eq!(compare.since_review().map(|r| r.number), Some(7));
         });
     }
 
