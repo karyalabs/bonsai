@@ -2188,7 +2188,9 @@ pub trait Provider: Send + Sync {
     }
 
     /// Whether the account's notifications for a repository can be listed
-    /// and marked read: GitHub, GitLab (to-dos) and Gitea can.
+    /// and marked read: GitHub, GitLab (to-dos) and Gitea can, and
+    /// Bitbucket and Azure DevOps from pull requests (see
+    /// [`Provider::keeps_read_state`]).
     fn can_list_notifications(&self) -> bool {
         false
     }
@@ -2232,6 +2234,15 @@ pub trait Provider: Send + Sync {
     ) -> BoxFuture<'a, Result<NotificationPoll>> {
         let name = self.kind().name();
         Box::pin(async move { Err(Error::Rejected(format!("{name} has no notifications."))) })
+    }
+
+    /// Whether the host keeps which notifications are read. Bitbucket and
+    /// Azure DevOps have no notifications: Bonsai makes them from pull
+    /// requests, and the app keeps what's read on this Mac, by each one's
+    /// id and `updated_at`. Marking one read there asks nothing of the
+    /// host.
+    fn keeps_read_state(&self) -> bool {
+        true
     }
 
     /// Marks every notification read, or every to-do done. `read_before`

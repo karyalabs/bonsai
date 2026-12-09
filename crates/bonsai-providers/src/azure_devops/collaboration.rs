@@ -71,6 +71,7 @@ impl<C: HttpClient> AzureDevOps<C> {
                 found.push(Candidate {
                     id: identity.id,
                     person: IdentityRef {
+                        id: String::new(),
                         display_name: identity.display_name,
                         unique_name: identity.unique_name,
                         image_url: identity.image_url,

@@ -30,6 +30,7 @@ pub mod global_inbox_view;
 pub mod history;
 pub mod hosted;
 pub mod http;
+pub mod inbox_reads;
 pub mod inbox_view;
 pub mod insights_view;
 pub mod job_log;

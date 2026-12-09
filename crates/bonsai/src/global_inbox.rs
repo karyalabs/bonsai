@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bonsai_providers::{Error as ProviderError, Notification, NotificationPoll};
+use bonsai_providers::{Error as ProviderError, Notification, NotificationPoll, ProviderKind};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Global, SharedString, SystemNotification, Task,
 };
@@ -21,6 +21,7 @@ use gpui_kit::{
 use crate::{
     accounts::{Accounts, Connected, account_provider},
     hosted::HostedEnv,
+    inbox_reads::InboxReads,
     remote_browser::repository_key,
 };
 
@@ -199,6 +200,9 @@ pub struct Feed {
     /// host stops listing them: a read that was under way, or a host that
     /// is still catching up, doesn't bring them back.
     dismissed: HashSet<(String, String)>,
+    /// Whether what's read is kept on this Mac, for a host that keeps no
+    /// read state (Bitbucket and Azure DevOps).
+    local_reads: bool,
 }
 
 impl Feed {
@@ -478,6 +482,8 @@ impl GlobalInbox {
                     loaded: false,
                     schedule: Schedule::default(),
                     dismissed: HashSet::new(),
+                    local_reads: !account_provider(&connected.account, self.env.client.clone())
+                        .keeps_read_state(),
                 }),
             }
         }
@@ -529,6 +535,11 @@ impl GlobalInbox {
     ) {
         let now = (self.clock)();
         let in_front = self.activity.is_active();
+        let reads = self
+            .feeds
+            .iter()
+            .any(|feed| feed.key == key && feed.local_reads)
+            .then(|| InboxReads::load(&self.env.accounts_path));
         let Some(feed) = self.feeds.iter_mut().find(|feed| feed.key == key) else {
             return;
         };
@@ -538,6 +549,9 @@ impl GlobalInbox {
                 feed.schedule.succeed(now, &poll);
                 feed.error = None;
                 if let Some(mut list) = poll.notifications {
+                    if let Some(reads) = &reads {
+                        list = reads.unread(key, list);
+                    }
                     // Ones marked read here stay off the list while the
                     // host still lists them unchanged, and are forgotten
                     // once it doesn't.
@@ -573,7 +587,7 @@ impl GlobalInbox {
             }
             Err(error) => {
                 feed.schedule.fail(now);
-                feed.error = Some(explain(&error).into());
+                feed.error = Some(explain(&error, feed.connected.account.kind).into());
             }
         }
         // While Bonsai is in front, the Inbox and the badge say it.
@@ -617,7 +631,16 @@ impl GlobalInbox {
             .into_iter()
             .filter(|id| !self.is_marking(account, id))
             .collect();
-        let Some((api, provider)) = self.session(account).filter(|_| !ids.is_empty()) else {
+        if ids.is_empty() {
+            return;
+        }
+        if self.mark_locally(account, |n| ids.contains(&n.id)) {
+            cx.notify();
+            // Later: the caller may be in the middle of updating itself.
+            cx.defer(move |cx| done(None, cx));
+            return;
+        }
+        let Some((api, provider)) = self.session(account) else {
             return;
         };
         for id in &ids {
@@ -651,6 +674,24 @@ impl GlobalInbox {
         }));
     }
 
+    /// For an account whose host keeps no read state: records the
+    /// notifications `picked` chooses read on this Mac and takes them off
+    /// the list. Returns whether the account is one.
+    fn mark_locally(&mut self, account: &str, picked: impl Fn(&Notification) -> bool) -> bool {
+        let Some(feed) = self
+            .feeds
+            .iter_mut()
+            .find(|feed| feed.key == account && feed.local_reads)
+        else {
+            return false;
+        };
+        InboxReads::load(&self.env.accounts_path)
+            .mark(account, feed.notifications.iter().filter(|n| picked(n)));
+        feed.dismiss(picked);
+        self.update_badge();
+        true
+    }
+
     /// Marks every account's notifications read, up to the newest one
     /// shown, so one that arrives meanwhile stays unread where the host
     /// can tell.
@@ -667,6 +708,11 @@ impl GlobalInbox {
             .map(|feed| feed.key.clone())
             .collect();
         for key in keys {
+            if self.mark_locally(&key, |_| true) {
+                let done = done.clone();
+                cx.defer(move |cx| done(None, cx));
+                continue;
+            }
             let Some((api, provider)) = self.session(&key) else {
                 continue;
             };
@@ -727,10 +773,11 @@ pub fn notification_key(notification: &Notification) -> Option<String> {
 /// A read's failure in words, with what to do about a token that can't
 /// read notifications. A missing scope, SSO authorization or permission
 /// the host named says so in the error's own words.
-fn explain(error: &ProviderError) -> String {
+fn explain(error: &ProviderError, kind: ProviderKind) -> String {
     let text = error.to_string();
-    if text.contains("not accessible by personal access token")
-        || matches!(error, ProviderError::MissingPermission { .. })
+    if kind == ProviderKind::GitHub
+        && (text.contains("not accessible by personal access token")
+            || matches!(error, ProviderError::MissingPermission { .. }))
     {
         "This token can't read notifications. GitHub needs a classic token with the notifications or repo scope; fine-grained tokens can't.".to_owned()
     } else {

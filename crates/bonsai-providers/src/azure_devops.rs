@@ -10,6 +10,7 @@
 //! repositories; everything else reads it from the full name.
 
 mod collaboration;
+mod inbox;
 mod readiness;
 mod work_items;
 
@@ -23,9 +24,10 @@ use crate::{
     Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
     Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
     ItemQuery, ItemState, Label, LineComment, LineTarget, MergeOptions, NewIssue, NewPullRequest,
-    NewRepository, Page, PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, RunInputs, StateFilter, Verdict,
-    Workflow, attachment_markdown, commit_title, path_on_host, percent_encode, remote_url,
+    NewRepository, Notification, NotificationPoll, Page, PendingApproval, Person, Provider,
+    ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request, Response,
+    Result, RunInputs, StateFilter, Verdict, Workflow, attachment_markdown, commit_title,
+    path_on_host, percent_encode, remote_url,
     types::{image_bytes, image_request},
 };
 
@@ -1806,6 +1808,49 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         Box::pin(self.queue_build(token, full_name, workflow, branch, inputs))
     }
 
+    fn can_list_notifications(&self) -> bool {
+        true
+    }
+
+    fn notifications<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Notification>>> {
+        Box::pin(self.repository_inbox(token, full_name))
+    }
+
+    /// Needs the account's organization or collection to search in.
+    fn can_list_all_notifications(&self) -> bool {
+        self.instance.organization.is_some()
+    }
+
+    fn all_notifications<'a>(
+        &'a self,
+        token: &'a str,
+        _last_modified: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NotificationPoll>> {
+        Box::pin(self.whole_inbox(token))
+    }
+
+    fn keeps_read_state(&self) -> bool {
+        false
+    }
+
+    /// Azure DevOps keeps no read state: the app keeps it.
+    fn mark_notification_read<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Azure DevOps keeps no read state: the app keeps it.
+    fn mark_all_notifications_read<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Needs the account's organization or collection to search in.
     fn can_list_involved(&self) -> bool {
         self.instance.organization.is_some()
@@ -2119,6 +2164,9 @@ impl Repo {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdentityRef {
+    /// Only where the inbox needs it.
+    #[serde(default)]
+    id: String,
     display_name: Option<String>,
     unique_name: Option<String>,
     image_url: Option<String>,
@@ -2317,6 +2365,8 @@ struct Thread {
     id: u64,
     #[serde(default)]
     comments: Vec<ThreadComment>,
+    /// Such as `CodeReviewThreadType` (`VoteUpdate` for a vote).
+    properties: Option<serde_json::Value>,
     status: Option<String>,
     #[serde(rename = "threadContext")]
     context: Option<ThreadContext>,
@@ -2471,6 +2521,7 @@ struct Build {
     status: String,
     result: Option<String>,
     queue_time: Option<String>,
+    finish_time: Option<String>,
     source_branch: Option<String>,
     source_version: Option<String>,
     definition: Option<Definition>,

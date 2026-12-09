@@ -264,6 +264,18 @@ _Avoid_: Cloud repo, online repo
 **Inbox**:
 An account's unread notifications (to-dos on GitLab): review requests,
 mentions, assignments and the rest, on GitHub, GitLab, Gitea and Forgejo.
+Bitbucket and Azure DevOps have no notifications, so Bonsai makes them from
+open pull requests: ones that ask the account for a review it hasn't given
+yet (no approval or change request on Bitbucket, no vote on Azure DevOps),
+and its own ones where someone else commented, approved or asked for
+changes, or a build failed, the newest of those its reason. Those hosts
+keep no read state, so marking one read is kept on this Mac (by the item
+and when it last changed) and it comes back when there's news. Reading
+them asks several lists, so they're read every five minutes at most and
+look only so far: Bitbucket's first five workspaces and their ten most
+recently updated repositories for review requests, Azure DevOps' ten most
+recently changed projects, and the builds, comments and votes of the
+account's five newest pull requests.
 A repository's Inbox lists the ones for that repository (This Repository),
 or every connected account's in every repository, grouped by repository
 (Everywhere); a repository with no hosted remote shows Everywhere. Welcome
