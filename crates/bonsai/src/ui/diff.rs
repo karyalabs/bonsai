@@ -274,6 +274,26 @@ fn status_label(status: DiffFileStatus) -> Option<&'static str> {
     }
 }
 
+/// What a file header says about a change of mode, from Git's `old mode` /
+/// `new mode` lines: the executable bit, or a file turning into a symbolic
+/// link or back. `None` when the mode stays.
+pub(crate) fn mode_label(headers: &[SharedString]) -> Option<SharedString> {
+    let mode = |prefix: &str| {
+        headers
+            .iter()
+            .find_map(|line| line.strip_prefix(prefix).map(str::trim))
+    };
+    let (old, new) = (mode("old mode ")?, mode("new mode ")?);
+    Some(match (old, new) {
+        (_, _) if old == new => return None,
+        ("100644", "100755") => "Made executable".into(),
+        ("100755", "100644") => "No longer executable".into(),
+        (_, "120000") => "Now a symbolic link".into(),
+        ("120000", _) => "No longer a symbolic link".into(),
+        _ => format!("Mode {old} → {new}").into(),
+    })
+}
+
 /// What a renamed file's header names, old then new: only the names when
 /// the folder is unchanged, else both full paths. `None` for any other file.
 fn rename_names<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
@@ -388,6 +408,15 @@ fn file_header(file: &DiffFile, theme: &UiTheme) -> gpui_kit::Stateful<gpui_kit:
                     .text_xs()
                     .text_color(c.muted_foreground)
                     .child(status),
+            )
+        })
+        .when_some(mode_label(file.extended_headers()), |this, mode| {
+            this.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .child(mode),
             )
         })
         .when(counts && file.additions() > 0, |this| {
@@ -645,6 +674,27 @@ index 1111111..2222222 100644
         );
         assert_eq!(rename_names("a.rs", "src/a.rs"), Some(("a.rs", "src/a.rs")));
         assert_eq!(rename_names("src/a.rs", "src/a.rs"), None);
+    }
+
+    #[test]
+    fn a_mode_change_names_the_executable_bit() {
+        let label = |patch: &str| {
+            let files = DiffFile::parse(patch).unwrap();
+            mode_label(files[0].extended_headers())
+        };
+        assert_eq!(
+            label("diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"),
+            Some("Made executable".into())
+        );
+        assert_eq!(
+            label("diff --git a/run.sh b/run.sh\nold mode 100755\nnew mode 100644\n"),
+            Some("No longer executable".into())
+        );
+        assert_eq!(
+            label("diff --git a/a b/a\nold mode 100644\nnew mode 120000\n"),
+            Some("Now a symbolic link".into())
+        );
+        assert_eq!(label(PATCH), None);
     }
 
     #[test]

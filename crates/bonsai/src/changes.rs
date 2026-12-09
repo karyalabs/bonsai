@@ -893,6 +893,86 @@ impl ChangesView {
         });
     }
 
+    /// Sets or clears the executable bit of files: `staged` ones in the
+    /// index too, so the staged version matches, `rest` on disk only.
+    fn set_executable(
+        &mut self,
+        staged: Vec<PathBuf>,
+        rest: Vec<PathBuf>,
+        executable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let all = [staged.as_slice(), rest.as_slice()].concat();
+        let name = describe(
+            if executable {
+                "Make executable:"
+            } else {
+                "Remove executable:"
+            },
+            &all,
+        );
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    if !staged.is_empty() {
+                        repository.set_executable(&staged, executable, true)?;
+                    }
+                    if !rest.is_empty() {
+                        repository.set_executable(&rest, executable, false)?;
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+        });
+    }
+
+    /// The selected regular files whose executable bit can change: whether
+    /// they all have it now, then the staged ones and the others. `None` when
+    /// none fits, or the selection is too large to check on each menu.
+    fn mode_targets(
+        &self,
+        targets: &Targets,
+        cx: &gpui_kit::App,
+    ) -> Option<(bool, Vec<PathBuf>, Vec<PathBuf>)> {
+        const MOST: usize = 100;
+        let model = self.model.read(cx);
+        let snapshot = model.snapshot()?;
+        let root = model.repository().root();
+        let submodules: HashSet<&Path> = snapshot
+            .changes
+            .iter()
+            .filter(|change| change.submodule)
+            .map(|change| change.path.as_path())
+            .collect();
+        let candidates = targets.staged.len() + targets.unstaged.len() + targets.untracked.len();
+        if candidates == 0 || candidates > MOST || !targets.conflicted.is_empty() {
+            return None;
+        }
+        let mut all_executable = true;
+        let mut pick = |paths: &[PathBuf], skip: &[PathBuf]| -> Vec<PathBuf> {
+            paths
+                .iter()
+                .filter(|path| !skip.contains(path) && !submodules.contains(path.as_path()))
+                .filter(
+                    |path| match bonsai_git::file_is_executable(&root.join(path)) {
+                        Some(executable) => {
+                            all_executable &= executable;
+                            true
+                        }
+                        None => false,
+                    },
+                )
+                .cloned()
+                .collect()
+        };
+        let staged = pick(&targets.staged, &[]);
+        let mut rest = pick(&targets.unstaged, &staged);
+        rest.extend(pick(&targets.untracked, &staged));
+        (!staged.is_empty() || !rest.is_empty()).then_some((all_executable, staged, rest))
+    }
+
     /// The selected files Git can skip: tracked, edited only in the work
     /// tree, and not submodules.
     fn skippable(&self, targets: &Targets, cx: &gpui_kit::App) -> Vec<PathBuf> {
@@ -1390,6 +1470,32 @@ impl ChangesView {
             ]);
             items.push(
                 MenuItem::submenu("changes.ignore", "Ignore", ignore).icon(LucideIcon::EyeOff),
+            );
+        }
+        if let Some((executable, staged, rest)) = self.mode_targets(&targets, cx) {
+            let label = match (executable, staged.len() + rest.len()) {
+                (true, 1) => "Remove Executable".to_owned(),
+                (false, 1) => "Make Executable".to_owned(),
+                (true, count) => format!("Remove Executable from {count} Files"),
+                (false, count) => format!("Make {count} Files Executable"),
+            };
+            items.push(
+                MenuItem::new("changes.executable", label)
+                    .icon(LucideIcon::SquareTerminal)
+                    .description(if executable {
+                        "Stops it running as a program"
+                    } else {
+                        "Lets it run as a program, such as a script"
+                    })
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            let (staged, rest) = (staged.clone(), rest.clone());
+                            let _ = this.update(cx, |view, cx| {
+                                view.set_executable(staged, rest, !executable, cx);
+                            });
+                        }
+                    }),
             );
         }
         let skippable = self.skippable(&targets, cx);
