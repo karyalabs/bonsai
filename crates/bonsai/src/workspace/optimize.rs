@@ -116,6 +116,15 @@ impl OptimizeDialog {
     }
 }
 
+/// Whether Git has the changed-path index that speeds up file history.
+fn index_line(stats: &StorageStats) -> String {
+    match stats.path_index {
+        bonsai_git::PathIndex::Built => "Built".to_owned(),
+        bonsai_git::PathIndex::Missing => "Not built yet".to_owned(),
+        bonsai_git::PathIndex::Unavailable => "Not kept for this repository".to_owned(),
+    }
+}
+
 /// "3021 objects in 3 packs, 12 loose", or "341 loose objects".
 fn objects_line(stats: &StorageStats) -> String {
     let loose = stats.loose_objects;
@@ -159,6 +168,7 @@ impl Render for OptimizeDialog {
                 .gap(px(6.))
                 .child(stat("Size", byte_size(stats.total_bytes())))
                 .child(stat("Objects", objects_line(stats)))
+                .child(stat("File history index", index_line(stats)))
                 .when(
                     matches!(self.status, OptimizeStatus::Ready(_)) && !stats.worth_optimizing(),
                     |this| {
@@ -185,6 +195,7 @@ impl Render for OptimizeDialog {
                         ),
                     ))
                     .child(stat("Objects", objects_line(after)))
+                    .child(stat("File history index", index_line(after)))
                     .child(
                         div()
                             .text_sm()
@@ -213,7 +224,7 @@ impl Render for OptimizeDialog {
             .gap(px(16.))
             .child(dialog_title("optimize.title", cx).child("Optimize Repository"))
             .child(dialog_description("optimize.description", cx).child(
-                "Packs loose objects together and drops ones nothing refers to any more, with git gc. Your branches, stashes and history stay as they are.",
+                "Packs loose objects together and drops ones nothing refers to any more, with git gc, then indexes which files each commit changed, so file history and blame are faster. Your branches, stashes and history stay as they are.",
             ))
             .child(body)
             .when(!finished, |this| {

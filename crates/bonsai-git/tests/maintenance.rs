@@ -1,6 +1,6 @@
 //! Measuring and packing a repository's objects.
 
-use bonsai_git::{Git, Repository, parse_count_objects, parse_fsck};
+use bonsai_git::{Git, PathIndex, Repository, parse_count_objects, parse_fsck};
 
 #[test]
 fn reads_count_objects() {
@@ -12,7 +12,14 @@ fn reads_count_objects() {
     assert_eq!(stats.packs, 3);
     assert_eq!(stats.total_bytes(), (48 + 2048) * 1024);
     assert!(stats.worth_optimizing());
-    assert!(!parse_count_objects("count: 0\npacks: 1\n").worth_optimizing());
+    // One pack with the file history index: nothing to do.
+    let mut packed = parse_count_objects("count: 0\nin-pack: 10\npacks: 1\n");
+    packed.path_index = PathIndex::Built;
+    assert!(!packed.worth_optimizing());
+    packed.path_index = PathIndex::Unavailable;
+    assert!(!packed.worth_optimizing());
+    packed.path_index = PathIndex::Missing;
+    assert!(packed.worth_optimizing());
 }
 
 #[test]
@@ -47,10 +54,101 @@ fn packs_loose_objects() {
     }
     let before = repository.storage_stats().unwrap();
     assert!(before.loose_objects > 0);
+    assert_eq!(before.path_index, PathIndex::Missing);
     repository.optimize(false).unwrap();
     let after = repository.storage_stats().unwrap();
     assert_eq!(after.loose_objects, 0);
     assert_eq!(after.packs, 1);
+    // gc's commit-graph lacks the changed paths; Optimize adds them, and
+    // then has nothing left to do.
+    assert_eq!(after.path_index, PathIndex::Built);
+    assert!(!after.worth_optimizing());
+
+    // A split commit-graph chain counts once every layer has them.
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    std::fs::remove_file(root.join(".git/objects/info/commit-graph")).unwrap();
+    git(&[
+        "commit-graph",
+        "write",
+        "--reachable",
+        "--split",
+        "--no-changed-paths",
+    ]);
+    assert_eq!(
+        repository.storage_stats().unwrap().path_index,
+        PathIndex::Missing
+    );
+    git(&["commit", "-q", "--allow-empty", "-m", "More"]);
+    git(&[
+        "commit-graph",
+        "write",
+        "--reachable",
+        "--split=replace",
+        "--changed-paths",
+    ]);
+    assert_eq!(
+        repository.storage_stats().unwrap().path_index,
+        PathIndex::Built
+    );
+
+    // Turned off, Git writes none: nothing left to do, and Optimize
+    // still works.
+    for layer in std::fs::read_dir(root.join(".git/objects/info/commit-graphs")).unwrap() {
+        std::fs::remove_file(layer.unwrap().path()).unwrap();
+    }
+    git(&["config", "core.commitGraph", "false"]);
+    repository.optimize(false).unwrap();
+    let stats = repository.storage_stats().unwrap();
+    assert_eq!(stats.path_index, PathIndex::Unavailable);
+    assert!(!stats.worth_optimizing());
+
+    // A locked graph doesn't undo the packing.
+    git(&["config", "--unset", "core.commitGraph"]);
+    std::fs::write(root.join(".git/objects/info/commit-graph.lock"), "").unwrap();
+    git(&["commit", "-q", "--allow-empty", "-m", "Loose"]);
+    repository.optimize(false).unwrap();
+    let stats = repository.storage_stats().unwrap();
+    assert_eq!(stats.loose_objects, 0);
+    assert_eq!(stats.path_index, PathIndex::Missing);
+}
+
+#[test]
+fn a_shallow_clone_keeps_no_history_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(args)
+            .current_dir(cwd)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-q"]);
+    git(&source, &["commit", "-q", "--allow-empty", "-m", "One"]);
+    git(&source, &["commit", "-q", "--allow-empty", "-m", "Two"]);
+    let url = format!("file://{}", source.display());
+    git(
+        dir.path(),
+        &["clone", "-q", "--depth", "1", &url, "shallow"],
+    );
+    let repository =
+        Repository::open(&Git::locate(None).unwrap(), &dir.path().join("shallow")).unwrap();
+    repository.optimize(false).unwrap();
+    assert_eq!(
+        repository.storage_stats().unwrap().path_index,
+        PathIndex::Unavailable
+    );
 }
 
 #[test]

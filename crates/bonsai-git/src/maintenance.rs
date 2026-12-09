@@ -16,6 +16,21 @@ pub struct StorageStats {
     /// Loose objects that are already in a pack.
     pub prunable_objects: u64,
     pub garbage_bytes: u64,
+    /// Whether Git can tell which files each commit changed without
+    /// opening it (a commit-graph with changed-path filters), which makes
+    /// a file's history and blame faster.
+    pub path_index: PathIndex,
+}
+
+/// The file history index: see [`StorageStats::path_index`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathIndex {
+    Built,
+    #[default]
+    Missing,
+    /// Git keeps none here, and writes none when asked: a shallow clone,
+    /// `core.commitGraph=false`, grafts, or no commits yet.
+    Unavailable,
 }
 
 impl StorageStats {
@@ -29,8 +44,34 @@ impl StorageStats {
     /// pack.
     #[must_use]
     pub fn worth_optimizing(&self) -> bool {
-        self.loose_objects > 0 || self.packs > 1 || self.garbage_bytes > 0
+        self.loose_objects > 0
+            || self.packs > 1
+            || self.garbage_bytes > 0
+            || self.path_index == PathIndex::Missing
     }
+}
+
+/// Whether a commit-graph file has the changed-path filter chunks: its
+/// chunk table follows the 8-byte header, 12 bytes an entry. Reads only
+/// those, since the file can be hundreds of megabytes.
+fn graph_file_has_path_filters(path: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    if file.read_exact(&mut header).is_err() || &header[..4] != b"CGPH" {
+        return false;
+    }
+    let mut table = vec![0u8; usize::from(header[6]) * 12];
+    if file.read_exact(&mut table).is_err() {
+        return false;
+    }
+    table
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .any(|entry| &entry[..4] == b"BIDX")
 }
 
 /// Reads `git count-objects -v`, whose sizes are in KiB.
@@ -63,20 +104,88 @@ impl Repository {
     pub fn storage_stats(&self) -> Result<StorageStats> {
         let git = self.git();
         let output = git.run(&git.command(["count-objects", "-v"]).cwd(self.root()))?;
-        Ok(parse_count_objects(&output.stdout_lossy()))
+        let mut stats = parse_count_objects(&output.stdout_lossy());
+        stats.path_index = if self.has_path_index() {
+            PathIndex::Built
+        } else if self.commit_graph_unavailable() {
+            PathIndex::Unavailable
+        } else {
+            PathIndex::Missing
+        };
+        Ok(stats)
     }
 
     /// Packs loose objects, merges packs and removes unreachable objects
     /// older than Git's grace period, with `git gc`. `thorough` also
     /// recomputes deltas (`--aggressive`), which is slower but smaller.
+    /// Then writes the commit-graph with changed-path filters, which `gc`
+    /// leaves out, so file history and blame skip commits that didn't
+    /// touch the file.
     pub fn optimize(&self, thorough: bool) -> Result<()> {
         let git = self.git();
-        let mut args = vec!["gc", "--quiet"];
+        // The graph is written below, with the filters, so not twice.
+        let mut args = vec!["-c", "gc.writeCommitGraph=false", "gc", "--quiet"];
         if thorough {
             args.push("--aggressive");
         }
         git.run(&git.command(args).cwd(self.root()))?;
+        // Best effort: the packing is done, and a locked graph (another
+        // Git writing it) or a repository Git keeps none for shouldn't
+        // undo that. The stats say whether it was built.
+        let _ = git.run(
+            &git.command(["commit-graph", "write", "--reachable", "--changed-paths"])
+                .cwd(self.root()),
+        );
         Ok(())
+    }
+
+    /// Whether Git keeps no commit-graph here and writes none when asked,
+    /// without saying so: shallow, turned off, grafts, or no commits.
+    fn commit_graph_unavailable(&self) -> bool {
+        let git = self.git();
+        let read = |args: &[&str]| {
+            git.run_unchecked(&git.command(args.iter().copied()).cwd(self.root()))
+                .map_or_default(|output| output.stdout_lossy().trim().to_owned())
+        };
+        if self.is_shallow().unwrap_or(false)
+            || read(&["config", "--bool", "core.commitGraph"]) == "false"
+            || read(&["rev-list", "-n", "1", "--all"]).is_empty()
+        {
+            return true;
+        }
+        let grafts = read(&["rev-parse", "--git-path", "info/grafts"]);
+        std::fs::metadata(self.root().join(grafts)).is_ok_and(|m| m.len() > 0)
+    }
+
+    /// Whether every commit-graph file has changed-path filters: the one
+    /// file, or each in a split chain.
+    fn has_path_index(&self) -> bool {
+        let git = self.git();
+        let Ok(output) = git.run(
+            &git.command(["rev-parse", "--git-path", "objects/info"])
+                .cwd(self.root()),
+        ) else {
+            return false;
+        };
+        let info = self.root().join(output.stdout_lossy().trim());
+        let single = info.join("commit-graph");
+        if single.exists() {
+            return graph_file_has_path_filters(&single);
+        }
+        let chain = info.join("commit-graphs");
+        let Ok(list) = std::fs::read_to_string(chain.join("commit-graph-chain")) else {
+            return false;
+        };
+        // Layers that live in an alternate's object store (a shared
+        // clone) aren't checked.
+        let local: Vec<std::path::PathBuf> = list
+            .lines()
+            .map(str::trim)
+            .filter(|hash| !hash.is_empty())
+            .map(|hash| chain.join(format!("graph-{hash}.graph")))
+            .filter(|path| path.exists())
+            .collect();
+        !local.is_empty() && local.iter().all(|path| graph_file_has_path_filters(path))
     }
 }
 
