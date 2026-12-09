@@ -164,6 +164,163 @@ impl Person {
     }
 }
 
+/// Someone asked to review a pull request: a person, or a team whose
+/// members any one of can review for it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Reviewer {
+    /// A person, by username.
+    Person(String),
+    /// A team, by what the host's API names it by when asking for it
+    /// (GitHub's slug, Gitea's name, an Azure DevOps group's unique
+    /// name), and the name it shows.
+    Team { slug: String, name: String },
+}
+
+impl Reviewer {
+    /// A team the host names the same way it shows it.
+    #[must_use]
+    pub fn team(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self::Team {
+            slug: name.clone(),
+            name,
+        }
+    }
+
+    /// What the host's API names it by: a username or a team's slug.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Person(username) => username,
+            Self::Team { slug, .. } => slug,
+        }
+    }
+
+    /// What it shows as.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Person(username) => username,
+            Self::Team { name, .. } => name,
+        }
+    }
+
+    #[must_use]
+    pub fn is_team(&self) -> bool {
+        matches!(self, Self::Team { .. })
+    }
+
+    /// Whether this is the person `username`.
+    #[must_use]
+    pub fn is_person(&self, username: &str) -> bool {
+        matches!(self, Self::Person(name) if name.eq_ignore_ascii_case(username))
+    }
+
+    /// Whether both name the same person or the same team, whatever the
+    /// case.
+    #[must_use]
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.is_team() == other.is_team() && self.key().eq_ignore_ascii_case(other.key())
+    }
+}
+
+/// A person, by username.
+impl From<&str> for Reviewer {
+    fn from(username: &str) -> Self {
+        Self::Person(username.to_owned())
+    }
+}
+
+/// A person, by username.
+impl From<String> for Reviewer {
+    fn from(username: String) -> Self {
+        Self::Person(username)
+    }
+}
+
+/// Where one reviewer's review of a pull request stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReviewState {
+    /// Asked, and not reviewed since.
+    Requested,
+    Approved,
+    ChangesRequested,
+    /// Reviewed with comments only, or (GitLab) reviewed without a
+    /// verdict.
+    Commented,
+    /// Their review was dismissed.
+    Dismissed,
+    /// They declined to review it (Azure DevOps).
+    Declined,
+}
+
+impl ReviewState {
+    /// The state in words, for the reviewers row.
+    #[must_use]
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Requested => "Pending",
+            Self::Approved => "Approved",
+            Self::ChangesRequested => "Changes requested",
+            Self::Commented => "Commented",
+            Self::Dismissed => "Dismissed",
+            Self::Declined => "Declined",
+        }
+    }
+
+    /// Whether they have reviewed it already, so a review can be asked
+    /// for again.
+    #[must_use]
+    pub fn has_reviewed(self) -> bool {
+        matches!(
+            self,
+            Self::Approved | Self::ChangesRequested | Self::Commented | Self::Dismissed
+        )
+    }
+
+    /// Whether the review counts for or against merging, so it can be
+    /// dismissed: GitHub and Gitea dismiss only approvals and change
+    /// requests.
+    #[must_use]
+    pub fn is_verdict(self) -> bool {
+        matches!(self, Self::Approved | Self::ChangesRequested)
+    }
+}
+
+/// One reviewer of a pull request and where their review stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerStatus {
+    pub reviewer: Reviewer,
+    /// Their full name, when the host gives one apart from the username.
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub state: ReviewState,
+    /// The host's id for the review that set `state`, which dismissing it
+    /// takes, where reviews have ids.
+    pub review_id: Option<String>,
+}
+
+impl ReviewerStatus {
+    /// A reviewer asked and not reviewed yet.
+    #[must_use]
+    pub fn requested(reviewer: Reviewer) -> Self {
+        Self {
+            reviewer,
+            display_name: None,
+            avatar_url: None,
+            state: ReviewState::Requested,
+            review_id: None,
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .unwrap_or_else(|| self.reviewer.name())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Label {
     pub name: String,
@@ -205,9 +362,9 @@ pub struct PullRequest {
     /// Whether the host will merge it once its checks pass.
     pub auto_merge: bool,
     pub labels: Vec<Label>,
-    /// Usernames asked to review it who haven't yet, when the list reports
-    /// them.
-    pub reviewers: Vec<String>,
+    /// People and teams asked to review it who haven't yet, when the list
+    /// reports them.
+    pub reviewers: Vec<Reviewer>,
     /// Usernames it is assigned to.
     pub assignees: Vec<String>,
     /// The milestone it is in.
@@ -2043,19 +2200,115 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// Asks `usernames` to review a pull request, keeping the reviewers
-    /// already asked.
+    /// Asks `reviewers` to review a pull request, keeping the reviewers
+    /// already asked. Teams only where [`Provider::can_request_team_reviews`].
     fn request_reviewers<'a>(
         &'a self,
         _token: &'a str,
         _full_name: &'a str,
         _number: u64,
-        _usernames: &'a [String],
+        _reviewers: &'a [Reviewer],
     ) -> BoxFuture<'a, Result<()>> {
         let name = self.kind().name();
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} reviewers can't be asked for from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether teams can be asked to review: GitHub's and Gitea's
+    /// organization teams.
+    fn can_request_team_reviews(&self) -> bool {
+        false
+    }
+
+    /// The teams that can be asked to review a repository's pull requests,
+    /// as [`Reviewer::Team`]s.
+    fn reviewer_teams<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Reviewer>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Who was asked to review pull request `number` or has reviewed it,
+    /// and where each review stands; `None` from a host that doesn't say,
+    /// where the pull request's own [`PullRequest::reviewers`] stand in.
+    fn reviewer_states<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<ReviewerStatus>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Whether a reviewer can be taken off a pull request from Bonsai.
+    fn can_remove_reviewers(&self) -> bool {
+        false
+    }
+
+    /// Takes `reviewer` off pull request `number`, keeping the others.
+    fn remove_reviewer<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} reviewers can't be removed from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether someone who has reviewed can be asked to review again:
+    /// GitHub, GitLab, Gitea and Forgejo.
+    fn can_rerequest_reviews(&self) -> bool {
+        false
+    }
+
+    /// Asks `reviewer`, who has reviewed pull request `number`, to review
+    /// it again.
+    fn rerequest_review<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} can't ask for a review again from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether an approval or change request can be dismissed: GitHub,
+    /// Gitea and Forgejo.
+    fn can_dismiss_reviews(&self) -> bool {
+        false
+    }
+
+    /// Dismisses the review with `review_id` ([`ReviewerStatus::review_id`])
+    /// on pull request `number`, saying why in `message`.
+    fn dismiss_review<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+        _review_id: &'a str,
+        _message: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} reviews can't be dismissed from Bonsai."
             )))
         })
     }
@@ -2530,5 +2783,89 @@ pub(crate) fn comment_id(id: u64) -> String {
         String::new()
     } else {
         id.to_string()
+    }
+}
+
+/// One review from a host's list of a pull request's reviews.
+pub(crate) struct ReviewEntry {
+    pub reviewer: Reviewer,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub state: ReviewState,
+    pub id: Option<String>,
+}
+
+/// Folds a pull request's reviews, oldest first, into where each
+/// reviewer stands, in the order they first reviewed: a later approval,
+/// change request, dismissal or request replaces what came before, and a
+/// comment counts only where there's no verdict.
+pub(crate) fn fold_reviews(reviews: impl IntoIterator<Item = ReviewEntry>) -> Vec<ReviewerStatus> {
+    let mut standing: Vec<ReviewerStatus> = Vec::new();
+    for review in reviews {
+        let at = standing
+            .iter()
+            .position(|s| s.reviewer.same_as(&review.reviewer));
+        let status = ReviewerStatus {
+            reviewer: review.reviewer,
+            display_name: review.display_name,
+            avatar_url: review.avatar_url,
+            state: review.state,
+            review_id: review.id,
+        };
+        match at {
+            None => standing.push(status),
+            Some(at) => {
+                let kept = &mut standing[at];
+                let replaces =
+                    status.state != ReviewState::Commented || kept.state == ReviewState::Requested;
+                if replaces {
+                    let display_name = status.display_name.or(kept.display_name.take());
+                    let avatar_url = status.avatar_url.or(kept.avatar_url.take());
+                    *kept = ReviewerStatus {
+                        display_name,
+                        avatar_url,
+                        ..status
+                    };
+                }
+            }
+        }
+    }
+    standing
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::{ReviewEntry, ReviewState, Reviewer, fold_reviews};
+
+    fn entry(who: &str, state: ReviewState, id: &str) -> ReviewEntry {
+        ReviewEntry {
+            reviewer: Reviewer::Person(who.to_owned()),
+            display_name: None,
+            avatar_url: None,
+            state,
+            id: Some(id.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_comment_after_a_verdict_keeps_the_verdict() {
+        let states = fold_reviews([
+            entry("grace", ReviewState::Commented, "1"),
+            entry("linus", ReviewState::ChangesRequested, "2"),
+            entry("grace", ReviewState::Approved, "3"),
+            entry("grace", ReviewState::Commented, "4"),
+            entry("Linus", ReviewState::Dismissed, "5"),
+        ]);
+        let got: Vec<_> = states
+            .iter()
+            .map(|s| (s.reviewer.key(), s.state, s.review_id.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("grace", ReviewState::Approved, Some("3")),
+                ("Linus", ReviewState::Dismissed, Some("5")),
+            ]
+        );
     }
 }

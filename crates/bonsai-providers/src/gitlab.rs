@@ -15,8 +15,8 @@ use crate::{
     NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page,
     PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
     ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
-    Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow, draft_title,
-    form_encode,
+    Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent,
+    Verdict, Workflow, draft_title, form_encode,
     github::next_link,
     oauth::Tokens,
     path_on_host, percent_encode,
@@ -2120,28 +2120,141 @@ impl<C: HttpClient> Provider for GitLab<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        usernames: &'a [String],
+        reviewers: &'a [Reviewer],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            if reviewers.iter().any(Reviewer::is_team) {
+                return Err(no_team_reviews());
+            }
             // Reviewers are set by id, all at once, so keep the ones
             // already asked.
-            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
-            let response = self.send(Request::get(url.clone()), Some(token)).await?;
-            let current: ReviewerIds = self.parse(&response.body)?;
-            let mut ids: Vec<u64> = current.reviewers.iter().map(|user| user.id).collect();
-            for username in usernames {
+            let (url, mut ids) = self.reviewer_ids(token, full_name, number).await?;
+            for reviewer in reviewers {
+                let username = reviewer.key();
                 let id = self.user_id(token, username).await?;
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
             }
-            self.send(
-                Request::put(url, json!({ "reviewer_ids": ids }).to_string())
-                    .header("Content-Type", "application/json"),
-                Some(token),
-            )
-            .await?;
-            Ok(())
+            self.set_reviewer_ids(token, url, &ids).await
+        })
+    }
+
+    fn reviewer_states<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<ReviewerStatus>>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/merge_requests/{number}/reviewers",
+                self.project_url(full_name)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let reviewers: Vec<MergeReviewer> = self.parse(&response.body)?;
+            Ok(Some(
+                reviewers
+                    .into_iter()
+                    .map(MergeReviewer::into_status)
+                    .collect(),
+            ))
+        })
+    }
+
+    fn can_remove_reviewers(&self) -> bool {
+        true
+    }
+
+    /// Sets the reviewers to the ones there are, less `reviewer`.
+    fn remove_reviewer<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let Reviewer::Person(username) = reviewer else {
+                return Err(no_team_reviews());
+            };
+            // Their id comes from the merge request's own reviewers, so
+            // it is the one asked who goes; someone no longer among them
+            // leaves nothing to send, and the set isn't written back.
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let response = self.send(Request::get(url.clone()), Some(token)).await?;
+            let current: ReviewerIds = self.parse(&response.body)?;
+            let named = |user: &UserId| {
+                user.username
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(username))
+            };
+            if !current.reviewers.iter().any(named) {
+                return Ok(());
+            }
+            let ids: Vec<u64> = current
+                .reviewers
+                .iter()
+                .filter(|user| !named(user))
+                .map(|user| user.id)
+                .collect();
+            self.set_reviewer_ids(token, url, &ids).await
+        })
+    }
+
+    fn can_rerequest_reviews(&self) -> bool {
+        true
+    }
+
+    /// Only GraphQL asks a reviewer again (`mergeRequestReviewerRereview`):
+    /// REST has no such endpoint.
+    fn rerequest_review<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let Reviewer::Person(username) = reviewer else {
+                return Err(no_team_reviews());
+            };
+            let id = self.user_id(token, username).await?;
+            let query = "mutation($project: ID!, $iid: String!, $user: UserID!) { \
+                mergeRequestReviewerRereview(input: {projectPath: $project, iid: $iid, userId: $user}) { errors } }";
+            let body = json!({
+                "query": query,
+                "variables": {
+                    "project": full_name,
+                    "iid": number.to_string(),
+                    "user": format!("gid://gitlab/User/{id}"),
+                },
+            });
+            let graphql = format!("{}/graphql", self.api.trim_end_matches("/v4"));
+            let response = self
+                .send(
+                    Request::post(graphql, body.to_string())
+                        .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let answer: GraphqlAnswer = self.parse(&response.body)?;
+            let errors: Vec<String> = answer
+                .errors
+                .into_iter()
+                .map(|e| e.message)
+                .chain(
+                    answer
+                        .data
+                        .and_then(|d| d.merge_request_reviewer_rereview)
+                        .map_or_default(|r| r.errors),
+                )
+                .collect();
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::Rejected(errors.join(" ")))
+            }
         })
     }
 
@@ -2792,6 +2905,30 @@ impl<C: HttpClient> GitLab<C> {
         }
     }
 
+    /// Merge request `number`'s URL, and the ids of its reviewers.
+    async fn reviewer_ids(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<(String, Vec<u64>)> {
+        let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+        let response = self.send(Request::get(url.clone()), Some(token)).await?;
+        let current: ReviewerIds = self.parse(&response.body)?;
+        Ok((url, current.reviewers.iter().map(|user| user.id).collect()))
+    }
+
+    /// Sets the reviewers of the merge request at `url` to exactly `ids`.
+    async fn set_reviewer_ids(&self, token: &str, url: String, ids: &[u64]) -> Result<()> {
+        self.send(
+            Request::put(url, json!({ "reviewer_ids": ids }).to_string())
+                .header("Content-Type", "application/json"),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// The id of the user named `username`.
     async fn user_id(&self, token: &str, username: &str) -> Result<u64> {
         let response = self
@@ -3430,7 +3567,11 @@ impl MergeRequest {
             base: self.target_branch,
             auto_merge: self.merge_when_pipeline_succeeds,
             labels: labels(self.labels),
-            reviewers: self.reviewers.into_iter().map(|r| r.username).collect(),
+            reviewers: self
+                .reviewers
+                .into_iter()
+                .map(|r| Reviewer::Person(r.username))
+                .collect(),
             assignees: self.assignees.into_iter().map(|a| a.username).collect(),
             milestone: self.milestone.map(MilestoneBody::into_milestone),
             comments: self.user_notes_count,
@@ -3492,6 +3633,65 @@ struct Titled {
 #[derive(Deserialize)]
 struct UserId {
     id: u64,
+    username: Option<String>,
+}
+
+/// GitLab asks people, not groups, to review.
+fn no_team_reviews() -> Error {
+    Error::Rejected("GitLab can't ask a group to review.".to_owned())
+}
+
+/// One entry of `GET /projects/:id/merge_requests/:iid/reviewers`.
+#[derive(Deserialize)]
+struct MergeReviewer {
+    user: User,
+    #[serde(default)]
+    state: String,
+}
+
+impl MergeReviewer {
+    fn into_status(self) -> ReviewerStatus {
+        let state = match self.state.as_str() {
+            "approved" => ReviewState::Approved,
+            "requested_changes" => ReviewState::ChangesRequested,
+            // Reviewed without a verdict, or took an approval back.
+            "reviewed" | "unapproved" => ReviewState::Commented,
+            // `unreviewed`, `review_started`.
+            _ => ReviewState::Requested,
+        };
+        let person = self.user.into_person();
+        ReviewerStatus {
+            reviewer: Reviewer::Person(person.username),
+            display_name: person.display_name,
+            avatar_url: person.avatar_url,
+            state,
+            review_id: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GraphqlAnswer {
+    data: Option<RereviewData>,
+    #[serde(default)]
+    errors: Vec<GraphqlError>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RereviewData {
+    merge_request_reviewer_rereview: Option<MutationErrors>,
+}
+
+#[derive(Deserialize)]
+struct MutationErrors {
+    #[serde(default)]
+    errors: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct GraphqlError {
+    message: String,
 }
 
 #[derive(Deserialize)]

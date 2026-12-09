@@ -15,7 +15,8 @@ use crate::{
     ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, MergeOptions,
     NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request,
-    Response, Result, RunInputs, StateFilter, Verdict, Workflow, form_encode,
+    Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter, Verdict,
+    Workflow, form_encode,
     oauth::Tokens,
     percent_encode,
     token::{Expiry, TokenInfo, TokenKind},
@@ -436,6 +437,19 @@ impl<C: HttpClient> Bitbucket<C> {
         )
         .await?;
         Ok(())
+    }
+
+    /// Pull request `number`'s reviewers and participants, which only its
+    /// own URL lists.
+    async fn pull_reviewers(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<PullReviewers> {
+        let url = format!("{}/pullrequests/{number}", repo_url(full_name)?);
+        let response = self.send(Request::get(url), Some(token)).await?;
+        parse(&response.body)
     }
 
     /// The pipeline with this build number, from the latest 100: steps and
@@ -1507,16 +1521,27 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        usernames: &'a [String],
+        reviewers: &'a [Reviewer],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            let mut usernames = Vec::new();
+            for reviewer in reviewers {
+                match reviewer {
+                    Reviewer::Person(name) => usernames.push(name.clone()),
+                    Reviewer::Team { .. } => {
+                        return Err(Error::Rejected(
+                            "Bitbucket can't ask a group to review.".to_owned(),
+                        ));
+                    }
+                }
+            }
             let members = if usernames.iter().all(|name| name.starts_with('{')) {
                 Vec::new()
             } else {
                 self.members(token, full_name, MAX_MEMBER_PAGES).await?
             };
             let mut asked = Vec::new();
-            for name in usernames {
+            for name in &usernames {
                 asked.push(if name.starts_with('{') {
                     name.clone()
                 } else {
@@ -1539,6 +1564,88 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                     }
                 }
                 fields.insert("reviewers".to_owned(), Value::Array(reviewers));
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    /// Each reviewer, with their approval or change request from the
+    /// pull request's participants.
+    fn reviewer_states<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<ReviewerStatus>>>> {
+        Box::pin(async move {
+            let PullReviewers {
+                reviewers,
+                participants,
+            } = self.pull_reviewers(token, full_name, number).await?;
+            Ok(Some(
+                reviewers
+                    .into_iter()
+                    .map(|reviewer| {
+                        let took_part = participants.iter().find(|p| {
+                            let uuid = p.user.as_ref().and_then(|u| u.uuid.as_deref());
+                            uuid.is_some() && uuid == reviewer.uuid.as_deref()
+                        });
+                        let state = match took_part {
+                            Some(p) if p.state.as_deref() == Some("changes_requested") => {
+                                ReviewState::ChangesRequested
+                            }
+                            Some(p) if p.approved || p.state.as_deref() == Some("approved") => {
+                                ReviewState::Approved
+                            }
+                            Some(p) if p.participated_on.is_some() => ReviewState::Commented,
+                            _ => ReviewState::Requested,
+                        };
+                        let person = reviewer.into_person();
+                        ReviewerStatus {
+                            reviewer: Reviewer::Person(person.username),
+                            display_name: person.display_name,
+                            avatar_url: person.avatar_url,
+                            state,
+                            review_id: None,
+                        }
+                    })
+                    .collect(),
+            ))
+        })
+    }
+
+    fn can_remove_reviewers(&self) -> bool {
+        true
+    }
+
+    /// Sends the pull request back with its reviewers less `reviewer`,
+    /// keeping its other fields.
+    fn remove_reviewer<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let Reviewer::Person(name) = reviewer else {
+                return Err(Error::NotFound);
+            };
+            let pull = self.pull_reviewers(token, full_name, number).await?;
+            let uuid = if name.starts_with('{') {
+                name.clone()
+            } else {
+                member_uuid(&pull.reviewers, name)?
+            };
+            self.update_pull(token, full_name, number, |fields| {
+                if let Some(Value::Array(reviewers)) = fields.get_mut("reviewers") {
+                    reviewers.retain(|r| {
+                        !r["uuid"]
+                            .as_str()
+                            .is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
+                    });
+                }
                 Ok(())
             })
             .await
@@ -2049,6 +2156,27 @@ struct Participant {
     uuid: Option<String>,
 }
 
+/// A pull request's reviewers and how each took part.
+#[derive(Deserialize)]
+struct PullReviewers {
+    #[serde(default)]
+    reviewers: Vec<Participant>,
+    #[serde(default)]
+    participants: Vec<ReviewParticipant>,
+}
+
+/// Someone's part in a pull request.
+#[derive(Deserialize)]
+struct ReviewParticipant {
+    user: Option<Participant>,
+    #[serde(default)]
+    approved: bool,
+    /// `approved`, `changes_requested` or none.
+    state: Option<String>,
+    /// When they last approved or commented.
+    participated_on: Option<String>,
+}
+
 /// One of a workspace's members.
 #[derive(Deserialize)]
 struct Membership {
@@ -2150,7 +2278,7 @@ impl Pull {
             reviewers: self
                 .reviewers
                 .into_iter()
-                .map(|r| r.into_person().username)
+                .map(|r| Reviewer::Person(r.into_person().username))
                 .collect(),
             comments: self.comment_count,
             created_at: self.created_on,

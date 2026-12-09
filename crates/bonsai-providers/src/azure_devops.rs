@@ -2017,9 +2017,41 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         token: &'a str,
         full_name: &'a str,
         number: u64,
-        usernames: &'a [String],
+        reviewers: &'a [crate::Reviewer],
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.add_reviewers(token, full_name, number, usernames))
+        Box::pin(self.add_reviewers(token, full_name, number, reviewers))
+    }
+
+    /// Every reviewer, people and groups, by their vote.
+    fn reviewer_states<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<crate::ReviewerStatus>>>> {
+        Box::pin(async move {
+            let pull = self.pull(token, full_name, number).await?;
+            Ok(Some(
+                pull.reviewers
+                    .into_iter()
+                    .filter_map(Reviewer::into_status)
+                    .collect(),
+            ))
+        })
+    }
+
+    fn can_remove_reviewers(&self) -> bool {
+        true
+    }
+
+    fn remove_reviewer<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        reviewer: &'a crate::Reviewer,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.remove_pull_reviewer(token, full_name, number, reviewer))
     }
 
     fn can_set_draft(&self) -> bool {
@@ -2332,8 +2364,53 @@ struct Reviewer {
     vote: i32,
     display_name: Option<String>,
     unique_name: Option<String>,
+    image_url: Option<String>,
     #[serde(default)]
     has_declined: bool,
+    /// A group or team rather than a person.
+    #[serde(default)]
+    is_container: bool,
+}
+
+impl Reviewer {
+    /// Who it is, as Bonsai names reviewers: a person by unique name, a
+    /// group by its unique name and display name.
+    fn as_reviewer(&self) -> Option<crate::Reviewer> {
+        let key = self
+            .unique_name
+            .clone()
+            .or_else(|| self.display_name.clone())
+            .filter(|k| !k.is_empty())?;
+        Some(if self.is_container {
+            crate::Reviewer::Team {
+                name: self.display_name.clone().unwrap_or_else(|| key.clone()),
+                slug: key,
+            }
+        } else {
+            crate::Reviewer::Person(key)
+        })
+    }
+
+    fn into_status(self) -> Option<crate::ReviewerStatus> {
+        let reviewer = self.as_reviewer()?;
+        let state = match self.vote {
+            _ if self.has_declined => crate::ReviewState::Declined,
+            // Approved, or approved with suggestions.
+            v if v >= 5 => crate::ReviewState::Approved,
+            // Rejected, or waiting for the author.
+            v if v < 0 => crate::ReviewState::ChangesRequested,
+            _ => crate::ReviewState::Requested,
+        };
+        Some(crate::ReviewerStatus {
+            display_name: self
+                .display_name
+                .filter(|n| !n.is_empty() && !reviewer.is_team()),
+            avatar_url: self.image_url,
+            reviewer,
+            state,
+            review_id: None,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -2429,9 +2506,9 @@ impl Pull {
                 .collect(),
             reviewers: self
                 .reviewers
-                .into_iter()
+                .iter()
                 .filter(|r| r.vote == 0 && !r.has_declined)
-                .filter_map(|r| r.unique_name.or(r.display_name))
+                .filter_map(Reviewer::as_reviewer)
                 .collect(),
             assignees: Vec::new(),
             milestone: None,

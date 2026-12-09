@@ -99,19 +99,24 @@ impl<C: HttpClient> AzureDevOps<C> {
             .collect())
     }
 
-    /// Adds `usernames` as optional reviewers, leaving anyone already on
+    /// Adds `reviewers`, people only, as optional reviewers, leaving anyone already on
     /// the pull request (and their vote) as they are.
     pub(super) async fn add_reviewers(
         &self,
         token: &str,
         full_name: &str,
         number: u64,
-        usernames: &[String],
+        reviewers: &[crate::Reviewer],
     ) -> Result<()> {
         let pull = self.pull(token, full_name, number).await?;
         let candidates = self.candidates(token, full_name).await?;
         let url = self.pull_api(full_name, number)?;
-        for username in usernames {
+        for reviewer in reviewers {
+            let crate::Reviewer::Person(username) = reviewer else {
+                return Err(Error::Rejected(
+                    "Bonsai can't ask an Azure DevOps group to review.".to_owned(),
+                ));
+            };
             let Some(candidate) = candidates
                 .iter()
                 .find(|c| c.person.username.eq_ignore_ascii_case(username))
@@ -139,6 +144,33 @@ impl<C: HttpClient> AzureDevOps<C> {
                 )
                 .await?;
         }
+        Ok(())
+    }
+
+    /// Takes `reviewer` off the pull request, found among its reviewers
+    /// by name for the id Azure removes them by.
+    pub(super) async fn remove_pull_reviewer(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+        reviewer: &crate::Reviewer,
+    ) -> Result<()> {
+        let pull = self.pull(token, full_name, number).await?;
+        let id = pull
+            .reviewers
+            .iter()
+            .find(|r| r.as_reviewer().is_some_and(|r| r.same_as(reviewer)))
+            .map(|r| r.id.clone())
+            .filter(|id| !id.is_empty())
+            .ok_or(Error::NotFound)?;
+        let url = self.pull_api(full_name, number)?;
+        self.send(
+            Request::delete(format!("{url}/reviewers/{}?{VERSION}", percent_encode(&id))),
+            token,
+            "application/json",
+        )
+        .await?;
         Ok(())
     }
 
