@@ -9,8 +9,10 @@ what got fixed, grouped by feature, with the pull requests in brackets.
 
 History gets new ways to put things right: move a branch's commits onto
 another branch, sign commits after the fact, change a commit's author, and
-fix a name or email everywhere it appears. Conflicts can be resolved by
-editing the text by hand. Azure DevOps joins GitHub, GitLab, Bitbucket and
+fix a name or email everywhere it appears, test every commit while
+editing, and bisect for the commit that fixed something. Conflicts can be
+resolved by editing the text by hand, and force pushes no longer
+overwrite commits you only fetched. Azure DevOps joins GitHub, GitLab, Bitbucket and
 Gitea as a fifth host, CI Runs come to Gitea and Forgejo, and Bitbucket
 Cloud gains reviewers, drafts and forks. Pull requests say exactly why
 they can't merge yet. Clone works with any Git server URL, a folder can be
@@ -55,6 +57,53 @@ step on every screen.
   Apply Changes without Committing, which leaves them staged so you can
   commit them your own way. It refuses when you have staged work, so your
   own changes never get mixed in. (#265)
+
+- **Test each commit** in Edit Commits: give a command such as
+  `cargo test` and Bonsai runs it after every commit it replays. When it
+  fails, the rebase pauses on that commit with the command's output, so
+  you can fix it and continue. (#267)
+- **Find the Fix.** Bisect can look for the commit that fixed something,
+  not just the one that broke it: right-click commits and choose Find the
+  Fix › Mark as Fixed or Mark as Broken. The bisect bar and Run Command
+  use the same words. (#279)
+- **`changed:` search** finds commits whose added or removed lines match a
+  regular expression (`git log -G`), which catches edits `code:` misses.
+  A broken pattern gets a plain explanation. (#278)
+- **Patch series.** Select several commits and copy them as one patch
+  series, or save them as numbered patch files. Apply Patch takes several
+  files and applies them in order, all or nothing. (#269)
+- **Keep merge commits when rebasing.** When a branch merged in work the
+  new base doesn't have yet, Rebase keeps those merges, with a Keep merge
+  commits checkbox that says what each choice does. (#270)
+- **Blame through moved lines.** A Moved lines switch in Blame's header
+  (Off, In File, Across Files) credits code to the commit that first wrote
+  it, not the one that moved it, and names the file it came from. (#281)
+- **Compare picks what's missing.** Compare marks commits the base already
+  has under another hash, and Cherry-pick N Missing picks the rest. (#275)
+- **Show What the Last Pull Brought In** (Pull menu, Tools and ⌘K) opens
+  Compare on the commits your last pull added. (#274)
+- **Find Dropped Stashes** in Reflog lists stashes that were dropped or
+  cleared but are still in the repository, with Restore. (#266)
+
+### Branches, remotes and worktrees
+
+- **Safer force push.** Bonsai now checks that the remote's commit is in
+  your branch (or an earlier version of it) before force pushing, so a
+  background fetch can't make you overwrite a colleague's commits you
+  never looked at. When it stops a push, Overwrite… says how many commits
+  would be deleted and asks first. (#277)
+- **Push to other remotes.** The Push menu lists each other remote for
+  the current branch, plus Push to All N Remotes for mirrors and backups.
+  It reports any remote that refused. (#280)
+- **Sync All Tags with a remote** pushes the tags only you have and
+  fetches the ones only the remote has. Tags that differ on each side are
+  listed and left alone; nothing is forced. (#276)
+- **Worktrees:** Move…, Lock and Unlock in a worktree's menu, and Find
+  Moved Folder… reconnects one whose folder was moved by hand. (#271)
+- **Custom commands.** Add your own shell commands in Settings, for the
+  repository, a commit, a branch or a file. They show in a Custom
+  Commands submenu and the palette, and get what you chose as
+  `$BONSAI_COMMIT`, `$BONSAI_BRANCH` or `$BONSAI_FILE`. (#273)
 
 ### Repositories
 
@@ -132,6 +181,17 @@ step on every screen.
   rules. With a GitHub merge queue, Merge becomes Add to Merge Queue and
   then shows the queue position. GitHub, GitLab, Gitea/Forgejo and Azure
   DevOps. (#264)
+- **Reviewers and labels when opening a pull request.** New Pull Request
+  has a Reviewers · Assignees · Labels · Milestone row, with code owners
+  of the changed files listed first. (#272)
+- **Resolve Locally for forks.** Pull requests from forks can be checked
+  out and merged with their base locally on GitHub, GitLab and Gitea, with
+  a warning when the author hasn't allowed maintainers to push. (#268)
+- **Azure DevOps Server.** Connect an on-premises collection (2020 and
+  later) as well as dev.azure.com. (#268)
+- **GitLab and Gitea reviews catch up:** reactions on comments, GitLab
+  comments sent as one review, Request Changes on GitLab 19.2 and later,
+  and Attach Files on GitLab releases. (#272)
 - **Viewed files stay in step with GitHub.** The Viewed boxes in a
   pull request's Files tab show and save GitHub's own viewed state. Files
   changed since you viewed them unfold and say so, and Changes Since Your
