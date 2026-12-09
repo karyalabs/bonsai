@@ -1010,14 +1010,48 @@ pub(crate) fn image_bytes(body: Vec<u8>) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-/// Whether `url` is on `host` (`host` may carry a port), over HTTPS or HTTP.
+/// A request for an image's bytes, which the client stops reading past the
+/// most that is shown, so a huge file is never held in memory.
+pub(crate) fn image_request(url: impl Into<String>) -> crate::Request {
+    crate::Request::get(url).at_most(MAX_IMAGE_BYTES as u64)
+}
+
+/// Whether `url` is on `host` (`host` may carry a port), over HTTPS, and
+/// names a path as it is written: see [`path_on_host`].
 #[must_use]
 pub fn url_on_host(url: &str, host: &str) -> bool {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
-    rest.and_then(|rest| rest.split(['/', '?', '#']).next())
-        .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+    path_on_host(url, host).is_some()
+}
+
+/// The path of `url` (from its first `/`, without any query or fragment)
+/// when it is on `host` over HTTPS, which is how every host is reached: a
+/// plain `http://` address would send what goes with the request, such as
+/// the account's token, in the clear. `host` may carry a port, and must be
+/// the whole authority, so a user name before it or another port is
+/// another host. `None` too for a path with `.` or `..` segments (written
+/// out or percent-encoded), which a client or server would resolve to a
+/// path other than the one checked, and for an address with a backslash,
+/// white space or a control character, which clients read differently.
+#[must_use]
+pub fn path_on_host<'a>(url: &'a str, host: &str) -> Option<&'a str> {
+    let rest = url.strip_prefix("https://")?;
+    if url
+        .chars()
+        .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(end);
+    if !authority.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let dots = path.split('/').any(|segment| {
+        let segment = segment.replace("%2e", ".").replace("%2E", ".");
+        segment == "." || segment == ".."
+    });
+    (!dots).then_some(path)
 }
 
 /// A file attached to a release.

@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use bonsai_providers::{
     AssetUpload, AttachTo, AzureDevOps, Bitbucket, BoxFuture, Error, FileBody, GitHub, GitLab,
     Gitea, HttpClient, ItemKind, Method, Provider, Request, Response, attachment_markdown,
-    url_on_host,
+    path_on_host, url_on_host,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json};
@@ -384,4 +384,103 @@ fn gitea_azure_and_github_read_only_their_own_images() {
     assert!(
         block_on(bitbucket.fetch_image("t", "ada/engine", "https://bitbucket.org/x.png")).is_err()
     );
+}
+
+#[test]
+fn only_https_addresses_written_plainly_are_on_a_host() {
+    // Plain HTTP would send the token in the clear.
+    assert!(!url_on_host("http://gitlab.com/x", "gitlab.com"));
+    // Another user, port or spelling is another host.
+    assert!(!url_on_host("https://gitlab.com@evil.net/x", "gitlab.com"));
+    assert!(!url_on_host(
+        "https://evil.net\\@gitlab.com/x",
+        "gitlab.com"
+    ));
+    assert!(!url_on_host("https://gitlab.com:8443/x", "gitlab.com"));
+    assert!(!url_on_host(
+        "https://gitlab.com\\.evil.net/x",
+        "gitlab.com"
+    ));
+    assert!(!url_on_host("https://gitlab.com /x", "gitlab.com"));
+    // A path that resolves to another isn't the one checked.
+    assert!(!url_on_host("https://gitlab.com/a/../b", "gitlab.com"));
+    assert!(!url_on_host("https://gitlab.com/a/%2E%2e/b", "gitlab.com"));
+    assert!(!url_on_host("https://gitlab.com/a/./b", "gitlab.com"));
+    assert!(!url_on_host("https://gitlab.com/a\\b", "gitlab.com"));
+    assert_eq!(
+        path_on_host("https://gitlab.com/a/b.png?x=/../#y", "gitlab.com"),
+        Some("/a/b.png")
+    );
+}
+
+#[test]
+fn the_token_goes_only_to_attachments() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/ada/engine/-/raw/main/logo.png",
+            image(b"logo"),
+        ),
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/user/emails",
+            image(b"api"),
+        ),
+        (
+            Method::Get,
+            "https://codeberg.org/ada/engine/raw/branch/main/logo.png",
+            image(b"raw"),
+        ),
+        (
+            Method::Get,
+            "https://codeberg.org/ada/engine/attachments/0c1d-22",
+            image(b"attached"),
+        ),
+    ]);
+    let gitlab = GitLab::new(&client);
+    let read = |url: &str| block_on(gitlab.fetch_image("t", "ada/engine", url));
+    // The host's other images are read as anyone can.
+    assert!(read("https://gitlab.com/ada/engine/-/raw/main/logo.png").is_ok());
+    assert!(read("https://gitlab.com/api/v4/user/emails").is_ok());
+    // An address that would leave the uploads, or the host's HTTPS, is
+    // not asked for at all.
+    for url in [
+        "https://gitlab.com/-/project/../uploads/9f/x.png",
+        "https://gitlab.com/ada/engine/uploads/../x.png",
+        "https://gitlab.com/ada/engine/uploads/9f/..",
+        "http://gitlab.com/ada/engine/uploads/9f/x.png",
+    ] {
+        assert_eq!(read(url), Err(Error::NotFound), "{url}");
+    }
+    let gitea = Gitea::new(&client, "codeberg.org");
+    let read = |url: &str| block_on(gitea.fetch_image("t", "ada/engine", url));
+    assert!(read("https://codeberg.org/ada/engine/raw/branch/main/logo.png").is_ok());
+    assert!(read("https://codeberg.org/ada/engine/attachments/0c1d-22").is_ok());
+    assert!(read("http://codeberg.org/attachments/0c1d").is_err());
+    let azure = AzureDevOps::new(&client, "dev.azure.com/fabrikam");
+    for url in [
+        // Not an attachment, though it names the API.
+        "https://dev.azure.com/fabrikam/_apis/projects",
+        "https://dev.azure.com/fabrikam/Fiber?x=/_apis/wit/attachments/1",
+        "https://dev.azure.com/fabrikam/_apis/wit/attachments/../../projects",
+        "http://dev.azure.com/fabrikam/_apis/wit/attachments/a5ce",
+    ] {
+        assert!(
+            block_on(azure.fetch_image("t", "fabrikam/Fiber/engine", url)).is_err(),
+            "{url}"
+        );
+    }
+    let requests = client.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].header_value("Authorization"), None);
+    assert_eq!(requests[1].header_value("Authorization"), None);
+    assert_eq!(requests[2].header_value("Authorization"), None);
+    assert_eq!(requests[3].header_value("Authorization"), Some("token t"));
+    // Each is given up on past the most an image may be.
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.max_response == Some(20 * 1024 * 1024))
+    );
+    assert!(client.finished());
 }

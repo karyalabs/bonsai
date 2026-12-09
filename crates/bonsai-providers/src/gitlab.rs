@@ -18,9 +18,9 @@ use crate::{
     StateFilter, TimelineEvent, Verdict, Workflow, draft_title, form_encode,
     github::next_link,
     oauth::Tokens,
-    percent_encode,
+    path_on_host, percent_encode,
     token::{Expiry, TokenInfo, TokenKind},
-    types::image_bytes,
+    types::{image_bytes, image_request},
     url_on_host,
 };
 
@@ -1078,6 +1078,8 @@ impl<C: HttpClient> Provider for GitLab<C> {
     // An upload's page (`/group/project/uploads/<secret>/<name>`, or
     // `/-/project/<id>/uploads/…`) needs a browser's sign-in on a private
     // project; the API serves the same file to a token (GitLab 17.4).
+    // Anything else on the host is read as anyone can, without the token:
+    // the address is whatever a comment's author wrote.
     fn fetch_image<'a>(
         &'a self,
         token: &'a str,
@@ -1085,14 +1087,14 @@ impl<C: HttpClient> Provider for GitLab<C> {
         url: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            if !url_on_host(url, &self.host) {
+            let Some(path) = path_on_host(url, &self.host) else {
                 return Err(Error::NotFound);
-            }
-            let api = self
-                .upload_api_url(full_name, url)
-                .unwrap_or_else(|| url.to_owned());
-            let response = self.send(Request::get(api), Some(token)).await?;
-            image_bytes(response.body)
+            };
+            let request = match self.upload_api_url(full_name, path) {
+                Some(api) => self.send(image_request(api), Some(token)),
+                None => self.send(image_request(url), None),
+            };
+            image_bytes(request.await?.body)
         })
     }
 
@@ -2705,13 +2707,18 @@ impl<C: HttpClient> GitLab<C> {
             .ok_or_else(|| Error::Rejected(format!("There's no GitLab user named {username}.")))
     }
 
-    /// The API's address for an upload's web `url`: its secret and file
-    /// name, under this project or the project with the id it names.
-    fn upload_api_url(&self, full_name: &str, url: &str) -> Option<String> {
-        let path = url.split_once("://")?.1.split_once('/')?.1;
-        let path = path.split(['?', '#']).next()?;
+    /// The API's address for an upload's web page at `path` on this host:
+    /// its secret and file name, under this project or the project with
+    /// the id it names. Nothing else: the id is a number and the secret
+    /// letters and digits, so the address can't name another part of the
+    /// API.
+    fn upload_api_url(&self, full_name: &str, path: &str) -> Option<String> {
+        let path = path.strip_prefix('/')?;
         let (project, rest) = if let Some(rest) = path.strip_prefix("-/project/") {
             let (id, rest) = rest.split_once('/')?;
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             (id.to_owned(), rest)
         } else {
             let own = format!("{full_name}/");
@@ -2724,7 +2731,11 @@ impl<C: HttpClient> GitLab<C> {
         };
         let rest = rest.strip_prefix("-/").unwrap_or(rest);
         let (secret, name) = rest.strip_prefix("uploads/")?.split_once('/')?;
-        if secret.is_empty() || name.is_empty() || name.contains('/') {
+        if secret.is_empty()
+            || !secret.bytes().all(|b| b.is_ascii_alphanumeric())
+            || name.is_empty()
+            || name.contains('/')
+        {
             return None;
         }
         Some(format!(

@@ -25,7 +25,9 @@ use crate::{
     ItemQuery, ItemState, Label, LineComment, LineTarget, MergeOptions, NewIssue, NewPullRequest,
     NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository,
     RepositoryQuery, Request, Response, Result, RunInputs, StateFilter, Verdict, Workflow,
-    attachment_markdown, commit_title, percent_encode, remote_url, types::image_bytes, url_on_host,
+    attachment_markdown, commit_title, path_on_host, percent_encode, remote_url,
+    types::{image_bytes, image_request},
+    url_on_host,
 };
 
 /// What uploading an attachment answers: where it is.
@@ -915,13 +917,22 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         url: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            // Only the API's attachments, never a page that would want a
-            // browser's sign-in.
-            if !url_on_host(url, &self.instance.host) || !url.contains("/_apis/") {
+            // Only the API's attachments (a work item's
+            // `…/_apis/wit/attachments/<id>`, a pull request's
+            // `…/_apis/git/…/attachments/<name>`), never a page that would
+            // want a browser's sign-in, nor any other address a comment's
+            // author wrote, which would be asked for with the token.
+            let attachment = path_on_host(url, &self.instance.host)
+                .and_then(|path| path.split_once("/_apis/"))
+                .is_some_and(|(_, api)| {
+                    api.starts_with("wit/attachments/")
+                        || (api.starts_with("git/") && api.contains("/attachments/"))
+                });
+            if !attachment {
                 return Err(Error::NotFound);
             }
             let response = self
-                .send(Request::get(url), token, "application/octet-stream")
+                .send(image_request(url), token, "application/octet-stream")
                 .await?;
             image_bytes(response.body)
         })

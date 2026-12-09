@@ -14,7 +14,10 @@ use crate::{
     ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
     RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs, StateFilter,
     TimelineEvent, Verdict, Workflow, attachment_markdown, count_lines, draft_title,
-    github::next_link, percent_encode, types::image_bytes, url_on_host,
+    github::next_link,
+    path_on_host, percent_encode,
+    types::{image_bytes, image_request},
+    url_on_host,
 };
 
 mod readiness;
@@ -863,7 +866,10 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
-    // Attachments live at `/attachments/<uuid>` on the host.
+    // Attachments live at `/attachments/<uuid>` on the host (or under the
+    // repository, `/owner/repo/attachments/<uuid>`), and are read with the
+    // token. Anything else on the host is read as anyone can, without it:
+    // the address is whatever a comment's author wrote.
     fn fetch_image<'a>(
         &'a self,
         token: &'a str,
@@ -871,10 +877,15 @@ impl<C: HttpClient> Provider for Gitea<C> {
         url: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            if !url_on_host(url, &self.host) {
+            let Some(path) = path_on_host(url, &self.host) else {
                 return Err(Error::NotFound);
-            }
-            let response = self.send(Request::get(url), Some(token)).await?;
+            };
+            let attachment = path.rsplit_once("/attachments/").is_some_and(|(_, id)| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+            let response = self
+                .send(image_request(url), attachment.then_some(token))
+                .await?;
             image_bytes(response.body)
         })
     }
