@@ -701,10 +701,7 @@ impl Render for CompareView {
                 error,
                 &theme,
             ),
-            Status::Ready(comparison) => {
-                let comparison = comparison.clone();
-                self.render_comparison(&comparison, &theme, cx)
-            }
+            Status::Ready(comparison) => self.render_comparison(comparison, &theme, cx),
         };
         let can_merge = self.comparison().is_some_and(|c| c.ahead_count > 0)
             && self.base.is_some()

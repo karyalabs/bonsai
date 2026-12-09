@@ -1,7 +1,8 @@
 //! Git hosting provider APIs for Bonsai (ADR 3): one [`Provider`] trait,
-//! implemented for GitHub, GitLab, Bitbucket and Gitea, over an [`HttpClient`]
+//! implemented for GitHub, GitLab, Bitbucket, Gitea and Azure DevOps, over an [`HttpClient`]
 //! the app supplies.
 
+mod azure_devops;
 mod bitbucket;
 mod gitea;
 mod github;
@@ -12,19 +13,28 @@ mod remote_url;
 mod types;
 mod web_links;
 
+pub use azure_devops::AzureDevOps;
 pub use bitbucket::{Bitbucket, BitbucketCredential};
 pub use gitea::Gitea;
 pub use github::{DeviceCode, DevicePoll, GitHub};
 pub use gitlab::GitLab;
-pub use http::{BoxFuture, HttpClient, Method, Request, Response, form_encode, percent_encode};
+pub use http::{
+    BoxFuture, HttpClient, Method, Request, Response, form_encode, multipart_file, percent_encode,
+};
 pub use oauth::{Pkce, Tokens};
 pub use remote_url::hosted_repository;
+/// Azure DevOps helpers for the app: its host, an account's organization,
+/// and a repository's web page.
+pub mod azure {
+    pub use crate::azure_devops::{HOST, organization, web_home};
+}
 pub use types::{
-    Account, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, DraftComment, Error,
-    EventKind, FileChange, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
-    NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset,
+    Account, AnnotationLevel, AssetUpload, Capabilities, ChangedFile, Check, CheckState,
+    CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
+    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
+    LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
+    NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
+    PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit,
     RemoteRepository, RepositoryQuery, Result, StateFilter, TimelineEvent, Verdict, Workflow,
     commit_title, count_lines, draft_title, reaction_emoji,
 };

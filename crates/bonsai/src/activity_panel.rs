@@ -128,22 +128,31 @@ impl ActivityPanel {
     /// The rows the list shows, newest first.
     #[must_use]
     pub fn rows(&self, cx: &gpui_kit::App) -> Vec<(u64, CommandRecord)> {
-        let selected = self.selected;
+        self.shown(cx)
+            .map(|(id, record)| (id, record.clone()))
+            .collect()
+    }
+
+    /// [`Self::rows`] by reference, so a frame doesn't copy each record's
+    /// output.
+    fn shown<'a>(
+        &self,
+        cx: &'a gpui_kit::App,
+    ) -> impl Iterator<Item = (u64, &'a CommandRecord)> + use<'a> {
+        let (selected, show_reads) = (self.selected, self.show_reads);
         self.model
             .read(cx)
             .activity()
             .entries()
             .rev()
             // The selected row stays visible whatever the filter.
-            .filter(|(id, record)| {
-                self.show_reads || !record.is_read_only() || Some(*id) == selected
+            .filter(move |(id, record)| {
+                show_reads || !record.is_read_only() || Some(*id) == selected
             })
             .take(SHOWN)
-            .map(|(id, record)| (id, record.clone()))
-            .collect()
     }
 
-    fn render_detail(&self, record: &CommandRecord, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_detail(&self, record: &CommandRecord, cx: &Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let line = record.command_line();
@@ -360,10 +369,10 @@ impl Render for ActivityPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let rows = self.rows(cx);
+        let rows: Vec<_> = self.shown(cx).collect();
         let selected = self
             .selected
-            .and_then(|id| self.model.read(cx).activity().get(id).cloned());
+            .and_then(|id| self.model.read(cx).activity().get(id));
         let mut list = div()
             .id("activity.list")
             .flex_1()
@@ -517,13 +526,34 @@ impl Render for ActivityPanel {
                             })),
                     ),
             );
-        let detail = match &selected {
+        let detail = match selected {
             Some(record) => self.render_detail(record, cx).into_any_element(),
+            // The same empty pane as Files and the diff, not a bare line.
             None => div()
-                .p(px(16.))
-                .text_sm()
-                .text_color(c.muted_foreground)
-                .child("Select a command to see its full output.")
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .p(px(24.))
+                .child(
+                    lucide(LucideIcon::Logs)
+                        .size(px(20.))
+                        .text_color(c.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child("No command selected"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(c.muted_foreground)
+                        .child("Choose a command to see its full output."),
+                )
                 .into_any_element(),
         };
         div()

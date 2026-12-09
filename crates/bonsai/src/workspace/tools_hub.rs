@@ -22,7 +22,7 @@ pub struct Tool {
     pub title: &'static str,
     pub description: &'static str,
     pub icon: LucideIcon,
-    /// Only for a repository with a GitHub, GitLab, Bitbucket or Gitea remote.
+    /// Only for a repository with a GitHub, GitLab, Bitbucket, Gitea or Azure DevOps remote.
     pub hosted: bool,
 }
 
@@ -196,6 +196,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::FolderTree,
             ),
             tool(
+                "repository.save-bundle",
+                "Save as Bundle",
+                "Every local branch and tag in one file, to back up or move the repository without a server.",
+                LucideIcon::Package,
+            ),
+            tool(
                 "repository.settings",
                 "Repository Settings",
                 "Identity, signing, hooks, LFS, sparse checkout and maintenance.",
@@ -205,7 +211,7 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
     ),
     (
         "Collaborate",
-        "Work with GitHub, GitLab, Bitbucket and Gitea.",
+        "Work with GitHub, GitLab, Bitbucket, Gitea and Azure DevOps.",
         &[
             hosted(
                 "repository.create-pull-request",
@@ -290,7 +296,13 @@ fn subtitle(repository: &str, os: OperatingSystem) -> String {
 
 /// The Tools page for the repository called `repository`. `hosted` says
 /// whether it has a remote on a service Bonsai can talk to.
-pub fn render(repository: SharedString, hosted: bool, cx: &App) -> impl IntoElement + use<> {
+/// The Tools page; `hidden` commands don't apply to this repository's host.
+pub fn render(
+    repository: SharedString,
+    hosted: bool,
+    hidden: &[&str],
+    cx: &App,
+) -> impl IntoElement + use<> {
     let theme = UiTheme::read(cx).clone();
     let c = theme.colors;
     let mut page = div()
@@ -326,6 +338,9 @@ pub fn render(repository: SharedString, hosted: bool, cx: &App) -> impl IntoElem
             let Some(command) = commands::find(tool.command) else {
                 continue;
             };
+            if hidden.contains(&tool.command) {
+                continue;
+            }
             let available = hosted || !tool.hosted;
             let action = command.action;
             let keys = command.keys.first().copied();
@@ -390,7 +405,7 @@ pub fn render(repository: SharedString, hosted: bool, cx: &App) -> impl IntoElem
                                     .child(if available {
                                         tool.description
                                     } else {
-                                        "Needs a remote on GitHub, GitLab, Bitbucket or Gitea."
+                                        "Needs a remote on GitHub, GitLab, Bitbucket, Gitea or Azure DevOps."
                                     }),
                             ),
                     ),

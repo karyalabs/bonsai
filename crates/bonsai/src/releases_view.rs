@@ -1,12 +1,18 @@
 //! The Releases view: the hosted repository's releases, newest first, with
-//! each one's notes and files, and a button to delete one.
+//! each one's notes and files, and buttons to edit one, attach a file to it
+//! (GitHub and Gitea) or delete it.
 
-use bonsai_providers::Release;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use bonsai_providers::{AssetUpload, Provider, Release};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled, Task,
-    Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -29,6 +35,11 @@ enum Status {
     Failed(SharedString),
 }
 
+pub enum ReleasesEvent {
+    /// Open Edit Release for this release.
+    Edit(Box<Release>),
+}
+
 pub struct ReleasesView {
     model: Entity<RepositoryModel>,
     env: HostedEnv,
@@ -39,10 +50,17 @@ pub struct ReleasesView {
     /// Asking whether to delete the selected release.
     confirming: bool,
     deleting: bool,
+    /// Whether the host takes files for a release.
+    can_upload: bool,
+    /// The file being attached, by name.
+    uploading: Option<String>,
     notice: Option<(bool, SharedString)>,
     task: Option<Task<()>>,
     delete_task: Option<Task<()>>,
+    upload_task: Option<Task<()>>,
 }
+
+impl EventEmitter<ReleasesEvent> for ReleasesView {}
 
 impl ReleasesView {
     #[must_use]
@@ -55,9 +73,12 @@ impl ReleasesView {
             selected: None,
             confirming: false,
             deleting: false,
+            can_upload: false,
+            uploading: None,
             notice: None,
             task: None,
             delete_task: None,
+            upload_task: None,
         }
     }
 
@@ -100,6 +121,7 @@ impl ReleasesView {
             cx.notify();
             return;
         }
+        self.can_upload = provider.can_upload_release_assets();
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = provider.releases(&api, &full_name).await;
             let _ = this.update(cx, |this, cx| {
@@ -127,6 +149,137 @@ impl ReleasesView {
         self.confirming = false;
         self.notice = None;
         cx.notify();
+    }
+
+    /// Puts a release as the host now has it in the list: replacing the
+    /// one with its tag, or first when it is new.
+    pub fn saved(&mut self, release: Release, cx: &mut Context<Self>) {
+        if let Some(existing) = self.releases.iter_mut().find(|r| r.tag == release.tag) {
+            *existing = release;
+        } else {
+            self.selected = Some(release.tag.clone());
+            self.releases.insert(0, release);
+        }
+        cx.notify();
+    }
+
+    /// Asks the workspace to open Edit Release for the selected release.
+    pub fn edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(release) = self.selected().cloned() {
+            cx.emit(ReleasesEvent::Edit(Box::new(release)));
+        }
+    }
+
+    #[must_use]
+    pub fn can_upload(&self) -> bool {
+        self.can_upload
+    }
+
+    /// Picks files and attaches them to the release selected now, even if
+    /// another is selected while the file picker is open.
+    pub fn prompt_upload(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self.selected().cloned() else {
+            return;
+        };
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.upload_to(release, paths, cx));
+        })
+        .detach();
+    }
+
+    /// Attaches files to the selected release, one after another.
+    pub fn upload(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(release) = self.selected().cloned() {
+            self.upload_to(release, paths, cx);
+        }
+    }
+
+    fn upload_to(&mut self, release: Release, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.uploading.is_some() || paths.is_empty() {
+            return;
+        }
+        let Some((full_name, api, provider)) =
+            read_session(self.model.read(cx).snapshot(), &self.env)
+        else {
+            return;
+        };
+        let provider: Arc<dyn Provider> = Arc::from(provider);
+        self.notice = None;
+        self.uploading = paths.first().map(|path| file_name(path));
+        cx.notify();
+        self.upload_task = Some(cx.spawn(async move |this, cx| {
+            let mut attached = Vec::new();
+            let mut failure = None;
+            for path in paths {
+                let name = file_name(&path);
+                let _ = this.update(cx, |this, cx| {
+                    this.uploading = Some(name.clone());
+                    cx.notify();
+                });
+                // Off the main thread: the file is read whole and its
+                // request body built from it.
+                let sent = cx
+                    .background_spawn({
+                        let (provider, api, full_name, release, name) = (
+                            provider.clone(),
+                            api.clone(),
+                            full_name.clone(),
+                            release.clone(),
+                            name.clone(),
+                        );
+                        async move {
+                            let bytes = read_asset(&path).map_err(|error| {
+                                format!("Bonsai could not read {name}. {error}")
+                            })?;
+                            let file = AssetUpload {
+                                content_type: content_type(&name).to_owned(),
+                                name: name.clone(),
+                                bytes,
+                            };
+                            provider
+                                .upload_release_asset(&api, &full_name, &release, file)
+                                .await
+                                .map_err(|error| format!("Bonsai could not attach {name}. {error}"))
+                        }
+                    })
+                    .await;
+                match sent {
+                    Ok(asset) => attached.push(asset),
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.uploading = None;
+                this.upload_task = None;
+                let count = attached.len();
+                if let Some(target) = this.releases.iter_mut().find(|r| r.tag == release.tag) {
+                    target.assets.extend(attached);
+                }
+                this.notice = Some(match failure {
+                    Some(failure) => (false, failure.into()),
+                    None if count == 1 => {
+                        (true, format!("Attached 1 file to {}.", release.name).into())
+                    }
+                    None => (
+                        true,
+                        format!("Attached {count} files to {}.", release.name).into(),
+                    ),
+                });
+                cx.notify();
+            });
+        }));
     }
 
     /// Asks whether to delete the selected release, or stops asking.
@@ -268,6 +421,10 @@ impl ReleasesView {
                     )
             } else {
                 let ask = entity.clone();
+                let edit = entity.clone();
+                let attach = entity.clone();
+                let can_upload = this.can_upload && release.id.is_some();
+                let uploading = this.uploading.clone();
                 div()
                     .flex()
                     .flex_wrap()
@@ -285,6 +442,40 @@ impl ReleasesView {
                             .label("Open in Browser")
                             .on_click(move |_, _, cx| cx.open_url(&url)),
                     )
+                    .child(
+                        Button::new("releases.edit")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .child(
+                                lucide(LucideIcon::Pencil)
+                                    .size(px(14.))
+                                    .text_color(c.foreground),
+                            )
+                            .label(if release.draft {
+                                "Edit or Publish…"
+                            } else {
+                                "Edit…"
+                            })
+                            .on_click(move |_, _, cx| edit.update(cx, Self::edit)),
+                    )
+                    .when(can_upload, |this| {
+                        this.child(
+                            Button::new("releases.attach")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .child(
+                                    lucide(LucideIcon::Upload)
+                                        .size(px(14.))
+                                        .text_color(c.foreground),
+                                )
+                                .label(match &uploading {
+                                    Some(name) => format!("Attaching {name}…"),
+                                    None => "Attach Files…".to_owned(),
+                                })
+                                .disabled(uploading.is_some())
+                                .on_click(move |_, _, cx| attach.update(cx, Self::prompt_upload)),
+                        )
+                    })
                     .child(
                         Button::new("releases.delete")
                             .variant(ButtonVariant::Outline)
@@ -475,6 +666,55 @@ fn badges(release: &Release, latest: bool, cx: &App) -> Vec<AnyElement> {
     badges
 }
 
+/// The largest file a release takes (GitHub's limit). The file is held in
+/// memory while it is sent.
+const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// A file's bytes, unless it is too large to attach.
+fn read_asset(path: &Path) -> Result<Vec<u8>, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > MAX_ASSET_BYTES {
+        return Err(format!(
+            "It is {}, and a release file can be 2 GB at most.",
+            file_size(size)
+        ));
+    }
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+
+/// A path's file name, as the host will show it.
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// The media type to upload a file as, by its extension.
+#[must_use]
+pub fn content_type(name: &str) -> &'static str {
+    let extension = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "xz" => "application/x-xz",
+        "bz2" => "application/x-bzip2",
+        "tar" => "application/x-tar",
+        "dmg" => "application/x-apple-diskimage",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "txt" | "sha256" | "asc" => "text/plain",
+        "md" => "text/markdown",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
 /// How long ago an RFC 3339 time was, or its date when it can't be read.
 pub(crate) fn when(text: &str) -> String {
     parse_time(text).map_or_else(|| text.get(..10).unwrap_or(text).to_owned(), ago)
@@ -653,7 +893,15 @@ impl Render for ReleasesView {
 
 #[cfg(test)]
 mod tests {
-    use super::file_size;
+    use super::{content_type, file_size};
+
+    #[test]
+    fn picks_media_types_by_extension() {
+        assert_eq!(content_type("Bonsai.dmg"), "application/x-apple-diskimage");
+        assert_eq!(content_type("engine.TAR.GZ"), "application/gzip");
+        assert_eq!(content_type("SHA256SUMS"), "application/octet-stream");
+        assert_eq!(content_type("notes.txt"), "text/plain");
+    }
 
     #[test]
     fn says_file_sizes() {

@@ -29,7 +29,7 @@ make check   # fmt, clippy and tests, as CI runs them
 | `crates/bonsai` | The GPUI app. gpuicn components come from the `gpuicn` crate (crate mode); `gpuicn eject <name>` copies one into `src/ui` only for a reviewed reason. |
 | `crates/bonsai-git` | Runs the system `git`, reads snapshots and performs operations. No GPUI. |
 | `crates/bonsai-graph` | Commit graph lane layout. No GPUI. |
-| `crates/bonsai-providers` | GitHub, GitLab and Bitbucket APIs. No GPUI. |
+| `crates/bonsai-providers` | GitHub, GitLab, Bitbucket, Gitea and Azure DevOps APIs. No GPUI. |
 | `crates/bonsai-keychain` | Keychain token storage and the askpass helper. |
 
 ## Brand

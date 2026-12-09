@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    accounts::{Accounts, Connected, provider},
+    accounts::{Accounts, Connected, account_provider},
     repository::RepositoryModel,
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
@@ -107,11 +107,16 @@ impl PublishSheet {
                 })
             })
             .collect();
+        let selected = accounts
+            .list()
+            .iter()
+            .position(can_publish_to)
+            .unwrap_or_default();
         Self {
             model,
             accounts,
             client,
-            selected: 0,
+            selected,
             name,
             description,
             owner,
@@ -134,7 +139,10 @@ impl PublishSheet {
     }
 
     fn account(&self) -> Option<&Connected> {
-        self.accounts.list().get(self.selected)
+        self.accounts
+            .list()
+            .get(self.selected)
+            .filter(|connected| can_publish_to(connected))
     }
 
     fn value(input: &Entity<InputState>, cx: &gpui_kit::App) -> String {
@@ -167,11 +175,7 @@ impl PublishSheet {
             private: self.private,
             owner: Some(Self::value(&self.owner, cx)).filter(|o| !o.is_empty()),
         };
-        let provider = provider(
-            connected.account.kind,
-            &connected.account.host,
-            self.client.clone(),
-        );
+        let provider = account_provider(&connected.account, self.client.clone());
         let api = connected.api_token(&token);
         let kind = connected.account.kind;
         self.phase = Phase::Creating;
@@ -238,7 +242,7 @@ impl PublishSheet {
     fn render_form(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        if self.accounts.list().is_empty() {
+        if !self.accounts.list().iter().any(can_publish_to) {
             return div()
                 .flex()
                 .flex_col()
@@ -267,6 +271,9 @@ impl PublishSheet {
         }
         let mut accounts = div().flex().flex_wrap().gap(px(6.));
         for (i, connected) in self.accounts.list().iter().enumerate() {
+            if !can_publish_to(connected) {
+                continue;
+            }
             accounts = accounts.child(
                 Button::new(("publish.account", i))
                     .variant(if i == self.selected {
@@ -390,6 +397,12 @@ impl Render for PublishSheet {
             }
         }
     }
+}
+
+/// Whether Bonsai can create a repository with the account: not on Azure
+/// DevOps yet.
+fn can_publish_to(connected: &Connected) -> bool {
+    connected.account.kind != bonsai_providers::ProviderKind::AzureDevOps
 }
 
 #[cfg(test)]

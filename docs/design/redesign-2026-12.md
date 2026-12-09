@@ -41,7 +41,7 @@ This page lists everything beyond the daily loop in seven groups: Understand, Re
 ![](../screenshots/redesign/after-tools.png)
 
 ### Command palette
-The palette opens on **Suggested**: what's worth doing next for this repository right now (resolve, commit, pull, push, publish a branch, open a pull request, switch or start a branch). After that it lists every command with an icon, grouped as Go To, Actions, Edit, Window, Help and App. A tool's description is also a search term, so typing "leak" finds Purge from History.
+The palette opens on **Suggested**: what's worth doing next for this repository right now (resolve, commit, pull, push, publish a branch, open a pull request, switch or start a branch). After that it lists every command with an icon, grouped as Go to, Actions, Edit, Window, Help and App. A tool's description is also a search term, so typing "leak" finds Purge from History.
 
 | Before | After |
 |---|---|

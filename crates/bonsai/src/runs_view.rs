@@ -1,23 +1,30 @@
 //! The CI Runs view: the repository's latest GitHub Actions workflow runs,
 //! GitLab pipelines, Bitbucket Pipelines or Gitea and Forgejo Actions runs,
 //! with each run's jobs, buttons to run one again or stop it, and a Run menu
-//! that starts a workflow or pipeline on the current branch. Read again every
-//! 20 seconds while a run is going.
+//! that starts a workflow or pipeline on the current branch. A run's
+//! artifacts can be downloaded, and a failed GitHub job's annotations open
+//! their file at the line. Read again every 20 seconds while a run is going.
 
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use bonsai_git::Head;
-use bonsai_providers::{Check, CheckState, CiRun, ProviderKind, Workflow};
+use bonsai_providers::{
+    AnnotationLevel, Check, CheckState, CiAnnotation, CiArtifact, CiRun, ProviderKind, Workflow,
+};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Task, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     activity_panel::ago,
     hosted::{HostedEnv, check_color, check_icon, parse_time, read_session},
+    releases_view::file_size,
     repository::RepositoryModel,
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
@@ -37,6 +44,13 @@ enum Status {
     /// Why runs can't be shown here, and what to do about it.
     Unavailable(SharedString),
     Failed(SharedString),
+}
+
+/// What the CI Runs view asks the workspace to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunsEvent {
+    /// Show a work tree file in Files at a line, for an annotation.
+    OpenFile(PathBuf, usize),
 }
 
 pub struct RunsView {
@@ -69,7 +83,19 @@ pub struct RunsView {
     workflows_task: Option<Task<()>>,
     /// Reads the runs a moment after one is started, so it shows.
     started_task: Option<Task<()>>,
+    /// The selected run's artifacts, by its id.
+    artifacts: Option<(u64, Result<Vec<CiArtifact>, SharedString>)>,
+    artifacts_task: Option<Task<()>>,
+    /// The selected run's failed jobs' annotations, by its id.
+    annotations: Option<(u64, Vec<CiAnnotation>)>,
+    /// The read that is going, with its run's id.
+    annotations_task: Option<(u64, Task<()>)>,
+    /// The artifact being downloaded, by id.
+    downloading: Option<String>,
+    download_task: Option<Task<()>>,
 }
+
+impl EventEmitter<RunsEvent> for RunsView {}
 
 /// A job log once read, or why it couldn't be.
 type LogResult = Result<JobLog, SharedString>;
@@ -200,6 +226,12 @@ impl RunsView {
             workflows_menu: None,
             workflows_task: None,
             started_task: None,
+            artifacts: None,
+            artifacts_task: None,
+            annotations: None,
+            annotations_task: None,
+            downloading: None,
+            download_task: None,
         }
     }
 
@@ -232,6 +264,24 @@ impl RunsView {
         match &self.jobs {
             Some((id, Ok(jobs))) if Some(*id) == self.selected => Some(jobs),
             _ => None,
+        }
+    }
+
+    /// The selected run's artifacts, once read.
+    #[must_use]
+    pub fn artifacts(&self) -> Option<&[CiArtifact]> {
+        match &self.artifacts {
+            Some((id, Ok(artifacts))) if Some(*id) == self.selected => Some(artifacts),
+            _ => None,
+        }
+    }
+
+    /// The selected run's failed jobs' annotations, once read.
+    #[must_use]
+    pub fn annotations(&self) -> &[CiAnnotation] {
+        match &self.annotations {
+            Some((id, annotations)) if Some(*id) == self.selected => annotations,
+            _ => &[],
         }
     }
 
@@ -466,6 +516,8 @@ impl RunsView {
             self.jobs = None;
             return;
         };
+        self.load_artifacts(id, cx);
+        self.load_annotations(id, cx);
         let Some((full_name, api, provider)) =
             read_session(self.model.read(cx).snapshot(), &self.env)
         else {
@@ -486,6 +538,164 @@ impl RunsView {
                 {
                     this.toggle_log(job, cx);
                 }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Reads a run's artifacts, unless they're read and the run is done.
+    fn load_artifacts(&mut self, id: u64, cx: &mut Context<Self>) {
+        let pending = self
+            .selected()
+            .is_some_and(|run| run.state == CheckState::Pending);
+        // A failed read is tried again.
+        if !pending && matches!(&self.artifacts, Some((run, Ok(_))) if *run == id) {
+            return;
+        }
+        let Some((full_name, api, provider)) =
+            read_session(self.model.read(cx).snapshot(), &self.env)
+        else {
+            return;
+        };
+        if !provider.can_list_artifacts() {
+            self.artifacts = None;
+            return;
+        }
+        self.artifacts_task = Some(cx.spawn(async move |this, cx| {
+            let result = provider.ci_artifacts(&api, &full_name, id).await;
+            let _ = this.update(cx, |this, cx| {
+                this.artifacts_task = None;
+                this.artifacts = Some((id, result.map_err(|e| e.to_string().into())));
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Reads the annotations on a failed run's jobs, once it's done.
+    fn load_annotations(&mut self, id: u64, cx: &mut Context<Self>) {
+        let failed = self
+            .selected()
+            .is_some_and(|run| run.state == CheckState::Failure);
+        // Read once a run: not again while that read is going, which a
+        // refresh would otherwise start over.
+        if !failed
+            || self.annotations.as_ref().is_some_and(|(run, _)| *run == id)
+            || self
+                .annotations_task
+                .as_ref()
+                .is_some_and(|(run, _)| *run == id)
+        {
+            return;
+        }
+        let Some((full_name, api, provider)) =
+            read_session(self.model.read(cx).snapshot(), &self.env)
+        else {
+            return;
+        };
+        if !provider.can_read_annotations() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            // Annotations add to the log, which is there either way, so a
+            // failure to read them shows nothing.
+            let annotations = provider
+                .ci_annotations(&api, &full_name, id)
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.annotations_task = None;
+                this.annotations = Some((id, annotations));
+                cx.notify();
+            });
+        });
+        self.annotations_task = Some((id, task));
+    }
+
+    /// Shows an annotation's file in Files at its line, or copies
+    /// `path:line` when the file isn't in the work tree.
+    pub fn open_annotation(&mut self, path: &str, line: u32, cx: &mut Context<Self>) {
+        let relative = Path::new(path);
+        let in_tree = relative.is_relative()
+            && !relative
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            && self
+                .model
+                .read(cx)
+                .repository()
+                .work_dir()
+                .is_some_and(|root| root.join(relative).is_file());
+        if in_tree {
+            cx.emit(RunsEvent::OpenFile(
+                relative.to_path_buf(),
+                usize::try_from(line.max(1)).unwrap_or(1),
+            ));
+            return;
+        }
+        let text = if line > 0 {
+            format!("{path}:{line}")
+        } else {
+            path.to_owned()
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.notice = Some((
+            true,
+            format!("{path} isn't in the work tree, so Bonsai copied {text}.").into(),
+        ));
+        cx.notify();
+    }
+
+    /// Asks where to save an artifact, in Downloads to start with, then
+    /// downloads it there and shows it in Finder.
+    pub fn download(&mut self, artifact: CiArtifact, cx: &mut Context<Self>) {
+        if self.downloading.is_some() {
+            return;
+        }
+        let directory = downloads_dir();
+        let path = cx.prompt_for_new_path(&directory, Some(&artifact.file_name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = path.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.download_to(artifact, path, cx));
+        })
+        .detach();
+    }
+
+    /// Downloads an artifact to `path`, then shows it in Finder.
+    pub fn download_to(&mut self, artifact: CiArtifact, path: PathBuf, cx: &mut Context<Self>) {
+        // One at a time: another may have started while the panel was open.
+        if self.downloading.is_some() {
+            return;
+        }
+        let Some((full_name, api, provider)) =
+            read_session(self.model.read(cx).snapshot(), &self.env)
+        else {
+            return;
+        };
+        self.downloading = Some(artifact.id.clone());
+        self.notice = None;
+        cx.notify();
+        self.download_task = Some(cx.spawn(async move |this, cx| {
+            let result = provider
+                .download_ci_artifact(&api, &full_name, &artifact, &path)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.downloading = None;
+                this.download_task = None;
+                this.notice = Some(match result {
+                    Ok(()) => {
+                        cx.reveal_path(&path);
+                        (
+                            true,
+                            format!("Downloaded {} to {}.", artifact.name, path.display()).into(),
+                        )
+                    }
+                    Err(error) => (
+                        false,
+                        format!("Couldn't download {}: {error}", artifact.name).into(),
+                    ),
+                });
                 cx.notify();
             });
         }));
@@ -728,6 +938,7 @@ impl RunsView {
                     .child("No jobs yet.")
                     .into_any_element(),
                 Some((id, Ok(jobs))) if *id == run.id => {
+                    let annotations = this.annotations().to_vec();
                     let mut list = div().flex().flex_col().gap(px(2.));
                     let open = this
                         .log
@@ -809,6 +1020,13 @@ impl RunsView {
                             None => row,
                         };
                         list = list.child(row);
+                        let notes: Vec<&CiAnnotation> = annotations
+                            .iter()
+                            .filter(|a| job.job.as_ref() == Some(&a.job))
+                            .collect();
+                        if !notes.is_empty() {
+                            list = list.child(render_annotations(&entity, index, &notes, &theme));
+                        }
                         if is_open && let Some((_, log)) = &open {
                             list = list.child(render_log(log.as_ref(), &theme));
                         }
@@ -826,6 +1044,20 @@ impl RunsView {
                     .child("Reading jobs…")
                     .into_any_element(),
             };
+            // Shown once the host has been asked, so not for hosts with
+            // no artifacts API.
+            let listed = this.artifacts.is_some() || this.artifacts_task.is_some();
+            let artifacts = listed.then(|| {
+                render_artifacts(
+                    &entity,
+                    this.artifacts
+                        .as_ref()
+                        .filter(|(id, _)| *id == run.id)
+                        .map(|(_, artifacts)| artifacts),
+                    this.downloading.as_deref(),
+                    &theme,
+                )
+            });
             div()
                 .id("runs.detail")
                 .size_full()
@@ -898,7 +1130,22 @@ impl RunsView {
                                         .child("Jobs"),
                                 )
                                 .child(jobs),
-                        ),
+                        )
+                        .when_some(artifacts, |this, artifacts| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Artifacts"),
+                                    )
+                                    .child(artifacts),
+                            )
+                        }),
                 )
                 .into_any_element()
         })
@@ -964,6 +1211,186 @@ fn render_log(log: Option<&Result<JobLog, SharedString>>, theme: &UiTheme) -> gp
                     ),
             ),
     }
+}
+
+/// `~/Downloads`, where the save panel starts.
+fn downloads_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() { downloads } else { home }
+}
+
+/// A failed job's annotations: each a level icon, `path:line` and the
+/// message. Clicking one opens its file at the line.
+fn render_annotations(
+    entity: &Entity<RunsView>,
+    job: usize,
+    annotations: &[&CiAnnotation],
+    theme: &UiTheme,
+) -> gpui_kit::Div {
+    let c = &theme.colors;
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .ml(px(31.))
+        .mr(px(8.))
+        .mb(px(4.));
+    for (index, annotation) in annotations.iter().enumerate() {
+        let (icon, color) = match annotation.level {
+            AnnotationLevel::Failure => (LucideIcon::CircleX, c.destructive),
+            AnnotationLevel::Warning => (LucideIcon::TriangleAlert, c.warning),
+            AnnotationLevel::Notice => (LucideIcon::Info, c.muted_foreground),
+        };
+        let place = if annotation.start_line > 0 {
+            format!("{}:{}", annotation.path, annotation.start_line)
+        } else {
+            annotation.path.clone()
+        };
+        let message = match &annotation.title {
+            Some(title) if !annotation.message.starts_with(title.as_str()) => {
+                format!("{title}: {}", annotation.message)
+            }
+            _ => annotation.message.clone(),
+        };
+        let entity = entity.clone();
+        let path = annotation.path.clone();
+        let line = annotation.start_line;
+        list = list.child(
+            div()
+                .id(("runs.annotation", job * 1000 + index))
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c.muted))
+                .tooltip(|_, cx| {
+                    crate::ui::tooltip::text_tooltip("Show in Files at This Line".into(), cx)
+                })
+                .on_click(move |_, _, cx| {
+                    entity.update(cx, |this, cx| this.open_annotation(&path, line, cx));
+                })
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .flex_none()
+                        .child(lucide(icon).size(px(13.)).text_color(color)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(theme.fonts.mono.clone())
+                                .text_color(c.muted_foreground)
+                                .child(place),
+                        )
+                        .child(div().text_sm().child(message)),
+                ),
+        );
+    }
+    list
+}
+
+/// A run's artifacts: name, size, and Download, or Expired once the host
+/// deleted it.
+fn render_artifacts(
+    entity: &Entity<RunsView>,
+    artifacts: Option<&Result<Vec<CiArtifact>, SharedString>>,
+    downloading: Option<&str>,
+    theme: &UiTheme,
+) -> AnyElement {
+    let c = &theme.colors;
+    let note = |text: SharedString, color| {
+        div()
+            .text_sm()
+            .text_color(color)
+            .child(text)
+            .into_any_element()
+    };
+    let artifacts = match artifacts {
+        None => return note("Reading artifacts…".into(), c.muted_foreground),
+        Some(Err(error)) => return note(error.clone(), c.destructive),
+        Some(Ok(artifacts)) if artifacts.is_empty() => {
+            return note("This run kept no artifacts.".into(), c.muted_foreground);
+        }
+        Some(Ok(artifacts)) => artifacts,
+    };
+    let mut list = div().flex().flex_col().gap(px(2.));
+    for (index, artifact) in artifacts.iter().enumerate() {
+        let mut details = Vec::new();
+        if let Some(size) = artifact.size {
+            details.push(file_size(size));
+        }
+        if artifact.expired {
+            details.push("Expired".to_owned());
+        } else if let Some(date) = artifact.expires_at.as_deref() {
+            details.push(format!("Kept until {}", date.get(..10).unwrap_or(date)));
+        }
+        let busy = downloading == Some(artifact.id.as_str());
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .child(
+                lucide(LucideIcon::Package)
+                    .size(px(15.))
+                    .text_color(c.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_sm()
+                            .when(artifact.expired, |this| this.text_color(c.muted_foreground))
+                            .child(artifact.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child(details.join(" · ")),
+                    ),
+            );
+        let row = if artifact.expired {
+            row
+        } else {
+            let entity = entity.clone();
+            let artifact = artifact.clone();
+            row.child(
+                Button::new(("runs.artifact.download", index))
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .child(
+                        lucide(LucideIcon::Download)
+                            .size(px(14.))
+                            .text_color(c.foreground),
+                    )
+                    .label(if busy { "Downloading…" } else { "Download" })
+                    .disabled(downloading.is_some())
+                    .on_click(move |_, _, cx| {
+                        let artifact = artifact.clone();
+                        entity.update(cx, |this, cx| this.download(artifact, cx));
+                    }),
+            )
+        };
+        list = list.child(row);
+    }
+    list.into_any_element()
 }
 
 fn when(text: &str) -> String {

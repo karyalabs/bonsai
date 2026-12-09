@@ -240,6 +240,30 @@ impl CloneDialog {
         cx.notify();
     }
 
+    /// Picks a `.bundle` file to clone from, such as one saved with Save as
+    /// Bundle.
+    fn choose_bundle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Clone".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(bundle) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.clear_failure();
+                this.set_url(&bundle.to_string_lossy(), window, cx);
+            });
+        })
+        .detach();
+    }
+
     fn choose_parent(&mut self, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -316,7 +340,7 @@ impl Render for CloneDialog {
             .gap(px(16.))
             .child(dialog_title("clone.title", cx).child("Clone Repository"))
             .child(dialog_description("clone.description", cx).child(
-                "Any HTTPS or SSH URL works, from GitHub, GitLab, Bitbucket, Codeberg or your own server.",
+                "Any HTTPS or SSH URL works, from GitHub, GitLab, Bitbucket, Codeberg or your own server, and so does a .bundle file.",
             ))
             .child(
                 div()
@@ -324,7 +348,27 @@ impl Render for CloneDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(field_label("URL"))
-                    .child(Input::new(&self.url).aria_label("Repository URL")),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.url).aria_label("Repository URL")),
+                            )
+                            .child(
+                                Button::new("clone.bundle")
+                                    .variant(ButtonVariant::Outline)
+                                    .label("Choose Bundle…")
+                                    .disabled(running)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_bundle(window, cx);
+                                    })),
+                            ),
+                    ),
             )
             .child(
                 div()

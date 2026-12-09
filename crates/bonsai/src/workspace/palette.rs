@@ -191,16 +191,17 @@ fn group_rank(group: &str) -> u8 {
 /// The heading a command's group shows in the palette.
 fn group_title(group: &'static str) -> &'static str {
     match group {
-        "View" => "Go To",
+        "View" => "Go to",
         "Repository" => "Actions",
         "Bonsai" => "App",
         other => other,
     }
 }
 
-/// The palette's items: `suggested` under Suggested, then every command.
+/// The palette's items: `suggested` under Suggested, then every command
+/// but the `hidden` ones.
 #[must_use]
-pub fn items(suggested: &[Suggestion]) -> Vec<CommandItem> {
+pub fn items(suggested: &[Suggestion], hidden: &[&str]) -> Vec<CommandItem> {
     let mut out: Vec<CommandItem> = suggested
         .iter()
         .filter_map(|suggestion| {
@@ -220,7 +221,10 @@ pub fn items(suggested: &[Suggestion]) -> Vec<CommandItem> {
             Some(item)
         })
         .collect();
-    let mut commands: Vec<_> = COMMANDS.iter().filter(|c| c.palette).collect();
+    let mut commands: Vec<_> = COMMANDS
+        .iter()
+        .filter(|c| c.palette && !hidden.contains(&c.id))
+        .collect();
     commands.sort_by_key(|c| group_rank(c.group));
     let descriptions = |id: &str| {
         tools_hub::GROUPS
@@ -275,8 +279,15 @@ mod tests {
 
     #[test]
     fn every_palette_command_is_listed_once_outside_suggested() {
-        let items = items(&[]);
+        let all = items(&[], &[]);
         let count = COMMANDS.iter().filter(|c| c.palette).count();
-        assert_eq!(items.len(), count);
+        assert_eq!(all.len(), count);
+        let without = items(&[], &["repository.new-issue"]);
+        assert_eq!(without.len(), count - 1);
+        assert!(
+            without
+                .iter()
+                .all(|item| item.value != "repository.new-issue")
+        );
     }
 }

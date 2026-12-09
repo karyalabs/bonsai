@@ -37,6 +37,8 @@ pub enum Resolution {
     BothTheirsFirst,
     /// Neither side.
     Neither,
+    /// Lines written by hand, each with its line ending.
+    Custom(Vec<String>),
 }
 
 impl Conflict {
@@ -49,6 +51,7 @@ impl Conflict {
             Resolution::Both => join_lines(&self.ours, &self.theirs),
             Resolution::BothTheirsFirst => join_lines(&self.theirs, &self.ours),
             Resolution::Neither => Vec::new(),
+            Resolution::Custom(lines) => lines.clone(),
         }
     }
 
@@ -101,6 +104,34 @@ fn join_lines(first: &[String], second: &[String]) -> Vec<String> {
     let mut lines = with_ending(first, ending);
     lines.extend(second.iter().cloned());
     lines
+}
+
+impl Conflict {
+    /// `text` as a [`Resolution::Custom`], split into lines that end the way
+    /// the conflict's lines do. A last line without an ending gets one, as
+    /// the lines after the conflict start on a line of their own.
+    #[must_use]
+    pub fn custom(&self, text: &str) -> Resolution {
+        let ending = self
+            .ours
+            .iter()
+            .chain(&self.theirs)
+            .find_map(|l| l.ends_with("\r\n").then_some("\r\n"))
+            .unwrap_or("\n");
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines = text
+            .split_inclusive('\n')
+            .map(|line| format!("{}{ending}", line.trim_end_matches('\n')))
+            .collect();
+        Resolution::Custom(lines)
+    }
+
+    /// Whether `text` has a line that reads as a conflict marker, which
+    /// would make the saved file look conflicted again.
+    #[must_use]
+    pub fn has_markers(text: &str) -> bool {
+        text.lines().any(|line| marker_kind(line).is_some())
+    }
 }
 
 /// What a marker line starts, if it is one: `<`, `|`, `=` or `>`, with the
@@ -333,6 +364,24 @@ mod tests {
             ..Conflict::default()
         };
         assert_eq!(conflict.resolved(&Resolution::Both), ["x\n", "y\n"]);
+        assert_eq!(conflict.resolved(&conflict.custom("a\nb")), ["a\n", "b\n"]);
+        assert_eq!(
+            conflict.resolved(&conflict.custom("")),
+            Vec::<String>::new()
+        );
+        // What Edit… shows comes back unchanged, blank lines included.
+        let blank = Conflict {
+            ours: vec!["a\r\n".into(), "\r\n".into()],
+            theirs: vec!["\r\n".into()],
+            ..Conflict::default()
+        };
+        for side in [Resolution::Ours, Resolution::Theirs] {
+            let lines = blank.resolved(&side);
+            assert_eq!(blank.resolved(&blank.custom(&lines.concat())), lines);
+        }
+        assert_eq!(blank.resolved(&blank.custom("x\ny")), ["x\r\n", "y\r\n"]);
+        assert!(Conflict::has_markers("a\n=======\nb"));
+        assert!(!Conflict::has_markers("a == b\n<<<<<< six"));
     }
 
     #[test]

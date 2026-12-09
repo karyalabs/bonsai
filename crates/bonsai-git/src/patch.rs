@@ -1,7 +1,7 @@
 //! Partial patches: the selected lines of one file's diff, ready for
 //! `git apply`, so lines can be staged, unstaged or discarded on their own.
 
-use std::fmt::Write as _;
+use std::{collections::HashMap, fmt::Write as _};
 
 use crate::{Repository, Result};
 
@@ -94,8 +94,13 @@ pub(crate) fn unquote(path: &str) -> String {
             continue;
         }
         match chars.next() {
+            Some(b'a') => bytes.push(0x07),
+            Some(b'b') => bytes.push(0x08),
+            Some(b'f') => bytes.push(0x0c),
             Some(b'n') => bytes.push(b'\n'),
+            Some(b'r') => bytes.push(b'\r'),
             Some(b't') => bytes.push(b'\t'),
+            Some(b'v') => bytes.push(0x0b),
             Some(d @ b'0'..=b'7') => {
                 let mut value = u32::from(d - b'0');
                 for _ in 0..2 {
@@ -113,51 +118,81 @@ pub(crate) fn unquote(path: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The path a `---` or `+++` header names, without its `a/` or `b/`.
-fn header_path(line: &str, prefix: &str) -> Option<String> {
-    let rest = line.strip_prefix(prefix)?.trim_end_matches(['\n', '\r']);
+/// The path a `---` or `+++` header names, without its `a/` or `b/`, or
+/// `None` for `/dev/null`. [`Repository::diff`] always asks for those
+/// prefixes, so settings like `diff.noprefix` can't change them.
+pub(crate) fn header_path(line: &str, marker: &str, prefix: &str) -> Option<String> {
+    let rest = line.strip_prefix(marker)?.trim_end_matches(['\n', '\r']);
     let rest = rest.split('\t').next().unwrap_or(rest);
     let path = unquote(rest);
-    if path == "/dev/null" {
-        return None;
-    }
-    path.get(2..).map(str::to_owned)
+    path.strip_prefix(prefix).map(str::to_owned)
 }
 
-/// One file's section of `patch`: its header lines and its hunks' text.
-fn file_section<'a>(patch: &'a str, file: &str) -> Option<(String, &'a str)> {
+/// Splits `patch` into its files' sections, each from its `diff` line to
+/// the next. One pass over the patch.
+///
+/// A merge conflict's combined diff (`diff --cc`) starts a section of its
+/// own, and a `* Unmerged path` line, which `git diff --cached` prints for
+/// a conflicted file, ends one, so neither becomes part of the file before
+/// it.
+fn split_sections(patch: &str) -> Vec<&str> {
     let mut sections = Vec::new();
     let mut start = None;
     let mut offset = 0;
     for line in lines(patch) {
-        if line.starts_with("diff --git ") {
-            if let Some(start) = start {
+        let starts = ["diff --git ", "diff --cc ", "diff --combined "]
+            .iter()
+            .any(|header| line.starts_with(header));
+        if starts || line.starts_with("* Unmerged path ") {
+            if let Some(start) = start.take() {
                 sections.push(&patch[start..offset]);
             }
-            start = Some(offset);
+            if starts {
+                start = Some(offset);
+            }
         }
         offset += line.len();
     }
     if let Some(start) = start {
         sections.push(&patch[start..]);
     }
-    sections.into_iter().find_map(|section| {
-        let mut header = String::new();
-        let mut names = Vec::new();
-        let mut body_at = None;
-        let mut at = 0;
-        for line in lines(section) {
-            if line.starts_with("@@") {
-                body_at = Some(at);
-                break;
-            }
-            names.extend(header_path(line, "--- ").or_else(|| header_path(line, "+++ ")));
-            header.push_str(line);
-            at += line.len();
+    sections
+}
+
+/// A file section's header text, the path it is listed under, and its
+/// hunks' text, which is `None` when it has no hunks (such as a binary file
+/// or a mode change) or is a combined diff of a merge conflict.
+///
+/// The path is the new one, or the old one for a deleted file, as the diff
+/// view lists the file. A rename's old path doesn't count: it can be another
+/// section's new path, as when two files swap names.
+fn parse_section(section: &str) -> (&str, Option<String>, Option<&str>) {
+    if !section.starts_with("diff --git ") {
+        return (section, None, None);
+    }
+    let (mut old, mut new) = (None, None);
+    let mut at = 0;
+    for line in lines(section) {
+        if line.starts_with("@@") {
+            return (&section[..at], new.or(old), Some(&section[at..]));
         }
-        (names.iter().any(|name| name == file)).then_some(())?;
-        Some((header, &section[body_at?..]))
-    })
+        old = old.or_else(|| header_path(line, "--- ", "a/"));
+        new = new.or_else(|| header_path(line, "+++ ", "b/"));
+        at += line.len();
+    }
+    (section, new.or(old), None)
+}
+
+/// The sections of `patch` listed under `file`, each as its header text and
+/// hunks' text. A file whose type changed (say to a symlink) has two: its
+/// deletion, then its addition.
+fn file_sections<'a>(patch: &'a str, file: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    split_sections(patch)
+        .into_iter()
+        .filter_map(move |section| {
+            let (header, listed, body) = parse_section(section);
+            (listed.as_deref() == Some(file)).then_some((header, body?))
+        })
 }
 
 fn parse_range(text: &str) -> Option<usize> {
@@ -224,12 +259,20 @@ fn matches(line: &Line<'_>, position: LinePosition) -> bool {
 
 /// The first and last changed line of each hunk of `file` in `patch`, in
 /// diff order, for acting on a whole hunk with [`partial_patch`]. Empty when
-/// the file isn't in the patch or has no hunks.
+/// the file isn't in the patch or has no hunks. A file whose type changed
+/// has the hunks of both its sections.
+///
+/// This walks the whole patch, so for every file of a large patch use
+/// [`PatchHunks`] instead.
 #[must_use]
 pub fn hunk_changes(patch: &str, file: &str) -> Vec<(LinePosition, LinePosition)> {
-    let Some((_, body)) = file_section(patch, file) else {
-        return Vec::new();
-    };
+    file_sections(patch, file)
+        .flat_map(|(_, body)| body_changes(body))
+        .collect()
+}
+
+/// The first and last changed line of each hunk in a file section's body.
+fn body_changes(body: &str) -> Vec<(LinePosition, LinePosition)> {
     let position = |line: &Line<'_>| match line.kind {
         Kind::Removed => Some(LinePosition::new(LineSide::Old, line.old)),
         Kind::Added => Some(LinePosition::new(LineSide::New, line.new)),
@@ -246,6 +289,40 @@ pub fn hunk_changes(patch: &str, file: &str) -> Vec<(LinePosition, LinePosition)
         .collect()
 }
 
+/// [`hunk_changes`] for every file of a patch, worked out in one pass.
+///
+/// Asking [`hunk_changes`] for each file walks the whole patch each time,
+/// which for a diff of thousands of files is billions of lines.
+#[derive(Clone, Debug, Default)]
+pub struct PatchHunks {
+    /// The hunks of each path that has any, as [`hunk_changes`] finds them.
+    by_path: HashMap<String, Vec<(LinePosition, LinePosition)>>,
+}
+
+impl PatchHunks {
+    #[must_use]
+    pub fn new(patch: &str) -> Self {
+        let mut hunks = Self::default();
+        for section in split_sections(patch) {
+            let (_, Some(listed), Some(body)) = parse_section(section) else {
+                continue;
+            };
+            hunks
+                .by_path
+                .entry(listed)
+                .or_default()
+                .extend(body_changes(body));
+        }
+        hunks
+    }
+
+    /// The same as [`hunk_changes`] on the patch for `file`.
+    #[must_use]
+    pub fn file(&self, file: &str) -> &[(LinePosition, LinePosition)] {
+        self.by_path.get(file).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Builds a patch of only the changed lines between `from` and `to` (in the
 /// order the diff lists them, either way round) in `file`'s section of
 /// `patch`. Unselected removals become context and unselected additions
@@ -253,7 +330,8 @@ pub fn hunk_changes(patch: &str, file: &str) -> Vec<(LinePosition, LinePosition)
 /// so the result applies with [`Repository::apply_patch`] in `mode`.
 ///
 /// Returns `None` when the file isn't in the patch, has no hunks (such as a
-/// binary file), or the selection holds no changed line.
+/// binary file), or the selection holds no changed line. Of a file whose
+/// type changed, the section holding both ends of the selection is used.
 #[must_use]
 pub fn partial_patch(
     patch: &str,
@@ -262,24 +340,35 @@ pub fn partial_patch(
     to: LinePosition,
     mode: ApplyMode,
 ) -> Option<String> {
-    let (header, body) = file_section(patch, file)?;
-    let hunks = parse_hunks(body)?;
-    let index_of = |position: LinePosition| {
-        hunks
-            .iter()
-            .flat_map(|hunk| hunk.lines.iter())
-            .position(|line| matches(line, position))
-    };
-    let (a, b) = (index_of(from)?, index_of(to)?);
-    let selected = a.min(b)..=a.max(b);
+    file_sections(patch, file).find_map(|(header, body)| {
+        let hunks = parse_hunks(body)?;
+        let index_of = |position: LinePosition| {
+            hunks
+                .iter()
+                .flat_map(|hunk| hunk.lines.iter())
+                .position(|line| matches(line, position))
+        };
+        let (a, b) = (index_of(from)?, index_of(to)?);
+        section_patch(header, &hunks, a.min(b)..=a.max(b), mode)
+    })
+}
+
+/// [`partial_patch`] of one section, keeping the changed lines whose index
+/// across its hunks is in `selected`.
+fn section_patch(
+    header: &str,
+    hunks: &[Hunk<'_>],
+    selected: std::ops::RangeInclusive<usize>,
+    mode: ApplyMode,
+) -> Option<String> {
     let reverse = mode.reverse();
 
-    let mut out = header;
+    let mut out = header.to_owned();
     let mut any = false;
     let mut index = 0;
     // How far the new side has moved from the old, from earlier hunks.
     let mut shift: isize = 0;
-    for hunk in &hunks {
+    for hunk in hunks {
         let mut body = String::new();
         let (mut old_count, mut new_count) = (0_usize, 0_usize);
         let mut changed = false;
@@ -433,5 +522,21 @@ impl Repository {
             .cwd(self.work_tree()?),
         )?;
         Ok(crate::Integration::Completed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unquote;
+
+    #[test]
+    fn unquotes_c_style_escapes() {
+        assert_eq!(unquote("plain name.txt"), "plain name.txt");
+        assert_eq!(
+            unquote(r#""a/\a\b\f\n\r\t\v\"\\.txt""#),
+            "a/\u{7}\u{8}\u{c}\n\r\t\u{b}\"\\.txt"
+        );
+        // Octal bytes, which `core.quotePath` uses for UTF-8.
+        assert_eq!(unquote(r#""b/caf\303\251.txt""#), "b/caf\u{e9}.txt");
     }
 }

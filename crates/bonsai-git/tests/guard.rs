@@ -75,3 +75,52 @@ fn warns_about_secrets_and_large_files_about_to_be_committed() {
     );
     assert_eq!(warnings[1].path(), "data.bin");
 }
+
+#[test]
+fn reads_names_git_quotes_or_ends_with_a_tab() {
+    let patch = "diff --git a/sp ace b/sp ace\n--- a/sp ace\t\n+++ b/sp ace\t\n@@ -1 +1 @@\n-old\n+new\ndiff --git \"a/qu\\\"ote\" \"b/qu\\\"ote\"\n--- \"a/qu\\\"ote\"\n+++ \"b/qu\\\"ote\"\n@@ -1 +1 @@\n+q\n";
+    assert_eq!(
+        added_lines(patch),
+        [
+            ("sp ace".to_owned(), "new\n".to_owned()),
+            ("qu\"ote".to_owned(), "q\n".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn checks_this_repository_s_paths_whatever_diff_submodule_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    let sub = root.join("sub");
+    let sub_repository = Repository::init(&git(), &sub, Some("main")).unwrap();
+    for path in [root, sub.as_path()] {
+        config(path, "user.name", "Bonsai");
+        config(path, "user.email", "bonsai@example.com");
+        config(path, "commit.gpgsign", "false");
+    }
+    std::fs::write(sub.join("in.txt"), "1\n").unwrap();
+    sub_repository.stage_all().unwrap();
+    sub_repository.commit("s1", false).unwrap();
+    std::fs::write(root.join("app.py"), "print('hi')\n").unwrap();
+    repository.stage_all().unwrap();
+    repository.commit("First", false).unwrap();
+
+    // The submodule moves to a commit with a key in it, and a file whose
+    // name has a space gains one.
+    let key = format!("AKIA{}", "ABCDEFGHIJKLMNOP");
+    std::fs::write(sub.join("in.txt"), format!("{key}\n")).unwrap();
+    sub_repository.stage_all().unwrap();
+    sub_repository.commit("s2", false).unwrap();
+    std::fs::write(root.join("my app.py"), format!("KEY = '{key}'\n")).unwrap();
+    config(root, "diff.submodule", "diff");
+    repository.stage_all().unwrap();
+    assert_eq!(
+        repository.commit_warnings(false).unwrap(),
+        [CommitWarning::Credential {
+            path: "my app.py".to_owned(),
+            kind: "AWS access key",
+        }]
+    );
+}

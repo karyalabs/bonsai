@@ -1048,6 +1048,10 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
+    fn has_issues(&self) -> bool {
+        false
+    }
+
     fn can_list_runs(&self) -> bool {
         true
     }

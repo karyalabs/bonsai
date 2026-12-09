@@ -168,7 +168,7 @@ impl BranchPull {
                 Some(pull) => {
                     let checks = match &pull.head_sha {
                         Some(sha) => provider
-                            .checks(&api, &full_name, sha)
+                            .pull_checks(&api, &full_name, pull.number, sha)
                             .await
                             .ok()
                             .filter(|checks| !checks.is_empty())

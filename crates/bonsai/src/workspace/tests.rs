@@ -489,6 +489,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.optimize",
         "repository.git-flow",
         "repository.apply-patch",
+        "repository.save-bundle",
         "edit.redo",
         "repository.bisect",
         "repository.add-submodule",
@@ -1825,6 +1826,13 @@ mod hosted {
             view.set_involves(Involves::ReviewRequested, cx);
         });
         assert_eq!(shown(cx), [2]);
+        view.update(cx, |view, cx| {
+            view.set_involves(Involves::Everyone, cx);
+            view.set_query("other", cx);
+        });
+        assert_eq!(shown(cx), [1]);
+        view.update(cx, |view, cx| view.set_query("", cx));
+        assert_eq!(shown(cx), [3, 2, 1]);
     }
 
     #[gpui_kit::test]
@@ -2010,8 +2018,33 @@ mod hosted {
    "event":"workflow_dispatch","status":"completed","conclusion":"success","created_at":"2026-11-30T09:00:00Z",
    "html_url":"https://github.com/ada/engine/actions/runs/9","actor":null}
 ]}"#;
+        std::fs::create_dir_all(local.join("src")).unwrap();
+        std::fs::write(
+            local.join("src/lib.rs"),
+            "fn a() {}\nfn b() -> u64 { -1 }\n",
+        )
+        .unwrap();
         let client = Canned(vec![
             ("/actions/runs/10/rerun-failed-jobs", "{}".to_owned()),
+            (
+                "/actions/runs/10/artifacts",
+                r#"{"total_count":2,"artifacts":[
+  {"id":31,"name":"test-results","size_in_bytes":2048,"expired":false,"expires_at":"2027-03-01T09:00:00Z"},
+  {"id":30,"name":"coverage","size_in_bytes":4096,"expired":true,"expires_at":"2026-11-01T09:00:00Z"}]}"#
+                    .to_owned(),
+            ),
+            (
+                "/actions/runs/9/artifacts",
+                r#"{"total_count":0,"artifacts":[]}"#.to_owned(),
+            ),
+            (
+                "/check-runs/22/annotations",
+                r#"[{"path":"src/lib.rs","start_line":2,"end_line":2,"annotation_level":"failure",
+   "title":"","message":"cannot apply unary operator `-` to type `u64`"},
+  {"path":".github","start_line":1,"end_line":1,"annotation_level":"failure",
+   "title":"","message":"Process completed with exit code 101."}]"#
+                    .to_owned(),
+            ),
             (
                 "/actions/jobs/22/logs",
                 "2026-12-01T09:00:01.0000000Z ##[group]Run cargo test\n2026-12-01T09:00:02.0000000Z ##[endgroup]\n2026-12-01T09:00:03.0000000Z \u{1b}[31merror\u{1b}[0m: 1 test failed\n".to_owned(),
@@ -2076,6 +2109,40 @@ mod hosted {
                 [("▸ Run cargo test", false), ("error: 1 test failed", true)]
             );
         });
+        view.read_with(cx, |view, _| {
+            let artifacts: Vec<_> = view
+                .artifacts()
+                .unwrap()
+                .iter()
+                .map(|a| (a.name.as_str(), a.expired))
+                .collect();
+            assert_eq!(artifacts, [("test-results", false), ("coverage", true)]);
+            let notes: Vec<_> = view
+                .annotations()
+                .iter()
+                .map(|a| (a.job.as_str(), a.path.as_str(), a.start_line))
+                .collect();
+            assert_eq!(notes, [("22", "src/lib.rs", 2), ("22", ".github", 1)]);
+        });
+        // An annotation on a folder, not a file, is copied.
+        view.update(cx, |view, cx| view.open_annotation(".github", 1, cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.notice().map(str::to_owned)),
+            Some(".github isn't in the work tree, so Bonsai copied .github:1.".to_owned())
+        );
+        // One on a file opens it in Files.
+        view.update(cx, |view, cx| view.open_annotation("src/lib.rs", 2, cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, cx| {
+            assert_eq!(w.section(), Section::Files);
+            let files = w.files_view().unwrap();
+            assert_eq!(
+                files.read(cx).selected().map(std::path::PathBuf::as_path),
+                Some(std::path::Path::new("src/lib.rs"))
+            );
+        });
+        cx.dispatch_action(commands::ShowRuns);
+        cx.run_until_parked();
         view.update(cx, |view, cx| view.toggle_log("22".into(), cx));
         assert!(view.read_with(cx, |view, _| view.open_log().is_none()));
         view.update(cx, |view, cx| view.rerun(true, cx));
@@ -2126,7 +2193,17 @@ mod hosted {
    "html_url":"https://github.com/ada/engine/releases/tag/v1.1.0","assets":[]}
 ]"#;
         let client = Canned(vec![
+            (
+                "uploads.github.com/repos/ada/engine/releases/71/assets?name=notes.txt",
+                r#"{"name":"notes.txt","browser_download_url":"https://github.com/ada/engine/releases/download/v1.2.0/notes.txt","size":5,"download_count":0}"#.to_owned(),
+            ),
             ("/releases/70", String::new()),
+            (
+                "/releases/71",
+                r#"{"id":71,"tag_name":"v1.2.0","name":"Engine 1.2 final","body":"Faster still","draft":false,"prerelease":false,
+   "html_url":"https://github.com/ada/engine/releases/tag/v1.2.0","assets":[]}"#
+                    .to_owned(),
+            ),
             ("/releases?per_page=30", releases.to_owned()),
         ]);
         let (workspace, cx) = setup(cx, Session::default(), None);
@@ -2162,6 +2239,39 @@ mod hosted {
                 view.notice(),
                 Some("Deleted Engine 1.1. Tag v1.1.0 is still there.")
             );
+            assert!(view.can_upload());
+        });
+
+        // Attach a file to the selected release.
+        let file = root.join("notes.txt");
+        std::fs::write(&file, "hello").unwrap();
+        view.update(cx, |view, cx| view.upload(vec![file], cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let release = view.selected().unwrap();
+            assert_eq!(release.assets.len(), 1);
+            assert_eq!(release.assets[0].name, "notes.txt");
+            assert_eq!(view.notice(), Some("Attached 1 file to Engine 1.2."));
+        });
+
+        // Edit… opens the release sheet on it, and saving shows the change.
+        view.update(cx, crate::releases_view::ReleasesView::edit);
+        cx.run_until_parked();
+        let sheet = workspace
+            .read_with(cx, |w, _| w.release_sheet().cloned())
+            .unwrap();
+        sheet.read_with(cx, |sheet, cx| {
+            assert!(matches!(
+                sheet.mode(),
+                crate::release_sheet::Mode::Edit(release) if release.tag == "v1.2.0"
+            ));
+            assert_eq!(sheet.notes(cx), "Faster");
+        });
+        sheet.update(cx, crate::release_sheet::ReleaseSheet::submit);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected().unwrap().name, "Engine 1.2 final");
+            assert_eq!(view.releases().len(), 1);
         });
     }
 
@@ -2395,6 +2505,15 @@ mod hosted {
         cx.run_until_parked();
         let assigned = view.read_with(cx, |view, _| view.selected().unwrap().assignees.clone());
         assert_eq!(assigned, Vec::<String>::new());
+
+        // Assigning changes what Assigned to Me shows.
+        view.update(cx, |view, cx| view.set_involves(Involves::Assigned, cx));
+        view.update(cx, |view, cx| view.toggle_assignee("ada", cx));
+        cx.run_until_parked();
+        let shown = view.read_with(cx, |view, _| {
+            view.shown().iter().map(|i| i.number).collect::<Vec<_>>()
+        });
+        assert_eq!(shown, [5, 4]);
     }
 
     #[gpui_kit::test]
@@ -2689,7 +2808,17 @@ mod hosted {
             assert_eq!(commits[0].author, "ada");
             commits[0].clone()
         });
-        view.update(cx, |view, cx| view.open_commit(&commit, cx));
+        // Leaving the commits before Git answers drops the click.
+        view.update(cx, |view, cx| {
+            view.open_commit(&commit, cx);
+            view.show_section(crate::hosted::DetailSection::Conversation, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| assert_ne!(w.section(), Section::History));
+        view.update(cx, |view, cx| {
+            view.show_section(crate::hosted::DetailSection::Commits, cx);
+            view.open_commit(&commit, cx);
+        });
         cx.run_until_parked();
         workspace.read_with(cx, |w, _| assert_eq!(w.section(), Section::History));
         let history = workspace.read_with(cx, |w, _| w.history_view().unwrap());

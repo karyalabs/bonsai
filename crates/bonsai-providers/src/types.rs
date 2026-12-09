@@ -12,6 +12,8 @@ pub enum ProviderKind {
     Bitbucket,
     /// Gitea or Forgejo, such as Codeberg.
     Gitea,
+    /// Azure DevOps Services (`dev.azure.com`).
+    AzureDevOps,
 }
 
 impl ProviderKind {
@@ -22,6 +24,7 @@ impl ProviderKind {
             Self::GitLab => "GitLab",
             Self::Bitbucket => "Bitbucket",
             Self::Gitea => "Gitea",
+            Self::AzureDevOps => "Azure DevOps",
         }
     }
 }
@@ -616,6 +619,72 @@ pub struct CiRun {
     pub actor: Option<String>,
 }
 
+/// A file a CI run kept: a GitHub Actions artifact, or a GitLab job's
+/// artifacts archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CiArtifact {
+    /// The host's id for it: the artifact's on GitHub, the job's on GitLab.
+    pub id: String,
+    pub name: String,
+    /// In bytes, where the host says.
+    pub size: Option<u64>,
+    /// Deleted after its retention period, so it can't be downloaded.
+    pub expired: bool,
+    /// RFC 3339: when it is or was deleted, where the host says.
+    pub expires_at: Option<String>,
+    /// The file name to save it as, such as `coverage.zip`.
+    pub file_name: String,
+}
+
+/// A host's name for something as a file name to offer: no path separators,
+/// control characters or leading dots, so it can't name another folder or a
+/// hidden file. `fallback` when nothing is left.
+pub(crate) fn safe_file_name(name: &str, fallback: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:".contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name = name
+        .trim()
+        .trim_start_matches(['.', '-'])
+        .trim_end_matches('.');
+    if name.is_empty() {
+        fallback.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// How serious a CI annotation is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnnotationLevel {
+    Notice,
+    Warning,
+    Failure,
+}
+
+/// A note a CI job left on a line of a file, such as a compiler error: a
+/// GitHub check run annotation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CiAnnotation {
+    /// The id of the job it belongs to, as in [`Check::job`].
+    pub job: String,
+    /// Relative to the repository's root.
+    pub path: String,
+    /// 1-based; 0 when it isn't about a line.
+    pub start_line: u32,
+    pub end_line: u32,
+    pub level: AnnotationLevel,
+    pub title: Option<String>,
+    pub message: String,
+}
+
 /// How a pull request is merged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MergeMethod {
@@ -666,6 +735,29 @@ pub struct Release {
     pub published_at: Option<String>,
     pub author: Option<String>,
     pub assets: Vec<ReleaseAsset>,
+    /// Where its files are uploaded (GitHub's `upload_url` template).
+    pub upload_url: Option<String>,
+}
+
+/// New title, notes and flags for a release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseEdit {
+    pub name: String,
+    /// Markdown, possibly empty.
+    pub body: String,
+    /// Left a draft, or published when `false` (GitHub and Gitea only).
+    pub draft: bool,
+    /// Marked as not ready for production (GitHub and Gitea only).
+    pub prerelease: bool,
+}
+
+/// A file to attach to a release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetUpload {
+    /// The file name it gets on the host.
+    pub name: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
 }
 
 /// A file attached to a release.
@@ -832,6 +924,12 @@ pub trait Provider: Send + Sync {
         new: &'a NewIssue,
     ) -> BoxFuture<'a, Result<Issue>>;
 
+    /// Whether the host has an issue tracker to list and open issues in:
+    /// Bitbucket Cloud no longer does.
+    fn has_issues(&self) -> bool {
+        true
+    }
+
     /// Whether the host has releases: GitHub and GitLab do, Bitbucket
     /// doesn't.
     fn supports_releases(&self) -> bool {
@@ -873,6 +971,62 @@ pub trait Provider: Send + Sync {
     ) -> BoxFuture<'a, Result<()>> {
         let name = self.kind().name();
         Box::pin(async move { Err(Error::Rejected(format!("{name} has no releases."))) })
+    }
+
+    /// Changes a release's title and notes, and on hosts with
+    /// [`Provider::release_flags`] whether it is a draft (publishing it
+    /// when that goes off) or a pre-release.
+    fn update_release<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _release: &'a Release,
+        _edit: &'a ReleaseEdit,
+    ) -> BoxFuture<'a, Result<Release>> {
+        let name = self.kind().name();
+        Box::pin(async move { Err(Error::Rejected(format!("{name} has no releases."))) })
+    }
+
+    /// Whether the host writes release notes itself (GitHub).
+    fn can_generate_release_notes(&self) -> bool {
+        false
+    }
+
+    /// Release notes the host writes for `tag`: the pull requests and
+    /// contributors since the previous release. Nothing is saved.
+    fn generate_release_notes<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _tag: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} can't write release notes."
+            )))
+        })
+    }
+
+    /// Whether files can be attached to a release (GitHub and Gitea).
+    fn can_upload_release_assets(&self) -> bool {
+        false
+    }
+
+    /// Attaches a file to a release.
+    fn upload_release_asset<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _release: &'a Release,
+        _file: AssetUpload,
+    ) -> BoxFuture<'a, Result<ReleaseAsset>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} can't attach files to releases here."
+            )))
+        })
     }
 
     /// Reviews a pull request: approves it, or asks for changes with `body`
@@ -1006,6 +1160,19 @@ pub trait Provider: Send + Sync {
         full_name: &'a str,
         sha: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Check>>>;
+
+    /// The CI checks on pull request `number`, whose head commit is `sha`.
+    /// Most hosts report them on the head commit; Azure DevOps builds a
+    /// pull request's merge with its target branch instead.
+    fn pull_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _number: u64,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Check>>> {
+        self.checks(token, full_name, sha)
+    }
 
     /// Whether failed checks can be started again from Bonsai: GitHub
     /// Actions and GitLab pipelines can.
@@ -1149,6 +1316,56 @@ pub trait Provider: Send + Sync {
                 "{name} CI runs can't be run again from Bonsai."
             )))
         })
+    }
+
+    /// Whether a CI run's artifacts can be listed and downloaded: GitHub
+    /// Actions artifacts and GitLab job artifacts can. Bitbucket Pipelines
+    /// has no API for them.
+    fn can_list_artifacts(&self) -> bool {
+        false
+    }
+
+    /// The files a CI run kept, by name.
+    fn ci_artifacts<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _run: u64,
+    ) -> BoxFuture<'a, Result<Vec<CiArtifact>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Downloads an artifact to `dest`, streamed to disk rather than held
+    /// in memory.
+    fn download_ci_artifact<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _artifact: &'a CiArtifact,
+        _dest: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} CI artifacts can't be downloaded from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether failed CI jobs' annotations can be read: GitHub check run
+    /// annotations can.
+    fn can_read_annotations(&self) -> bool {
+        false
+    }
+
+    /// The annotations on a CI run's failed jobs.
+    fn ci_annotations<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _run: u64,
+    ) -> BoxFuture<'a, Result<Vec<CiAnnotation>>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Whether CI can be started by hand from Bonsai: GitHub, Gitea and

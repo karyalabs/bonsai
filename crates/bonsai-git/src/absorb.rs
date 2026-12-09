@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::patch::header_path;
 use crate::{Error, Integration, Oid, RebaseAction, Repository, Result, autosquash};
 
 /// The most recent commits Absorb looks at.
@@ -38,26 +39,36 @@ struct Hunk {
 }
 
 /// Reads the hunks of `git diff -U0` for files changed in place, skipping
-/// added, deleted, renamed and binary files.
+/// added, deleted, renamed and binary files and submodules, which have no
+/// lines to blame.
 fn parse_hunks(diff: &str) -> Vec<Hunk> {
     let mut hunks = Vec::new();
     let mut path: Option<String> = None;
-    // Set for an added, deleted or binary file, until the next one.
+    // Set for an added, deleted or binary file or a submodule, until the
+    // next one.
     let mut skip = false;
+    // Before a file's first hunk, where `+++` starts a header and not an
+    // added line that starts with `++`.
+    let mut header = true;
     for line in diff.lines() {
+        if line.starts_with("@@ ") {
+            header = false;
+        }
         if line.starts_with("diff --git ") {
             path = None;
             skip = false;
+            header = true;
         } else if line.starts_with("new file mode")
             || line.starts_with("deleted file mode")
             || line.starts_with("Binary files")
+            || (line.starts_with("index ") && line.ends_with(" 160000"))
         {
             path = None;
             skip = true;
-        } else if let Some(name) = line.strip_prefix("+++ b/") {
-            path = (!skip).then(|| name.to_owned());
-        } else if let (Some(path), Some(header)) = (&path, line.strip_prefix("@@ -")) {
-            let Some((ranges, _)) = header.split_once(" @@") else {
+        } else if header && line.starts_with("+++ ") {
+            path = header_path(line, "+++ ", "b/").filter(|_| !skip);
+        } else if let (Some(path), Some(rest)) = (&path, line.strip_prefix("@@ -")) {
+            let Some((ranges, _)) = rest.split_once(" @@") else {
                 continue;
             };
             let Some((old, new)) = ranges.split_once(" +") else {
@@ -180,6 +191,13 @@ impl Repository {
             "--no-color",
             "--no-ext-diff",
             "--no-renames",
+            // A submodule as one `Subproject commit` change, which
+            // `parse_hunks` skips, not the diff of its files that
+            // `diff.submodule=diff` asks for.
+            "--submodule=short",
+            // `parse_hunks` reads `+++ b/`, whatever `diff.noprefix` says.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
         ])?;
         let mut assigned = Vec::new();
         for hunk in parse_hunks(&diff) {
@@ -395,6 +413,35 @@ new file mode 100644
                 },
             ]
         );
+    }
+
+    #[test]
+    fn reads_quoted_names_and_skips_submodules() {
+        let diff = "\
+diff --git a/sp ace.txt b/sp ace.txt
+index 1..2 100644
+--- a/sp ace.txt\t
++++ b/sp ace.txt\t
+@@ -1 +1 @@
+-a
++++ not a header
+diff --git \"a/qu\\\"ote.txt\" \"b/qu\\\"ote.txt\"
+index 1..2 100644
+--- \"a/qu\\\"ote.txt\"
++++ \"b/qu\\\"ote.txt\"
+@@ -2 +2 @@
+-b
++B
+diff --git a/sub b/sub
+index 1..2 160000
+--- a/sub
++++ b/sub
+@@ -1 +1 @@
+-Subproject commit 1
++Subproject commit 2
+";
+        let paths: Vec<_> = parse_hunks(diff).into_iter().map(|h| h.path).collect();
+        assert_eq!(paths, ["sp ace.txt", "qu\"ote.txt"]);
     }
 
     #[test]

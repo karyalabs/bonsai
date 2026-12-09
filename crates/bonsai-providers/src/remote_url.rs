@@ -3,6 +3,9 @@
 /// The host and `owner/name` (the full namespace path on GitLab) of a
 /// remote URL in any of Git's forms: `https://host/owner/name.git`,
 /// `git@host:owner/name.git` or `ssh://git@host:22/owner/name`.
+///
+/// Azure DevOps remotes, in any of their forms, are `dev.azure.com` and
+/// `organization/project/repository`.
 #[must_use]
 pub fn hosted_repository(url: &str) -> Option<(String, String)> {
     let url = url.trim();
@@ -26,9 +29,62 @@ pub fn hosted_repository(url: &str) -> Option<(String, String)> {
     };
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
+    let host = host.to_ascii_lowercase();
+    if let Some(found) = azure_repository(&host, path) {
+        return Some(found);
+    }
     // GitLab serves the same repository under `/-/`-free paths only.
     (!host.is_empty() && path.contains('/') && !path.contains("/-/"))
-        .then(|| (host.to_ascii_lowercase(), path.to_owned()))
+        .then(|| (host, path.to_owned()))
+}
+
+/// An Azure DevOps remote: `dev.azure.com/{org}/{project}/_git/{repo}`,
+/// `ssh.dev.azure.com:v3/{org}/{project}/{repo}`, or the older
+/// `{org}.visualstudio.com/{project}/_git/{repo}` and
+/// `vs-ssh.visualstudio.com:v3/{org}/{project}/{repo}`.
+fn azure_repository(host: &str, path: &str) -> Option<(String, String)> {
+    let segments: Vec<String> = path.split('/').map(decode).collect::<Option<_>>()?;
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let (org, project, repo) = match (host, segments.as_slice()) {
+        ("ssh.dev.azure.com" | "vs-ssh.visualstudio.com", ["v3", org, project, repo]) => {
+            (*org, *project, *repo)
+        }
+        ("dev.azure.com", [org, project, "_git", repo]) => (*org, *project, *repo),
+        // A project's default repository can leave the project out.
+        ("dev.azure.com", [org, "_git", repo]) => (*org, *repo, *repo),
+        (host, rest) => {
+            let org = host.strip_suffix(".visualstudio.com")?;
+            let rest = rest.strip_prefix(&["DefaultCollection"]).unwrap_or(rest);
+            match rest {
+                [project, "_git", repo] => (org, *project, *repo),
+                ["_git", repo] => (org, *repo, *repo),
+                _ => return None,
+            }
+        }
+    };
+    (![org, project, repo].iter().any(|s| s.is_empty())).then(|| {
+        (
+            "dev.azure.com".to_owned(),
+            format!("{org}/{project}/{repo}"),
+        )
+    })
+}
+
+/// Undoes percent-encoding, as in `My%20Project`.
+fn decode(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            out.push(u8::from_str_radix(segment.get(i + 1..i + 3)?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -59,6 +115,21 @@ mod tests {
             "https://ada@bitbucket.org/analytical/engine.git",
             "bitbucket.org",
             "analytical/engine",
+        );
+        for url in [
+            "https://fabrikam@dev.azure.com/fabrikam/Fiber%20Cloud/_git/app",
+            "https://dev.azure.com/fabrikam/Fiber%20Cloud/_git/app",
+            "git@ssh.dev.azure.com:v3/fabrikam/Fiber%20Cloud/app",
+            "https://fabrikam.visualstudio.com/Fiber%20Cloud/_git/app",
+            "https://fabrikam.visualstudio.com/DefaultCollection/Fiber%20Cloud/_git/app",
+            "fabrikam@vs-ssh.visualstudio.com:v3/fabrikam/Fiber%20Cloud/app",
+        ] {
+            expect(url, "dev.azure.com", "fabrikam/Fiber Cloud/app");
+        }
+        expect(
+            "https://dev.azure.com/fabrikam/_git/Fiber",
+            "dev.azure.com",
+            "fabrikam/Fiber/Fiber",
         );
         assert_eq!(hosted_repository("/srv/git/engine.git"), None);
         assert_eq!(hosted_repository("file:///srv/git/engine.git"), None);
