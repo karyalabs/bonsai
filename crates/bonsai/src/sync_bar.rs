@@ -139,6 +139,9 @@ pub struct SyncBar {
     force: DialogHandle,
     /// What the force push dialog would push: one branch, or a stack.
     force_requests: Vec<PushRequest>,
+    /// The last single-branch force push, which Overwrite… repeats when its
+    /// lease stopped it.
+    last_force: Option<PushRequest>,
     /// Force pushes for the current branch's stack, worked out after each
     /// refresh.
     stack: Vec<PushRequest>,
@@ -177,6 +180,7 @@ impl SyncBar {
             rebase: crate::settings::get(cx).pull == crate::settings::PullSetting::Rebase,
             force: DialogHandle::new(false),
             force_requests: Vec::new(),
+            last_force: None,
             stack: Vec::new(),
             stack_task: None,
             notice: None,
@@ -299,6 +303,7 @@ impl SyncBar {
             request.branch,
             request.remote
         );
+        self.last_force = (request.force && request.overwrite.is_none()).then(|| request.clone());
         self.model.update(cx, |model, cx| {
             model.run_network(
                 name,
@@ -340,42 +345,38 @@ impl SyncBar {
     /// branch never took in, after a lease stopped one. It overwrites only
     /// the upstream commit Bonsai shows now, so newer pushes still stop it.
     pub fn confirm_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(snapshot) = self.snapshot(cx) else {
-            return;
-        };
-        let PushPlan::Upstream(request) = PushPlan::from_snapshot(snapshot) else {
-            return;
-        };
-        let target = format!(
-            "{}/{}",
-            request.remote,
-            request.remote_branch.as_deref().unwrap_or(&request.branch)
-        );
-        let Some(oid) = snapshot
-            .remote_branches
-            .iter()
-            .find(|b| format!("{}/{}", b.remote, b.name) == target)
-            .map(|b| b.oid.as_str().to_owned())
-        else {
+        let Some((request, oid)) = self.overwrite_target(cx) else {
             return;
         };
         self.force_requests = vec![request.overwriting(oid)];
         self.force.open(window, cx);
     }
 
-    /// How many upstream commits the current branch doesn't have.
-    fn behind(&self, cx: &gpui_kit::App) -> u32 {
+    /// The force push Overwrite… would repeat, and the remote commit it
+    /// would replace: only after a single-branch force push, and only while
+    /// that branch is still behind its remote branch.
+    pub fn overwrite_target(&self, cx: &gpui_kit::App) -> Option<(PushRequest, String)> {
+        let request = self.last_force.clone()?;
+        let snapshot = self.snapshot(cx)?;
+        let target = format!(
+            "{}/{}",
+            request.remote,
+            request.remote_branch.as_deref().unwrap_or(&request.branch)
+        );
+        let oid = snapshot
+            .remote_branches
+            .iter()
+            .find(|b| format!("{}/{}", b.remote, b.name) == target)
+            .map(|b| b.oid.as_str().to_owned())?;
+        (self.behind(&request.branch, cx) > 0).then_some((request, oid))
+    }
+
+    /// How many upstream commits `branch` doesn't have.
+    fn behind(&self, branch: &str, cx: &gpui_kit::App) -> u32 {
         self.snapshot(cx)
-            .and_then(|snapshot| match &snapshot.head {
-                Head::Branch { name, .. } => snapshot
-                    .branches
-                    .iter()
-                    .find(|b| b.name == *name)
-                    .and_then(|b| b.upstream.as_ref())
-                    .map(|u| u.behind),
-                Head::Detached { .. } => None,
-            })
-            .unwrap_or(0)
+            .and_then(|snapshot| snapshot.branches.iter().find(|b| b.name == branch))
+            .and_then(|b| b.upstream.as_ref())
+            .map_or(0, |u| u.behind)
     }
 
     /// Asks before force pushing every branch of the current stack.
@@ -392,6 +393,7 @@ impl SyncBar {
             return;
         };
         let name = format!("Force push {} branches to {}", requests.len(), first.remote);
+        self.last_force = None;
         self.model.update(cx, |model, cx| {
             model.run_network(
                 name,
@@ -526,7 +528,7 @@ impl SyncBar {
         let (title, body) = match self.force_requests.as_slice() {
             [] => (String::new(), String::new()),
             [one] if one.overwrite.is_some() => {
-                let behind = self.behind(cx);
+                let behind = self.behind(&one.branch, cx);
                 (
                     format!("Overwrite {}?", target(one)),
                     format!(

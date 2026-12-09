@@ -428,3 +428,54 @@ fn force_push_after_rebasing_onto_fetched_commits_goes_through() {
         "reworded\nb.txt"
     );
 }
+
+#[test]
+fn force_push_works_on_a_fresh_clone_and_a_renamed_upstream() {
+    let s = setup();
+    // b is a fresh clone: its remote-tracking ref has no reflog.
+    run(
+        s.b.root(),
+        &["commit", "-q", "--amend", "-m", "amended in b"],
+    );
+    s.b.push(
+        &PushRequest::new("origin", "main").force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // A local branch pushed under another name.
+    run(s.a.root(), &["fetch", "-q"]);
+    run(s.a.root(), &["switch", "-q", "-c", "mine", "origin/main"]);
+    run(s.a.root(), &["push", "-q", "origin", "mine:theirs"]);
+    run(s.a.root(), &["fetch", "-q"]);
+    run(
+        s.a.root(),
+        &["commit", "-q", "--amend", "-m", "amended mine"],
+    );
+    s.a.push(
+        &PushRequest::new("origin", "mine")
+            .to_branch("theirs")
+            .force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&s.remote, &["log", "-1", "--format=%s", "theirs"]).trim(),
+        "amended mine"
+    );
+}
+
+#[test]
+fn force_push_after_the_reflog_was_cleared_relies_on_the_lease() {
+    let s = setup();
+    run(s.a.root(), &["commit", "-q", "--amend", "-m", "rewritten"]);
+    run(s.a.root(), &["reflog", "expire", "--expire=now", "--all"]);
+    s.a.push(
+        &PushRequest::new("origin", "main").force_with_lease(),
+        None,
+        None,
+    )
+    .unwrap();
+}

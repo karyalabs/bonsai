@@ -3772,6 +3772,7 @@ impl Workspace {
             });
         } else if message.starts_with(bonsai_git::SyncFailure::NotIncluded.message())
             && let Some(sync) = self.active_sync()
+            && sync.read(cx).overwrite_target(cx).is_some()
         {
             let sync = sync.downgrade();
             notice = notice.action("Overwrite…", move |window, cx| {
