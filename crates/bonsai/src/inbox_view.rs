@@ -30,6 +30,10 @@ use crate::{
 /// How long a read stays fresh before the next change reads it again.
 const STALE: Duration = Duration::from_mins(5);
 
+/// How long after a read showing the Inbox reads it again: the age at
+/// which Pull Requests reads its list again, too.
+const SHOWN_STALE: Duration = Duration::from_mins(1);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Status {
     Loading,
@@ -70,6 +74,9 @@ pub struct InboxView {
     notice: Option<(bool, SharedString)>,
     /// When the list was last read, to read it again when stale.
     read_at: Option<Instant>,
+    /// Which account read the list, and for which repository (`host/user`
+    /// and `owner/name`), so a read for another one isn't taken as fresh.
+    read_for: Option<(String, String)>,
     task: Option<Task<()>>,
     mark_tasks: Vec<Task<()>>,
     scope: InboxScope,
@@ -102,6 +109,7 @@ impl InboxView {
             marking: Vec::new(),
             notice: None,
             read_at: None,
+            read_for: None,
             task: None,
             mark_tasks: Vec::new(),
             scope: InboxScope::default(),
@@ -176,6 +184,45 @@ impl InboxView {
         }
     }
 
+    /// The Inbox is shown: reads the list, unless it's being read or was
+    /// read in the last minute, as it is in the background when the
+    /// repository opens. Reload reads it whenever it's asked.
+    pub fn activate(&mut self, cx: &mut Context<Self>) {
+        self.activate_at(Instant::now(), cx);
+    }
+
+    /// Takes the last read as stale, so the Inbox reads its list again as
+    /// it next shows: accounts may have changed.
+    pub fn forget_read(&mut self) {
+        self.read_at = None;
+        // A read under way may be the old account's: the next one replaces
+        // it.
+        self.task = None;
+    }
+
+    /// The account the list is read with and the repository it's read
+    /// for, as [`Self::load`] would read it now.
+    fn reading_for(&self, cx: &App) -> Option<(String, String)> {
+        let env = self.env.as_ref()?;
+        crate::hosted::read_target(self.model.read(cx).snapshot(), env)
+    }
+
+    /// [`Self::activate`] at `now`. A list read, or being read, with
+    /// another account or for another repository is read again.
+    pub fn activate_at(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let same = self.read_for.is_some() && self.read_for == self.reading_for(cx);
+        let reading = same && self.task.is_some();
+        let read = same
+            && self.status == Status::Ready
+            && self
+                .read_at
+                .is_some_and(|at| now.saturating_duration_since(at) < SHOWN_STALE);
+        if reading || read {
+            return;
+        }
+        self.load(cx);
+    }
+
     /// Reads the list again when `force` is set or the last read is stale,
     /// quietly: only a host Bonsai is signed in to is asked.
     pub fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
@@ -214,6 +261,8 @@ impl InboxView {
             .as_ref()
             .and_then(|env| read_session(self.model.read(cx).snapshot(), env));
         let Some((full_name, api, provider)) = session else {
+            self.task = None;
+            self.read_for = None;
             self.set_unavailable(
                 "Connect an account for this repository's host in Accounts to see your notifications."
                     .into(),
@@ -221,7 +270,20 @@ impl InboxView {
             );
             return;
         };
+        let account = self
+            .env
+            .as_ref()
+            .and_then(|env| read_account(self.model.read(cx).snapshot(), env));
+        let read_for = account.map(|account| (account, full_name.clone()));
+        if read_for != self.read_for {
+            // Another account's, or another repository's, list isn't shown
+            // while this one is read.
+            self.notifications.clear();
+            self.selected = None;
+            self.read_for = read_for;
+        }
         if !provider.can_list_notifications() {
+            self.task = None;
             self.set_unavailable(
                 format!(
                     "{} has no notifications Bonsai can read yet.",

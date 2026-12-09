@@ -1552,6 +1552,11 @@ impl Workspace {
                     if let Some(view) = this.hosted_view() {
                         view.update(cx, HostedView::activate);
                     }
+                    // Accounts may have changed: the Inbox reads its list
+                    // again as it next shows.
+                    for tab in &this.tabs {
+                        tab.inbox.update(cx, |inbox, _| inbox.forget_read());
+                    }
                     cx.notify();
                 }
             },
@@ -3565,7 +3570,7 @@ impl Workspace {
         if section == Section::Inbox
             && let Some(inbox) = self.inbox_view()
         {
-            inbox.update(cx, InboxView::load);
+            inbox.update(cx, InboxView::activate);
         }
         if let Some(view) = self.ensure_hosted(cx) {
             view.update(cx, HostedView::activate);

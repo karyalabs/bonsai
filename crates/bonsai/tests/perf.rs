@@ -3,7 +3,9 @@
 //!
 //! It also measures the hosted screens against a fake host: a pull request
 //! of 500 comments, a Files tab of 20,000 diff lines, a list of 1,200 pull
-//! requests and a job log of 100,000 lines (see [`screens`]).
+//! requests, a job log of 100,000 lines, a CI run of 100 jobs with 1,000
+//! annotations and 300 artifacts, a release of 300 files, and a full inbox
+//! (see [`screens`]).
 //!
 //! Ignored by default because it takes a few minutes. Run it with
 //!
@@ -487,9 +489,12 @@ mod screens {
     use bonsai::{
         accounts::{Accounts, Connected, SignInMethod, accounts_path},
         hosted::{Conversation, DetailSection, Files, HostedEnv, HostedKind, HostedView},
+        inbox_view::InboxView,
         job_log::JobLog,
         log_viewer::LogViewer,
+        releases_view::ReleasesView,
         repository::RepositoryModel,
+        runs_view::RunsView,
     };
     use bonsai_git::{Git, Repository};
     use bonsai_keychain::{MemoryStore, Secret, TokenStore};
@@ -757,9 +762,12 @@ mod screens {
         text
     }
 
-    #[gpui_kit::test]
-    #[ignore = "run with --ignored --release"]
-    fn large_hosted_screens(cx: &mut TestAppContext) {
+    /// A repository cloned from GitHub's `ada/engine`, with an account
+    /// for it, whose requests `client` answers.
+    fn open(
+        cx: &mut TestAppContext,
+        client: Arc<dyn HttpClient>,
+    ) -> (tempfile::TempDir, HostedEnv, Entity<RepositoryModel>) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let local = root.join("engine");
@@ -804,17 +812,27 @@ mod screens {
         let env = HostedEnv {
             accounts_path: accounts_path(&root),
             store,
-            client: Arc::new(Host {
-                comments: comments(),
-                events: events(),
-                files: files(),
-            }),
+            client,
         };
-        let mut report = Report(Vec::new());
         cx.update(bonsai::ui::theme::init);
         let repository = Repository::open(&git_binary, &local).unwrap();
         let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
         cx.run_until_parked();
+        (dir, env, model)
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "run with --ignored --release"]
+    fn large_hosted_screens(cx: &mut TestAppContext) {
+        let (_dir, env, model) = open(
+            cx,
+            Arc::new(Host {
+                comments: comments(),
+                events: events(),
+                files: files(),
+            }),
+        );
+        let mut report = Report(Vec::new());
         let hosted = cx.new(|cx| HostedView::new(HostedKind::PullRequests, model.clone(), env, cx));
         let (_screen, cx) = cx.add_window_view({
             let hosted = hosted.clone();
@@ -925,6 +943,272 @@ mod screens {
         let scrolled = scroll_frames(cx, point(px(700.), px(500.)), 40);
         frames(&mut report, "scroll it unfolded", scrolled);
         report.time("find a word in that log", None, || log.find("crate-99999"));
+
+        let misses: Vec<_> = report
+            .0
+            .iter()
+            .filter(|(_, took, budget)| budget.is_some_and(|b| *took > b))
+            .map(|(name, _, _)| name.as_str())
+            .collect();
+        println!("misses: {misses:?}");
+    }
+
+    // -----------------------------------------------------------------
+    // CI Runs, Releases and the Inbox: a failed run of a 100-job matrix
+    // with 1,000 annotations and 300 artifacts, a release of 300 files
+    // and 600 lines of notes, and a full inbox.
+    // -----------------------------------------------------------------
+
+    const JOBS: usize = 100;
+    /// Every fifth job failed; each has [`JOB_ANNOTATIONS`] annotations.
+    const JOB_ANNOTATIONS: usize = 50;
+    const ARTIFACTS: usize = 300;
+    const RELEASES: usize = 30;
+    const ASSETS: usize = 300;
+    const NOTE_LINES: usize = 600;
+    const NOTIFICATIONS: usize = 50;
+
+    fn list(count: usize, item: impl Fn(usize) -> String) -> String {
+        let items: Vec<String> = (0..count).map(item).collect();
+        format!("[{}]", items.join(","))
+    }
+
+    /// GitHub, with one large run, one large release and a full inbox.
+    struct Others;
+
+    impl HttpClient for Others {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            let url = request.url.clone();
+            let path = url.split('?').next().unwrap_or_default();
+            let body = if path.ends_with("/actions/runs") {
+                let runs = list(30, |n| {
+                    let id = 30 - n;
+                    let conclusion = if n == 0 { "failure" } else { "success" };
+                    format!(
+                        r#"{{"id":{id},"name":"CI","display_title":"Run {id}: make the sync engine a little faster","head_branch":"main","head_sha":"abc{id}","event":"push","status":"completed","conclusion":"{conclusion}","created_at":"2026-12-01T09:00:00Z","html_url":"https://github.com/ada/engine/actions/runs/{id}","actor":{{"login":"grace"}}}}"#
+                    )
+                });
+                format!(r#"{{"workflow_runs":{runs}}}"#)
+            } else if path.ends_with("/actions/runs/30/jobs") {
+                let jobs = list(JOBS, |n| {
+                    let conclusion = if n % 5 == 0 { "failure" } else { "success" };
+                    format!(
+                        r#"{{"id":{},"name":"test (os-{n}, rust-1.{n})","status":"completed","conclusion":"{conclusion}","html_url":"https://github.com/ada/engine/actions/runs/30/job/{n}"}}"#,
+                        1000 + n
+                    )
+                });
+                format!(r#"{{"jobs":{jobs}}}"#)
+            } else if path.ends_with("/annotations") {
+                list(JOB_ANNOTATIONS, |n| {
+                    format!(
+                        r#"{{"path":"src/module_{n}/engine.rs","start_line":{},"end_line":{},"annotation_level":"failure","title":"","message":"mismatched types: expected `usize`, found `u64` in the call to work_{n}, which the sync engine makes on every pass"}}"#,
+                        n + 1,
+                        n + 1
+                    )
+                })
+            } else if path.ends_with("/actions/runs/30/artifacts") {
+                let artifacts = list(ARTIFACTS, |n| {
+                    format!(
+                        r#"{{"id":{n},"name":"test-results-os-{n}","size_in_bytes":{},"expired":false,"expires_at":"2027-03-01T09:00:00Z"}}"#,
+                        2048 * (n + 1)
+                    )
+                });
+                format!(r#"{{"total_count":{ARTIFACTS},"artifacts":{artifacts}}}"#)
+            } else if path.ends_with("/artifacts") {
+                r#"{"total_count":0,"artifacts":[]}"#.to_owned()
+            } else if path.ends_with("/jobs") {
+                r#"{"jobs":[]}"#.to_owned()
+            } else if path.ends_with("/logs") {
+                "2026-12-01T09:00:03.0000000Z error: 1 test failed\n".to_owned()
+            } else if path.ends_with("/actions/workflows") {
+                r#"{"workflows":[]}"#.to_owned()
+            } else if path.ends_with("/releases") {
+                list(RELEASES, |n| {
+                    let (assets, notes) = if n == 0 {
+                        let assets = list(ASSETS, |a| {
+                            format!(
+                                r#"{{"name":"engine-1.{a}-x86_64-unknown-linux-gnu.tar.gz","browser_download_url":"https://github.com/ada/engine/releases/download/v1/{a}.tar.gz","size":{},"download_count":{a}}}"#,
+                                4096 * (a + 1)
+                            )
+                        });
+                        let mut notes = String::from("## What's changed\\n\\n");
+                        for line in 0..NOTE_LINES {
+                            let _ = write!(
+                                notes,
+                                "- Make part {line} of the sync engine **faster** by @user{} in #{line}\\n",
+                                line % 7
+                            );
+                        }
+                        (assets, notes)
+                    } else {
+                        ("[]".to_owned(), "Fixes.".to_owned())
+                    };
+                    format!(
+                        r#"{{"id":{},"tag_name":"v1.{}.0","name":"Engine 1.{}","body":"{notes}","draft":false,"prerelease":false,"published_at":"2026-12-01T10:00:00Z","author":{{"login":"ada"}},"html_url":"https://github.com/ada/engine/releases/tag/v1.{}.0","assets":{assets}}}"#,
+                        RELEASES - n,
+                        RELEASES - n,
+                        RELEASES - n,
+                        RELEASES - n,
+                    )
+                })
+            } else if path.ends_with("/notifications") {
+                list(NOTIFICATIONS, |n| {
+                    format!(
+                        r#"{{"id":"{n}","reason":"review_requested","updated_at":"2026-12-02T09:00:00Z","subject":{{"title":"Pull {n}: make the sync engine a little faster","url":"https://api.github.com/repos/ada/engine/pulls/{n}","type":"PullRequest"}}}}"#
+                    )
+                })
+            } else if request.method == bonsai_providers::Method::Get {
+                "[]".to_owned()
+            } else {
+                "{}".to_owned()
+            };
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.into_bytes(),
+                })
+            })
+        }
+    }
+
+    /// A list beside what's selected in it, as the workspace lays them
+    /// out.
+    struct Beside {
+        list: gpui_kit::AnyView,
+        detail: Box<dyn Fn(&mut gpui_kit::App) -> gpui_kit::AnyElement>,
+    }
+
+    impl Render for Beside {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .child(div().w(px(360.)).h_full().child(self.list.clone()))
+                .child(div().flex_1().min_w_0().h_full().child((self.detail)(cx)))
+        }
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "run with --ignored --release"]
+    fn large_other_screens(cx: &mut TestAppContext) {
+        let (_dir, env, model) = open(cx, Arc::new(Others));
+        let mut report = Report(Vec::new());
+        let in_list = point(px(180.), px(600.));
+        let in_detail = point(px(900.), px(300.));
+
+        // CI Runs, which opens on the failed run.
+        let runs = cx.new(|_| RunsView::new(model.clone(), env.clone()));
+        let (_screen, window) = cx.add_window_view({
+            let (list, view) = (runs.clone(), runs.clone());
+            move |_, _| Beside {
+                list: list.into(),
+                detail: Box::new(move |cx| RunsView::render_detail(&view, cx)),
+            }
+        });
+        window.simulate_resize(size(px(1400.), px(900.)));
+        let started = Instant::now();
+        runs.update(window, RunsView::activate);
+        settle(window);
+        report.record(
+            &format!(
+                "open a run of {JOBS} jobs, {} annotations, {ARTIFACTS} artifacts",
+                JOBS / 5 * JOB_ANNOTATIONS
+            ),
+            started.elapsed(),
+            Some(OPEN_MS),
+        );
+        runs.read_with(window, |view, _| {
+            assert_eq!(view.runs().len(), 30);
+            assert_eq!(view.jobs().map(<[_]>::len), Some(JOBS));
+            assert_eq!(view.annotations().len(), JOBS / 5 * JOB_ANNOTATIONS);
+            assert_eq!(view.artifacts().map(<[_]>::len), Some(ARTIFACTS));
+            assert!(view.open_log().is_some());
+        });
+        let scrolled = scroll_frames(window, in_detail, 40);
+        frames(&mut report, "scroll that run", scrolled);
+        // The frames were of a pane that moved, and showed every row: the
+        // top, the jobs, their annotations, and the artifacts under their
+        // heading.
+        let (top, rows) = runs.read_with(window, |view, _| view.detail_scroll());
+        assert!(top > 2, "scrolled to row {top}");
+        assert_eq!(rows, 1 + JOBS + JOBS / 5 * JOB_ANNOTATIONS + 1 + ARTIFACTS);
+        let scrolled = scroll_frames(window, in_list, 40);
+        frames(&mut report, "scroll the runs", scrolled);
+
+        // Releases, which opens on the large one.
+        let releases = cx.new(|_| ReleasesView::new(model.clone(), env.clone()));
+        let (_screen, window) = cx.add_window_view({
+            let (list, view) = (releases.clone(), releases.clone());
+            move |_, _| Beside {
+                list: list.into(),
+                detail: Box::new(move |cx| ReleasesView::render_detail(&view, cx)),
+            }
+        });
+        window.simulate_resize(size(px(1400.), px(900.)));
+        let started = Instant::now();
+        releases.update(window, ReleasesView::load);
+        settle(window);
+        report.record(
+            &format!("open a release of {ASSETS} files, {NOTE_LINES} lines of notes"),
+            started.elapsed(),
+            Some(OPEN_MS),
+        );
+        releases.read_with(window, |view, _| {
+            assert_eq!(view.releases().len(), RELEASES);
+            assert_eq!(view.selected().unwrap().assets.len(), ASSETS);
+        });
+        let in_release = point(px(900.), px(600.));
+        let scrolled = scroll_frames(window, in_release, 40);
+        frames(&mut report, "scroll that release", scrolled);
+        let (top, rows) = releases.read_with(window, |view, _| view.detail_scroll());
+        assert!(top > 2, "scrolled to row {top}");
+        assert_eq!(rows, 1 + ASSETS + 1);
+        let scrolled = scroll_frames(window, in_list, 40);
+        frames(&mut report, "scroll the releases", scrolled);
+        // On past the files, into the notes. They are one row, built
+        // whole while any of it shows, as a comment is: no budget is
+        // held to it (see the limits in docs/performance.md).
+        for _ in 0..20 {
+            if releases.read_with(window, |view, _| view.detail_scroll().0) > ASSETS {
+                break;
+            }
+            window.simulate_event(gpui_kit::ScrollEvent {
+                position: in_release,
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-3_000.))),
+                ..Default::default()
+            });
+            window.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        let (slowest, median) = scroll_frames(window, in_release, 40);
+        report.record("scroll its notes: median frame", median, None);
+        report.record("scroll its notes: slowest frame", slowest, None);
+        let (top, _) = releases.read_with(window, |view, _| view.detail_scroll());
+        assert_eq!(top, 1 + ASSETS, "scrolled to the notes");
+
+        // The Inbox, full.
+        let inbox = cx.new(|cx| InboxView::new(model.clone(), cx));
+        let (_screen, window) = cx.add_window_view({
+            let (list, view) = (inbox.clone(), inbox.clone());
+            move |_, _| Beside {
+                list: list.into(),
+                detail: Box::new(move |cx| InboxView::render_detail(&view, cx)),
+            }
+        });
+        window.simulate_resize(size(px(1400.), px(900.)));
+        let started = Instant::now();
+        inbox.update(window, |inbox, cx| inbox.set_hosted_env(env.clone(), cx));
+        settle(window);
+        report.record(
+            &format!("open an inbox of {NOTIFICATIONS} notifications"),
+            started.elapsed(),
+            Some(OPEN_MS),
+        );
+        inbox.read_with(window, |view, _| {
+            assert_eq!(view.notifications().len(), NOTIFICATIONS);
+        });
+        let scrolled = scroll_frames(window, in_list, 40);
+        frames(&mut report, "scroll that inbox", scrolled);
 
         let misses: Vec<_> = report
             .0

@@ -66,12 +66,25 @@ fn github_lists_requested_teams_with_people() {
 #[test]
 fn github_reads_each_reviews_state_and_who_is_asked() {
     let client = Recorded::new(vec![
+        // Who is asked comes in pages, each with some people and teams.
         (
             Method::Get,
-            "https://api.github.com/repos/ada/engine/pulls/7/requested_reviewers",
+            "https://api.github.com/repos/ada/engine/pulls/7/requested_reviewers?per_page=100",
+            with_header(
+                json(
+                    200,
+                    r#"{"users":[{"login":"linus","avatar_url":"https://a/linus"}],"teams":[]}"#,
+                ),
+                "Link",
+                r#"<https://api.github.com/repos/ada/engine/pulls/7/requested_reviewers?per_page=100&page=2>; rel="next""#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/pulls/7/requested_reviewers?per_page=100&page=2",
             json(
                 200,
-                r#"{"users":[{"login":"linus","avatar_url":"https://a/linus"},{"login":"hopper"}],
+                r#"{"users":[{"login":"hopper"}],
                     "teams":[{"id":1,"name":"Core","slug":"core"}]}"#,
             ),
         ),

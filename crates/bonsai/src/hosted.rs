@@ -49,7 +49,7 @@ mod merge_blockers;
 mod merge_options;
 mod review;
 mod reviewers;
-mod rows;
+pub(crate) mod rows;
 mod search;
 mod unsent;
 
@@ -251,6 +251,20 @@ pub fn read_account(snapshot: Option<&Snapshot>, env: &HostedEnv) -> Option<Stri
     let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
     match availability(snapshot, accounts.list()) {
         Availability::Ready(target) => Some(crate::global_inbox::feed_key(&target.connected)),
+        _ => None,
+    }
+}
+
+/// The account [`read_session`] reads with and the repository it reads
+/// (`host/user` and `owner/name`), without its credential.
+#[must_use]
+pub fn read_target(snapshot: Option<&Snapshot>, env: &HostedEnv) -> Option<(String, String)> {
+    let accounts = Accounts::load(env.accounts_path.clone(), env.store.clone());
+    match availability(snapshot, accounts.list()) {
+        Availability::Ready(target) => Some((
+            crate::global_inbox::feed_key(&target.connected),
+            target.full_name,
+        )),
         _ => None,
     }
 }

@@ -2353,14 +2353,17 @@ impl<C: HttpClient> Provider for GitHub<C> {
         Box::pin(async move {
             let pull = format!("{}/pulls/{number}", self.repo_url(full_name)?);
             // Who is asked and who reviewed, asked at once.
-            let (response, pages) = futures::join!(
-                self.send(
-                    Request::get(format!("{pull}/requested_reviewers")),
-                    Some(token),
-                ),
+            let (asked, pages) = futures::join!(
+                self.pages(token, format!("{pull}/requested_reviewers?per_page=100")),
                 self.pages(token, format!("{pull}/reviews?per_page=100")),
             );
-            let requested: RequestedReviewers = self.parse(&response?.body)?;
+            // Each page holds some of the people and some of the teams.
+            let mut requested = RequestedReviewers::default();
+            for page in asked? {
+                let more: RequestedReviewers = self.parse(&page.body)?;
+                requested.users.extend(more.users);
+                requested.teams.extend(more.teams);
+            }
             let mut reviews = Vec::new();
             for page in pages? {
                 reviews.extend(self.parse::<Vec<ReviewBody>>(&page.body)?);
@@ -3487,8 +3490,8 @@ impl TeamBody {
     }
 }
 
-/// Who a pull request's review is asked of now.
-#[derive(Deserialize)]
+/// Who a pull request's review is asked of now, or a page of them.
+#[derive(Default, Deserialize)]
 struct RequestedReviewers {
     #[serde(default)]
     users: Vec<Author>,

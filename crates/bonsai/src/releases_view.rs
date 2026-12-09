@@ -4,6 +4,7 @@
 
 use std::{
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -12,12 +13,16 @@ use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled, Task, Window, div, list, prelude::FluentBuilder as _,
+    px,
 };
 
 use crate::{
     activity_panel::ago,
-    hosted::{HostedEnv, parse_time, read_session},
+    hosted::{
+        HostedEnv, parse_time, read_session,
+        rows::{Row, Rows},
+    },
     repository::RepositoryModel,
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
@@ -25,6 +30,42 @@ use crate::{
         theme::UiTheme,
     },
 };
+
+/// The space around the detail pane's content.
+const PANE_PADDING: f32 = 20.;
+
+/// A row of the detail pane, which is one list so that it scrolls as one
+/// and draws only the rows on screen: a release with hundreds of files
+/// costs a frame what its visible rows cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailRow {
+    /// The name, facts and actions, down to the heading over the files.
+    Top,
+    /// The file at this index of the release's files.
+    Asset(usize),
+    /// The notes, under their heading.
+    Notes,
+}
+
+/// The detail pane's row for the file at `index` of the release's files:
+/// the file it is, by its name, so a row keeps its height as files come
+/// and go above it.
+fn asset_row(index: usize, asset: &bonsai_providers::ReleaseAsset) -> Row<DetailRow> {
+    Row::new(DetailRow::Asset(index), ("asset", &asset.name)).stamped(&asset.name)
+}
+
+impl DetailRow {
+    /// The space between this row and the one above.
+    fn gap_above(self) -> f32 {
+        match self {
+            Self::Top => PANE_PADDING,
+            // Under their heading.
+            Self::Asset(0) => 8.,
+            Self::Asset(_) => 2.,
+            Self::Notes => 16.,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Status {
@@ -58,6 +99,8 @@ pub struct ReleasesView {
     task: Option<Task<()>>,
     delete_task: Option<Task<()>>,
     upload_task: Option<Task<()>>,
+    /// The detail pane's rows, for the release they're of, by its tag.
+    detail_list: Rows<String>,
 }
 
 impl EventEmitter<ReleasesEvent> for ReleasesView {}
@@ -79,6 +122,7 @@ impl ReleasesView {
             task: None,
             delete_task: None,
             upload_task: None,
+            detail_list: Rows::new(),
         }
     }
 
@@ -355,277 +399,297 @@ impl ReleasesView {
             .into_any_element()
     }
 
-    /// The selected release's notes and files.
+    /// The selected release's notes and files. The pane is one list, so
+    /// only the rows on screen are built and laid out: see [`DetailRow`].
     pub fn render_detail(view: &Entity<Self>, cx: &mut App) -> AnyElement {
-        let entity = view.clone();
-        view.update(cx, |this, cx| {
-            let theme = UiTheme::read(cx).clone();
-            let c = &theme.colors;
-            let notice = this.notice.clone();
-            let Some(release) = this.selected().cloned() else {
-                let detail = notice.map_or_else(
-                    || "Pick a release to see its notes and files.".to_owned(),
-                    |(_, text)| text.to_string(),
-                );
-                return Self::placeholder(LucideIcon::Package, "No release selected", &detail, cx);
-            };
-            let latest = this.latest() == Some(release.tag.as_str());
-            let meta = |label: &'static str, value: String| {
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .text_sm()
-                    .child(
-                        div()
-                            .w(px(96.))
-                            .flex_shrink_0()
-                            .text_color(c.muted_foreground)
-                            .child(label),
-                    )
-                    .child(div().min_w_0().child(value))
-            };
-            let url = release.web_url.clone();
-            let actions = if this.confirming {
-                let keep = entity.clone();
-                let delete = entity.clone();
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().text_sm().child(format!(
-                        "Delete {} on the host? Its tag stays.",
-                        release.name
-                    )))
-                    .child(
-                        Button::new("releases.delete-confirm")
-                            .variant(ButtonVariant::Destructive)
-                            .size(ButtonSize::Sm)
-                            .label(if this.deleting {
-                                "Deleting…"
-                            } else {
-                                "Delete"
-                            })
-                            .disabled(this.deleting)
-                            .on_click(move |_, _, cx| delete.update(cx, Self::delete)),
-                    )
-                    .child(
-                        Button::new("releases.delete-keep")
-                            .variant(ButtonVariant::Outline)
-                            .size(ButtonSize::Sm)
-                            .label("Keep")
-                            .disabled(this.deleting)
-                            .on_click(move |_, _, cx| {
-                                keep.update(cx, |this, cx| this.confirm_delete(false, cx));
-                            }),
-                    )
-            } else {
-                let ask = entity.clone();
-                let edit = entity.clone();
-                let attach = entity.clone();
-                let can_upload = this.can_upload;
-                let uploading = this.uploading.clone();
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("releases.browser")
-                            .variant(ButtonVariant::Outline)
-                            .size(ButtonSize::Sm)
-                            .child(
-                                lucide(LucideIcon::ExternalLink)
-                                    .size(px(14.))
-                                    .text_color(c.foreground),
-                            )
-                            .label("Open in Browser")
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
-                    )
-                    .child(
-                        Button::new("releases.edit")
-                            .variant(ButtonVariant::Outline)
-                            .size(ButtonSize::Sm)
-                            .child(
-                                lucide(LucideIcon::Pencil)
-                                    .size(px(14.))
-                                    .text_color(c.foreground),
-                            )
-                            .label(if release.draft {
-                                "Edit or Publish…"
-                            } else {
-                                "Edit…"
-                            })
-                            .on_click(move |_, _, cx| edit.update(cx, Self::edit)),
-                    )
-                    .when(can_upload, |this| {
-                        this.child(
-                            Button::new("releases.attach")
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Sm)
-                                .child(
-                                    lucide(LucideIcon::Upload)
-                                        .size(px(14.))
-                                        .text_color(c.foreground),
-                                )
-                                .label(match &uploading {
-                                    Some(name) => format!("Attaching {name}…"),
-                                    None => "Attach Files…".to_owned(),
-                                })
-                                .disabled(uploading.is_some())
-                                .on_click(move |_, _, cx| attach.update(cx, Self::prompt_upload)),
-                        )
-                    })
-                    .child(
-                        Button::new("releases.delete")
-                            .variant(ButtonVariant::Outline)
-                            .size(ButtonSize::Sm)
-                            .label("Delete Release…")
-                            .on_click(move |_, _, cx| {
-                                ask.update(cx, |this, cx| this.confirm_delete(true, cx));
-                            }),
-                    )
-            };
-            let mut assets = div().flex().flex_col().gap(px(2.));
-            for (index, asset) in release.assets.iter().enumerate() {
-                let asset_url = asset.url.clone();
-                let mut facts = Vec::new();
-                if let Some(size) = asset.size {
-                    facts.push(file_size(size));
-                }
-                if let Some(downloads) = asset.downloads {
-                    facts.push(if downloads == 1 {
-                        "1 download".to_owned()
-                    } else {
-                        format!("{downloads} downloads")
-                    });
-                }
-                assets = assets.child(
-                    div()
-                        .id(("releases.asset", index))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c.muted))
-                        .on_click(move |_, _, cx| cx.open_url(&asset_url))
-                        .child(
-                            lucide(LucideIcon::Download)
-                                .size(px(15.))
-                                .text_color(c.muted_foreground),
-                        )
-                        .child(div().flex_1().min_w_0().text_sm().child(asset.name.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(c.muted_foreground)
-                                .child(facts.join(" · ")),
-                        ),
-                );
-            }
-            let has_assets = !release.assets.is_empty();
-            let notes = if release.body.trim().is_empty() {
-                div()
-                    .text_sm()
-                    .text_color(c.muted_foreground)
-                    .child("No release notes.")
-                    .into_any_element()
-            } else {
-                markdown("releases.notes", release.body.clone(), cx).into_any_element()
+        let this = view.read(cx);
+        let Some(release) = this.selected() else {
+            let detail = this.notice.as_ref().map_or_else(
+                || "Pick a release to see its notes and files.".to_owned(),
+                |(_, text)| text.to_string(),
+            );
+            return Self::placeholder(LucideIcon::Package, "No release selected", &detail, cx);
+        };
+        let tag = release.tag.clone();
+        let rows = Self::detail_rows(release);
+        let state = this.detail_list.show(tag.clone(), &rows);
+        let rows: Rc<Vec<DetailRow>> = Rc::new(rows.into_iter().map(|row| row.row).collect());
+        let last = rows.len().saturating_sub(1);
+        let row_view = view.clone();
+        let body = list(state, move |ix, _, cx| {
+            let Some(&row) = rows.get(ix) else {
+                return div().into_any_element();
             };
             div()
-                .id("releases.detail")
-                .size_full()
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(16.))
-                        .p(px(20.))
-                        .max_w(px(760.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_lg()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child(release.name.clone()),
-                                )
-                                .children(badges(&release, latest, cx)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(meta("Tag", release.tag.clone()))
-                                .when_some(release.published_at.clone(), |this, at| {
-                                    this.child(meta(
-                                        if release.draft {
-                                            "Created"
-                                        } else {
-                                            "Published"
-                                        },
-                                        when(&at),
-                                    ))
-                                })
-                                .when_some(release.author.clone(), |this, author| {
-                                    this.child(meta("By", author))
-                                }),
-                        )
-                        .child(actions)
-                        .when_some(notice, |this, (ok, text)| {
-                            this.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(if ok {
-                                        c.muted_foreground
-                                    } else {
-                                        c.destructive
-                                    })
-                                    .child(text),
-                            )
-                        })
-                        .when(has_assets, |this| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child("Files"),
-                                    )
-                                    .child(assets),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child("Notes"),
-                                )
-                                .child(notes),
-                        ),
-                )
+                .w_full()
+                .max_w(px(760.))
+                .px(px(PANE_PADDING))
+                .pt(px(row.gap_above()))
+                .when(ix == last, |this| this.pb(px(PANE_PADDING)))
+                .children(Self::render_detail_row(&row_view, &tag, row, cx))
                 .into_any_element()
         })
+        .size_full();
+        div()
+            .id("releases.detail")
+            .size_full()
+            .child(body)
+            .into_any_element()
+    }
+
+    /// The first row of the detail pane on screen, counted from 0, and
+    /// how many rows it was last drawn with: the top, a row for each
+    /// file, and the notes.
+    #[must_use]
+    pub fn detail_scroll(&self) -> (usize, usize) {
+        (self.detail_list.top(), self.detail_list.len())
+    }
+
+    /// The rows of `release`'s detail pane, top to bottom.
+    fn detail_rows(release: &Release) -> Vec<Row<DetailRow>> {
+        // The top's height follows from what is being done to the
+        // release, so it's measured again whenever it's near the screen.
+        let mut rows = vec![Row::new(DetailRow::Top, "top").restless()];
+        for (index, asset) in release.assets.iter().enumerate() {
+            rows.push(asset_row(index, asset));
+        }
+        rows.push(Row::new(DetailRow::Notes, "notes").stamped(release.body.len()));
+        rows
+    }
+
+    /// One row of the detail pane of the release tagged `tag`.
+    fn render_detail_row(
+        view: &Entity<Self>,
+        tag: &str,
+        row: DetailRow,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let this = view.read(cx);
+        // What's selected can't change between a render and its layout,
+        // but a row for another release would be wrong, so nothing is
+        // drawn.
+        let release = this.selected().filter(|release| release.tag == tag)?;
+        let theme = UiTheme::read(cx);
+        let c = &theme.colors;
+        Some(match row {
+            DetailRow::Top => this.render_top(view, release, theme, cx),
+            DetailRow::Asset(index) => render_asset(index, release.assets.get(index)?, theme),
+            DetailRow::Notes => {
+                let notes = if release.body.trim().is_empty() {
+                    div()
+                        .text_sm()
+                        .text_color(c.muted_foreground)
+                        .child("No release notes.")
+                        .into_any_element()
+                } else {
+                    markdown("releases.notes", release.body.clone(), cx).into_any_element()
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Notes"),
+                    )
+                    .child(notes)
+                    .into_any_element()
+            }
+        })
+    }
+
+    /// The top of `release`'s detail pane: its name, facts and actions,
+    /// down to the heading over its files.
+    fn render_top(
+        &self,
+        entity: &Entity<Self>,
+        release: &Release,
+        theme: &UiTheme,
+        cx: &App,
+    ) -> AnyElement {
+        let this = self;
+        let c = &theme.colors;
+        let notice = this.notice.clone();
+        let latest = this.latest() == Some(release.tag.as_str());
+        let meta = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .gap(px(8.))
+                .text_sm()
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_shrink_0()
+                        .text_color(c.muted_foreground)
+                        .child(label),
+                )
+                .child(div().min_w_0().child(value))
+        };
+        let url = release.web_url.clone();
+        let actions = if this.confirming {
+            let keep = entity.clone();
+            let delete = entity.clone();
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(div().text_sm().child(format!(
+                    "Delete {} on the host? Its tag stays.",
+                    release.name
+                )))
+                .child(
+                    Button::new("releases.delete-confirm")
+                        .variant(ButtonVariant::Destructive)
+                        .size(ButtonSize::Sm)
+                        .label(if this.deleting {
+                            "Deleting…"
+                        } else {
+                            "Delete"
+                        })
+                        .disabled(this.deleting)
+                        .on_click(move |_, _, cx| delete.update(cx, Self::delete)),
+                )
+                .child(
+                    Button::new("releases.delete-keep")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .label("Keep")
+                        .disabled(this.deleting)
+                        .on_click(move |_, _, cx| {
+                            keep.update(cx, |this, cx| this.confirm_delete(false, cx));
+                        }),
+                )
+        } else {
+            let ask = entity.clone();
+            let edit = entity.clone();
+            let attach = entity.clone();
+            let can_upload = this.can_upload;
+            let uploading = this.uploading.clone();
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    Button::new("releases.browser")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .child(
+                            lucide(LucideIcon::ExternalLink)
+                                .size(px(14.))
+                                .text_color(c.foreground),
+                        )
+                        .label("Open in Browser")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+                .child(
+                    Button::new("releases.edit")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .child(
+                            lucide(LucideIcon::Pencil)
+                                .size(px(14.))
+                                .text_color(c.foreground),
+                        )
+                        .label(if release.draft {
+                            "Edit or Publish…"
+                        } else {
+                            "Edit…"
+                        })
+                        .on_click(move |_, _, cx| edit.update(cx, Self::edit)),
+                )
+                .when(can_upload, |this| {
+                    this.child(
+                        Button::new("releases.attach")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .child(
+                                lucide(LucideIcon::Upload)
+                                    .size(px(14.))
+                                    .text_color(c.foreground),
+                            )
+                            .label(match &uploading {
+                                Some(name) => format!("Attaching {name}…"),
+                                None => "Attach Files…".to_owned(),
+                            })
+                            .disabled(uploading.is_some())
+                            .on_click(move |_, _, cx| attach.update(cx, Self::prompt_upload)),
+                    )
+                })
+                .child(
+                    Button::new("releases.delete")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .label("Delete Release…")
+                        .on_click(move |_, _, cx| {
+                            ask.update(cx, |this, cx| this.confirm_delete(true, cx));
+                        }),
+                )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_lg()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(release.name.clone()),
+                    )
+                    .children(badges(release, latest, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(meta("Tag", release.tag.clone()))
+                    .when_some(release.published_at.clone(), |this, at| {
+                        this.child(meta(
+                            if release.draft {
+                                "Created"
+                            } else {
+                                "Published"
+                            },
+                            when(&at),
+                        ))
+                    })
+                    .when_some(release.author.clone(), |this, author| {
+                        this.child(meta("By", author))
+                    }),
+            )
+            .child(actions)
+            .when_some(notice, |this, (ok, text)| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(if ok {
+                            c.muted_foreground
+                        } else {
+                            c.destructive
+                        })
+                        .child(text),
+                )
+            })
+            .when(!release.assets.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Files"),
+                )
+            })
+            .into_any_element()
     }
 
     /// The newest published release that isn't a pre-release, as hosts
@@ -636,6 +700,52 @@ impl ReleasesView {
             .find(|release| !release.draft && !release.prerelease)
             .map(|release| release.tag.as_str())
     }
+}
+
+/// One of a release's files: its name, size and downloads. Clicking it
+/// opens it in the browser.
+fn render_asset(
+    index: usize,
+    asset: &bonsai_providers::ReleaseAsset,
+    theme: &UiTheme,
+) -> AnyElement {
+    let c = &theme.colors;
+    let asset_url = asset.url.clone();
+    let mut facts = Vec::new();
+    if let Some(size) = asset.size {
+        facts.push(file_size(size));
+    }
+    if let Some(downloads) = asset.downloads {
+        facts.push(if downloads == 1 {
+            "1 download".to_owned()
+        } else {
+            format!("{downloads} downloads")
+        });
+    }
+    div()
+        .id(("releases.asset", index))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(|s| s.bg(c.muted))
+        .on_click(move |_, _, cx| cx.open_url(&asset_url))
+        .child(
+            lucide(LucideIcon::Download)
+                .size(px(15.))
+                .text_color(c.muted_foreground),
+        )
+        .child(div().flex_1().min_w_0().text_sm().child(asset.name.clone()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child(facts.join(" · ")),
+        )
+        .into_any_element()
 }
 
 fn pill(text: &'static str, color: Hsla) -> AnyElement {
@@ -884,22 +994,28 @@ impl Render for ReleasesView {
             .px(px(12.))
             .border_b_1()
             .border_color(c.border)
-            .gap(px(6.))
-            .items_baseline()
+            // The title and the count share a baseline, and together sit
+            // in the middle of the bar, as CI runs' do.
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Releases"),
-            )
-            .when(!self.releases.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(c.muted_foreground)
-                        .child(format!("· {}", self.releases.len())),
-                )
-            });
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Releases"),
+                    )
+                    .when(!self.releases.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child(format!("· {}", self.releases.len())),
+                        )
+                    }),
+            );
         div()
             .size_full()
             .flex()
@@ -911,7 +1027,32 @@ impl Render for ReleasesView {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_asset, content_type, file_size};
+    use bonsai_providers::ReleaseAsset;
+
+    use super::{asset_row, check_asset, content_type, file_size};
+
+    #[test]
+    fn a_file_row_is_the_file_wherever_it_is() {
+        let asset = |name: &str| ReleaseAsset {
+            name: name.into(),
+            url: format!("https://h/{name}"),
+            size: Some(5),
+            downloads: None,
+        };
+        let zip = asset("engine.zip");
+        // A file listed above it doesn't make it another row.
+        assert_eq!(asset_row(1, &zip).id(), asset_row(0, &zip).id());
+        assert_ne!(
+            asset_row(0, &zip).id(),
+            asset_row(0, &asset("engine.tgz")).id()
+        );
+        // Names of the same length stamp apart, so a renamed file is
+        // measured again.
+        assert_ne!(
+            asset_row(0, &asset("a.zip")).stamp(),
+            asset_row(0, &asset("b.zip")).stamp()
+        );
+    }
 
     #[test]
     fn checks_a_file_can_be_attached_without_reading_it() {
