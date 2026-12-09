@@ -1591,10 +1591,8 @@ impl RefsPanel {
                         NewHistory::Continue => {
                             repository.create_branch(&value, start.as_deref(), checkout)
                         }
-                        NewHistory::Empty => repository.create_orphan_branch(&value, None, false),
-                        NewHistory::KeepFiles => {
-                            repository.create_orphan_branch(&value, start.as_deref(), true)
-                        }
+                        NewHistory::Empty => repository.create_orphan_branch(&value, false),
+                        NewHistory::KeepFiles => repository.create_orphan_branch(&value, true),
                     },
                     cx,
                 );
@@ -2538,7 +2536,9 @@ impl RefsPanel {
             .aria_label("History")
             .segmented(true)
             .value([key])
-            .item(ToggleGroupItem::new("refs.new_history.continue", "continue").child("History"))
+            .item(
+                ToggleGroupItem::new("refs.new_history.continue", "continue").child("With History"),
+            )
             .item(ToggleGroupItem::new("refs.new_history.empty", "empty").child("Empty"))
             .item(ToggleGroupItem::new("refs.new_history.files", "files").child("Files Only"))
             .on_change(move |values, _, cx| {
@@ -2729,8 +2729,8 @@ impl RefsPanel {
                     "New Branch".to_owned(),
                     match self.new_history {
                         NewHistory::Continue => format!("Starts at {start}."),
-                        NewHistory::Empty => "Starts with no commits and no files, and you switch to it. Untracked files stay. Its first commit starts a history of its own, as for a docs or gh-pages branch.".to_owned(),
-                        NewHistory::KeepFiles => format!("Starts with no commits, and you switch to it with {start}'s files and your changes staged. Committing them starts a history of its own, with none of the commits before it."),
+                        NewHistory::Empty => "Starts with no commits and no tracked files, for something like a docs or gh-pages branch. You switch to it, and untracked files stay; commit or stash changes first. The branch exists once you commit.".to_owned(),
+                        NewHistory::KeepFiles => format!("Starts with no commits, with {start}'s files staged for a first commit that has none of the history before it. You switch to it, and uncommitted changes stay as they are. The branch exists once you commit."),
                     },
                     "Create Branch",
                     false,
@@ -3078,9 +3078,12 @@ impl RefsPanel {
                         .when(matches!(open, RefDialog::CreateTag { .. }), |this| {
                             this.child(Textarea::new(&message).aria_label("Tag message"))
                         })
-                        .when(matches!(open, RefDialog::CreateBranch { .. }), |this| {
-                            this.child(self.render_new_history(cx))
-                        })
+                        // Only from HEAD: a history-less branch takes HEAD's
+                        // files, so another start would be ignored.
+                        .when(
+                            matches!(open, RefDialog::CreateBranch { start: None }),
+                            |this| this.child(self.render_new_history(cx)),
+                        )
                         .when(
                             matches!(open, RefDialog::CreateBranch { .. })
                                 && self.new_history == NewHistory::Continue,

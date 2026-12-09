@@ -128,23 +128,23 @@ impl Repository {
     }
 
     /// Switches to a new branch `name` with no history: its first commit
-    /// will have no parents. With `keep_files`, the files of `start` (HEAD
-    /// when `None`) stay staged, along with any uncommitted changes, ready
-    /// to be committed as that first commit. Without it the branch starts
-    /// empty, and Git refuses while there are changes it would lose.
+    /// will have no parents, and the branch exists once that's made. With
+    /// `keep_files`, HEAD's files are staged, ready to be that first
+    /// commit, and uncommitted changes stay as they are. Without it the
+    /// branch starts with nothing tracked, and Git refuses while tracked
+    /// files have changes it would lose. Untracked files stay either way.
     ///
     /// # Errors
-    /// When the branch exists, or Git refuses to switch.
-    pub fn create_orphan_branch(
-        &self,
-        name: &str,
-        start: Option<&str>,
-        keep_files: bool,
-    ) -> Result<()> {
+    /// When a merge, rebase, bisect or the like is in progress, the branch
+    /// exists, or Git refuses to switch.
+    pub fn create_orphan_branch(&self, name: &str, keep_files: bool) -> Result<()> {
+        if self.in_progress().is_some() {
+            return Err(Error::Refused(
+                "Finish or stop the merge, rebase or bisect in progress first.".to_owned(),
+            ));
+        }
         if keep_files {
-            let mut args = vec!["checkout", "-q", "--orphan", name];
-            args.extend(start);
-            self.run_args(args)
+            self.run_args(["checkout", "-q", "--orphan", name])
         } else {
             self.run_args(["switch", "-q", "--orphan", name])
         }

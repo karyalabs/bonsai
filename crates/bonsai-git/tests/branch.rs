@@ -290,9 +290,7 @@ fn creates_branches_with_no_history() {
     std::fs::write(root.join("loose.txt"), "untracked\n").unwrap();
 
     // Empty: no files, no commits; untracked files stay.
-    repository
-        .create_orphan_branch("pages", None, false)
-        .unwrap();
+    repository.create_orphan_branch("pages", false).unwrap();
     assert_eq!(head(&repository), "pages");
     assert!(repository.head_is_unborn().unwrap());
     assert!(!root.join("a.txt").exists());
@@ -304,17 +302,11 @@ fn creates_branches_with_no_history() {
     // Empty refuses changes it would lose.
     run(root, &["switch", "-q", "main"]);
     std::fs::write(root.join("a.txt"), "changed\n").unwrap();
-    assert!(
-        repository
-            .create_orphan_branch("other", None, false)
-            .is_err()
-    );
+    assert!(repository.create_orphan_branch("other", false).is_err());
     assert_eq!(head(&repository), "main");
 
-    // Files only: the start's files and the changes, staged, no commits.
-    repository
-        .create_orphan_branch("fresh", Some("main"), true)
-        .unwrap();
+    // Files only: HEAD's files staged, the changes left as they are.
+    repository.create_orphan_branch("fresh", true).unwrap();
     assert_eq!(head(&repository), "fresh");
     assert!(repository.head_is_unborn().unwrap());
     assert_eq!(
@@ -327,5 +319,11 @@ fn creates_branches_with_no_history() {
     assert_eq!(run(root, &["ls-files"]), "a.txt\nb.txt\n");
 
     // A name that's taken is refused.
-    assert!(repository.create_orphan_branch("main", None, true).is_err());
+    assert!(repository.create_orphan_branch("main", true).is_err());
+
+    // Not while a bisect (or merge, rebase…) is in progress.
+    run(root, &["commit", "-qm", "again", "--allow-empty"]);
+    run(root, &["bisect", "start"]);
+    assert!(repository.create_orphan_branch("during", true).is_err());
+    run(root, &["bisect", "reset"]);
 }
