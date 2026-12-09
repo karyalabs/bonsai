@@ -21,10 +21,14 @@ const FIELD: char = '\u{1f}';
 /// (HEAD, the index, and untracked files), a message Git starts with
 /// `WIP on ` or `On `, and an index commit whose message starts with
 /// `index on `.
-fn stash_shaped(parents: usize, message: &str, index_message: &str) -> bool {
-    (2..=3).contains(&parents)
-        && (message.starts_with("WIP on ") || message.starts_with("On "))
-        && index_message.starts_with("index on ")
+fn stash_message(message: &str) -> bool {
+    (message.starts_with("WIP on ") || message.starts_with("On ")) && message.contains(": ")
+}
+
+/// A stash `rebase --autostash` or `merge --autostash` made and applied
+/// again on its own, which nobody dropped.
+fn autostash(message: &str) -> bool {
+    message.ends_with(": autostash")
 }
 
 impl Repository {
@@ -35,18 +39,26 @@ impl Repository {
     /// # Errors
     /// When Git can't check the object store.
     pub fn dropped_stashes(&self) -> Result<Vec<DroppedStash>> {
-        let fsck = self.git().run(
+        // Dangling commits are the tips nothing points to, which is what a
+        // dropped stash is. A damaged repository makes fsck fail, but it
+        // still lists what it found, and that is when recovery matters.
+        let fsck = self.git().run_unchecked(
             &self
                 .git()
                 .command([
                     "fsck",
-                    "--unreachable",
                     "--no-reflogs",
                     "--no-progress",
                     "--connectivity-only",
                 ])
                 .cwd(self.root()),
         )?;
+        if !fsck.status.success() && fsck.stdout.is_empty() {
+            return Err(Error::Refused(format!(
+                "Git couldn't check the repository: {}",
+                String::from_utf8_lossy(&fsck.stderr).trim()
+            )));
+        }
         // Stashes still listed live only in refs/stash's reflog, which
         // `--no-reflogs` ignores, so they show up here too.
         let listed: HashSet<String> = self
@@ -64,7 +76,7 @@ impl Repository {
         let candidates: Vec<String> = fsck
             .stdout_lossy()
             .lines()
-            .filter_map(|line| line.strip_prefix("unreachable commit "))
+            .filter_map(|line| line.strip_prefix("dangling commit "))
             .map(|oid| oid.trim().to_owned())
             .filter(|oid| !listed.contains(oid))
             .collect();
@@ -104,7 +116,9 @@ impl Repository {
             .collect();
         let maybe: Vec<&(String, Vec<String>, i64, String)> = records
             .iter()
-            .filter(|(_, parents, _, message)| stash_shaped(parents.len(), message, "index on "))
+            .filter(|(_, parents, _, message)| {
+                (2..=3).contains(&parents.len()) && stash_message(message) && !autostash(message)
+            })
             .collect();
         if maybe.is_empty() {
             return Ok(Vec::new());
@@ -124,25 +138,32 @@ impl Repository {
                     "--no-walk=unsorted",
                     "--stdin",
                     "-z",
-                    "--format=%H%x1f%s",
+                    "--format=%H%x1f%P%x1f%s",
                 ])
                 .cwd(self.root())
                 .stdin(stdin),
         )?;
-        let index_messages: std::collections::HashMap<String, String> = index
+        // Each index commit, by its hash: its parent and message.
+        let index_commits: std::collections::HashMap<String, (String, String)> = index
             .stdout_lossy()
             .split('\0')
             .filter_map(|record| {
-                let (oid, message) = record.trim_start_matches('\n').split_once(FIELD)?;
-                Some((oid.to_owned(), message.to_owned()))
+                let mut fields = record.trim_start_matches('\n').splitn(3, FIELD);
+                let oid = fields.next()?.to_owned();
+                let parent = fields.next()?.to_owned();
+                let message = fields.next()?.to_owned();
+                Some((oid, (parent, message)))
             })
             .collect();
         let mut stashes: Vec<DroppedStash> = maybe
             .into_iter()
-            .filter(|(_, parents, _, message)| {
-                index_messages
+            .filter(|(_, parents, _, _)| {
+                // Git makes the index commit on top of the stash's HEAD.
+                index_commits
                     .get(&parents[1])
-                    .is_some_and(|index| stash_shaped(parents.len(), message, index))
+                    .is_some_and(|(parent, message)| {
+                        *parent == parents[0] && message.starts_with("index on ")
+                    })
             })
             .map(|(oid, _, time, message)| DroppedStash {
                 oid: Oid::new(oid),
@@ -159,9 +180,19 @@ impl Repository {
     /// # Errors
     /// When `stash` isn't a commit Git can store as a stash.
     pub fn restore_dropped_stash(&self, stash: &DroppedStash) -> Result<()> {
-        if stash.message.contains('\n') {
+        let listed = self.git().run_unchecked(
+            &self
+                .git()
+                .command(["log", "-g", "--format=%H", "refs/stash", "--"])
+                .cwd(self.root()),
+        )?;
+        if listed
+            .stdout_lossy()
+            .lines()
+            .any(|oid| oid == stash.oid.as_str())
+        {
             return Err(Error::Refused(
-                "That stash's message can't be stored.".to_owned(),
+                "That stash is already on the stash list.".to_owned(),
             ));
         }
         self.git().run(
@@ -179,19 +210,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognises_stash_commits() {
-        assert!(stash_shaped(
-            2,
-            "WIP on main: abc Fix",
-            "index on main: abc Fix"
-        ));
-        assert!(stash_shaped(3, "On main: notes", "index on main: abc Fix"));
-        assert!(!stash_shaped(1, "On main: notes", "index on main: abc Fix"));
-        assert!(!stash_shaped(
-            2,
-            "Merge branch 'x'",
-            "index on main: abc Fix"
-        ));
-        assert!(!stash_shaped(2, "On main: notes", "Add a thing"));
+    fn recognises_stash_messages() {
+        assert!(stash_message("WIP on main: abc Fix"));
+        assert!(stash_message("On main: notes"));
+        assert!(!stash_message("On second thought"));
+        assert!(!stash_message("Merge branch 'x'"));
+        assert!(autostash("On main: autostash"));
+        assert!(!autostash("On main: notes"));
     }
 }

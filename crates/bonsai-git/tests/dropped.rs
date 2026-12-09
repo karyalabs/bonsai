@@ -52,4 +52,14 @@ fn finds_and_restores_dropped_stashes() {
         "On main: first idea\nOn main: kept\n"
     );
     assert_eq!(repository.dropped_stashes().unwrap().len(), 1);
+    assert!(
+        repository.restore_dropped_stash(first).is_err(),
+        "already listed"
+    );
+
+    // A stash an autostash made and applied again isn't offered.
+    std::fs::write(root.join("a.txt"), "dirty").unwrap();
+    git(root, &["stash", "push", "-q", "-m", "autostash"]);
+    git(root, &["stash", "pop", "-q"]);
+    assert_eq!(repository.dropped_stashes().unwrap().len(), 1);
 }

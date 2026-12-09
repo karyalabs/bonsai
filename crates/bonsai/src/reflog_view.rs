@@ -72,6 +72,9 @@ pub struct ReflogView {
     menu: Entity<MenuState>,
     load: Option<Task<()>>,
     dropped: Dropped,
+    /// Dropped stashes being put back, shown as such until the stash list
+    /// changes.
+    restoring: Vec<Oid>,
     search: Option<Task<()>>,
     _model: Subscription,
 }
@@ -86,6 +89,10 @@ impl ReflogView {
     ) -> Self {
         let subscription = cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
             if matches!(event, RepositoryEvent::SnapshotChanged) {
+                if let Dropped::Found(found) = &mut this.dropped {
+                    found.retain(|stash| !this.restoring.contains(&stash.oid));
+                }
+                this.restoring.clear();
                 this.stale = true;
                 if this.active {
                     this.load(cx);
@@ -104,6 +111,7 @@ impl ReflogView {
             menu: cx.new(|cx| MenuState::new(Vec::new(), cx)),
             load: None,
             dropped: Dropped::NotSearched,
+            restoring: Vec::new(),
             search: None,
             _model: subscription,
         }
@@ -175,9 +183,10 @@ impl ReflogView {
 
     /// Puts a dropped stash back on the stash list.
     pub fn restore_dropped(&mut self, stash: DroppedStash, cx: &mut Context<Self>) {
-        if let Dropped::Found(found) = &mut self.dropped {
-            found.retain(|other| other.oid != stash.oid);
+        if self.restoring.contains(&stash.oid) {
+            return;
         }
+        self.restoring.push(stash.oid.clone());
         let name = format!(
             "Restore stash \u{201c}{}\u{201d}",
             stash_title(&stash.message)
@@ -244,6 +253,11 @@ impl ReflogView {
                         SharedString::from(stash_title(&stash.message).to_owned()),
                     );
                     let restore = stash.clone();
+                    let restoring = self.restoring.contains(&stash.oid);
+                    let id = SharedString::from(format!(
+                        "reflog.dropped.restore.{}",
+                        stash.oid.as_str()
+                    ));
                     rows = rows.child(
                         div()
                             .id(("reflog.dropped.row", n))
@@ -308,10 +322,15 @@ impl ReflogView {
                             )
                             .child(
                                 div().flex_shrink_0().child(
-                                    Button::new(("reflog.dropped.restore", n))
+                                    Button::new(id)
                                         .variant(ButtonVariant::Outline)
                                         .size(ButtonSize::Sm)
-                                        .label("Restore")
+                                        .disabled(restoring)
+                                        .label(if restoring {
+                                            "Restoring\u{2026}"
+                                        } else {
+                                            "Restore"
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.restore_dropped(restore.clone(), cx);
                                         })),
