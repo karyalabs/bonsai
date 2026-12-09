@@ -58,7 +58,7 @@ fn action(message: &str) -> ReflogAction {
         "reset" => ReflogAction::Reset,
         "rebase" => ReflogAction::Rebase,
         "pull" if head.contains("rebase") => ReflogAction::Rebase,
-        "pull" => ReflogAction::Pull,
+        "pull" | "fetch" => ReflogAction::Pull,
         "merge" => ReflogAction::Merge,
         "cherry-pick" => ReflogAction::CherryPick,
         "revert" => ReflogAction::Revert,
@@ -66,12 +66,45 @@ fn action(message: &str) -> ReflogAction {
     }
 }
 
+/// The message of the entry for where a ref was before its oldest
+/// recorded move, which Git keeps only as that move's old value.
+const BEFORE: &str = "(before the recorded moves)";
+
 /// A reflog message in words.
 #[must_use]
 pub fn describe(message: &str) -> String {
+    if message == BEFORE {
+        return "Where it was before that".to_owned();
+    }
     let (head, rest) = message
         .split_once(": ")
         .map_or((message, ""), |(h, r)| (h, r.trim()));
+    // A branch's own reflog: what moved it, rather than HEAD. A fetch
+    // that `pull` ran says `pull` too, with words in lower case.
+    let fetched = (head.starts_with("fetch") || (head.starts_with("pull") && !head.contains('(')))
+        && matches!(rest, "fast-forward" | "forced-update" | "storing head");
+    if fetched {
+        return match rest {
+            "forced-update" => "Fetched after a force push",
+            "storing head" => "Fetched the first time",
+            _ => "Fetched",
+        }
+        .to_owned();
+    }
+    if head.starts_with("fetch") {
+        return "Fetched".to_owned();
+    }
+    if head == "branch" {
+        if let Some(from) = rest.strip_prefix("Created from ") {
+            return format!("Created from {from}");
+        }
+        if let Some(to) = rest.strip_prefix("Reset to ") {
+            return format!("Moved to {to}");
+        }
+    }
+    if message.starts_with("update by push") {
+        return "Pushed".to_owned();
+    }
     if let Some(moves) = rest.strip_prefix("moving from ")
         && let Some((from, to)) = moves.split_once(" to ")
         && head.starts_with("checkout")
@@ -126,6 +159,25 @@ impl Repository {
     /// # Errors
     /// When Git can't tell which commits are still reachable.
     pub fn reflog(&self, limit: usize) -> Result<Vec<ReflogEntry>> {
+        self.reflog_of("HEAD", limit)
+    }
+
+    /// The latest `limit` moves of `refname` (`HEAD` or a full ref name,
+    /// such as `refs/remotes/origin/main`), newest first: for a branch,
+    /// each commit, reset, fetch and push that moved it, so commits a
+    /// force push or a reset left behind can be found. A ref with no
+    /// reflog has none.
+    ///
+    /// # Errors
+    /// When `refname` isn't HEAD or a full ref name, or Git can't tell
+    /// which commits are still reachable.
+    pub fn reflog_of(&self, refname: &str, limit: usize) -> Result<Vec<ReflogEntry>> {
+        if refname != "HEAD" && !refname.starts_with("refs/") {
+            return Err(crate::Error::Refused(format!(
+                "{refname} isn't a full ref name."
+            )));
+        }
+        let limit_count = limit;
         let limit = format!("-n{limit}");
         let output = self.git().run_unchecked(
             &self
@@ -137,7 +189,7 @@ impl Repository {
                     "--date=unix",
                     "--format=%H%x1f%gd%x1f%gs%x1f%s",
                     &limit,
-                    "HEAD",
+                    refname,
                     "--",
                 ])
                 .cwd(self.root()),
@@ -171,6 +223,63 @@ impl Repository {
                 })
             })
             .collect();
+        // Where the ref was before its oldest recorded move, such as the
+        // commit a clone's remote branch had before a forced fetch: Git
+        // reads `ref@{n}` one past the oldest move as that move's old value.
+        if let Some(oldest) = entries.last()
+            && entries.len() < limit_count
+        {
+            let before = self.git().run_unchecked(
+                &self
+                    .git()
+                    .command([
+                        "rev-parse",
+                        "--verify",
+                        "-q",
+                        &format!("{refname}@{{{}}}^{{commit}}", entries.len()),
+                    ])
+                    .cwd(self.root()),
+            )?;
+            // Only past the true oldest move: `log -g` skips moves to
+            // commits that are gone, so the count can fall short.
+            let past = self.git().run_unchecked(
+                &self
+                    .git()
+                    .command([
+                        "rev-parse",
+                        "--verify",
+                        "-q",
+                        &format!("{refname}@{{{}}}", entries.len() + 1),
+                    ])
+                    .cwd(self.root()),
+            )?;
+            let oid = before.stdout_lossy().trim().to_owned();
+            if before.status.success()
+                && !past.status.success()
+                && !oid.is_empty()
+                && oid != oldest.oid.as_str()
+            {
+                let summary = self
+                    .git()
+                    .run(
+                        &self
+                            .git()
+                            .command(["log", "-1", "--format=%s", &oid, "--"])
+                            .cwd(self.root()),
+                    )
+                    .map_or_default(|o| o.stdout_lossy().trim().to_owned());
+                entries.push(ReflogEntry {
+                    oid: Oid::new(oid),
+                    index: entries.len(),
+                    // Unknown: Git didn't record when it got there.
+                    time: 0,
+                    action: ReflogAction::Other,
+                    message: BEFORE.to_owned(),
+                    summary,
+                    lost: false,
+                });
+            }
+        }
         let lost = self.unreachable(entries.iter().map(|e| &e.oid))?;
         for entry in &mut entries {
             entry.lost = lost.contains(&entry.oid);
@@ -423,7 +532,16 @@ mod tests {
             ("pull --rebase (finish): returning", "Finished a rebase"),
             ("merge feature: Fast-forward", "Merged feature"),
             ("cherry-pick: Add a thing", "Cherry-picked"),
-            ("branch: Created from HEAD", "Branch: Created from HEAD"),
+            ("branch: Created from HEAD", "Created from HEAD"),
+            ("branch: Reset to v1", "Moved to v1"),
+            ("fetch origin: fast-forward", "Fetched"),
+            ("fetch: forced-update", "Fetched after a force push"),
+            ("pull: forced-update", "Fetched after a force push"),
+            ("pull --rebase origin main: fast-forward", "Fetched"),
+            ("fetch -q origin: fast-forward", "Fetched"),
+            ("pull --rebase (pick): fix forced-update", "Rebased"),
+            ("pull: Fast-forward", "Pulled"),
+            ("update by push", "Pushed"),
         ] {
             assert_eq!(describe(message), said, "{message}");
         }

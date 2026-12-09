@@ -260,6 +260,8 @@ pub enum RefsEvent {
     CreateRelease(String),
     /// Show this pull request in Pull Requests.
     ShowPullRequest(u64),
+    /// Show where this ref (a full ref name) has been, in the Reflog.
+    ShowReflog(String),
     /// Push this new branch and open New Pull Request for it, titled
     /// `title`.
     CreatePullRequest { branch: String, title: String },
@@ -2923,6 +2925,17 @@ impl RefsPanel {
             })
     }
 
+    /// "Where It Has Been" for a branch or remote branch: its reflog.
+    fn reflog_item(full_ref: String, cx: &Context<Self>) -> MenuItem {
+        let this = cx.entity().downgrade();
+        MenuItem::new("refs.reflog", "Where It Has Been")
+            .icon(LucideIcon::ArchiveArrowUp)
+            .description("Every commit, reset, fetch and push that moved it")
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |_, cx| cx.emit(RefsEvent::ShowReflog(full_ref.clone())));
+            })
+    }
+
     /// "Hide in History" for a branch or tag (`full_ref`), or "Unhide"
     /// once hidden: All Branches leaves hidden refs out of the graph.
     fn hide_item(&self, full_ref: String, snapshot: &Snapshot) -> MenuItem {
@@ -2979,7 +2992,10 @@ impl RefsPanel {
         // Most used first: switch and branch off, then bring work across,
         // then how the branch shows and tracks, then edits, delete last.
         let mut items = Vec::new();
-        let mut shown = vec![Self::history_item(branch.oid.clone(), cx)];
+        let mut shown = vec![
+            Self::history_item(branch.oid.clone(), cx),
+            Self::reflog_item(format!("refs/heads/{name}"), cx),
+        ];
         // The current branch always shows: HEAD reaches it.
         if !branch.is_head {
             shown.push(self.hide_item(format!("refs/heads/{name}"), snapshot));
@@ -3197,6 +3213,9 @@ impl RefsPanel {
             .map(|oid| Self::history_item(oid, cx))
             .into_iter()
             .collect();
+        if branch != "HEAD" {
+            items.push(Self::reflog_item(format!("refs/remotes/{full}"), cx));
+        }
         if let Some(snapshot) = self.snapshot(cx) {
             items.push(self.hide_item(format!("refs/remotes/{full}"), snapshot));
         }

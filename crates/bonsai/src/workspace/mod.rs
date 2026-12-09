@@ -752,6 +752,17 @@ impl Workspace {
                         RefsEvent::Compare { base, head } => {
                             this.compare(base.clone(), head.clone(), cx);
                         }
+                        RefsEvent::ShowReflog(target) => {
+                            if let Some(reflog) = this
+                                .tabs
+                                .iter()
+                                .find(|tab| tab.refs == refs_entity)
+                                .map(|tab| tab.reflog.clone())
+                            {
+                                reflog.update(cx, |reflog, cx| reflog.show_ref(target.clone(), cx));
+                                this.set_section(Section::Reflog, cx);
+                            }
+                        }
                         RefsEvent::OpenRepository(path) => {
                             if let Err(error) = this.open_path(path, true, cx) {
                                 this.message = Some(error);
