@@ -374,6 +374,63 @@ impl SyncBar {
         }
     }
 
+    /// The plain push of the current branch, as Push makes it.
+    fn current_push(&self, cx: &gpui_kit::App) -> Option<PushRequest> {
+        match self.snapshot(cx).map(PushPlan::from_snapshot)? {
+            PushPlan::Upstream(request) => Some(request),
+            PushPlan::Publish { branch, remotes } => {
+                Some(PushRequest::new(remotes[0].clone(), branch).set_upstream())
+            }
+            PushPlan::Unavailable(_) => None,
+        }
+    }
+
+    /// Pushes the submodule commits the current branch points to, then
+    /// the branch, after a push stopped because no remote had them.
+    pub fn push_submodules_first(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.current_push(cx) else {
+            return;
+        };
+        self.last_with_options = None;
+        self.last_force = None;
+        let name = format!(
+            "Push submodules, then {} to {}",
+            request.branch, request.remote
+        );
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                name,
+                move |repository, progress, cancel| {
+                    repository.push_submodules(
+                        &request.branch,
+                        Some(progress.clone()),
+                        Some(cancel.clone()),
+                    )?;
+                    let pushing = crate::ci_notify::pushing(repository, &request);
+                    repository.push(&request, Some(progress), Some(cancel))?;
+                    crate::ci_notify::record_push(pushing);
+                    Ok(())
+                },
+                cx,
+            );
+        });
+    }
+
+    /// Pushes the current branch even though it points at submodule
+    /// commits no remote has, after pushing them couldn't be done.
+    pub fn push_skipping_submodules(&mut self, cx: &mut Context<Self>) {
+        if let Some(request) = self.current_push(cx) {
+            self.run_push(request.skipping_submodule_check(), cx);
+        }
+    }
+
+    /// Whether the current branch can be pushed, for the submodule
+    /// actions.
+    #[must_use]
+    pub fn can_push_current(&self, cx: &gpui_kit::App) -> bool {
+        self.current_push(cx).is_some()
+    }
+
     /// Whether the last push sent options, so Push Without Options has
     /// something to repeat.
     #[must_use]

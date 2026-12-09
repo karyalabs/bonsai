@@ -559,3 +559,80 @@ fn pushes_up_to_a_commit_keeping_later_ones_local() {
     // A branch that tracks nothing.
     assert!(s.a.push_up_to("side", &side, None, None).is_err());
 }
+
+#[test]
+fn stops_a_push_whose_submodule_commits_are_not_pushed_and_pushes_them_first() {
+    let s = setup();
+    let sub_remote = tempfile::tempdir().unwrap();
+    run(sub_remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    let seed = tempfile::tempdir().unwrap();
+    let seeded = Repository::init(&git(), seed.path(), Some("main")).unwrap();
+    configure(seed.path());
+    commit(seed.path(), "lib.txt", "1");
+    seeded
+        .add_remote("origin", sub_remote.path().to_str().unwrap())
+        .unwrap();
+    run(seed.path(), &["push", "-q", "origin", "main"]);
+
+    let root = s.a.root();
+    run(
+        root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            "-b",
+            "main",
+            sub_remote.path().to_str().unwrap(),
+            "lib",
+        ],
+    );
+    run(root, &["commit", "-qm", "Add lib"]);
+    s.a.push(&PushRequest::new("origin", "main"), None, None)
+        .unwrap();
+
+    // A commit in the submodule that only this computer has.
+    let lib = root.join("lib");
+    configure(&lib);
+    run(
+        &lib,
+        &["checkout", "-q", "-B", "main", "--track", "origin/main"],
+    );
+    commit(&lib, "lib.txt", "2");
+    run(root, &["commit", "-qam", "Bump lib"]);
+    let error =
+        s.a.push(&PushRequest::new("origin", "main"), None, None)
+            .unwrap_err();
+    assert_eq!(error.sync_failure(), Some(SyncFailure::SubmodulesNotPushed));
+    assert!(
+        error.to_string().contains("Push the submodules first"),
+        "{error}"
+    );
+
+    // With no branch checked out there, there's nothing to push it on.
+    run(&lib, &["checkout", "-q", "--detach"]);
+    let refused = s.a.push_submodules("main", None, None).unwrap_err();
+    assert!(
+        refused.to_string().contains("no branch checked out"),
+        "{refused}"
+    );
+    run(&lib, &["checkout", "-q", "main"]);
+
+    assert_eq!(
+        s.a.push_submodules("main", None, None).unwrap(),
+        vec!["lib".to_owned()]
+    );
+    s.a.push(&PushRequest::new("origin", "main"), None, None)
+        .unwrap();
+    assert_eq!(
+        run(sub_remote.path(), &["rev-parse", "main"]),
+        run(&lib, &["rev-parse", "HEAD"])
+    );
+    // Nothing left to push the second time.
+    assert_eq!(
+        s.a.push_submodules("main", None, None).unwrap(),
+        Vec::<String>::new()
+    );
+}

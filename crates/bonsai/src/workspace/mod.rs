@@ -4075,6 +4075,7 @@ impl Workspace {
                 F::NoUpstream,
                 F::Conflicts,
                 F::NoPushOptions,
+                F::SubmodulesNotPushed,
             ]
             .iter()
             .any(|failure| message.starts_with(failure.message()))
@@ -4105,6 +4106,22 @@ impl Workspace {
             let sync = sync.downgrade();
             notice = notice.action("Overwrite…", move |window, cx| {
                 let _ = sync.update(cx, |sync, cx| sync.confirm_overwrite(window, cx));
+            });
+        } else if message.starts_with(bonsai_git::SyncFailure::SubmodulesNotPushed.message())
+            && let Some(sync) = self.active_sync()
+            && sync.read(cx).can_push_current(cx)
+        {
+            let sync = sync.downgrade();
+            notice = notice.action("Push Submodules First", move |_, cx| {
+                let _ = sync.update(cx, SyncBar::push_submodules_first);
+            });
+        } else if message.starts_with(bonsai_git::SUBMODULE_PUSH_REFUSED)
+            && let Some(sync) = self.active_sync()
+            && sync.read(cx).can_push_current(cx)
+        {
+            let sync = sync.downgrade();
+            notice = notice.action("Push Without Them", move |_, cx| {
+                let _ = sync.update(cx, SyncBar::push_skipping_submodules);
             });
         } else if message.starts_with(bonsai_git::SyncFailure::NoPushOptions.message())
             && let Some(sync) = self.active_sync()
