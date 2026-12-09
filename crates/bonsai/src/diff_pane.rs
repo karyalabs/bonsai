@@ -1787,7 +1787,7 @@ impl DiffPane {
                     .label(if rerunning {
                         "Starting…"
                     } else {
-                        "Re-run Failed"
+                        "Re-run Failed Jobs"
                     })
                     .disabled(rerunning)
                     .on_click(cx.listener(move |this, _, _, cx| {

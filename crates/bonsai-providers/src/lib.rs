@@ -36,9 +36,9 @@ pub use types::{
     Account, AnnotationLevel, AssetUpload, Capabilities, ChangedFile, Check, CheckState,
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
     FileViews, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
-    Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
-    NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
-    PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit,
+    Label, LastReview, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest,
+    NewRelease, NewRepository, Notification, NotificationSubject, Page, Person, Provider,
+    ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit,
     RemoteRepository, RepositoryQuery, RepositoryScope, Result, StateFilter, TimelineEvent,
     Verdict, Workflow, commit_title, count_lines, draft_title, reaction_emoji,
 };

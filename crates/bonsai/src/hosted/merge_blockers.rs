@@ -558,13 +558,48 @@ pub fn queue_label(readiness: &MergeReadiness, busy: bool) -> Option<String> {
 /// The merge box's line for a pull request the host won't merge yet.
 #[must_use]
 pub fn summary(readiness: &MergeReadiness) -> Option<String> {
-    let blockers: Vec<_> = shown(readiness).collect();
-    match blockers.as_slice() {
-        [] => None,
-        [MergeBlocker::Checking] => Some("Checking whether it can merge…".to_owned()),
-        [_] => Some("Can't merge yet: 1 thing to do".to_owned()),
-        more => Some(format!("Can't merge yet: {} things to do", more.len())),
+    match blocking_count(readiness) {
+        0 if shown(readiness).next().is_some() => Some("Checking whether it can merge…".to_owned()),
+        0 => None,
+        1 => Some("Can't merge yet: 1 thing to do".to_owned()),
+        n => Some(format!("Can't merge yet: {n} things to do")),
     }
+}
+
+/// How many things the "Before this can merge" box lists. While it lists
+/// any, merging can't work, so the merge button goes inactive.
+#[must_use]
+pub fn blocking_count(readiness: &MergeReadiness) -> usize {
+    shown(readiness)
+        .filter(|b| !matches!(b, MergeBlocker::Checking))
+        .count()
+}
+
+/// The inactive merge button's tooltip, pointing at the box above it.
+#[must_use]
+pub fn blocked_tip(count: usize) -> String {
+    match count {
+        1 => "Finish the 1 thing above first".to_owned(),
+        n => format!("Finish the {n} things above first"),
+    }
+}
+
+/// Whether everything in the way clears without the author's own work:
+/// checks to pass and reviews to come in. Only then is "merge when checks
+/// pass" worth offering; conflicts or open conversations need someone to
+/// act first.
+#[must_use]
+pub fn waits_on_others(readiness: &MergeReadiness) -> bool {
+    shown(readiness).all(|b| {
+        matches!(
+            b,
+            MergeBlocker::Checking
+                | MergeBlocker::ChecksFailing(_)
+                | MergeBlocker::ChecksPending(_)
+                | MergeBlocker::Approvals { .. }
+                | MergeBlocker::ChangesRequested(_)
+        )
+    })
 }
 
 /// The blockers the box lists: a draft has its own row above.
@@ -830,7 +865,8 @@ mod tests {
     use bonsai_providers::ForkHead;
 
     use super::{
-        HeadBranch, describe, fork_branch, fork_note, is_fetchable_url, queue_label, summary,
+        HeadBranch, blocked_tip, blocking_count, describe, fork_branch, fork_note,
+        is_fetchable_url, queue_label, summary, waits_on_others,
     };
 
     fn git(dir: &std::path::Path, args: &[&str]) {
@@ -1347,6 +1383,31 @@ mod tests {
             Some("Can't merge yet: 1 thing to do")
         );
         assert_eq!(queue_label(&readiness, false), None);
+        assert_eq!(blocking_count(&readiness), 1);
+        assert!(!waits_on_others(&readiness));
+        assert_eq!(blocked_tip(1), "Finish the 1 thing above first");
+        assert_eq!(blocked_tip(3), "Finish the 3 things above first");
+        readiness.blockers = vec![
+            MergeBlocker::Checking,
+            MergeBlocker::ChecksPending(Vec::new()),
+            MergeBlocker::Approvals {
+                approved: 1,
+                required: Some(2),
+                requested: Vec::new(),
+            },
+        ];
+        assert_eq!(blocking_count(&readiness), 2);
+        assert!(waits_on_others(&readiness));
+        assert_eq!(
+            summary(&readiness).as_deref(),
+            Some("Can't merge yet: 2 things to do")
+        );
+        readiness.blockers = vec![MergeBlocker::Checking];
+        assert_eq!(
+            summary(&readiness).as_deref(),
+            Some("Checking whether it can merge…")
+        );
+        assert_eq!(blocking_count(&readiness), 0);
         readiness.blockers.clear();
         assert_eq!(summary(&readiness), None);
         readiness.merge_queue = Some(MergeQueue { position: None });
