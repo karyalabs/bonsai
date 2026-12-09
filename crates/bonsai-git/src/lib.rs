@@ -28,6 +28,7 @@ mod identities;
 mod ignored;
 mod insights;
 mod integrate;
+mod join;
 mod lfs;
 mod line_endings;
 mod log;
@@ -102,6 +103,7 @@ pub use integrate::{
     BranchMerges, CherryPick, Integration, MergeMode, MergeOptions, OCTOPUS_CONFLICT,
     OperationAction, ResetMode, Side, UNRELATED_HISTORIES, UNRELATED_IN_SEVERAL, UPDATE_REFS_SINCE,
 };
+pub use join::{JoinPlan, Joined};
 pub use lfs::{
     LfsLock, LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_locks, parse_lfs_patch,
     parse_lfs_pointer,
