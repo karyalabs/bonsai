@@ -487,6 +487,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.restore-deleted",
         "repository.branch-versions",
         "repository.optimize",
+        "repository.check",
         "repository.git-flow",
         "repository.apply-patch",
         "repository.save-bundle",
@@ -837,6 +838,27 @@ fn optimizes_the_repository_and_says_what_it_saved(cx: &mut TestAppContext) {
             assert_eq!(now.packs, 1);
         }
         other => panic!("not finished: {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn checks_the_repository_for_damage(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "vault");
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::CheckRepository);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.check_dialog().cloned().unwrap()
+    });
+    match dialog.read_with(cx, |dialog, _| dialog.status().clone()) {
+        super::CheckStatus::Checked(check) => assert!(check.problems.is_empty(), "{check:?}"),
+        other => panic!("not checked: {other:?}"),
     }
 }
 

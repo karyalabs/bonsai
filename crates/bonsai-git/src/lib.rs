@@ -111,7 +111,7 @@ pub use line_endings::{
 pub use log::{
     CommitDetails, CommitInfo, LineRange, LogFilter, LogReader, LogScope, SignatureStatus,
 };
-pub use maintenance::{StorageStats, parse_count_objects};
+pub use maintenance::{ObjectCheck, StorageStats, parse_count_objects, parse_fsck};
 pub use merge_preview::{MergePreview, REBASE_PREVIEW_SINCE, RebasePreview, RebaseStop};
 pub use moved::{MovedLines, moved_lines};
 pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, partial_patch};
