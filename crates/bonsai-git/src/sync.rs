@@ -1154,6 +1154,47 @@ impl Repository {
         self.config_remote(&["remote", "set-url", "--", name, url])
     }
 
+    /// Sets where pushes to a remote go, apart from where fetches come
+    /// from (`remote.<name>.pushurl`); `None` pushes to the fetch URL
+    /// again. Every push URL the remote had is replaced.
+    ///
+    /// # Errors
+    /// Refused when a push URL comes from outside this repository's own
+    /// config (global, system or an included file), which Bonsai can't
+    /// change from here.
+    pub fn set_remote_push_url(&self, name: &str, url: Option<&str>) -> Result<()> {
+        let key = format!("remote.{name}.pushurl");
+        let git = self.git();
+        let scopes = git.run_unchecked(
+            &git.command([
+                "config",
+                "--show-scope",
+                "--show-origin",
+                "--get-all",
+                key.as_str(),
+            ])
+            .cwd(self.root()),
+        )?;
+        let elsewhere = scopes
+            .stdout_lossy()
+            .lines()
+            .find(|line| !line.starts_with("local\t"))
+            .and_then(|line| line.split('\t').nth(1))
+            .map(|origin| origin.trim_start_matches("file:").to_owned());
+        if let Some(origin) = elsewhere {
+            return Err(Error::Refused(format!(
+                "{name}'s push URL is set in {origin}, outside this repository, so Bonsai can't change it. Edit it there."
+            )));
+        }
+        match url {
+            // One write, so a failure leaves the old URLs in place.
+            Some(url) => {
+                self.config_remote(&["config", "--local", "--replace-all", "--", &key, url])
+            }
+            None => self.set_local_config(&key, None),
+        }
+    }
+
     pub fn rename_remote(&self, old: &str, new: &str) -> Result<()> {
         self.config_remote(&["remote", "rename", "--", old, new])
     }

@@ -187,12 +187,13 @@ impl HostedView {
             });
         }
         let fork = self.merge_readiness(item.number)?.fork.as_ref()?;
-        // The fork is reached the way this repository's remote is.
+        // The fork is reached the way this repository's remote is pushed
+        // to, since its branches are pushed.
         let origin = snapshot
             .remotes
             .iter()
             .find(|r| r.name == target.remote)
-            .and_then(|r| r.fetch_url.as_deref());
+            .and_then(bonsai_git::Remote::push_destination);
         let ssh =
             origin.is_some_and(|url| !url.starts_with("https://") && !url.starts_with("http://"));
         let branches: Vec<(String, Option<String>)> = snapshot
@@ -1069,6 +1070,7 @@ mod tests {
             name: name.into(),
             fetch_url: Some(url.into()),
             push_url: None,
+            more_push_urls: 0,
         }
     }
 

@@ -129,11 +129,11 @@ impl HostedView {
         let mine = format!("{me}/{name}");
         !self.model.read(cx).snapshot().is_some_and(|snapshot| {
             snapshot.remotes.iter().any(|remote| {
-                remote
-                    .fetch_url
-                    .as_deref()
-                    .and_then(hosted_repository)
-                    .is_some_and(|(host, full_name)| {
+                [remote.fetch_url.as_deref(), remote.push_url.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(hosted_repository)
+                    .any(|(host, full_name)| {
                         host.eq_ignore_ascii_case(&target.host)
                             && full_name.eq_ignore_ascii_case(&mine)
                     })
@@ -168,7 +168,7 @@ impl HostedView {
         let snapshot = self.model.read(cx).snapshot();
         let ssh = snapshot
             .and_then(|s| s.remotes.iter().find(|r| r.name == target.remote))
-            .and_then(|r| r.fetch_url.as_deref())
+            .and_then(bonsai_git::Remote::push_destination)
             .is_some_and(|url| url.starts_with("git@") || url.starts_with("ssh://"));
         let me = target.connected.account.username.clone();
         let taken = |name: &str| snapshot.is_some_and(|s| s.remotes.iter().any(|r| r.name == name));

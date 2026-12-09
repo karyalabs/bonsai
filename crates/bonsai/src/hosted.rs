@@ -1054,6 +1054,7 @@ mod tests {
                     name: (*name).into(),
                     fetch_url: Some((*url).into()),
                     push_url: None,
+                    more_push_urls: 0,
                 })
                 .collect(),
             stashes: Vec::new(),
@@ -1079,6 +1080,42 @@ mod tests {
             method: crate::accounts::SignInMethod::Token,
         }
     }
+
+    #[test]
+    fn a_push_url_to_a_fork_makes_pull_requests_come_from_the_fork() {
+        let connected = Connected {
+            account: bonsai_providers::Account {
+                kind: ProviderKind::GitHub,
+                host: "github.com".into(),
+                api_url: "https://api.github.com".into(),
+                username: "ada".into(),
+                display_name: None,
+                avatar_url: None,
+            },
+            method: crate::accounts::SignInMethod::Token,
+        };
+        let target = Target {
+            remote: "origin".into(),
+            host: "github.com".into(),
+            full_name: "karya/engine".into(),
+            connected,
+        };
+        let mut snapshot = with_remotes(&[("origin", "https://github.com/karya/engine.git")]);
+        assert_eq!(
+            crate::create_pull_sheet::head_remote(&snapshot, &target, "fix"),
+            ("origin".into(), None)
+        );
+        // Fetched from the repository, pushed to Ada's fork.
+        snapshot.remotes[0].push_url = Some("git@github.com:ada/engine.git".into());
+        assert_eq!(
+            crate::create_pull_sheet::head_remote(&snapshot, &target, "fix"),
+            ("origin".into(), Some("ada/engine".into()))
+        );
+    }
+
+     #[test]
+     fn reads_a_remote_on_a_connected_azure_devops_server() {
+         let server = azure(
 
     #[test]
     fn reads_a_remote_on_a_connected_azure_devops_server() {
