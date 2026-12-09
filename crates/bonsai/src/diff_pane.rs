@@ -585,6 +585,8 @@ impl DiffPane {
         }
         self.blame = None;
         self.notice = None;
+        // The old stash's time would show under the new one until it loads.
+        self.stash_time = None;
         self.target = target;
         self.title = title;
         self.rebuild_more(cx);
@@ -3331,7 +3333,7 @@ mod tests {
         // A commit's diff has no strip.
         let head = Oid::new(run(&["rev-parse", "HEAD"]).trim());
         pane.update(cx, |pane, cx| {
-            pane.show(Some(DiffTarget::Commit(head)), "base".into(), cx);
+            pane.show(Some(DiffTarget::Commit(head.clone())), "base".into(), cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -3349,6 +3351,14 @@ mod tests {
             assert_eq!(applied.borrow().last(), Some(&(stash.clone(), drop)));
         }
         assert_eq!(applied.borrow().len(), 2);
+        pane.read_with(cx, |pane, _| assert!(pane.stash_time.is_some()));
+
+        // Moving to another diff forgets the stash's time at once, rather
+        // than showing it under the next stash until that one loads.
+        pane.update(cx, |pane, cx| {
+            pane.show(Some(DiffTarget::Commit(head.clone())), "base".into(), cx);
+            assert_eq!(pane.stash_time, None);
+        });
     }
 
     #[gpui_kit::test]

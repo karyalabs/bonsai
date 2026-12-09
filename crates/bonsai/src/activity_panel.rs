@@ -333,9 +333,13 @@ pub fn duration(d: Duration) -> String {
     }
 }
 
-/// "3 commands · 1 failed": the log's size, and how many failed.
+/// "3 commands · 1 failed": the log's size, and how many failed. An empty
+/// log says so, so the header isn't left blank.
 #[must_use]
 pub fn command_count(total: usize, failed: usize) -> String {
+    if total == 0 {
+        return "No commands yet".to_owned();
+    }
     let commands = if total == 1 {
         "1 command".to_owned()
     } else {
@@ -498,8 +502,12 @@ impl Render for ActivityPanel {
                 div()
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(c.foreground)
-                    .when(total > 0, |this| this.child(command_count(total, failed))),
+                    .text_color(if total > 0 {
+                        c.foreground
+                    } else {
+                        c.muted_foreground
+                    })
+                    .child(command_count(total, failed)),
             )
             .child(
                 div()
@@ -562,6 +570,7 @@ mod tests {
 
     #[test]
     fn counts_commands_and_failures() {
+        assert_eq!(command_count(0, 0), "No commands yet");
         assert_eq!(command_count(1, 0), "1 command");
         assert_eq!(command_count(2, 1), "2 commands · 1 failed");
         assert_eq!(command_count(5, 3), "5 commands · 3 failed");

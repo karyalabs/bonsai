@@ -226,23 +226,48 @@ pub const SEARCH_FILTERS: [(&str, &str); 4] = [
 ];
 
 /// The search field's `text` with the filter `prefix` added at its end,
-/// after a space when needed. `code:` only works at the start and takes
-/// the rest of the field, so it goes in front instead.
+/// after a space when needed. A filter still waiting for its value at the
+/// end (`author:` picked before `path:`) is dropped first, as the parser
+/// would read the new filter as its value. `code:` only works at the start
+/// and takes the rest of the field, so it goes in front and keeps only the
+/// words the field searched messages for: the other filters don't combine
+/// with it.
 #[must_use]
 pub fn add_search_filter(text: &str, prefix: &str) -> String {
     if prefix == "code:" {
         let rest = text.trim();
-        return if rest.starts_with("code:") {
+        if rest.starts_with("code:") {
+            return rest.to_owned();
+        }
+        let search = parse_search(rest);
+        let words = if search.hash.is_some() {
             rest.to_owned()
         } else {
-            format!("code:{rest}")
+            search.filter.message.unwrap_or_default()
         };
+        return format!("code:{words}");
     }
-    if text.is_empty() || text.ends_with(' ') {
-        format!("{text}{prefix}")
+    let text = text.trim_end();
+    let text = match text.rsplit_once(char::is_whitespace) {
+        Some((before, last)) if is_bare_filter(last) => before.trim_end(),
+        None if is_bare_filter(text) => "",
+        _ => text,
+    };
+    if text.is_empty() {
+        prefix.to_owned()
     } else {
         format!("{text} {prefix}")
     }
+}
+
+/// Whether `word` is a filter key with no value yet, such as `author:`.
+fn is_bare_filter(word: &str) -> bool {
+    word.strip_suffix(':').is_some_and(|key| {
+        matches!(
+            key,
+            "author" | "path" | "since" | "after" | "until" | "before"
+        )
+    })
 }
 
 /// The `path:` search for `path`, quoted when it has spaces.
@@ -2837,6 +2862,31 @@ mod tests {
             assert_eq!(add_search_filter("crash ", "path:"), "crash path:");
             assert_eq!(add_search_filter("crash", "code:"), "code:crash");
             assert_eq!(add_search_filter("code:retry", "code:"), "code:retry");
+            // `code:` keeps the message words and drops filters it can't
+            // combine with.
+            assert_eq!(
+                add_search_filter("author:grace crash", "code:"),
+                "code:crash"
+            );
+            assert_eq!(
+                add_search_filter("author: grace since:2w", "code:"),
+                "code:"
+            );
+            assert_eq!(add_search_filter("lines:a.rs:1-2", "code:"), "code:");
+            assert_eq!(add_search_filter("abc1234", "code:"), "code:abc1234");
+            // A filter still waiting for its value gives way to the next.
+            assert_eq!(add_search_filter("author:", "path:"), "path:");
+            assert_eq!(add_search_filter("crash author: ", "path:"), "crash path:");
+            assert_eq!(
+                add_search_filter("author:grace", "path:"),
+                "author:grace path:"
+            );
+            assert_eq!(
+                parse_search(&add_search_filter("author:", "path:"))
+                    .filter
+                    .author,
+                None
+            );
             // Every filter offered is one the search reads.
             for (prefix, _) in SEARCH_FILTERS {
                 let search = parse_search(&format!("{prefix}x"));
