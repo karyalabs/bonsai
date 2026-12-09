@@ -257,6 +257,9 @@ pub struct RefsPanel {
     /// revision they were counted against, and whether to keep them.
     branch_merges: Option<(String, bonsai_git::BranchMerges)>,
     keep_merges: bool,
+    /// The revision merges are being counted against, so a second count
+    /// doesn't start or overwrite the user's choice.
+    counting_merges: Option<String>,
     /// How Stash Changes stashes.
     stash_options: bonsai_git::StashOptions,
     /// The files Stash Changes stashes; all changes when empty.
@@ -391,6 +394,7 @@ impl RefsPanel {
             integrate_mode: IntegrateMode::Merge,
             branch_merges: None,
             keep_merges: false,
+            counting_merges: None,
             stash_options: bonsai_git::StashOptions {
                 include_untracked: true,
                 keep_staged: false,
@@ -431,6 +435,7 @@ impl RefsPanel {
         self.open_requested = true;
         // The branch may have moved since they were last counted.
         self.branch_merges = None;
+        self.counting_merges = None;
         self.load_branch_merges(cx);
         cx.notify();
     }
@@ -446,21 +451,27 @@ impl RefsPanel {
                 .branch_merges
                 .as_ref()
                 .is_some_and(|(r, _)| r == revision)
+            || self.counting_merges.as_ref() == Some(revision)
         {
             return;
         }
         self.branch_merges = None;
         let revision = revision.clone();
+        self.counting_merges = Some(revision.clone());
         let repository = self.model.read(cx).repository().clone();
         cx.spawn(async move |this, cx| {
             let counted = revision.clone();
             let merges = cx
                 .background_spawn(async move { repository.branch_merges(&counted) })
                 .await;
-            let Ok(merges) = merges else {
-                return;
-            };
             let _ = this.update(cx, |this, cx| {
+                if this.counting_merges.as_ref() != Some(&revision) {
+                    return;
+                }
+                this.counting_merges = None;
+                let Ok(merges) = merges else {
+                    return;
+                };
                 this.keep_merges = merges.keep_by_default();
                 this.branch_merges = Some((revision, merges));
                 cx.notify();
@@ -1985,10 +1996,9 @@ impl RefsPanel {
                 "{current} has {} of other work. Unchecked, their commits are lined up one after another instead.",
                 count(merges.branches)
             )
-        } else if merges.catching_up > 0 {
+        } else if merges.catching_up > 0 || !merges.from_fork_point {
             format!(
-                "This also keeps {current}'s {} of {revision}, which leaves its commits on their old base. Uncheck to line everything up on {revision}.",
-                count(merges.catching_up)
+                "{current} merged in work that's newer than where it started, so keeping merges leaves its own commits on their old base. Uncheck to line everything up on {revision}."
             )
         } else {
             "Merged branches are merged again on top. A merge that needed conflicts resolved needs them resolved again."

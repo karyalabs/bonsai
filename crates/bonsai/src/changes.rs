@@ -399,6 +399,8 @@ pub struct ChangesView {
     /// A rebase stopped because the command it runs after each commit
     /// failed, and whether it set uncommitted changes aside to do so.
     stopped_on_command: Option<bool>,
+    /// A rebase that keeps merges stopped while making one again.
+    stopped_at_merge: bool,
     _events: Subscription,
 }
 
@@ -548,6 +550,7 @@ impl ChangesView {
             filter_text: String::new(),
             stopped_to_edit: false,
             stopped_on_command: None,
+            stopped_at_merge: false,
             _events: events,
         };
         this.read_stopped_to_edit(cx);
@@ -572,6 +575,7 @@ impl ChangesView {
                 .join("autostash")
                 .exists()
         });
+        self.stopped_at_merge = rebasing && repository.rebase_stopped_at_merge();
     }
 
     /// Commits with the composer's message, as Cmd+Enter does.
@@ -1074,8 +1078,11 @@ impl ChangesView {
                 continue;
             }
             // Skipping after a failed command throws away whatever the
-            // command left in the work tree, so it isn't offered there.
-            if action == OperationAction::Skip && self.stopped_on_command.is_some() {
+            // command left in the work tree, and skipping a merge drops
+            // everything it brought in, so it isn't offered there.
+            if action == OperationAction::Skip
+                && (self.stopped_on_command.is_some() || self.stopped_at_merge)
+            {
                 continue;
             }
             buttons = buttons.child(
