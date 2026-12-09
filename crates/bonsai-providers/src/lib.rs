@@ -43,14 +43,14 @@ pub mod azure {
     pub use crate::azure_devops::{HOST, Instance, collection, organization, web_home};
 }
 pub use types::{
-    Account, AnnotationLevel, AssetUpload, Capabilities, ChangedFile, Check, CheckState,
+    Account, AnnotationLevel, AssetUpload, AttachTo, Capabilities, ChangedFile, Check, CheckState,
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
     FileViews, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
     Label, LastReview, LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject,
     Page, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, RangeStart, Reaction,
     Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Result,
-    StateFilter, TimelineEvent, Verdict, Workflow, commit_title, count_lines, draft_title,
-    reaction_emoji,
+    StateFilter, TimelineEvent, Verdict, Workflow, attachment_markdown, commit_title, count_lines,
+    draft_title, is_image_name, path_on_host, reaction_emoji, url_on_host,
 };
 pub use web_links::WebRepository;

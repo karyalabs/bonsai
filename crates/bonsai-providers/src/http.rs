@@ -28,6 +28,10 @@ pub struct Request {
     /// asset, so a client that can stream it never holds it in memory.
     /// Send it with [`HttpClient::upload`].
     pub file: Option<FileBody>,
+    /// The most bytes of the answer's body that are wanted, such as an
+    /// image's: a client that can gives up on a longer one as it reads it,
+    /// instead of holding it all.
+    pub max_response: Option<u64>,
 }
 
 /// A request body that is a file on disk.
@@ -65,6 +69,7 @@ impl Request {
             headers: Vec::new(),
             body: Vec::new(),
             file: None,
+            max_response: None,
         }
     }
 
@@ -76,6 +81,7 @@ impl Request {
             headers: Vec::new(),
             body: body.into(),
             file: None,
+            max_response: None,
         }
     }
 
@@ -86,6 +92,7 @@ impl Request {
             headers: Vec::new(),
             body: body.into(),
             file: None,
+            max_response: None,
         }
     }
 
@@ -97,6 +104,7 @@ impl Request {
             headers: Vec::new(),
             body: Vec::new(),
             file: None,
+            max_response: None,
         }
     }
 
@@ -107,12 +115,20 @@ impl Request {
             headers: Vec::new(),
             body: body.into(),
             file: None,
+            max_response: None,
         }
     }
 
     #[must_use]
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Gives up on an answer whose body is longer than `bytes`.
+    #[must_use]
+    pub fn at_most(mut self, bytes: u64) -> Self {
+        self.max_response = Some(bytes);
         self
     }
 

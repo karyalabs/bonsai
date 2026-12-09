@@ -225,6 +225,12 @@ fn config(request: &Request) -> Result<(String, Option<BodyFile>), String> {
         "header = \"Expect:\"".to_owned(),
     ];
     lines.extend(literal_and_secure(&request.url));
+    // An answer longer than is wanted, such as a huge file where an image
+    // should be, is given up on: at its headers when they say how long it
+    // is, and otherwise as it is read (see `run`).
+    if let Some(most) = request.max_response {
+        lines.push(format!("max-filesize = {most}"));
+    }
     let mut file = None;
     match request.method {
         Method::Get | Method::Delete if request.file.is_some() => {
@@ -303,6 +309,10 @@ fn download_config(request: &Request, dest: &Path) -> Result<String, String> {
     Ok(lines.join("\n") + "\n")
 }
 
+/// Room for an answer's headers, and those of redirects before it, on top
+/// of the most its body may be.
+const HEADERS_ALLOWANCE: u64 = 256 * 1024;
+
 /// The most of a refused download's body that is kept as the error.
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 
@@ -356,7 +366,7 @@ impl CurlClient {
     fn download_blocking(&self, request: &Request, dest: &Path) -> Result<Response, String> {
         let part = partial(dest);
         let result = self
-            .run(&download_config(request, &part)?)
+            .run(&download_config(request, &part)?, None)
             .and_then(|stdout| {
                 String::from_utf8_lossy(&stdout)
                     .trim()
@@ -396,11 +406,18 @@ impl CurlClient {
 
     fn send_blocking(&self, request: &Request) -> Result<Response, String> {
         let (config, _body_file) = config(request)?;
-        parse(&self.run(&config)?)
+        // The headers of the answer, and of any redirects before it, come
+        // with the body.
+        let most = request
+            .max_response
+            .map(|most| most.saturating_add(HEADERS_ALLOWANCE));
+        parse(&self.run(&config, most)?)
     }
 
-    /// Runs curl with a config file on stdin, and returns what it printed.
-    fn run(&self, config: &str) -> Result<Vec<u8>, String> {
+    /// Runs curl with a config file on stdin, and returns what it printed:
+    /// at most `most` bytes, past which curl is stopped and the request
+    /// fails, so an answer of any length is never held in memory.
+    fn run(&self, config: &str, most: Option<u64>) -> Result<Vec<u8>, String> {
         let mut child = Command::new(&self.program)
             .args(["--disable", "--config", "-"])
             .stdin(Stdio::piped())
@@ -413,7 +430,29 @@ impl CurlClient {
                 .write_all(config.as_bytes())
                 .map_err(|e| e.to_string())?;
         }
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        if let Some(most) = most
+            && let Some(stdout) = child.stdout.take()
+        {
+            let mut read = Vec::new();
+            let result = stdout.take(most.saturating_add(1)).read_to_end(&mut read);
+            if result.is_err() || read.len() as u64 > most {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match result {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "The response is too large.".to_owned(),
+                });
+            }
+            let output = child.wait_with_output().map_err(|e| e.to_string())?;
+            return Self::printed(&output, read);
+        }
+        let mut output = child.wait_with_output().map_err(|e| e.to_string())?;
+        let stdout = std::mem::take(&mut output.stdout);
+        Self::printed(&output, stdout)
+    }
+
+    /// What curl printed, or its error when it failed.
+    fn printed(output: &std::process::Output, stdout: Vec<u8>) -> Result<Vec<u8>, String> {
         if !output.status.success() {
             let message = String::from_utf8_lossy(&output.stderr)
                 .trim()
@@ -425,7 +464,7 @@ impl CurlClient {
                 message
             });
         }
-        Ok(output.stdout)
+        Ok(stdout)
     }
 }
 
@@ -467,12 +506,12 @@ impl HttpClient for CurlClient {
 
 /// Debug builds only: answers requests from a JSON file named by
 /// `BONSAI_HTTP_REPLAY`, `{"url substring": "body", ...}`, so screenshots
-/// and demos show hosted data with no network or account. An answer that
-/// needs a status or headers is an object with `$body` and either of
-/// `$status` and `$headers`, such as
-/// `{"$headers": {"X-OAuth-Scopes": "repo"}, "$body": {...}}`.
+/// and demos show hosted data with no network or account. The most
+/// specific key wins. An answer can also be an object with `$status`,
+/// `$headers` (an object), `$body` or `$file` (a file whose bytes are the
+/// body, such as an image), and `$delay_ms`, how long it takes to come.
 #[cfg(debug_assertions)]
-pub struct Replay(Vec<(String, Response)>);
+pub struct Replay(Vec<(String, Response, u64)>);
 
 #[cfg(debug_assertions)]
 impl Replay {
@@ -485,42 +524,62 @@ impl Replay {
 
     fn parse(text: &str) -> Option<Self> {
         let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).ok()?;
-        let body = |v: &serde_json::Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
         Some(Self(
             map.into_iter()
                 .map(|(k, v)| {
-                    let response = match v.get("$body") {
-                        Some(answer)
-                            if v.get("$status").is_some() || v.get("$headers").is_some() =>
-                        {
-                            Response {
-                                status: v
-                                    .get("$status")
-                                    .and_then(serde_json::Value::as_u64)
-                                    .and_then(|s| u16::try_from(s).ok())
-                                    .unwrap_or(200),
-                                headers: v
-                                    .get("$headers")
-                                    .and_then(serde_json::Value::as_object)
-                                    .map_or_default(|headers| {
-                                        headers
-                                            .iter()
-                                            .map(|(name, value)| (name.clone(), body(value)))
-                                            .collect()
-                                    }),
-                                body: body(answer).into_bytes(),
-                            }
-                        }
-                        _ => Response {
-                            status: 200,
-                            headers: Vec::new(),
-                            body: body(&v).into_bytes(),
-                        },
-                    };
-                    (k, response)
+                    let delay = v
+                        .get("$delay_ms")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    (k, Self::answer(&v), delay)
                 })
                 .collect(),
         ))
+    }
+
+    fn answer(value: &serde_json::Value) -> Response {
+        let ok = |body: Vec<u8>| Response {
+            status: 200,
+            headers: Vec::new(),
+            body,
+        };
+        let Some(object) = value
+            .as_object()
+            .filter(|o| o.keys().any(|k| k.starts_with('$')))
+        else {
+            return ok(value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned)
+                .into_bytes());
+        };
+        let body = match (object.get("$body"), object.get("$file")) {
+            (_, Some(file)) => file
+                .as_str()
+                .and_then(|path| std::fs::read(path).ok())
+                .unwrap_or_default(),
+            (Some(body), None) => body
+                .as_str()
+                .map_or_else(|| body.to_string(), str::to_owned)
+                .into_bytes(),
+            (None, None) => Vec::new(),
+        };
+        Response {
+            status: object
+                .get("$status")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|s| u16::try_from(s).ok())
+                .unwrap_or(200),
+            headers: object
+                .get("$headers")
+                .and_then(serde_json::Value::as_object)
+                .map_or_else(Vec::new, |headers| {
+                    headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
+                        .collect()
+                }),
+            body,
+        }
     }
 }
 
@@ -530,17 +589,27 @@ impl HttpClient for Replay {
         let found = self
             .0
             .iter()
-            .filter(|(key, _)| request.url.contains(key.as_str()))
+            .filter(|(key, ..)| request.url.contains(key.as_str()))
             // The most specific key wins: `/issues/7/comments` over `/issues`.
-            .max_by_key(|(key, _)| key.len())
-            .map(|(_, response)| response.clone());
-        Box::pin(async move {
-            Ok(found.unwrap_or_else(|| Response {
+            .max_by_key(|(key, ..)| key.len())
+            .map(|(_, response, delay)| (response.clone(), *delay));
+        let (response, delay) = found.unwrap_or_else(|| {
+            let missing = Response {
                 status: 404,
                 headers: Vec::new(),
                 body: b"{}".to_vec(),
-            }))
-        })
+            };
+            (missing, 0)
+        });
+        if delay == 0 {
+            return Box::pin(async move { Ok(response) });
+        }
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            let _ = tx.send(response);
+        });
+        Box::pin(async move { rx.await.map_err(|_| "The request stopped.".to_owned()) })
     }
 }
 
@@ -722,6 +791,43 @@ mod tests {
         let seen = server.join().unwrap();
         assert!(seen[1][0].starts_with("GET /diff/x"));
         assert!(seen[1].iter().any(|h| h == "Authorization: Bearer t"));
+    }
+
+    #[test]
+    fn gives_up_on_an_answer_longer_than_wanted() {
+        // One that says how long it is, and one that only ends when the
+        // connection closes: neither is read to its end.
+        for head in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 4000000\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let head = head.to_owned();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(head.as_bytes());
+                // The client hangs up part way.
+                let _ = stream.write_all(&vec![b'a'; 4_000_000]);
+            });
+            let request = Request::get(format!("http://127.0.0.1:{port}/big.png")).at_most(1000);
+            let error =
+                futures::executor::block_on(CurlClient::default().send(request)).unwrap_err();
+            assert!(error.to_lowercase().contains("large") || error.contains("size"));
+        }
+        // One within the limit is read whole.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = serve_once(
+            listener,
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\npng".to_owned(),
+        );
+        let request = Request::get(format!("http://127.0.0.1:{port}/small.png")).at_most(1000);
+        let response = futures::executor::block_on(CurlClient::default().send(request)).unwrap();
+        assert_eq!(response.body, b"png");
+        seen.join().unwrap();
     }
 
     /// Answers one request with `reply`, and returns its request lines.

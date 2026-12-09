@@ -13,15 +13,15 @@ use std::{
 use bonsai_git::{CodeOwners, MergePreview, NewWorktree, Snapshot};
 use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
-    ChangedFile, Check, CheckState, Comment, DraftComment, EventKind, FileChange, HttpClient,
-    Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeMethod,
-    Milestone, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction,
-    StateFilter, TimelineEvent, Verdict, hosted_repository, reaction_emoji,
+    AttachTo, ChangedFile, Check, CheckState, Comment, DraftComment, EventKind, FileChange,
+    HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
+    MergeMethod, Milestone, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS,
+    Reaction, StateFilter, TimelineEvent, Verdict, hosted_repository, reaction_emoji,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ExternalPaths,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
     rgb,
 };
@@ -949,6 +949,8 @@ pub struct HostedView {
     /// of the others, so a draft stays with the item it was written for.
     composer_for: Option<u64>,
     unsent: std::collections::HashMap<u64, String>,
+    /// Files being attached to each item's comment, by item.
+    attaching: std::collections::HashMap<u64, usize>,
     /// The item whose comment is being sent.
     posting: Option<u64>,
     /// The item being closed or reopened.
@@ -1615,6 +1617,7 @@ impl HostedView {
             comment_box: None,
             composer_for: None,
             unsent: std::collections::HashMap::new(),
+            attaching: std::collections::HashMap::new(),
             posting: None,
             changing_state: None,
             fork: ForkState::Idle,
@@ -1857,20 +1860,46 @@ impl HostedView {
         }
     }
 
+    /// Reads an image a comment shows through the provider, which reads
+    /// only the host's own.
+    fn image_fetch(view: &Entity<Self>) -> crate::markdown_images::Fetch {
+        let view = view.downgrade();
+        Arc::new(move |url, cx| {
+            let (target, api, provider) = view.upgrade()?.read(cx).session().ok()?;
+            let url = url.to_owned();
+            Some(Box::pin(async move {
+                provider
+                    .fetch_image(&api, &target.full_name, &url)
+                    .await
+                    .map_err(|error| error.to_string())
+            }))
+        })
+    }
+
     /// Markdown from the host, with its `#12` references, and links to
     /// the repository's pull requests and issues, opening in Bonsai.
     fn rich_text(view: &Entity<Self>, id: SharedString, body: &str, cx: &App) -> AnyElement {
         let this = view.read(cx);
+        let images = crate::markdown_images::images(Self::image_fetch(view));
         let Some(home) = this.reference_home() else {
-            return markdown(id, body.to_owned(), cx).into_any_element();
+            return markdown(id, body.to_owned(), cx)
+                .plugin(images)
+                .into_any_element();
         };
         let open = view.clone();
         let text = match this.provider_kind() {
             // `#12` is a work item, which Issues shows.
             Some(ProviderKind::AzureDevOps) => link_work_items(body, &home),
-            kind => link_references(body, &home, kind == Some(ProviderKind::GitLab)),
+            // Uploads are linked from the project's page.
+            Some(ProviderKind::GitLab) => link_references(
+                &crate::markdown_images::absolute_uploads(body, &home),
+                &home,
+                true,
+            ),
+            _ => link_references(body, &home, false),
         };
         markdown(id, text, cx)
+            .plugin(images)
             .on_link_click(move |url, _, _, cx| match reference_in(url, &home) {
                 Some((number, pull)) => open.update(cx, |_, cx| {
                     cx.emit(HostedEvent::ShowReference { number, pull });
@@ -3271,6 +3300,23 @@ impl HostedView {
                 _ => {}
             })
             .detach();
+            // A pasted image or file is attached, where the host takes them.
+            let view = cx.entity().downgrade();
+            comment_box.update(cx, |state, _| {
+                state.set_on_paste(move |item, window, cx| {
+                    let Some(view) = view.upgrade() else {
+                        return false;
+                    };
+                    if !view.read(cx).can_attach() {
+                        return false;
+                    }
+                    let Some(paths) = crate::attach::pasted_files(item) else {
+                        return false;
+                    };
+                    view.update(cx, |this, cx| this.attach_files(paths, window, cx));
+                    true
+                });
+            });
             let composer = comment_box.read(cx).input().clone();
             cx.observe(&composer, |_, _, cx| cx.notify()).detach();
             self.composer = Some(composer);
@@ -3724,7 +3770,7 @@ impl HostedView {
             return;
         };
         let body = composer.read(cx).value().trim().to_owned();
-        if body.is_empty() || self.posting.is_some() {
+        if body.is_empty() || self.posting.is_some() || self.attaching(number) > 0 {
             return;
         }
         let (target, api, provider) = match self.session() {
@@ -3761,6 +3807,117 @@ impl HostedView {
                 cx.notify();
             });
         }));
+        cx.notify();
+    }
+
+    /// Whether files can be attached to the selected item's comment, asked
+    /// without reading the account's token, since it is shown on every
+    /// frame.
+    #[must_use]
+    pub fn can_attach(&self) -> bool {
+        let (Availability::Ready(target), Some(number)) = (&self.availability, self.selected)
+        else {
+            return false;
+        };
+        account_provider(&target.connected.account, self.env.client.clone())
+            .can_upload_attachments(AttachTo::Item(self.item_kind(), number))
+    }
+
+    /// The files being attached to item `number`'s comment.
+    #[must_use]
+    pub fn attaching(&self, number: u64) -> usize {
+        self.attaching.get(&number).copied().unwrap_or(0)
+    }
+
+    /// Asks for files to attach to the selected item's comment.
+    pub fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = crate::attach::pick(cx, window, Self::attach_files);
+        self.tasks.push(task);
+    }
+
+    /// Uploads files for the selected item's comment, each at the caret.
+    pub fn attach_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(number), Some(composer)) = (self.selected, self.composer.clone()) else {
+            crate::attach::discard(&paths);
+            return;
+        };
+        if !self.can_attach() {
+            crate::attach::discard(&paths);
+            return;
+        }
+        // The composer holds this item's comment before anything goes in.
+        self.swap_unsent(window, cx);
+        let (target, api, provider) = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                crate::attach::discard(&paths);
+                self.action_error = Some((number, error));
+                cx.notify();
+                return;
+            }
+        };
+        let session = crate::attach::AttachSession {
+            provider,
+            api,
+            full_name: target.full_name,
+            to: AttachTo::Item(self.item_kind(), number),
+        };
+        let (tasks, error) = crate::attach::upload(
+            &composer,
+            session,
+            paths,
+            window,
+            cx,
+            move |this, done, window, cx| {
+                this.attached(number, done, window, cx);
+            },
+        );
+        *self.attaching.entry(number).or_default() += tasks.len();
+        self.tasks.extend(tasks);
+        self.action_error = error.map(|error| (number, error.into()));
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Puts an upload's Markdown where its placeholder is in item
+    /// `number`'s comment, in the composer or set aside, or takes the
+    /// placeholder out and says why it failed.
+    fn attached(
+        &mut self,
+        number: u64,
+        finished: crate::attach::Finished,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(count) = self.attaching.get_mut(&number) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.attaching.remove(&number);
+            }
+        }
+        let with = match &finished.result {
+            Ok(markdown) => markdown.clone(),
+            Err(error) => {
+                self.action_error = Some((number, error.clone().into()));
+                String::new()
+            }
+        };
+        let in_composer = self.composer_for == Some(number)
+            && self.composer.clone().is_some_and(|composer| {
+                crate::attach::finish_in(&composer, &finished.placeholder, &with, window, cx)
+            });
+        if !in_composer
+            && let Some(text) = self.unsent.get_mut(&number)
+            && let Some((next, _)) =
+                crate::attach::replaced(text, &finished.placeholder, &with, 0..0)
+        {
+            *text = next;
+        }
         cx.notify();
     }
 
@@ -5704,8 +5861,11 @@ impl HostedView {
         let can_request_changes = this.can_request_changes();
         let reviewed = this.reviewed(item.number);
         let pending = this.drafts(item.number).len();
+        let can_attach = this.can_attach();
+        let attaching = this.attaching(item.number);
         let reply = this.composer.clone().map(|composer| {
-            let empty = composer.read(cx).value().trim().is_empty();
+            let empty = composer.read(cx).value().trim().is_empty() || attaching > 0;
+            let attach = view.clone();
             let send = view.clone();
             let approve = view.clone();
             let request = view.clone();
@@ -5731,6 +5891,16 @@ impl HostedView {
                                 .text_color(c.muted_foreground),
                         ),
                 )
+                .when(can_attach, |this| {
+                    this.child(crate::attach::button(
+                        "hosted.attach",
+                        attaching,
+                        move |_, window, cx| {
+                            attach.update(cx, |this, cx| this.pick_attachments(window, cx));
+                        },
+                        cx,
+                    ))
+                })
                 .child(div().flex_1())
                 .when(reviewable, |this| {
                     this.when(can_request_changes, |this| {
@@ -5757,7 +5927,7 @@ impl HostedView {
                                     .text_color(c.success),
                             )
                             .label(if reviewing { "Sending…" } else { "Approve" })
-                            .disabled(reviewing)
+                            .disabled(reviewing || attaching > 0)
                             .on_click(move |_, window, cx| {
                                 approve.update(cx, |this, cx| {
                                     this.review(Verdict::Approve, window, cx);
@@ -5823,7 +5993,19 @@ impl HostedView {
                     )
                 })
                 .when_some(this.comment_box.clone(), |this, comment_box| {
-                    this.child(Composer::new(&comment_box).min_h(px(76.)))
+                    let composer = div()
+                        .id("hosted.comment-box")
+                        .child(Composer::new(&comment_box).min_h(px(76.)));
+                    // Files dropped on it are attached.
+                    this.child(if can_attach {
+                        let drop = view.clone();
+                        composer.on_drop(move |paths: &ExternalPaths, window, cx| {
+                            let paths = paths.paths().to_vec();
+                            drop.update(cx, |this, cx| this.attach_files(paths, window, cx));
+                        })
+                    } else {
+                        composer
+                    })
                 })
                 .when(this.comment_box.is_none(), |this| {
                     this.child(Textarea::new(&composer).aria_label("New comment"))

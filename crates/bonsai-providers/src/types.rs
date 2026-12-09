@@ -942,6 +942,118 @@ pub struct AssetUpload {
     pub path: std::path::PathBuf,
 }
 
+/// Where a file attached to a comment or description goes: a pull request
+/// or issue that exists, or one still being written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AttachTo {
+    Item(ItemKind, u64),
+    New(ItemKind),
+}
+
+impl AttachTo {
+    #[must_use]
+    pub fn kind(self) -> ItemKind {
+        match self {
+            Self::Item(kind, _) | Self::New(kind) => kind,
+        }
+    }
+}
+
+/// Whether a file name is an image a Markdown view can show inline.
+#[must_use]
+pub fn is_image_name(name: &str) -> bool {
+    let extension = name
+        .rsplit_once('.')
+        .map_or_else(String::new, |(_, e)| e.to_ascii_lowercase());
+    matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "tif" | "tiff" | "ico"
+    )
+}
+
+/// The Markdown that shows an uploaded file at `url`: an image inline, any
+/// other file as a link named for it.
+#[must_use]
+pub fn attachment_markdown(name: &str, url: &str) -> String {
+    let mut label = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '[' | ']' | '\\' | '*' | '_' | '`') {
+            label.push('\\');
+        }
+        if !c.is_control() {
+            label.push(c);
+        }
+    }
+    // A URL with spaces or parentheses goes in angle brackets.
+    let url = if url.contains([' ', '(', ')']) {
+        format!("<{url}>")
+    } else {
+        url.to_owned()
+    };
+    if is_image_name(name) {
+        format!("![{label}]({url})")
+    } else {
+        format!("[{label}]({url})")
+    }
+}
+
+/// The largest image a comment shows inline; a bigger one shows as a link.
+pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// An image's bytes, refused when there are too many to show.
+pub(crate) fn image_bytes(body: Vec<u8>) -> Result<Vec<u8>> {
+    if body.len() > MAX_IMAGE_BYTES {
+        return Err(Error::Rejected(
+            "The image is too large to show.".to_owned(),
+        ));
+    }
+    Ok(body)
+}
+
+/// A request for an image's bytes, which the client stops reading past the
+/// most that is shown, so a huge file is never held in memory.
+pub(crate) fn image_request(url: impl Into<String>) -> crate::Request {
+    crate::Request::get(url).at_most(MAX_IMAGE_BYTES as u64)
+}
+
+/// Whether `url` is on `host` (`host` may carry a port), over HTTPS, and
+/// names a path as it is written: see [`path_on_host`].
+#[must_use]
+pub fn url_on_host(url: &str, host: &str) -> bool {
+    path_on_host(url, host).is_some()
+}
+
+/// The path of `url` (from its first `/`, without any query or fragment)
+/// when it is on `host` over HTTPS, which is how every host is reached: a
+/// plain `http://` address would send what goes with the request, such as
+/// the account's token, in the clear. `host` may carry a port, and must be
+/// the whole authority, so a user name before it or another port is
+/// another host. `None` too for a path with `.` or `..` segments (written
+/// out or percent-encoded), which a client or server would resolve to a
+/// path other than the one checked, and for an address with a backslash,
+/// white space or a control character, which clients read differently.
+#[must_use]
+pub fn path_on_host<'a>(url: &'a str, host: &str) -> Option<&'a str> {
+    let rest = url.strip_prefix("https://")?;
+    if url
+        .chars()
+        .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(end);
+    if !authority.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let dots = path.split('/').any(|segment| {
+        let segment = segment.replace("%2e", ".").replace("%2E", ".");
+        segment == "." || segment == ".."
+    });
+    (!dots).then_some(path)
+}
+
 /// A file attached to a release.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReleaseAsset {
@@ -1266,6 +1378,49 @@ pub trait Provider: Send + Sync {
                 "{name} can't attach files to releases here."
             )))
         })
+    }
+
+    /// Whether files can be attached to a comment or description written
+    /// for `to`: GitLab and Azure DevOps anywhere, Gitea and Forgejo only on
+    /// a pull request or issue that exists. GitHub and Bitbucket have no API
+    /// for it.
+    fn can_upload_attachments(&self, _to: AttachTo) -> bool {
+        false
+    }
+
+    /// The largest file the host takes by default, in bytes, checked before
+    /// an upload starts. A server set up to take less says so when asked.
+    fn attachment_limit(&self) -> Option<u64> {
+        None
+    }
+
+    /// Uploads a file for a comment or description written for `to`, and
+    /// returns the Markdown that shows it, to put in the text.
+    fn upload_attachment<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _to: AttachTo,
+        _file: AssetUpload,
+    ) -> BoxFuture<'a, Result<String>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} can't take attached files from Bonsai."
+            )))
+        })
+    }
+
+    /// The bytes of an image a comment or description shows, read with the
+    /// account's sign-in when it is the host's own (an upload). An image
+    /// from anywhere else is refused, and shows as a link.
+    fn fetch_image<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _url: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async { Err(Error::NotFound) })
     }
 
     /// Reviews a pull request: approves it, or asks for changes with `body`

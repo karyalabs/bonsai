@@ -327,6 +327,17 @@ all of them. Gitea, Forgejo and Bitbucket take one line, since their APIs
 don't say how to send more.
 _Avoid_: Inline comment, annotation (that's CI's)
 
+**Attachment**:
+An image or other file added to a comment, review or description: picked
+with the paperclip, dropped on the text or pasted into it. It uploads to the
+host, and the Markdown that shows it goes where the caret was ("Uploading
+name…" holds the place meanwhile). GitLab and Azure DevOps take them
+anywhere; Gitea and Forgejo once the pull request or issue exists; GitHub
+and Bitbucket have no API for it, so Bonsai offers none there. Images the
+host keeps show in the conversation, read with the account's sign-in;
+others show as a link.
+_Avoid_: Upload (the act), asset (a release's file)
+
 **Merge blocker**:
 One reason the host gives that a pull request can't be merged yet:
 conflicts, a branch behind a base that must be up to date, required checks

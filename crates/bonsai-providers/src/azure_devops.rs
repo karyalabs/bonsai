@@ -20,13 +20,20 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, Label, LineComment, LineTarget, MergeOptions, NewIssue, NewPullRequest,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
+    Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
+    ItemQuery, ItemState, Label, LineComment, LineTarget, MergeOptions, NewIssue, NewPullRequest,
     NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository,
     RepositoryQuery, Request, Response, Result, RunInputs, StateFilter, Verdict, Workflow,
-    commit_title, percent_encode, remote_url,
+    attachment_markdown, commit_title, path_on_host, percent_encode, remote_url,
+    types::{image_bytes, image_request},
 };
+
+/// What uploading an attachment answers: where it is.
+#[derive(Deserialize)]
+struct UploadedAttachment {
+    url: String,
+}
 
 /// The web and API host of Azure DevOps Services.
 pub const HOST: &str = "dev.azure.com";
@@ -504,14 +511,16 @@ impl<C: HttpClient> AzureDevOps<C> {
         // newest it has, and remember it.
         let mut tries = 0;
         let response = loop {
-            let response =
-                self.client
-                    .send(request.clone())
-                    .await
-                    .map_err(|message| Error::Network {
-                        host: self.host(),
-                        message,
-                    })?;
+            // A file body, such as an attachment, streams from disk.
+            let sent = if request.file.is_some() {
+                self.client.upload(request.clone())
+            } else {
+                self.client.send(request.clone())
+            };
+            let response = sent.await.map_err(|message| Error::Network {
+                host: self.host(),
+                message,
+            })?;
             tries += 1;
             if tries > OLDER_VERSIONS.len() + 1 {
                 break response;
@@ -851,6 +860,81 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             create_in_organization: false,
             labels: false,
         }
+    }
+
+    fn can_upload_attachments(&self, _to: AttachTo) -> bool {
+        true
+    }
+
+    // The most a single-request attachment upload takes: past it, Azure
+    // DevOps wants chunks.
+    fn attachment_limit(&self) -> Option<u64> {
+        Some(130 * 1024 * 1024)
+    }
+
+    // A pull request keeps its own attachments; a work item's comment, or
+    // anything not created yet, links one uploaded to the project's work
+    // item attachments, which needs nothing to exist first.
+    fn upload_attachment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        to: AttachTo,
+        file: AssetUpload,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let url = match to {
+                AttachTo::Item(ItemKind::PullRequest, number) => format!(
+                    "{}/attachments/{}?{VERSION}",
+                    self.pull_api(full_name, number)?,
+                    percent_encode(&file.name)
+                ),
+                _ => format!(
+                    "{}/wit/attachments?fileName={}&{VERSION}",
+                    self.project_api(full_name)?,
+                    percent_encode(&file.name)
+                ),
+            };
+            let response = self
+                .send(
+                    Request::post(url, Vec::new())
+                        .header("Content-Type", "application/octet-stream")
+                        .file(crate::FileBody::Raw(file.path)),
+                    token,
+                    "application/json",
+                )
+                .await?;
+            let uploaded: UploadedAttachment = self.parse(&response.body)?;
+            Ok(attachment_markdown(&file.name, &uploaded.url))
+        })
+    }
+
+    fn fetch_image<'a>(
+        &'a self,
+        token: &'a str,
+        _full_name: &'a str,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            // Only the API's attachments (a work item's
+            // `…/_apis/wit/attachments/<id>`, a pull request's
+            // `…/_apis/git/…/attachments/<name>`), never a page that would
+            // want a browser's sign-in, nor any other address a comment's
+            // author wrote, which would be asked for with the token.
+            let attachment = path_on_host(url, &self.instance.host)
+                .and_then(|path| path.split_once("/_apis/"))
+                .is_some_and(|(_, api)| {
+                    api.starts_with("wit/attachments/")
+                        || (api.starts_with("git/") && api.contains("/attachments/"))
+                });
+            if !attachment {
+                return Err(Error::NotFound);
+            }
+            let response = self
+                .send(image_request(url), token, "application/octet-stream")
+                .await?;
+            image_bytes(response.body)
+        })
     }
 
     fn current_user<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Account>> {
