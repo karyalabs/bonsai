@@ -6,9 +6,9 @@ use std::{fmt::Write as _, rc::Rc};
 use bonsai_providers::{CheckState, ItemState, Verdict};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, div,
-    list, prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, Entity, ExternalPaths, Focusable as _, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled, Window, div, list, prelude::FluentBuilder as _, px,
 };
 
 use crate::ui::{
@@ -27,7 +27,9 @@ use super::{
     display::{branch_chip, comment_count, item_color, item_icon, item_state_label, when},
     label_color,
     merge::{MERGE_METHODS, behind_note, conflict_note},
-    merge_blockers, merge_options, timeline_order,
+    merge_blockers, merge_options,
+    rows::{Row, focused_of},
+    timeline_order,
 };
 
 /// The space around the detail pane's content.
@@ -140,7 +142,7 @@ impl HostedView {
     /// The selected item's detail pane: its description and actions, then
     /// its conversation, commits or files. Only the rows on screen are
     /// built and laid out: see [`DetailRow`].
-    pub fn render_detail(view: &Entity<Self>, cx: &mut App) -> AnyElement {
+    pub fn render_detail(view: &Entity<Self>, window: &Window, cx: &mut App) -> AnyElement {
         let this = view.read(cx);
         let Some(item) = this.selected() else {
             let theme = UiTheme::read(cx);
@@ -163,8 +165,9 @@ impl HostedView {
         } else {
             DetailSection::Conversation
         };
-        let rows = Rc::new(this.detail_rows(number, section));
+        let rows = this.detail_rows(number, section, window, cx);
         let state = this.detail_list.show((number, section), &rows);
+        let rows: Rc<Vec<DetailRow>> = Rc::new(rows.into_iter().map(|row| row.row).collect());
         let last = rows.len().saturating_sub(1);
         let row_view = view.clone();
         let body = list(state, move |ix, _, cx| {
@@ -229,35 +232,126 @@ impl HostedView {
         (self.detail_list.top(), self.detail_list.len())
     }
 
+    /// How far the first row of the detail pane on screen is scrolled
+    /// past the pane's top.
+    #[cfg(test)]
+    pub(crate) fn detail_offset(&self) -> f32 {
+        self.detail_list.top_offset()
+    }
+
+    /// Scrolls the detail pane to `offset` into its row `row`.
+    #[cfg(test)]
+    pub(crate) fn scroll_detail_to(&self, row: usize, offset: f32) {
+        self.detail_list.scroll_to(row, offset);
+    }
+
+    /// Whether row `at` of the detail pane is kept built, even out of
+    /// view, for the input `focus` while it has the keyboard.
+    #[cfg(test)]
+    pub(crate) fn detail_row_holds(&self, at: usize, focus: &gpui_kit::FocusHandle) -> bool {
+        self.detail_list.holds_focus(at, focus)
+    }
+
     /// The rows of the detail pane for item `number` showing `section`,
-    /// top to bottom.
-    fn detail_rows(&self, number: u64, section: DetailSection) -> Vec<DetailRow> {
-        let mut rows = vec![DetailRow::Top];
+    /// top to bottom. Each says which thing it is (a comment by the
+    /// host's id, not its place), so the pane stays where it is as rows
+    /// come and go above it; what its height follows from, so one that
+    /// changed off screen is measured again; and the input it holds, so
+    /// typing reaches a box that's scrolled out of view.
+    fn detail_rows(
+        &self,
+        number: u64,
+        section: DetailSection,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<Row<DetailRow>> {
+        // The top's height follows from most of what's read, as do the
+        // few rows that stand alone, so they're measured again whenever
+        // they're near the screen.
+        let mut top = Vec::new();
+        if let Some(editing) = self.editing.as_ref().filter(|e| e.number == number) {
+            top.extend([
+                editing.title.focus_handle(cx),
+                editing.body.focus_handle(cx),
+                editing.new_label.focus_handle(cx),
+            ]);
+        }
+        if let Some(message) = self.merge_message.as_ref().filter(|m| m.number == number) {
+            top.extend([
+                message.title.focus_handle(cx),
+                message.body.focus_handle(cx),
+            ]);
+        }
+        if let Some(dismissing) = self.dismissing.as_ref().filter(|d| d.number == number) {
+            top.push(dismissing.message.focus_handle(cx));
+        }
+        let mut rows = vec![
+            Row::new(DetailRow::Top, "top")
+                .restless()
+                .focusable(focused_of(top, window)),
+        ];
         match section {
             DetailSection::Conversation => {
                 match self.conversation(number) {
                     Some(Conversation::Loaded(comments))
                         if !(comments.is_empty() && self.events(number).is_empty()) =>
                     {
-                        rows.extend(
-                            timeline_order(comments, self.events(number))
-                                .into_iter()
-                                .map(|at| match at {
-                                    EntryAt::Comment(i) => DetailRow::Comment(i),
-                                    EntryAt::Event(i) => DetailRow::Event(i),
-                                }),
-                        );
+                        let events = self.events(number);
+                        let edited = self.comment_edit.as_ref().filter(|(n, ..)| *n == number);
+                        let confirming = self.confirming_delete_comment();
+                        rows.extend(timeline_order(comments, events).into_iter().map(|at| {
+                            match at {
+                                EntryAt::Comment(i) => {
+                                    let comment = &comments[i];
+                                    let editor = edited
+                                        .filter(|(_, id, _)| *id == comment.id)
+                                        .map(|(.., editor)| editor.focus_handle(cx));
+                                    let row = if comment.id.is_empty() {
+                                        Row::new(DetailRow::Comment(i), ("comment at", i))
+                                    } else {
+                                        Row::new(DetailRow::Comment(i), ("comment", &comment.id))
+                                    };
+                                    // A body of another length wraps
+                                    // to other lines; one of the same
+                                    // length all but never does, and
+                                    // reading every body on every
+                                    // frame would cost more than a
+                                    // rare stale height.
+                                    row.stamped((
+                                        comment.body.len(),
+                                        comment.reactions.len(),
+                                        editor.is_some(),
+                                        confirming == Some(comment.id.as_str()),
+                                    ))
+                                    .focusable(editor)
+                                }
+                                EntryAt::Event(i) => {
+                                    let event = &events[i];
+                                    Row::new(
+                                        DetailRow::Event(i),
+                                        (
+                                            "event",
+                                            &event.created_at,
+                                            &event.actor,
+                                            std::mem::discriminant(&event.kind),
+                                        ),
+                                    )
+                                }
+                            }
+                        }));
                     }
-                    _ => rows.push(DetailRow::ConversationStatus),
+                    _ => rows.push(Row::new(DetailRow::ConversationStatus, "status").restless()),
                 }
-                rows.push(DetailRow::Reply);
+                rows.push(
+                    Row::new(DetailRow::Reply, "reply")
+                        .restless()
+                        .focusable(self.composer.as_ref().map(|c| c.focus_handle(cx))),
+                );
             }
-            DetailSection::Commits => rows.push(DetailRow::Commits),
+            DetailSection::Commits => rows.push(Row::new(DetailRow::Commits, "commits").restless()),
             DetailSection::Files => {
-                rows.push(DetailRow::FilesHead);
-                for (i, parts) in self.file_parts(number).into_iter().enumerate() {
-                    rows.extend((0..parts).map(|part| DetailRow::File(i, part)));
-                }
+                rows.push(Row::new(DetailRow::FilesHead, "files").restless());
+                rows.extend(self.file_rows(number, window, cx));
             }
         }
         rows

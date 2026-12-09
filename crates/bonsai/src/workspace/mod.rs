@@ -4745,7 +4745,7 @@ impl Workspace {
             .child(body)
     }
 
-    fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_detail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = UiTheme::read(cx);
         div()
             .size_full()
@@ -4753,7 +4753,7 @@ impl Workspace {
             .border_color(theme.colors.border)
             .bg(theme.colors.background)
             .map(|this| match self.hosted_view() {
-                Some(view) => this.child(HostedView::render_detail(&view, cx)),
+                Some(view) => this.child(HostedView::render_detail(&view, window, cx)),
                 None if self.section == Section::Insights => match self.tabs.get(self.active) {
                     Some(tab) => this.child(InsightsView::render_detail(&tab.insights, cx)),
                     None => this,
@@ -5596,7 +5596,7 @@ impl Render for Workspace {
                     Some(host) => self.render_connect(host, cx).into_any_element(),
                     None => self.render_list(snapshot, error, cx).into_any_element(),
                 };
-                let detail = self.render_detail(cx);
+                let detail = self.render_detail(window, cx);
                 // The activity log lays out its own list and detail.
                 let panes = if activity {
                     div().size_full().child(list).into_any_element()

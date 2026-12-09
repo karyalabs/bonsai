@@ -230,17 +230,45 @@ the pull request. Check real frames on a Mac as for History, above.
   when it scrolls into view.
 - **A file's diff is a row for every 40 lines.** A file shows up to 400
   lines, so a file a row would still build 400 to 800 lines a frame; in
-  parts it builds about 80. The parts join into one bordered box. Each
-  part walks the lines before it only to know which comments they hold,
-  so a comment is placed once, as before.
+  parts it builds about 80. The parts join into one bordered box. Which
+  line each comment shows under is worked out over the whole diff
+  (`lines::comment_rows`), so every part agrees and a comment is placed
+  once, as before.
 - **The list of pull requests or issues is a list too**, with Load More
   as its last row. A page appended keeps the scroll position and the
   heights already measured.
 - **Rows stay in step by comparing.** `hosted::rows::Rows` keeps what the
-  list last showed. Another pull request or section starts from the top;
-  the same one with other rows (a new comment, a file marked viewed,
-  which folds to one row) replaces only the rows between those that stayed
-  the same, so the pane stays where it's scrolled to.
+  list last showed. Another pull request or section starts from the top.
+  The same one stays where it's scrolled to, whatever a read brought:
+  each row says which thing it is (a comment by the host's id, a file by
+  its path, a pull request by its number), so rows that came or went
+  above are counted out and the row at the top of the pane stays there.
+  At its very top, the list shows what comes first instead.
+- **A row that changed off screen is measured again.** GPUI measures the
+  rows on screen every frame but trusts the heights of those it measured
+  before. Each row carries a stamp of what its height follows from (a
+  comment's length and reactions, a file's diff and its line comments);
+  when the stamp differs, the row is measured again in place. The few
+  rows that follow from too much to stamp (the top, the reply box, the
+  review bar) are measured again whenever they're within 300 px of the
+  screen. A comment's stamp is its length, not its text: reading every
+  body on every frame would cost more than the rare edit that keeps the
+  length and changes the wrapping, which is put right once it's on
+  screen.
+- **A row with the keyboard is kept built.** Each row tells the list
+  which input it holds (the reply box, a comment's editor, the box under
+  a diff line, the title and description being edited), and GPUI builds
+  the row whose input has the keyboard even when it's out of view, so
+  what's typed reaches it.
+- **A comment's Markdown is parsed again when it scrolls back.** GPUI
+  Kit's text view keeps its parsed text and selection in state keyed to
+  the element, which the window drops once a frame doesn't draw it.
+  Keeping it would mean holding a text state for every comment and
+  building the view from that state, which gpuicn's `markdown` doesn't
+  take: its typography would have to be copied here, and a long
+  conversation would hold every parsed body. Parsing is inside the frame
+  figures above, so it was left. What it costs the reader: a selection in
+  a comment is lost once the comment is 300 px off screen.
 - **A conversation's order reads each time once.** Sorting comments and
   events parsed two timestamps for every comparison; it now parses each
   once (`sort_by_cached_key`).
@@ -250,8 +278,8 @@ the pull request. Check real frames on a Mac as for History, above.
 
 What this changes for the reader: opening another pull request or
 section starts at the top (the old box kept the last one's scroll
-offset), and a comment box scrolled out of view isn't drawn until it's
-scrolled back; what was typed in it is kept.
+offset), and a pull request selected from elsewhere (a `#12` in a
+comment, the inbox) has its row in the list scrolled into view.
 
 ## Known limits
 

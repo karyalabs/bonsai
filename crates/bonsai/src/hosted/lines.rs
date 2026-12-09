@@ -67,6 +67,46 @@ pub(super) const PATCH_LINES: usize = 400;
 /// long diff costs.
 pub(super) const FILE_CHUNK: usize = 40;
 
+/// The row of a file's diff each of `comments` shows under: the first
+/// that is its line, on its side. `numbers` are the line numbers of the
+/// rows shown. `None` for a comment on a line the rows don't hold, which
+/// shows under them all.
+pub(super) fn comment_rows(
+    patch: &str,
+    numbers: &[(Option<u32>, Option<u32>)],
+    comments: &[&LineComment],
+) -> Vec<Option<usize>> {
+    let mut rows = vec![None; comments.len()];
+    if comments.is_empty() {
+        return rows;
+    }
+    for (row, (line, &(old, new))) in patch.lines().zip(numbers).enumerate() {
+        if line.starts_with("@@") {
+            continue;
+        }
+        let removed = line.starts_with('-');
+        for (comment, at) in comments.iter().zip(&mut rows) {
+            let here = match (comment.line, comment.old_line) {
+                (Some(n), _) => new == Some(n) && !removed,
+                (None, Some(n)) => old == Some(n) && removed,
+                (None, None) => false,
+            };
+            if here && at.is_none() {
+                *at = Some(row);
+            }
+        }
+    }
+    rows
+}
+
+/// Which of a file's `parts` rows of the detail pane holds row `row` of
+/// its diff, or what shows under the whole diff for `None`: the last
+/// part draws whatever is left.
+pub(super) fn part_of(row: Option<usize>, parts: usize) -> usize {
+    let last = parts.saturating_sub(1);
+    row.map_or(last, |row| (row / FILE_CHUNK).min(last))
+}
+
 /// The comment target for rows `anchor` to `head` of a file's diff, in
 /// either order, and the first and last rows it covers. The rows stay in
 /// the anchor's hunk, and lines that aren't in the file (`@@` headers)
@@ -335,6 +375,85 @@ mod tests {
     use bonsai_providers::{Comment, FileChange, Person};
 
     use super::*;
+
+    #[test]
+    fn places_each_comment_once_whichever_part_draws_it() {
+        use std::fmt::Write as _;
+        // 100 rows: the header, 59 added lines, a second hunk's header,
+        // then a line removed, one kept and 37 added.
+        let mut patch = "@@ -1,0 +1,59 @@".to_owned();
+        for n in 1..60 {
+            let _ = write!(patch, "\n+line {n}");
+        }
+        patch.push_str("\n@@ -70,2 +80,38 @@\n-gone\n kept");
+        for n in 0..37 {
+            let _ = write!(patch, "\n+more {n}");
+        }
+        let numbers = line_numbers(&patch);
+        assert_eq!(numbers.len(), 100);
+        let on = |line: Option<u32>, old_line: Option<u32>| LineComment {
+            path: "a.rs".into(),
+            line,
+            old_line,
+            start_line: None,
+            old_start_line: None,
+            comment: Comment {
+                id: "1".into(),
+                author: Person::default(),
+                body: String::new(),
+                created_at: String::new(),
+                reactions: Vec::new(),
+            },
+            thread: "1".into(),
+            resolved: false,
+        };
+        let comments = [
+            // The last line of the first part, the first of the second.
+            on(Some(39), None),
+            on(Some(40), None),
+            // A reply on the same line shows with it.
+            on(Some(40), None),
+            // The removed line 70, and the kept line, which is old 71
+            // and new 80: a comment on new 80 isn't put on old 70.
+            on(None, Some(70)),
+            on(Some(80), None),
+            // A comment on several lines shows under its last.
+            LineComment {
+                start_line: Some(38),
+                ..on(Some(81), None)
+            },
+            // Lines the diff doesn't hold, and no line at all.
+            on(Some(500), None),
+            on(None, Some(71)),
+            on(None, None),
+        ];
+        let comments: Vec<&LineComment> = comments.iter().collect();
+        let rows = comment_rows(&patch, &numbers, &comments);
+        assert_eq!(
+            rows,
+            [
+                Some(39),
+                Some(40),
+                Some(40),
+                Some(61),
+                Some(62),
+                Some(63),
+                None,
+                None,
+                None
+            ]
+        );
+        let parts: Vec<usize> = rows.iter().map(|row| part_of(*row, 3)).collect();
+        assert_eq!(parts, [0, 1, 1, 1, 1, 1, 2, 2, 2]);
+        // Only the rows shown are looked at: with the first 50, the rest
+        // go under the diff.
+        let rows = comment_rows(&patch, &numbers[..50], &comments);
+        assert_eq!(rows[..4], [Some(39), Some(40), Some(40), None]);
+        // A file drawn as one part (viewed, or short) holds them all.
+        assert_eq!(part_of(Some(90), 1), 0);
+        assert_eq!(part_of(None, 0), 0);
+        assert_eq!(comment_rows(&patch, &numbers, &[]), []);
+    }
 
     #[test]
     fn keeps_a_no_newline_note_whole() {

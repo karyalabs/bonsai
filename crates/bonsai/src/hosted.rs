@@ -518,9 +518,11 @@ pub struct HostedView {
     picking_lines: bool,
     /// The rows of the list of items, of which only those on screen are
     /// drawn.
-    item_rows: rows::Rows<(), list::ItemRow>,
+    item_rows: rows::Rows<()>,
+    /// The selected item whose row the list last scrolled into view.
+    revealed: std::cell::Cell<Option<u64>>,
     /// The rows of the detail pane, for the item and section it shows.
-    detail_list: rows::Rows<(u64, DetailSection), detail::DetailRow>,
+    detail_list: rows::Rows<(u64, DetailSection)>,
     /// Comments on the lines picked, from a right click on them.
     line_menu: Entity<MenuState>,
     /// The line comment thread being replied to.
@@ -834,6 +836,7 @@ impl HostedView {
             line_selection: None,
             picking_lines: false,
             item_rows: rows::Rows::new(),
+            revealed: std::cell::Cell::new(None),
             detail_list: rows::Rows::new(),
             line_menu,
             reply_thread: None,

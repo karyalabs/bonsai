@@ -2,12 +2,14 @@
 //! each, marking files viewed, comparing since the last review, and
 //! drawing the Files section.
 
+use std::collections::HashMap;
+
 use bonsai_providers::{ChangedFile, FileChange, LineComment};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -16,9 +18,12 @@ use crate::{
 };
 
 use super::{
-    Availability, DetailSection, HostedEvent, HostedView, fresh, line_text,
-    lines::{FILE_CHUNK, FileFacts, PATCH_LINES},
+    Availability, DetailSection, HostedEvent, HostedView,
+    detail::DetailRow,
+    fresh, line_text,
+    lines::{FILE_CHUNK, FileFacts, PATCH_LINES, comment_rows, part_of},
     parse_time,
+    rows::{Row, focused_of, hash_of},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -443,29 +448,28 @@ impl HostedView {
         list.into_any_element()
     }
 
-    /// How many rows of the detail pane each changed file of pull request
-    /// `number` takes: one for a viewed file or one with no diff, else
-    /// one for every [`FILE_CHUNK`] lines shown.
-    pub(super) fn file_parts(&self, number: u64) -> Vec<usize> {
+    /// The rows of the detail pane the changed files of pull request
+    /// `number` take: one for a viewed file or one with no diff, else
+    /// one for every [`FILE_CHUNK`] lines shown. Each is the file's by
+    /// its path, is measured again when what's under its lines changes,
+    /// and holds the comment box that's open in it.
+    pub(super) fn file_rows(&self, number: u64, window: &Window, cx: &App) -> Vec<Row<DetailRow>> {
         let Some(Files::Loaded(files)) = self.files(number) else {
             return Vec::new();
         };
         let key = self.viewed_key(number);
-        let known = self
-            .file_facts
-            .get(&number)
-            .filter(|facts| facts.len() == files.len());
-        files
+        let worked_out;
+        let facts = match self.file_facts.get(&number) {
+            Some(facts) if facts.len() == files.len() => facts.as_slice(),
+            _ => {
+                worked_out = files.iter().map(FileFacts::new).collect::<Vec<_>>();
+                worked_out.as_slice()
+            }
+        };
+        let parts: Vec<usize> = files
             .iter()
-            .enumerate()
-            .map(|(i, file)| {
-                let worked_out;
-                let facts = if let Some(facts) = known {
-                    &facts[i]
-                } else {
-                    worked_out = FileFacts::new(file);
-                    &worked_out
-                };
+            .zip(facts)
+            .map(|(file, facts)| {
                 let viewed = key.as_ref().is_some_and(|key| {
                     self.progress
                         .is_viewed_at(key, number, &file.path, &facts.mark)
@@ -476,7 +480,107 @@ impl HostedView {
                     facts.numbers.len().div_ceil(FILE_CHUNK).max(1)
                 }
             })
-            .collect()
+            .collect();
+        // What a file's comments add to its height: how many, how long,
+        // how many folded as resolved.
+        let mut commented: HashMap<&str, (usize, usize, usize)> = HashMap::new();
+        for comment in self.line_comments(number) {
+            let (count, length, resolved) = commented.entry(comment.path.as_str()).or_default();
+            *count += 1;
+            *length += comment.comment.body.len();
+            *resolved += usize::from(comment.resolved);
+        }
+        // What's open under the lines, wherever it is: boxes come and go
+        // with it, in rows that are on screen or soon measured anyway.
+        let open = hash_of((
+            self.line_target.as_ref().filter(|(n, _)| *n == number),
+            self.reply_thread.as_ref().filter(|(n, _)| *n == number),
+            self.comment_edit.as_ref().map(|(_, id, _)| id),
+            self.confirm_delete_comment.as_ref(),
+            self.expanded_threads.len(),
+            self.drafts(number).len(),
+            self.picking_lines,
+        ));
+        let inputs = self.file_inputs(number, files, facts, &parts, cx);
+        let mut rows = Vec::with_capacity(parts.iter().sum());
+        for (i, ((file, facts), &parts)) in files.iter().zip(facts).zip(&parts).enumerate() {
+            let id = hash_of(&file.path);
+            let stamp = hash_of((
+                &facts.mark,
+                facts.lines,
+                commented.get(file.path.as_str()),
+                open,
+            ));
+            for part in 0..parts {
+                let held = inputs
+                    .iter()
+                    .filter(|(file, at, _)| (*file, *at) == (i, part))
+                    .map(|(_, _, input)| input.clone());
+                rows.push(
+                    Row::new(DetailRow::File(i, part), ("file", id, part))
+                        .stamped(stamp)
+                        .focusable(focused_of(held, window)),
+                );
+            }
+        }
+        rows
+    }
+
+    /// The inputs open under the lines of pull request `number`'s files,
+    /// each with the file and the part of it that holds it: the box for
+    /// a new line comment or a reply, and a line comment being edited.
+    fn file_inputs(
+        &self,
+        number: u64,
+        files: &[ChangedFile],
+        facts: &[FileFacts],
+        parts: &[usize],
+        cx: &App,
+    ) -> Vec<(usize, usize, FocusHandle)> {
+        let mut inputs = Vec::new();
+        let file_at = |path: &str| files.iter().position(|file| file.path == path);
+        // The part of its file a line comment shows in.
+        let comment_at = |found: &dyn Fn(&LineComment) -> bool| {
+            let comment = self.line_comments(number).iter().find(|c| found(c))?;
+            let i = file_at(&comment.path)?;
+            let on_file: Vec<&LineComment> = self
+                .line_comments(number)
+                .iter()
+                .filter(|c| c.path == comment.path)
+                .collect();
+            let at = on_file.iter().position(|c| std::ptr::eq(*c, comment))?;
+            let row = comment_rows(files[i].patch.as_deref()?, &facts[i].numbers, &on_file)[at];
+            Some((i, part_of(row, parts[i])))
+        };
+        if let Some(composer) = &self.line_composer {
+            let under_line = self
+                .line_target
+                .as_ref()
+                .filter(|(n, _)| *n == number)
+                .and_then(|(_, target)| {
+                    let i = file_at(&target.path)?;
+                    let row = facts[i]
+                        .numbers
+                        .iter()
+                        .position(|at| *at == (target.old_line, target.new_line))?;
+                    Some((i, part_of(Some(row), parts[i])))
+                });
+            let under_thread = self
+                .reply_thread
+                .as_ref()
+                .filter(|(n, _)| *n == number)
+                .and_then(|(_, thread)| comment_at(&|c| c.thread == *thread));
+            if let Some((i, part)) = under_line.or(under_thread) {
+                inputs.push((i, part, composer.focus_handle(cx)));
+            }
+        }
+        if let Some((n, id, editor)) = &self.comment_edit
+            && *n == number
+            && let Some((i, part)) = comment_at(&|c| c.comment.id == *id)
+        {
+            inputs.push((i, part, editor.focus_handle(cx)));
+        }
+        inputs
     }
 
     /// Part `part` of the changed file at `i` of pull request `number`:
@@ -644,7 +748,12 @@ impl HostedView {
             .iter()
             .filter(|comment| comment.path == file.path)
             .collect();
-        let mut placed = vec![false; comments.len()];
+        // Where each comment shows is worked out over the whole diff, so
+        // that every part agrees and each comment shows once.
+        let placed = file.patch.as_deref().map_or_else(
+            || vec![None; comments.len()],
+            |patch| comment_rows(patch, &facts.numbers, &comments),
+        );
         let body = match &file.patch {
             Some(patch) => {
                 let mut lines = div()
@@ -657,37 +766,29 @@ impl HostedView {
                 let total = facts.lines;
                 let numbers = facts.numbers.iter().copied();
                 let picked = this.selected_rows(number, &file.path);
-                let rows = patch.lines().zip(numbers).take(PATCH_LINES).enumerate();
+                // Only this part's lines are walked.
+                let rows = patch
+                    .lines()
+                    .zip(numbers)
+                    .take(PATCH_LINES)
+                    .enumerate()
+                    .skip(drawn.start)
+                    .take_while(|(row, _)| *row < drawn.end);
                 for (row, (line, (old, new))) in rows {
-                    if row >= drawn.end {
-                        break;
-                    }
-                    let is_drawn = drawn.contains(&row);
                     // Hunk headers read as noise: like History's diff,
                     // a hairline between hunks stands in for them.
                     if line.starts_with("@@") {
-                        if row > 0 && is_drawn {
+                        if row > 0 {
                             lines = lines.child(div().my(px(4.)).h(px(1.)).w_full().bg(c.border));
                         }
                         continue;
                     }
-                    let mut here = Vec::new();
-                    for (k, comment) in comments.iter().enumerate() {
-                        let matches = match (comment.line, comment.old_line) {
-                            (Some(n), _) => new == Some(n) && !line.starts_with('-'),
-                            (None, Some(n)) => old == Some(n) && line.starts_with('-'),
-                            (None, None) => false,
-                        };
-                        if matches && !placed[k] {
-                            placed[k] = true;
-                            here.push(*comment);
-                        }
-                    }
-                    // Lines of earlier parts only say which comments
-                    // they hold, so that none is shown twice.
-                    if !is_drawn {
-                        continue;
-                    }
+                    let here: Vec<&LineComment> = comments
+                        .iter()
+                        .zip(&placed)
+                        .filter(|(_, at)| **at == Some(row))
+                        .map(|(comment, _)| *comment)
+                        .collect();
                     let commentable = old.is_some() || new.is_some();
                     let open_here = this.line_target.as_ref().is_some_and(|(n, t)| {
                         *n == number
@@ -795,10 +896,10 @@ impl HostedView {
         let unplaced: Vec<&LineComment> = comments
             .iter()
             .zip(&placed)
-            .filter(|(_, placed)| !**placed)
+            .filter(|(_, at)| at.is_none())
             .map(|(c, _)| *c)
             .collect();
-        // The last part has been through every line, so it knows.
+        // Comments on lines the diff shown doesn't hold go under it.
         let leftovers = (last && !unplaced.is_empty()).then(|| {
             let mut rest = div()
                 .flex()

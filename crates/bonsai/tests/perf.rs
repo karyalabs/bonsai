@@ -674,7 +674,7 @@ mod screens {
     }
 
     impl Render for Screen {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
                 .flex()
@@ -684,7 +684,7 @@ mod screens {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .child(HostedView::render_detail(&self.hosted, cx)),
+                        .child(HostedView::render_detail(&self.hosted, window, cx)),
                 )
         }
     }

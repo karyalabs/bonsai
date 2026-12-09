@@ -30,6 +30,7 @@ use super::{
     actions::ForkState,
     display::{comment_count, item_color, item_icon, state_icon, when},
     host_name,
+    rows::Row,
 };
 
 /// A page of the list, and where the next one starts.
@@ -129,6 +130,26 @@ impl HostedView {
     #[must_use]
     pub fn list_scroll(&self) -> (usize, usize) {
         (self.item_rows.top(), self.item_rows.len())
+    }
+
+    /// How far the first row of the list on screen is scrolled past the
+    /// list's top.
+    #[cfg(test)]
+    pub(crate) fn list_offset(&self) -> f32 {
+        self.item_rows.top_offset()
+    }
+
+    /// Scrolls the list to `offset` into its row `row`.
+    #[cfg(test)]
+    pub(crate) fn scroll_list_to(&self, row: usize, offset: f32) {
+        self.item_rows.scroll_to(row, offset);
+    }
+
+    /// Whether row `row` of the list was laid out within the list's
+    /// bounds when it was last drawn.
+    #[cfg(test)]
+    pub(crate) fn list_shows(&self, row: usize) -> bool {
+        self.item_rows.shows(row)
     }
 
     /// The loaded items the list shows under the current filter.
@@ -895,16 +916,36 @@ impl Render for HostedView {
                 (_, HostedKind::Issues) => "You didn't open any of these.",
             },
         );
-        let mut rows: Vec<ItemRow> = self
+        // Each row is its item's by number, so the list stays where it's
+        // scrolled to as a read brings other items above.
+        let mut rows: Vec<Row<ItemRow>> = self
             .list
             .shown
             .iter()
-            .map(|&i| ItemRow::Item(self.items[i].number))
+            .map(|&i| {
+                let number = self.items[i].number;
+                Row::new(ItemRow::Item(number), ("item", number))
+            })
             .collect();
         // What follows the items: that none are shown, and Load More.
-        rows.extend(nothing_shown.map(|_| ItemRow::NothingShown));
-        rows.extend(self.can_load_more().then_some(ItemRow::LoadMore));
+        rows.extend(nothing_shown.map(|_| Row::new(ItemRow::NothingShown, "nothing shown")));
+        rows.extend(
+            self.can_load_more()
+                .then(|| Row::new(ItemRow::LoadMore, "load more")),
+        );
         let state = self.item_rows.show((), &rows);
+        let rows: Vec<ItemRow> = rows.into_iter().map(|row| row.row).collect();
+        // An item selected from elsewhere (a `#12` in a comment, the
+        // inbox) may be far down the list: its row scrolls into view,
+        // once it is listed. A click is on a row that already shows.
+        if self.revealed.get() != self.selected
+            && let Some(at) = self
+                .selected
+                .and_then(|number| rows.iter().position(|row| *row == ItemRow::Item(number)))
+        {
+            self.item_rows.reveal(at);
+            self.revealed.set(self.selected);
+        }
         let view = cx.entity();
         let muted = c.muted_foreground;
         let rows = gpui_kit::list(state, move |ix, _, cx| {

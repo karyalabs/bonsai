@@ -32,7 +32,7 @@ pub(super) struct Seen {
 /// Answers GETs from `routes` (the longest key the URL contains), with an
 /// `ETag` of the body, and 304 when the request names that `ETag`.
 pub(super) struct Host {
-    routes: Vec<(&'static str, String)>,
+    routes: Mutex<Vec<(&'static str, String)>>,
     /// Paths answered 500 the next time they're asked for.
     failing: Mutex<Vec<&'static str>>,
     seen: Mutex<Vec<Seen>>,
@@ -41,10 +41,19 @@ pub(super) struct Host {
 impl Host {
     pub(super) fn new(routes: Vec<(&'static str, String)>) -> Arc<Self> {
         Arc::new(Self {
-            routes,
+            routes: Mutex::new(routes),
             failing: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Answers `key` with `body` from now on.
+    pub(super) fn set(&self, key: &'static str, body: String) {
+        let mut routes = self.routes.lock().unwrap();
+        match routes.iter_mut().find(|(route, _)| *route == key) {
+            Some(route) => route.1 = body,
+            None => routes.push((key, body)),
+        }
     }
 
     /// Answers the next request whose path ends with `path` with an error.
@@ -64,6 +73,8 @@ impl HttpClient for Host {
         // is the end of the path.
         let body = self
             .routes
+            .lock()
+            .unwrap()
             .iter()
             .find(|(key, _)| {
                 if key.ends_with('?') {

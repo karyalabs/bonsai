@@ -664,7 +664,13 @@ impl HostedView {
         } else {
             card = card.child(Self::rich_text(
                 view,
-                SharedString::from(format!("hosted.comment.{number}.{index}")),
+                // By the host's id, so what the text keeps (a selection)
+                // stays with its comment as others come and go above.
+                SharedString::from(if comment.id.is_empty() {
+                    format!("hosted.comment.{number}.{index}")
+                } else {
+                    format!("hosted.comment.{number}.id.{}", comment.id)
+                }),
                 &comment.body,
                 cx,
             ));
