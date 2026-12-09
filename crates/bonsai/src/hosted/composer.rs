@@ -119,6 +119,10 @@ impl HostedView {
             });
             cx.subscribe(&comment_box, |this, comment_box, event, cx| match event {
                 ComposerEvent::Autocomplete { trigger, query } => {
+                    if *trigger == '@' {
+                        // Offers who can be assigned too, once read.
+                        this.load_assignee_choices(cx);
+                    }
                     let suggestions = this.suggestions(*trigger, query);
                     comment_box.update(cx, |state, cx| state.set_suggestions(suggestions, cx));
                 }

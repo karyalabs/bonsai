@@ -3556,7 +3556,12 @@ impl Workspace {
             return Some(view);
         }
         let env = self.hosted_env();
-        let view = cx.new(|cx| HostedView::new(kind, model, env, cx));
+        let branch_pull = self.tabs[active].branch_pull.clone();
+        let view = cx.new(|cx| {
+            let mut view = HostedView::new(kind, model, env, cx);
+            view.set_branch_pull(branch_pull);
+            view
+        });
         let events = cx.subscribe(&view, |this, source, event: &HostedEvent, cx| match event {
             HostedEvent::ManageAccounts => {
                 this.sheet_request = Some(SheetRequest::Accounts);

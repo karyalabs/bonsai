@@ -20,6 +20,7 @@ use gpui_kit::{AppContext as _, Context, Entity, EventEmitter, SharedString, Tas
 
 use crate::{
     accounts::{Accounts, Connected, account_provider},
+    branch_pull::BranchPull,
     pending_comments::{HeldComment, Unsent},
     repository::{RepositoryEvent, RepositoryModel},
     review_progress::ReviewProgress,
@@ -438,6 +439,9 @@ pub struct HostedView {
     code_owners_reads: u64,
     /// The count `code_owners` was read, or is being read, for.
     code_owners_for: Option<u64>,
+    /// The pull request whose reviewer menu last opened: its changed
+    /// files are read for `CODEOWNERS` to say who should review.
+    owners_wanted: Option<u64>,
     /// Counts clicks on a pull request's commits, so only the newest one
     /// opens, and only while its pull request's commits are still shown.
     opening_commit: u64,
@@ -640,6 +644,9 @@ pub struct HostedView {
     replies_menu: Entity<MenuState>,
     /// Searching the host from the filter.
     host_search: search::HostSearch,
+    /// The repository's branch badges, which read the open pull requests
+    /// too: the list first opens on a page they read under a minute ago.
+    branch_pull: Option<Entity<BranchPull>>,
 }
 
 impl EventEmitter<HostedEvent> for HostedView {}
@@ -656,6 +663,41 @@ impl HostedView {
         let assignees_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let milestone_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let base_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
+        // What a menu offers is read when it first opens, and kept. Only
+        // as it opens: a read that failed isn't tried again while it shows.
+        cx.observe(&reviewers_menu, {
+            let mut was_open = false;
+            move |this: &mut Self, menu, cx| {
+                let open = menu.read(cx).is_open();
+                if open && !was_open {
+                    this.load_reviewer_choices(cx);
+                }
+                was_open = open;
+            }
+        })
+        .detach();
+        cx.observe(&assignees_menu, {
+            let mut was_open = false;
+            move |this: &mut Self, menu, cx| {
+                let open = menu.read(cx).is_open();
+                if open && !was_open {
+                    this.load_assignee_choices(cx);
+                }
+                was_open = open;
+            }
+        })
+        .detach();
+        cx.observe(&milestone_menu, {
+            let mut was_open = false;
+            move |this: &mut Self, menu, cx| {
+                let open = menu.read(cx).is_open();
+                if open && !was_open {
+                    this.load_milestone_choices(cx);
+                }
+                was_open = open;
+            }
+        })
+        .detach();
         // A comment still being written is kept as the view or the app
         // goes, without waiting for typing to pause.
         cx.on_release(|this: &mut Self, cx| this.keep_written(cx))
@@ -723,6 +765,7 @@ impl HostedView {
             code_owners: None,
             code_owners_reads: 0,
             code_owners_for: None,
+            owners_wanted: None,
             opening_commit: 0,
             checks: std::collections::HashMap::new(),
             readiness: std::collections::HashMap::new(),
@@ -814,7 +857,14 @@ impl HostedView {
             saved_replies,
             replies_menu,
             host_search: search::HostSearch::default(),
+            branch_pull: None,
         }
+    }
+
+    /// Has the list of pull requests first open on the page the branch
+    /// badges read, when that was under a minute ago.
+    pub fn set_branch_pull(&mut self, branch_pull: Entity<BranchPull>) {
+        self.branch_pull = Some(branch_pull);
     }
 
     #[must_use]

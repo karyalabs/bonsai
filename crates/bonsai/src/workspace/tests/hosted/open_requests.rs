@@ -113,7 +113,8 @@ impl HttpClient for Host {
 }
 
 /// Opens Pull Requests on `remote` with `host` answering, and returns the
-/// view once its list is in.
+/// view once its list is in, with what showing Pull Requests asked for
+/// (the repository was open, its branch badges read).
 fn open_list<'a>(
     cx: &'a mut TestAppContext,
     remote: &str,
@@ -123,6 +124,7 @@ fn open_list<'a>(
     gpui_kit::Entity<HostedView>,
     &'a mut gpui_kit::VisualTestContext,
     tempfile::TempDir,
+    Vec<Seen>,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -153,11 +155,22 @@ fn open_list<'a>(
         );
         workspace.open_path(&local, true, cx).unwrap();
     });
-    cx.run_until_parked();
+    settle(cx);
+    // The branch badges read the open pull requests as the repository
+    // opened.
+    let opening = host.take();
+    assert_eq!(
+        opening
+            .iter()
+            .filter(|s| s.url.contains("/pulls?") || s.url.contains("/merge_requests?"))
+            .count(),
+        1,
+        "{opening:?}"
+    );
     cx.dispatch_action(commands::ShowPullRequests);
-    cx.run_until_parked();
+    settle(cx);
     let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
-    (view, cx, dir)
+    (view, cx, dir, host.take())
 }
 
 /// Runs everything started, drawing the window in between so what the
@@ -224,19 +237,36 @@ fn opening_a_github_pull_request(cx: &mut TestAppContext) {
         ("/repos/ada/engine", r#"{"delete_branch_on_merge":false}"#.to_owned()),
         ("/graphql", r#"{"data":{}}"#.to_owned()),
     ]);
-    let (view, cx, _dir) = open_list(cx, "https://github.com/ada/engine.git", false, &host);
-    // The list opens on #2, and with it what the repository's menus offer.
+    let (view, cx, _dir, listing) =
+        open_list(cx, "https://github.com/ada/engine.git", false, &host);
+    let api = "https://api.github.com/repos/ada/engine";
+    // The list opens on #2, on the page the branch badges just read.
+    // Thirteen before: the list again (a 304), who can be assigned, the
+    // teams and the milestones for menus that aren't open, and the files
+    // for the code owners the reviewer menu names.
     assert_eq!(
         view.read_with(cx, |view, _| view.selected_number()),
         Some(2)
     );
-    host.take();
+    assert_eq!(
+        asked(&listing, api),
+        [
+            "GET ",
+            "GET /commits/abc2/check-runs",
+            "GET /commits/abc2/status",
+            "GET /issues/2/comments",
+            "GET /issues/2/events",
+            "GET /pulls/2/requested_reviewers",
+            "GET /pulls/2/reviews",
+            "POST https://api.github.com/graphql",
+        ]
+    );
     view.update(cx, |view, cx| view.select(1, cx));
     settle(cx);
-    let api = "https://api.github.com/repos/ada/engine";
-    // Eleven before: the line comments, viewed files and your last review
-    // (the reviews a second time) were read for the Files tab, which
-    // isn't showing.
+    // Eleven at first: the line comments, viewed files and your last
+    // review (the reviews a second time) were read for the Files tab,
+    // which isn't showing; then eight, with the files for the reviewer
+    // menu.
     assert_eq!(
         asked(&host.take(), api),
         [
@@ -244,7 +274,6 @@ fn opening_a_github_pull_request(cx: &mut TestAppContext) {
             "GET /commits/abc1/status",
             "GET /issues/1/comments",
             "GET /issues/1/events",
-            "GET /pulls/1/files",
             "GET /pulls/1/requested_reviewers",
             "GET /pulls/1/reviews",
             "POST https://api.github.com/graphql",
@@ -261,9 +290,36 @@ fn opening_a_github_pull_request(cx: &mut TestAppContext) {
             "GET /issues/1/comments 304",
             "GET /issues/1/events 304",
             "GET /pulls 304",
-            "GET /pulls/1/files 304",
         ]
     );
+    // The reviewer menu reads who it offers as it opens: the people, the
+    // teams, and the files for the code owners.
+    let menu = view.read_with(cx, |view, _| view.reviewers_menu().clone());
+    cx.update(|window, cx| menu.update(cx, |menu, cx| menu.open(window, cx)));
+    settle(cx);
+    assert_eq!(
+        asked(&host.take(), api),
+        ["GET /assignees", "GET /pulls/1/files", "GET /teams"]
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.owners_of(view.selected().unwrap())),
+        ["linus"]
+    );
+    // Opened again, it has them; so has the assignees menu.
+    cx.update(|window, cx| {
+        menu.update(cx, |menu, cx| {
+            menu.close(false, window, cx);
+            menu.open(window, cx);
+        });
+    });
+    view.update(cx, HostedView::load_assignee_choices);
+    settle(cx);
+    assert_eq!(asked(&host.take(), api), Vec::<String>::new());
+    // The milestones are read for their own menu, once.
+    view.update(cx, HostedView::load_milestone_choices);
+    view.update(cx, HostedView::load_milestone_choices);
+    settle(cx);
+    assert_eq!(asked(&host.take(), api), ["GET /milestones"]);
     // The Files tab reads what it shows beside the files, which are in.
     view.update(cx, |view, cx| view.show_files(true, cx));
     settle(cx);
@@ -307,24 +363,38 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
                 .to_owned(),
         ),
     ]);
-    let (view, cx, _dir) = open_list(cx, "https://gitlab.com/ada/engine.git", true, &host);
+    let (view, cx, _dir, listing) = open_list(cx, "https://gitlab.com/ada/engine.git", true, &host);
+    let api = "https://gitlab.com/api/v4/projects/ada%2Fengine";
     assert_eq!(
         view.read_with(cx, |view, _| view.selected_number()),
         Some(5)
     );
-    host.take();
+    // Twelve before: the list again (a 304), the members and milestones
+    // for menus that aren't open, and the diffs for the code owners.
+    assert_eq!(
+        asked(&listing, api),
+        [
+            "GET /merge_requests/5",
+            "GET /merge_requests/5/approvals",
+            "GET /merge_requests/5/notes",
+            "GET /merge_requests/5/resource_label_events",
+            "GET /merge_requests/5/resource_milestone_events",
+            "GET /merge_requests/5/resource_state_events",
+            "GET /merge_requests/5/reviewers",
+            "GET /repository/commits/abc4/statuses",
+        ]
+    );
     view.update(cx, |view, cx| view.select(4, cx));
     settle(cx);
-    let api = "https://gitlab.com/api/v4/projects/ada%2Fengine";
-    // Eleven before: the merge request was read twice (for its merge
-    // and its branch setting) and the discussions for the Files tab.
+    // Eleven at first: the merge request was read twice (for its merge
+    // and its branch setting) and the discussions for the Files tab;
+    // then nine, with the diffs for the reviewer menu.
     // Both have the same head, so its statuses haven't changed.
     assert_eq!(
         asked(&host.take(), api),
         [
             "GET /merge_requests/4",
             "GET /merge_requests/4/approvals",
-            "GET /merge_requests/4/diffs",
             "GET /merge_requests/4/notes",
             "GET /merge_requests/4/resource_label_events",
             "GET /merge_requests/4/resource_milestone_events",
@@ -336,6 +406,16 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
     view.update(cx, HostedView::reload);
     settle(cx);
     let reloaded = host.take();
-    assert_eq!(reloaded.len(), 7);
+    assert_eq!(reloaded.len(), 6);
     assert!(reloaded.iter().all(|s| s.not_modified), "{reloaded:?}");
+    // The reviewer menu reads the members and the diffs as it opens.
+    view.update(cx, HostedView::load_reviewer_choices);
+    settle(cx);
+    assert_eq!(
+        asked(&host.take(), api),
+        ["GET /members/all", "GET /merge_requests/4/diffs"]
+    );
+    view.update(cx, HostedView::load_reviewer_choices);
+    settle(cx);
+    assert_eq!(asked(&host.take(), api), Vec::<String>::new());
 }

@@ -2,7 +2,7 @@
 //! with the people and milestones they offer, and drawing an item's
 //! assignees and milestone.
 
-use bonsai_providers::{Milestone, Person, Reviewer};
+use bonsai_providers::{Milestone, Person, ProviderKind, Reviewer};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AnyElement, App, Context, IntoElement, ParentElement as _, SharedString, Styled, div, px,
@@ -39,14 +39,70 @@ impl HostedView {
             .is_ok_and(|(_, _, provider)| provider.can_request_reviewers())
     }
 
+    /// The menu that asks for a review.
+    #[cfg(test)]
+    pub(crate) fn reviewers_menu(&self) -> &gpui_kit::Entity<crate::ui::menu::MenuState> {
+        &self.reviewers_menu
+    }
+
     /// Who can be asked to review, once read.
     #[must_use]
     pub fn candidates(&self) -> Option<&Candidates> {
         self.candidates.as_ref()
     }
 
-    pub(super) fn load_candidates(&mut self, cx: &mut Context<Self>) {
-        if self.candidates.is_some() || self.selected().is_none() {
+    /// The reviewer menu opened: reads who it can offer, the first time
+    /// (the people and teams, kept for the repository), and the pull
+    /// request's changed files where `CODEOWNERS` says who should review.
+    pub fn load_reviewer_choices(&mut self, cx: &mut Context<Self>) {
+        self.load_candidates(cx);
+        self.load_teams(cx);
+        if self.selected.is_some() && self.owners_wanted != self.selected {
+            self.owners_wanted = self.selected;
+            self.load_files(cx);
+        }
+    }
+
+    /// The assignees menu opened, or `@` was typed in a comment: reads
+    /// who can be assigned, the first time.
+    pub fn load_assignee_choices(&mut self, cx: &mut Context<Self>) {
+        self.load_candidates(cx);
+    }
+
+    /// The milestone menu opened: reads the milestones, the first time.
+    pub fn load_milestone_choices(&mut self, cx: &mut Context<Self>) {
+        self.load_milestones(cx);
+    }
+
+    /// Reads who can be assigned with the item where that is what names
+    /// its assignees: a host other than GitHub, which gives usernames
+    /// alone, and an assignee nothing read so far has a name for.
+    pub(super) fn load_assignee_names(&mut self, cx: &mut Context<Self>) {
+        if self.candidates.is_some() {
+            return;
+        }
+        let Some(item) = self.selected() else {
+            return;
+        };
+        if item
+            .assignees
+            .iter()
+            .all(|name| self.display_name(name).is_some())
+            || self.provider_kind() == Some(ProviderKind::GitHub)
+        {
+            return;
+        }
+        self.load_candidates(cx);
+    }
+
+    /// Reads who can be asked to review or be assigned, once for the
+    /// repository; a read that failed is tried again.
+    fn load_candidates(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.candidates,
+            Some(Candidates::Loading | Candidates::Loaded(_))
+        ) || self.selected().is_none()
+        {
             return;
         }
         let Ok((target, api, provider)) = self.session() else {
@@ -72,6 +128,10 @@ impl HostedView {
                 cx.notify();
             });
         }));
+        // The menus say they're loading.
+        self.reviewers_menu_for = None;
+        self.assignees_menu_for = None;
+        cx.notify();
     }
 
     /// The people `CODEOWNERS` names for `item`'s changed files, by
@@ -130,9 +190,9 @@ impl HostedView {
         let teams = self.team_items(&item, &this);
         let mut items: Vec<MenuItem> = if choices.is_empty() {
             let note = match &self.candidates {
-                Some(Candidates::Loading) => "Loading…",
+                None | Some(Candidates::Loading) => "Loading…",
                 Some(Candidates::Failed(_)) => "Couldn't load who can review.",
-                _ => "No one else can review this.",
+                Some(Candidates::Loaded(_)) => "No one else can review this.",
             };
             vec![heading, MenuItem::label("hosted.reviewers.none", note)]
         } else {
@@ -212,9 +272,9 @@ impl HostedView {
         let mut items = vec![heading];
         if choices.is_empty() {
             let note = match &self.candidates {
-                Some(Candidates::Loading) => "Loading…",
+                None | Some(Candidates::Loading) => "Loading…",
                 Some(Candidates::Failed(_)) => "Couldn't load who can be assigned.",
-                _ => "No one can be assigned.",
+                Some(Candidates::Loaded(_)) => "No one can be assigned.",
             };
             items.push(MenuItem::label("hosted.assignees.none", note));
         }
@@ -301,8 +361,14 @@ impl HostedView {
         self.milestones.as_ref()
     }
 
-    pub(super) fn load_milestones(&mut self, cx: &mut Context<Self>) {
-        if self.milestones.is_some() || self.selected().is_none() {
+    /// Reads the repository's open milestones, once; a read that failed
+    /// is tried again.
+    fn load_milestones(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.milestones,
+            Some(Milestones::Loading | Milestones::Loaded(_))
+        ) || self.selected().is_none()
+        {
             return;
         }
         let Ok((target, api, provider)) = self.session() else {
@@ -323,6 +389,9 @@ impl HostedView {
                 cx.notify();
             });
         }));
+        // The menu says it's loading.
+        self.milestone_menu_for = None;
+        cx.notify();
     }
 
     /// The milestones `item` can be put in: its own first when the open
@@ -356,9 +425,9 @@ impl HostedView {
         let choices = self.milestone_choices(&item);
         if choices.is_empty() {
             let note = match &self.milestones {
-                Some(Milestones::Loading) => "Loading…",
+                None | Some(Milestones::Loading) => "Loading…",
                 Some(Milestones::Failed(_)) => "Couldn't load milestones.",
-                _ => "This repository has no open milestones.",
+                Some(Milestones::Loaded(_)) => "This repository has no open milestones.",
             };
             items.push(MenuItem::label("hosted.milestone.none", note));
         }

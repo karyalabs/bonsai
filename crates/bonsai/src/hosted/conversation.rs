@@ -101,10 +101,8 @@ impl HostedView {
         self.load_readiness(cx);
         self.load_files(cx);
         self.load_commits(cx);
-        self.load_candidates(cx);
-        self.load_teams(cx);
+        self.load_assignee_names(cx);
         self.load_reviewer_states(cx);
-        self.load_milestones(cx);
         self.load_events(cx);
         let Some(number) = self.selected else {
             return;
