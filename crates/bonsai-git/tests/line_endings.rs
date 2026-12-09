@@ -65,3 +65,24 @@ fn converts_text_files_and_leaves_binaries_alone() {
             .is_err()
     );
 }
+
+#[test]
+fn explains_files_git_converts_itself_or_that_need_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.txt text=auto\n").unwrap();
+    std::fs::write(root.join("notes.txt"), b"one\r\n").unwrap();
+    std::fs::write(root.join("lf.md"), b"one\n").unwrap();
+    let error = repository
+        .set_line_endings(&[PathBuf::from("notes.txt")], LineEndings::Lf)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(".gitattributes"), "{error}");
+    assert_eq!(std::fs::read(root.join("notes.txt")).unwrap(), b"one\r\n");
+    let error = repository
+        .set_line_endings(&[PathBuf::from("lf.md")], LineEndings::Lf)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already uses LF"), "{error}");
+}

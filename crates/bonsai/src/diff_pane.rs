@@ -290,6 +290,9 @@ pub struct DiffPane {
     /// A single file's line endings before and after, when they are all
     /// that changed.
     endings_only: Option<(bonsai_git::LineEndings, bonsai_git::LineEndings)>,
+    /// Whether the person asked to see the lines of an ending-only change,
+    /// kept until another target is shown.
+    show_ending_lines: bool,
     /// The commits a submodule moved across, instead of its one-line patch.
     submodule: Option<SubmoduleMove>,
     /// A Git LFS file's pointers, instead of their text.
@@ -458,6 +461,7 @@ impl DiffPane {
             preview: None,
             mode_change: None,
             endings_only: None,
+            show_ending_lines: false,
             submodule: None,
             lfs: None,
             wrap: false,
@@ -740,6 +744,7 @@ impl DiffPane {
         self.pattern_error = None;
         // The old stash's time would show under the new one until it loads.
         self.stash_time = None;
+        self.show_ending_lines = false;
         self.target = target;
         self.title = title;
         self.rebuild_more(cx);
@@ -873,14 +878,17 @@ impl DiffPane {
                             _ => None,
                         };
                         this.endings_only = match files.as_slice() {
+                            // Hidden lines could leave only ending changes in view.
                             [file]
                                 if this.target.as_ref().and_then(single_path).is_some()
-                                    && file.status() == DiffFileStatus::Modified =>
+                                    && file.status() == DiffFileStatus::Modified
+                                    && !this.show_ending_lines
+                                    && !this.hide_blank
+                                    && this.hide_pattern.is_none() =>
                             {
                                 bonsai_git::line_ending_only_change(
                                     this.patch.as_deref().unwrap_or_default(),
                                 )
-                                .and_then(|(before, after)| before.zip(after))
                             }
                             _ => None,
                         };
@@ -3476,18 +3484,22 @@ impl Render for DiffPane {
                     LucideIcon::CornerDownLeft,
                     "Only line endings changed",
                     Some(format!(
-                        "From {} to {}. The text is the same.",
+                        "Line endings changed from {} to {}.{} Nothing else changed.",
                         endings_name(before),
-                        endings_name(after)
+                        endings_name(after),
+                        self.mode_change
+                            .as_ref()
+                            .map_or_default(|(label, _)| format!(" {label}.")),
                     )),
                     &theme,
                 )
                 .child(
                     Button::new("diff.show-ending-lines")
                         .variant(ButtonVariant::Outline)
-                        .label("Show the Lines")
+                        .label("Show Changed Lines")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.endings_only = None;
+                            this.show_ending_lines = true;
                             cx.notify();
                         })),
                 )
