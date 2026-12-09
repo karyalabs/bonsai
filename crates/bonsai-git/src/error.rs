@@ -21,6 +21,8 @@ pub enum Error {
     Failed { record: Box<CommandRecord> },
     #[error("The Git command was cancelled.")]
     Cancelled,
+    #[error("Git stopped after {} seconds without finishing.", .0.as_secs())]
+    TimedOut(std::time::Duration),
     #[error("{} is not a Git repository.", .0.display())]
     NotARepository(PathBuf),
     #[error("Bonsai could not update {}: {source}", .path.display())]

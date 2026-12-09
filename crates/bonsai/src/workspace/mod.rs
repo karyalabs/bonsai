@@ -3094,6 +3094,9 @@ impl Workspace {
             HostedEvent::ShowIssue(number) => {
                 this.show_hosted_item(Section::Issues, *number, cx);
             }
+            HostedEvent::Compare { base, head } => {
+                this.compare(base.clone(), head.clone(), cx);
+            }
             HostedEvent::ShowCommit(sha) => {
                 if let Some(history) = this.tabs.get(this.active).map(|tab| tab.history.clone()) {
                     let oid = Oid::new(sha.clone());

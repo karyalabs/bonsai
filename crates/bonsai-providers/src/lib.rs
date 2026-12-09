@@ -31,11 +31,11 @@ pub mod azure {
 pub use types::{
     Account, AnnotationLevel, AssetUpload, Capabilities, ChangedFile, Check, CheckState,
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
-    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
-    LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
+    FileViews, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
+    Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
     NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
     PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, Result, StateFilter, TimelineEvent, Verdict, Workflow,
-    commit_title, count_lines, draft_title, reaction_emoji,
+    RemoteRepository, RepositoryQuery, RepositoryScope, Result, StateFilter, TimelineEvent,
+    Verdict, Workflow, commit_title, count_lines, draft_title, reaction_emoji,
 };
 pub use web_links::WebRepository;

@@ -1222,6 +1222,8 @@ impl Repo {
             web_url: self.web_url.unwrap_or(home),
             updated_at: None,
             description: None,
+            stars: None,
+            language: None,
             name: self.name,
             full_name,
         }
