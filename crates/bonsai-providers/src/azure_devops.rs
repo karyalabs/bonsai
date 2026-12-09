@@ -21,13 +21,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiArtifact,
-    CiRun, Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
-    ItemQuery, ItemState, Label, LineComment, LineTarget, MergeOptions, NewIssue, NewPullRequest,
-    NewRepository, Notification, NotificationPoll, Page, PendingApproval, Person, Provider,
-    ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, RunInputs, StateFilter, Verdict, Workflow, attachment_markdown, commit_title,
-    path_on_host, percent_encode, remote_url,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
+    CiArtifact, CiRun, Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue,
+    ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeOptions,
+    NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page, PendingApproval,
+    Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery,
+    Request, Response, Result, RunInputs, StateFilter, Verdict, Workflow, attachment_markdown,
+    commit_title, path_on_host, percent_encode, remote_url,
     types::{image_bytes, image_request},
 };
 
@@ -1704,33 +1704,32 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                     format!("{}/artifacts?{VERSION}", self.build_url(full_name, run)?),
                 )
                 .await?;
-            let mut artifacts: Vec<CiArtifact> = list
-                .value
-                .into_iter()
-                .map(|artifact| {
-                    let resource = artifact.resource.unwrap_or_default();
-                    CiArtifact {
-                        id: artifact
-                            .id
-                            .map_or_else(|| artifact.name.clone(), |id| id.to_string()),
-                        file_name: format!(
-                            "{}.zip",
-                            crate::types::safe_file_name(&artifact.name, "artifact")
-                        ),
-                        size: resource
-                            .properties
-                            .get("artifactsize")
-                            .and_then(|size| match size {
-                                serde_json::Value::String(size) => size.parse().ok(),
-                                size => size.as_u64(),
-                            }),
-                        name: artifact.name,
-                        expired: false,
-                        expires_at: None,
-                        download_url: resource.download_url.filter(|url| !url.is_empty()),
-                    }
-                })
-                .collect();
+            let mut artifacts: Vec<CiArtifact> =
+                list.value
+                    .into_iter()
+                    .map(|artifact| {
+                        let resource = artifact.resource.unwrap_or_default();
+                        CiArtifact {
+                            id: artifact
+                                .id
+                                .map_or_else(|| artifact.name.clone(), |id| id.to_string()),
+                            file_name: format!(
+                                "{}.zip",
+                                crate::types::safe_file_name(&artifact.name, "artifact")
+                            ),
+                            size: resource.properties.get("artifactsize").and_then(
+                                |size| match size {
+                                    serde_json::Value::String(size) => size.parse().ok(),
+                                    size => size.as_u64(),
+                                },
+                            ),
+                            name: artifact.name,
+                            expired: false,
+                            expires_at: None,
+                            download_url: resource.download_url.filter(|url| !url.is_empty()),
+                        }
+                    })
+                    .collect();
             artifacts.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(artifacts)
         })

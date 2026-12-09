@@ -429,7 +429,9 @@ impl SyncBar {
             model.run_network(
                 name,
                 move |repository, progress, cancel| {
-                    repository.push(&request, Some(progress), Some(cancel))
+                    repository.push(&request, Some(progress), Some(cancel))?;
+                    crate::ci_notify::record_push(repository, &request);
+                    Ok(())
                 },
                 cx,
             );
@@ -599,7 +601,10 @@ impl SyncBar {
                             repository.push(request, Some(progress.clone()), Some(cancel.clone()))
                         };
                         match result {
-                            Ok(()) => pushed += 1,
+                            Ok(()) => {
+                                crate::ci_notify::record_push(repository, request);
+                                pushed += 1;
+                            }
                             Err(bonsai_git::Error::Cancelled) if pushed == 0 => {
                                 return Err(bonsai_git::Error::Cancelled);
                             }
@@ -642,7 +647,11 @@ impl SyncBar {
             model.run_network(
                 name,
                 move |repository, progress, cancel| {
-                    repository.push_branches(&requests, Some(progress), Some(cancel))
+                    repository.push_branches(&requests, Some(progress), Some(cancel))?;
+                    for request in &requests {
+                        crate::ci_notify::record_push(repository, request);
+                    }
+                    Ok(())
                 },
                 cx,
             );

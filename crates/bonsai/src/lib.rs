@@ -12,6 +12,7 @@ pub mod bisect_bar;
 pub mod blame_view;
 pub mod branch_pull;
 pub mod changes;
+pub mod ci_notify;
 pub mod commands;
 pub mod commit_pulls;
 pub mod compare_view;

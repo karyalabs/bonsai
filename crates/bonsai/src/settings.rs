@@ -81,6 +81,12 @@ pub struct Settings {
     pub diff_mark_moved: bool,
     /// The last pattern Hide Lines Matching… used, offered next time.
     pub diff_hide_pattern: String,
+    /// A system notification when CI fails on a branch pushed from this
+    /// Mac.
+    pub notify_ci_failed: bool,
+    /// A system notification when CI passes on a branch pushed from this
+    /// Mac.
+    pub notify_ci_passed: bool,
 }
 
 impl Default for Settings {
@@ -102,6 +108,8 @@ impl Default for Settings {
             diff_function_context: false,
             diff_mark_moved: true,
             diff_hide_pattern: String::new(),
+            notify_ci_failed: true,
+            notify_ci_passed: false,
         }
     }
 }

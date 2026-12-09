@@ -347,6 +347,17 @@ waits to be run by hand still needs Run afterwards. Gitea, Forgejo and
 Bitbucket have no such API.
 _Avoid_: Gate, sign-off, review (that's a pull request's)
 
+**CI notification**:
+A system notification when CI finishes on a branch pushed from this Mac:
+Bonsai remembers each push it makes (the branch, its head commit and
+when), and for six hours reads that head's CI runs every minute while the
+branch is checked out. When they go from running to failed, or passed
+(off unless Settings > Notifications turns it on), it says so once for
+that commit and outcome; a run already finished when first read says
+nothing unless it started after the push. Clicking it opens CI Runs at
+that run, with its first failed job's log.
+_Avoid_: Alert, build notification
+
 **Line comment**:
 A review comment on a pull request's diff, under the line it's on. On
 GitHub, GitLab and Azure DevOps one can cover several lines of one hunk

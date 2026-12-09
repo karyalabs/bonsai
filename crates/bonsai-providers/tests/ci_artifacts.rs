@@ -5,7 +5,7 @@
 mod recorded;
 
 use bonsai_providers::{
-    AnnotationLevel, AzureDevOps, Bitbucket, CiArtifact, Gitea, GitHub, GitLab, Method, Provider,
+    AnnotationLevel, AzureDevOps, Bitbucket, CiArtifact, GitHub, GitLab, Gitea, Method, Provider,
     Response,
 };
 use futures::executor::block_on;
@@ -510,39 +510,49 @@ fn azure_lists_and_downloads_build_artifacts() {
     let _ = std::fs::remove_dir_all(&dir);
     let requests = client.requests();
     assert_eq!(requests.len(), 3);
-    assert_eq!(requests[2].header_value("Authorization"), Some("Basic OnQ="));
+    assert_eq!(
+        requests[2].header_value("Authorization"),
+        Some("Basic OnQ=")
+    );
     assert!(client.finished());
 }
 
 #[test]
 fn azure_server_sends_its_token_only_to_itself() {
-    let client = Recorded::new(vec![(
-        Method::Get,
-        "https://tfs.example.com/tfs/DefaultCollection/Fiber/_apis/build/builds/42/artifacts?api-version=7.1",
-        json(
-            200,
-            r#"{"count":2,"value":[
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://tfs.example.com/tfs/DefaultCollection/Fiber/_apis/build/builds/42/artifacts?api-version=7.1",
+            json(
+                200,
+                r#"{"count":2,"value":[
   {"id":1,"name":"drop","resource":{"type":"Container",
     "downloadUrl":"https://tfs.example.com/tfs/DefaultCollection/Fiber/_apis/build/builds/42/artifacts?artifactName=drop&%24format=zip"}},
   {"id":2,"name":"cloud","resource":{"type":"PipelineArtifact",
     "downloadUrl":"https://artprodcus3.artifacts.visualstudio.com/x/content?format=zip"}}]}"#,
+            ),
         ),
-    ), (
-        Method::Get,
-        "https://tfs.example.com/tfs/DefaultCollection/Fiber/_apis/build/builds/42/artifacts?artifactName=drop&%24format=zip",
-        Response {
-            status: 200,
-            headers: vec![("Content-Type".into(), "application/zip".into())],
-            body: b"PK".to_vec(),
-        },
-    )]);
+        (
+            Method::Get,
+            "https://tfs.example.com/tfs/DefaultCollection/Fiber/_apis/build/builds/42/artifacts?artifactName=drop&%24format=zip",
+            Response {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/zip".into())],
+                body: b"PK".to_vec(),
+            },
+        ),
+    ]);
     let azure = AzureDevOps::new(&client, "https://tfs.example.com/tfs/DefaultCollection");
-    let artifacts =
-        block_on(azure.ci_artifacts("t", "DefaultCollection/Fiber/Fiber", 42)).unwrap();
+    let artifacts = block_on(azure.ci_artifacts("t", "DefaultCollection/Fiber/Fiber", 42)).unwrap();
     let dir = scratch("azure-server");
     let drop = artifacts.iter().find(|a| a.name == "drop").unwrap();
-    block_on(azure.download_ci_artifact("t", "DefaultCollection/Fiber/Fiber", drop, &dir.join("d.zip")))
-        .unwrap();
+    block_on(azure.download_ci_artifact(
+        "t",
+        "DefaultCollection/Fiber/Fiber",
+        drop,
+        &dir.join("d.zip"),
+    ))
+    .unwrap();
     let cloud = artifacts.iter().find(|a| a.name == "cloud").unwrap();
     assert!(
         block_on(azure.download_ci_artifact(
@@ -592,7 +602,10 @@ fn gitea_lists_and_downloads_run_artifacts() {
         (
             Method::Get,
             "https://gitea.example.com/api/v1/repos/ada/engine/actions/artifacts/30/zip",
-            json(404, r#"{"message":"Artifact has expired","url":"https://gitea.example.com/api/swagger"}"#),
+            json(
+                404,
+                r#"{"message":"Artifact has expired","url":"https://gitea.example.com/api/swagger"}"#,
+            ),
         ),
     ]);
     let gitea = Gitea::new(&client, "gitea.example.com");
@@ -641,18 +654,30 @@ fn gitea_lists_and_downloads_run_artifacts() {
 /// Before Gitea 1.24 and Forgejo 16 there is no artifacts API.
 #[test]
 fn older_gitea_says_it_cant_list_artifacts() {
-    let client = Recorded::new(vec![(
-        Method::Get,
-        "https://codeberg.org/api/v1/repos/ada/engine/actions/runs/7/artifacts?limit=50",
-        json(404, r#"{"errors":null,"message":"not found","url":"https://codeberg.org/api/swagger"}"#),
-    ), (
-        Method::Get,
-        "https://codeberg.org/api/v1/repos/ada/engine/actions/runs/8/artifacts?limit=50",
-        json(200, r#"{"total_count":0,"artifacts":null}"#),
-    )]);
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/ada/engine/actions/runs/7/artifacts?limit=50",
+            json(
+                404,
+                r#"{"errors":null,"message":"not found","url":"https://codeberg.org/api/swagger"}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/ada/engine/actions/runs/8/artifacts?limit=50",
+            json(200, r#"{"total_count":0,"artifacts":null}"#),
+        ),
+    ]);
     let gitea = Gitea::new(&client, "codeberg.org");
     let error = block_on(gitea.ci_artifacts("t", "ada/engine", 7)).unwrap_err();
-    assert!(error.to_string().contains("Newer Gitea and Forgejo"), "{error}");
-    assert!(block_on(gitea.ci_artifacts("t", "ada/engine", 8)).unwrap().is_empty());
+    assert!(
+        error.to_string().contains("Newer Gitea and Forgejo"),
+        "{error}"
+    );
+    assert_eq!(
+        block_on(gitea.ci_artifacts("t", "ada/engine", 8)).unwrap(),
+        []
+    );
     assert!(client.finished());
 }

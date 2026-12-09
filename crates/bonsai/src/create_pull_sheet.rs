@@ -1245,11 +1245,10 @@ impl CreatePullSheet {
             model.run_network(
                 name,
                 move |repository, progress, cancel| {
-                    repository.push(
-                        &PushRequest::new(remote, head).set_upstream(),
-                        Some(progress),
-                        Some(cancel),
-                    )
+                    let request = PushRequest::new(remote, head).set_upstream();
+                    repository.push(&request, Some(progress), Some(cancel))?;
+                    crate::ci_notify::record_push(repository, &request);
+                    Ok(())
                 },
                 cx,
             );

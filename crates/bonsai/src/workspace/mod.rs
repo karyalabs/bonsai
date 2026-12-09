@@ -2710,6 +2710,7 @@ impl Workspace {
         }
         self.everywhere = Some(everywhere);
         self.welcome_inbox = Some(welcome);
+        let ci_opens = crate::ci_notify::opens(cx);
         self.global_inbox_events = vec![
             cx.observe_in(&inbox, window, |this, inbox, window, cx| {
                 if window.is_window_active()
@@ -2718,6 +2719,13 @@ impl Workspace {
                     this.show_everywhere(item, cx);
                 }
                 cx.notify();
+            }),
+            cx.observe_in(&ci_opens, window, |this, opens, window, cx| {
+                if window.is_window_active()
+                    && let Some(target) = opens.update(cx, |opens, _| opens.take_pending_open())
+                {
+                    this.show_ci_run(&target, cx);
+                }
             }),
             cx.observe_window_activation(window, move |_, window, cx| {
                 let active = window.is_window_active();
@@ -3668,6 +3676,19 @@ impl Workspace {
     #[must_use]
     pub fn runs_view(&self) -> Option<Entity<RunsView>> {
         Some(self.tabs.get(self.active)?.runs.as_ref()?.0.clone())
+    }
+
+    /// Opens CI Runs in `target`'s repository, at its run, whose first
+    /// failed job's log opens with it.
+    pub fn show_ci_run(&mut self, target: &crate::ci_notify::CiTarget, cx: &mut Context<Self>) {
+        if self.open_path(&target.root, true, cx).is_err() {
+            return;
+        }
+        self.set_section(Section::Runs, cx);
+        if let (Some(run), Some(runs)) = (target.run, self.runs_view()) {
+            runs.update(cx, |runs, cx| runs.select(run, cx));
+        }
+        cx.notify();
     }
 
     /// Opens Pull Requests at the current branch's pull request.
