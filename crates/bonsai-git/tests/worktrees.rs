@@ -116,7 +116,8 @@ fn locks_moves_and_repairs_worktrees() {
     let by_hand = dir.path().join("by-hand");
     std::fs::rename(&moved, &by_hand).unwrap();
     assert!(entry(&repository).prunable);
-    repository.repair_worktree(&by_hand).unwrap();
+    let missing = entry(&repository).path;
+    repository.repair_worktree(&missing, &by_hand).unwrap();
     let found = entry(&repository);
     assert!(!found.prunable);
     assert_eq!(found.path, by_hand.canonicalize().unwrap());
@@ -124,5 +125,16 @@ fn locks_moves_and_repairs_worktrees() {
     // A folder that isn't one of ours is refused.
     let other = dir.path().join("other");
     Repository::init(&git(), &other, Some("main")).unwrap();
-    assert!(repository.repair_worktree(&other).is_err());
+    assert!(repository.repair_worktree(&missing, &other).is_err());
+
+    // When the repository moved as well, the worktree is still found.
+    let lost = entry(&repository).path;
+    std::fs::rename(&by_hand, dir.path().join("lost")).unwrap();
+    let moved_root = dir.path().join("repo2");
+    std::fs::rename(&root, &moved_root).unwrap();
+    let repository = Repository::open(&git(), &moved_root).unwrap();
+    repository
+        .repair_worktree(&lost, &dir.path().join("lost"))
+        .unwrap();
+    assert!(!entry(&repository).prunable);
 }

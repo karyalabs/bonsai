@@ -169,37 +169,67 @@ impl Repository {
         self.worktree_command(&["move"], &[from, to])
     }
 
-    /// Reconnects a worktree whose folder was moved or renamed outside
-    /// Bonsai, given its new location.
+    /// Reconnects the worktree Git knows at `entry`, whose folder was moved
+    /// or renamed outside Bonsai, to its new location `path`.
     ///
     /// # Errors
-    /// When `path` isn't a worktree of this repository, or Git fails.
-    pub fn repair_worktree(&self, path: &Path) -> Result<()> {
-        let link = std::fs::read_to_string(path.join(".git")).unwrap_or_default();
-        let Some(gitdir) = link.strip_prefix("gitdir:").map(str::trim) else {
-            return Err(crate::Error::Refused(format!(
-                "{} isn't a linked worktree: its .git isn't a link to a repository.",
+    /// When `path` isn't that worktree of this repository, or Git fails.
+    pub fn repair_worktree(&self, entry: &Path, path: &Path) -> Result<()> {
+        let not_ours = || {
+            crate::Error::Refused(format!(
+                "{} isn't a worktree of this repository.",
                 path.display()
-            )));
+            ))
         };
+        let link = std::fs::read_to_string(path.join(".git")).unwrap_or_default();
+        let gitdir = link
+            .strip_prefix("gitdir:")
+            .map(str::trim)
+            .ok_or_else(not_ours)?;
+        // Relative with worktree.useRelativePaths.
+        let gitdir = path.join(gitdir);
         let git = self.git();
         let common = git.run(
             &git.command(["rev-parse", "--path-format=absolute", "--git-common-dir"])
                 .cwd(self.root()),
         )?;
         let common = PathBuf::from(common.stdout_lossy().trim());
-        let gitdir = Path::new(gitdir);
-        let ours = gitdir.parent().is_some_and(|parent| {
-            parent.ends_with("worktrees")
-                && parent.parent().and_then(|p| p.canonicalize().ok()) == common.canonicalize().ok()
-        });
+        let parent = gitdir
+            .parent()
+            .filter(|parent| parent.ends_with("worktrees"));
+        let id = gitdir.file_name().ok_or_else(not_ours)?;
+        let ours = match parent.and_then(|parent| parent.parent()) {
+            // Where it points still exists, so it must be this repository.
+            Some(repository) if repository.exists() => {
+                repository.canonicalize().ok() == common.canonicalize().ok()
+            }
+            // This repository moved too: Git matches it by the worktree's id.
+            Some(_) => common.join("worktrees").join(id).is_dir(),
+            None => false,
+        };
         if !ours {
+            return Err(not_ours());
+        }
+        if !common.join("worktrees").join(id).is_dir() {
             return Err(crate::Error::Refused(format!(
-                "{} is a worktree of another repository.",
+                "Git has forgotten the worktree in {}. Add it again as a new worktree.",
                 path.display()
             )));
         }
-        self.worktree_command(&["repair"], &[path])
+        self.worktree_command(&["repair"], &[path])?;
+        let found = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let still_missing = self
+            .worktrees()?
+            .iter()
+            .any(|worktree| worktree.path == entry && worktree.path != found);
+        if still_missing {
+            return Err(crate::Error::Refused(format!(
+                "{} is a different worktree, not the one that was in {}.",
+                path.display(),
+                entry.display()
+            )));
+        }
+        Ok(())
     }
 
     fn worktree_command(&self, args: &[&str], paths: &[&Path]) -> Result<()> {
