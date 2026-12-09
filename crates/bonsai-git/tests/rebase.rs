@@ -189,6 +189,74 @@ fn commits_staged_changes_as_a_fixup_that_autosquash_lines_up() {
 }
 
 #[test]
+fn rewords_later_with_an_amend_commit_that_edit_commits_folds_in() {
+    let f = Fixture::new();
+    let two = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    assert!(f.repository.reword_later(&two, "  \n").is_err());
+    f.run(&["branch", "-q", "elsewhere", "HEAD~1"]);
+    f.run(&["checkout", "-q", "elsewhere"]);
+    f.run(&["commit", "-q", "--allow-empty", "-m", "off the branch"]);
+    let off = f.run(&["rev-parse", "HEAD"]).trim().to_owned();
+    f.run(&["checkout", "-q", "-"]);
+    assert!(
+        f.repository.reword_later(&off, "New").is_err(),
+        "not on the current branch"
+    );
+    // Something staged stays out of the commit, and staged.
+    std::fs::write(f.root.join("five.txt"), "five, staged").unwrap();
+    f.run(&["add", "five.txt"]);
+
+    f.repository
+        .reword_later(&two, "Two, said better\n\nWith a body.")
+        .unwrap();
+
+    assert_eq!(
+        f.run(&["diff", "--cached", "--name-only"]).trim(),
+        "five.txt"
+    );
+    assert_eq!(f.run(&["diff", "HEAD~1", "HEAD", "--stat"]), "");
+    assert_eq!(
+        f.run(&["log", "-1", "--format=%B"]).trim(),
+        "amend! two\n\nTwo, said better\n\nWith a body."
+    );
+    f.run(&["reset", "-q"]);
+    f.run(&["checkout", "-q", "--", "five.txt"]);
+    let base = f.run(&["rev-parse", "HEAD~6"]).trim().to_owned();
+    let mut steps = f.repository.rebase_steps(Some(&base)).unwrap();
+    assert_eq!(bonsai_git::autosquash(&mut steps), 1);
+    f.repository
+        .rebase_interactive(Some(&base), &steps)
+        .unwrap();
+    assert_eq!(
+        f.subjects(),
+        ["base", "one", "Two, said better", "three", "four", "five"]
+    );
+    assert_eq!(
+        f.run(&["log", "-1", "--format=%B", "HEAD~3"]).trim(),
+        "Two, said better\n\nWith a body."
+    );
+}
+
+#[test]
+fn folds_in_an_amend_commit_made_by_git_with_its_changes_and_message() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("two.txt"), "two, fixed").unwrap();
+    f.run(&["add", "two.txt"]);
+    f.run(&["commit", "-q", "-m", "amend! two", "-m", "Two, fixed"]);
+    let base = f.run(&["rev-parse", "HEAD~6"]).trim().to_owned();
+    let mut steps = f.repository.rebase_steps(Some(&base)).unwrap();
+    bonsai_git::autosquash(&mut steps);
+    f.repository
+        .rebase_interactive(Some(&base), &steps)
+        .unwrap();
+    assert_eq!(
+        f.subjects(),
+        ["base", "one", "Two, fixed", "three", "four", "five"]
+    );
+    assert_eq!(f.run(&["show", "HEAD~3:two.txt"]), "two, fixed");
+}
+
+#[test]
 fn amends_the_last_commit_and_the_first() {
     let f = Fixture::new();
     std::fs::write(f.root.join("five.txt"), "five, amended").unwrap();

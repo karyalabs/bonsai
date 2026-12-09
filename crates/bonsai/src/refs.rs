@@ -64,6 +64,12 @@ pub enum RefDialog {
     CreateTag {
         target: Option<String>,
     },
+    /// A new message for commit `oid`, committed now as an `amend!` that
+    /// Edit Commits folds in later. `message` is the commit's message now.
+    RewordLater {
+        oid: String,
+        message: String,
+    },
     DeleteTag {
         name: String,
     },
@@ -2121,6 +2127,10 @@ impl RefsPanel {
                 let new = self.name_value(cx);
                 is_valid_ref_name(&new) && new != *name
             }
+            Some(RefDialog::RewordLater { message, .. }) => {
+                let new = self.message_value(cx);
+                !new.is_empty() && new != message.trim()
+            }
             Some(RefDialog::RenameStash { message, .. }) => {
                 let new = self.stash_message_value(cx);
                 !new.is_empty() && new != bonsai_git::stash_title(message)
@@ -2348,6 +2358,17 @@ impl RefsPanel {
                 move |repository| repository.stash_branch(&value, index, &oid),
                 cx,
             ),
+            RefDialog::RewordLater { oid, message } => {
+                let text = self.message_value(cx);
+                self.run(
+                    format!(
+                        "Commit a new message for \u{201c}{}\u{201d}",
+                        message.lines().next().unwrap_or_default()
+                    ),
+                    move |repository| repository.reword_later(&oid, &text).map(drop),
+                    cx,
+                );
+            }
             RefDialog::DescribeBranch { name } => {
                 let text = self
                     .inputs
@@ -2625,6 +2646,13 @@ impl RefsPanel {
         }
     }
 
+    /// The message field, trimmed.
+    fn message_value(&self, cx: &gpui_kit::App) -> String {
+        self.inputs
+            .as_ref()
+            .map_or_default(|i| i.message.read(cx).value().trim().to_owned())
+    }
+
     /// The stash message field, trimmed.
     fn stash_message_value(&self, cx: &gpui_kit::App) -> String {
         self.inputs
@@ -2687,14 +2715,18 @@ impl RefsPanel {
             Some(RefDialog::DescribeBranch { name }) => self
                 .snapshot(cx)
                 .and_then(|snapshot| snapshot.descriptions.get(name).cloned()),
+            Some(RefDialog::RewordLater { message, .. }) => Some(message.clone()),
             _ => None,
         };
+        let rewording = matches!(self.dialog, Some(RefDialog::RewordLater { .. }));
         let focus_message =
             description.is_some() || matches!(self.dialog, Some(RefDialog::DescribeBranch { .. }));
         message.update(cx, |input, cx| {
             input.set_value(description.unwrap_or_default(), window, cx);
             input.set_placeholder(
-                if focus_message {
+                if rewording {
+                    "Commit message"
+                } else if focus_message {
                     "What this branch is for"
                 } else {
                     "Message (optional; makes an annotated tag)"
@@ -4072,6 +4104,15 @@ impl RefsPanel {
                 "Create Branch",
                 false,
             ),
+            RefDialog::RewordLater { message, .. } => (
+                "Reword Later".to_owned(),
+                format!(
+                    "Commits a new message for \u{201c}{}\u{201d} on its own, leaving what's staged alone. Edit Commits gives it to that commit the next time you tidy the branch.",
+                    message.lines().next().unwrap_or_default()
+                ),
+                "Commit Message",
+                false,
+            ),
             RefDialog::DescribeBranch { name } => (
                 format!("Describe {name}"),
                 "What the branch is for. It shows when you point at the branch, and starts the description of its pull request."
@@ -4504,12 +4545,19 @@ impl RefsPanel {
                 )
             })
             .when_some(
-                self.inputs
-                    .as_ref()
-                    .map(|i| i.message.clone())
-                    .filter(|_| matches!(open, RefDialog::DescribeBranch { .. })),
+                self.inputs.as_ref().map(|i| i.message.clone()).filter(|_| {
+                    matches!(
+                        open,
+                        RefDialog::DescribeBranch { .. } | RefDialog::RewordLater { .. }
+                    )
+                }),
                 |this, message| {
-                    this.child(Textarea::new(&message).aria_label("Branch description"))
+                    let label = if matches!(open, RefDialog::RewordLater { .. }) {
+                        "New commit message"
+                    } else {
+                        "Branch description"
+                    };
+                    this.child(Textarea::new(&message).aria_label(label))
                 },
             )
             .when_some(stash_input, |this, stash| {

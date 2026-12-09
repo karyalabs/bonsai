@@ -228,16 +228,21 @@ fn plain_headers(patch: &str) -> String {
 
 /// how many commits were lined up.
 pub fn autosquash(steps: &mut Vec<RebaseStep>) -> usize {
-    /// The action and the target text of a `fixup!` or `squash!` summary,
-    /// looking through repeats such as `fixup! fixup! x`.
+    /// The action and the target text of a `fixup!`, `amend!` or
+    /// `squash!` summary, looking through repeats such as `fixup! fixup! x`.
+    /// An `amend!` folds in like a fixup and also replaces the message.
     fn parse(summary: &str) -> Option<(RebaseAction, &str)> {
-        let (action, mut rest) = if let Some(rest) = summary.strip_prefix("fixup! ") {
+        let (action, mut rest) = if let Some(rest) = summary
+            .strip_prefix("fixup! ")
+            .or_else(|| summary.strip_prefix("amend! "))
+        {
             (RebaseAction::Fixup, rest)
         } else {
             (RebaseAction::Squash, summary.strip_prefix("squash! ")?)
         };
         while let Some(inner) = rest
             .strip_prefix("fixup! ")
+            .or_else(|| rest.strip_prefix("amend! "))
             .or_else(|| rest.strip_prefix("squash! "))
         {
             rest = inner;
@@ -270,10 +275,26 @@ pub fn autosquash(steps: &mut Vec<RebaseStep>) -> usize {
         }
         let mut step = steps.remove(index);
         step.action = action;
+        if step.new_message.is_none() {
+            step.new_message = amended_message(&step.message);
+        }
         steps.insert(place, step);
         index += 1;
     }
     moved
+}
+
+/// The message an `amend!` commit gives the commit it amends: what
+/// follows its `amend! …` line, as `git commit --fixup=amend:` writes it.
+/// `None` for any other commit, or an `amend!` with nothing after it.
+#[must_use]
+pub fn amended_message(message: &str) -> Option<String> {
+    let (summary, rest) = message.split_once('\n')?;
+    if !summary.starts_with("amend! ") {
+        return None;
+    }
+    let rest = rest.trim();
+    (!rest.is_empty()).then(|| rest.to_owned())
 }
 
 /// Single-quotes `value` for the shell Git runs `exec` lines and editors in.
@@ -367,7 +388,7 @@ pub fn rebase_todo_running(
         if let Some(file) = message {
             let _ = writeln!(
                 todo,
-                "exec {}{git_path} commit --amend --allow-empty --no-verify --cleanup=strip -q -F {}",
+                "exec {}{git_path} commit --amend --allow-empty --no-verify --cleanup=whitespace -q -F {}",
                 unless_unchanged(index),
                 quote(&file)
             );
@@ -456,7 +477,9 @@ pub fn rebase_todo_running(
             pending.index = group_start;
             pending.date = Some(date.trim().to_owned());
         }
-        if let Some(message) = &step.new_message {
+        // A message typed for the kept commit wins over an amend! under it.
+        let typed = step.action.joins() && steps[group_start].new_message.is_some();
+        if let Some(message) = step.new_message.as_ref().filter(|_| !typed) {
             let file = dir.join(format!("message-{index}"));
             std::fs::write(&file, message).map_err(io)?;
             pending.index = group_start;
@@ -1069,6 +1092,44 @@ impl Repository {
         Ok(Oid::new(run(&["rev-parse", "HEAD"])?.stdout_lossy().trim()))
     }
 
+    /// Commits a new message for `target` as an `amend!` commit, the
+    /// way `git commit --fixup=reword:` does: nothing staged goes in, and
+    /// Edit Commits gives `target` the message when it folds the commit in.
+    ///
+    /// # Errors
+    /// When the message is empty, `target` isn't a commit, or Git fails.
+    pub fn reword_later(&self, target: &str, message: &str) -> Result<Oid> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(Error::Refused("The new message is empty.".to_owned()));
+        }
+        let run = |args: &[&str]| self.git().run(&self.git().command(args).cwd(self.root()));
+        // Edit Commits only folds it into a commit the branch has.
+        if run(&["merge-base", "--is-ancestor", target, "HEAD"]).is_err() {
+            return Err(Error::Refused(
+                "That commit isn't on the current branch, so a new message for it would never be used."
+                    .to_owned(),
+            ));
+        }
+        let summary = run(&["log", "-1", "--format=%s", "--end-of-options", target])?
+            .stdout_lossy()
+            .trim()
+            .to_owned();
+        // `--only` with no paths leaves what is staged out of the commit.
+        self.commit_with(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--only",
+            "--cleanup=verbatim",
+            "-m",
+            &format!("amend! {summary}"),
+            "-m",
+            message,
+        ])?;
+        Ok(Oid::new(run(&["rev-parse", "HEAD"])?.stdout_lossy().trim()))
+    }
+
     fn commit_with(&self, args: &[&str]) -> Result<()> {
         self.git()
             .run(
@@ -1097,6 +1158,45 @@ mod tests {
             date: String::new(),
             new_date: None,
         }
+    }
+
+    #[test]
+    fn an_amend_commit_lines_up_and_brings_its_message() {
+        let mut steps = vec![
+            titled("aaaa1111", "Add login"),
+            titled("bbbb2222", "Add logout"),
+            titled("cccc3333", "amend! Add login\n\nAdd sign-in\n\nBody"),
+            titled("dddd4444", "amend! Add logout"),
+        ];
+        assert_eq!(autosquash(&mut steps), 2);
+        assert_eq!(steps[1].oid.as_str(), "cccc3333");
+        assert_eq!(steps[1].action, RebaseAction::Fixup);
+        assert_eq!(steps[1].new_message.as_deref(), Some("Add sign-in\n\nBody"));
+        // Nothing after its line: a plain fixup.
+        assert_eq!(steps[3].action, RebaseAction::Fixup);
+        assert_eq!(steps[3].new_message, None);
+        assert_eq!(amended_message("fixup! Add login\n\nx"), None);
+    }
+
+    #[test]
+    fn a_typed_message_wins_over_an_amend_under_it() {
+        let dir = std::env::temp_dir().join(format!("bonsai-typed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut steps = vec![
+            titled("aaaa1111", "Add login"),
+            titled("cccc3333", "amend! Add login\n\nFrom the amend"),
+        ];
+        autosquash(&mut steps);
+        let todo = rebase_todo(Path::new("git"), &steps, &dir).unwrap();
+        assert_eq!(todo.matches("commit --amend").count(), 1);
+        steps[0].action = RebaseAction::Reword;
+        steps[0].new_message = Some("Typed".to_owned());
+        let todo = rebase_todo(Path::new("git"), &steps, &dir).unwrap();
+        assert_eq!(todo.matches("commit --amend").count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("message-0")).unwrap(),
+            "Typed"
+        );
     }
 
     #[test]
