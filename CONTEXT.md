@@ -273,8 +273,9 @@ merge request. Bonsai lists a repository's pull requests and issues from the
 first remote, `origin` first, on a host with a signed-in account. The
 Welcome screen also lists an account's open pull requests across every
 repository: Review Requests (waiting for its review) and Your Pull Requests
-(ones it opened), on GitHub, GitLab and Gitea; Open goes to one in a local
-clone. New Pull Request can also ask for reviewers (the code owners of the
+(ones it opened), on GitHub, GitLab, Gitea and Azure DevOps (across the
+organization's projects, where Review Requests are the ones still
+waiting for its vote); Open goes to one in a local clone. New Pull Request can also ask for reviewers (the code owners of the
 files the branch changes first), assign it, label it and put it in a
 milestone, as far as the provider allows; they are set right after it
 opens, and any that don't apply are named with Try Again.
@@ -299,6 +300,8 @@ failing or still running, approvals missing, changes requested,
 unresolved conversations, a draft, or a rule or policy in the host's own
 words. The merge box lists them with what to do about each. A base branch
 with a merge queue (GitHub) takes Add to Merge Queue in place of Merge.
+On Azure DevOps, Merge When Checks Pass sets the pull request to
+auto-complete, which waits for every required policy.
 _Avoid_: Merge check (Bitbucket's term), merge status
 
 **Viewed file**:

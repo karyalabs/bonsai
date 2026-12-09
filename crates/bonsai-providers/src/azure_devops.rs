@@ -9,6 +9,7 @@
 //! remembers one organization or collection, in its API URL, for listing
 //! repositories; everything else reads it from the full name.
 
+mod collaboration;
 mod readiness;
 mod work_items;
 
@@ -20,10 +21,11 @@ use serde_json::json;
 
 use crate::{
     Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment,
-    LineTarget, MergeMethod, NewIssue, NewPullRequest, NewRepository, Page, Person, Provider,
-    ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request, Response,
-    Result, StateFilter, Verdict, commit_title, percent_encode, remote_url,
+    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
+    ItemState, Label, LineComment, LineTarget, MergeMethod, NewIssue, NewPullRequest,
+    NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository,
+    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, Workflow, commit_title,
+    percent_encode, remote_url,
 };
 
 /// The web and API host of Azure DevOps Services.
@@ -1018,11 +1020,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                         .to_owned(),
                 ));
             };
-            let strategy = match method {
-                MergeMethod::Merge => "noFastForward",
-                MergeMethod::Squash => "squash",
-                MergeMethod::Rebase => "rebase",
-            };
+            let strategy = collaboration::merge_strategy(method);
             let body = json!({
                 "status": "completed",
                 "lastMergeSourceCommit": { "commitId": head },
@@ -1513,6 +1511,172 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         })
     }
 
+    fn can_start_runs(&self) -> bool {
+        true
+    }
+
+    /// The repository's pipelines (build definitions) that can be queued.
+    fn workflows<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Workflow>>> {
+        Box::pin(self.pipelines(token, full_name))
+    }
+
+    fn start_run<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        workflow: &'a str,
+        branch: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.queue_build(token, full_name, workflow, branch))
+    }
+
+    /// Needs the account's organization or collection to search in.
+    fn can_list_involved(&self) -> bool {
+        self.instance.organization.is_some()
+    }
+
+    fn involved_pull_requests<'a>(
+        &'a self,
+        token: &'a str,
+        involvement: Involvement,
+    ) -> BoxFuture<'a, Result<Vec<InvolvedPull>>> {
+        Box::pin(self.involved(token, involvement))
+    }
+
+    fn can_request_reviewers(&self) -> bool {
+        true
+    }
+
+    /// The members of the project's teams.
+    fn reviewer_candidates<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Person>>> {
+        Box::pin(self.reviewer_people(token, full_name))
+    }
+
+    fn request_reviewers<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        usernames: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.add_reviewers(token, full_name, number, usernames))
+    }
+
+    fn can_set_draft(&self) -> bool {
+        true
+    }
+
+    fn set_draft<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            self.update_pull(token, full_name, number, &json!({ "isDraft": draft }))
+                .await?;
+            Ok(None)
+        })
+    }
+
+    /// Azure's auto-complete: it completes the pull request once every
+    /// required policy passes.
+    fn can_auto_merge(&self) -> bool {
+        true
+    }
+
+    fn set_auto_merge<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        method: Option<MergeMethod>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.set_auto_complete(token, full_name, number, method))
+    }
+
+    fn can_edit_comments(&self) -> bool {
+        true
+    }
+
+    fn edit_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match kind {
+                ItemKind::PullRequest => {
+                    self.edit_pull_comment(token, full_name, number, id, body)
+                        .await
+                }
+                ItemKind::Issue => {
+                    self.edit_work_item_comment(token, full_name, number, id, body)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn delete_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match kind {
+                ItemKind::PullRequest => {
+                    self.delete_pull_comment(token, full_name, number, id).await
+                }
+                ItemKind::Issue => {
+                    self.delete_work_item_comment(token, full_name, number, id)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn can_edit_line_comments(&self) -> bool {
+        true
+    }
+
+    fn edit_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.edit_pull_comment(token, full_name, number, id, body))
+    }
+
+    fn delete_line_comment<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.delete_pull_comment(token, full_name, number, id))
+    }
+
     fn add_comment<'a>(
         &'a self,
         token: &'a str,
@@ -1704,6 +1868,8 @@ impl IdentityRef {
 #[serde(rename_all = "camelCase")]
 struct Reviewer {
     #[serde(default)]
+    id: String,
+    #[serde(default)]
     vote: i32,
     display_name: Option<String>,
     unique_name: Option<String>,
@@ -1747,6 +1913,20 @@ struct Pull {
     closed_date: Option<String>,
     merge_status: Option<String>,
     merge_failure_message: Option<String>,
+    completion_options: Option<serde_json::Value>,
+    repository: Option<PullRepository>,
+}
+
+#[derive(Deserialize)]
+struct PullProject {
+    name: String,
+}
+
+/// The repository a pull request is in, as a project-wide list names it.
+#[derive(Deserialize)]
+struct PullRepository {
+    name: String,
+    project: PullProject,
 }
 
 impl Pull {

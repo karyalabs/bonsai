@@ -10,6 +10,7 @@ use crate::{Error, HttpClient, MergeBlocker, MergeReadiness, Result, percent_enc
 /// organization).
 const MINIMUM_REVIEWERS: &str = "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd";
 const BUILD: &str = "0609b952-1397-4640-95ec-e00a01b2c241";
+const REQUIRED_REVIEWERS: &str = "fd2167ab-b0be-447a-8ec8-39368250530e";
 
 impl<C: HttpClient> AzureDevOps<C> {
     pub(super) async fn readiness(
@@ -114,6 +115,20 @@ fn readiness(pull: &Pull, evaluations: &[Evaluation]) -> MergeReadiness {
                     .map(Reviewer::name)
                     .collect(),
             });
+        } else if kind.id.eq_ignore_ascii_case(REQUIRED_REVIEWERS) {
+            // The people the policy put on it as required who haven't
+            // approved yet.
+            let waiting: Vec<String> = pull
+                .reviewers
+                .iter()
+                .filter(|r| r.is_required && r.vote < 5)
+                .map(Reviewer::name)
+                .collect();
+            blockers.push(MergeBlocker::Other(if waiting.is_empty() {
+                format!("The {} policy isn't met yet.", name(evaluation))
+            } else {
+                format!("Waiting for required reviewers: {}.", waiting.join(", "))
+            }));
         } else if kind.display_name == "Comment requirements" {
             blockers.push(MergeBlocker::UnresolvedConversations(None));
         } else {
@@ -166,6 +181,9 @@ struct Reviewer {
     /// A group asked to review.
     #[serde(default)]
     is_container: bool,
+    /// Required, rather than optional: a policy or a person made it so.
+    #[serde(default)]
+    is_required: bool,
 }
 
 impl Reviewer {

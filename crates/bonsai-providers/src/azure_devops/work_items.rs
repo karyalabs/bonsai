@@ -16,7 +16,7 @@ use crate::{
 /// The most work items a list reads ids of; the list pages through them.
 const MOST: u32 = 200;
 /// Get Comments is a preview API; 7.1-preview.4 is its newest version.
-const COMMENTS_VERSION: &str = "api-version=7.1-preview.4";
+pub(super) const COMMENTS_VERSION: &str = "api-version=7.1-preview.4";
 /// Add Comment's documented version.
 const ADD_COMMENT_VERSION: &str = "api-version=7.0-preview.3";
 /// The states of the processes Azure DevOps ships that end a work item,
@@ -564,7 +564,7 @@ struct CommentList {
     comments: Vec<WorkItemComment>,
 }
 
-fn escape_html(text: &str) -> String {
+pub(super) fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

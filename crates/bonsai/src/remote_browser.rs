@@ -395,9 +395,18 @@ impl RemoteBrowser {
     /// Where a pull request's repository is cloned on this Mac, if it is.
     #[must_use]
     pub fn pull_path(&self, pull: &InvolvedPull) -> Option<&PathBuf> {
-        let host = &self.account()?.account.host;
+        let account = &self.account()?.account;
+        if account.kind == bonsai_providers::ProviderKind::AzureDevOps {
+            // Azure DevOps remotes name the repository after `_git` over
+            // HTTPS, and after `v3/` over SSH to Azure DevOps Services.
+            let instance = bonsai_providers::azure::Instance::parse(&account.api_url)?;
+            let ssh = format!("ssh.dev.azure.com/v3/{}", pull.repository).to_ascii_lowercase();
+            return repository_key(&instance.web_home(&pull.repository))
+                .and_then(|key| self.local.get(&key))
+                .or_else(|| self.local.get(&ssh).filter(|_| !instance.is_server()));
+        }
         self.local
-            .get(&format!("{host}/{}", pull.repository).to_ascii_lowercase())
+            .get(&format!("{}/{}", account.host, pull.repository).to_ascii_lowercase())
     }
 
     fn reload_after(&mut self, delay: Duration, cx: &mut Context<Self>) {
@@ -1346,6 +1355,92 @@ mod browse_tests {
                 .iter()
                 .any(|url| url.contains("author%3A%40me"))
         );
+    }
+
+    /// Azure DevOps answers for one project with one pull request asking
+    /// Ada for her vote.
+    struct AzureAnswers;
+
+    impl HttpClient for AzureAnswers {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            let body = if request.url.contains("/connectionData") {
+                r#"{"authenticatedUser":{"id":"ada-id","providerDisplayName":"Ada","properties":{"Account":{"$value":"ada@fabrikam.com"}}}}"#
+            } else if request.url.contains("/_apis/projects?") {
+                r#"{"value":[{"id":"p1","name":"Fiber Cloud"}]}"#
+            } else if request.url.contains("/_apis/git/pullrequests?") {
+                r#"{"value":[{"repository":{"name":"app","project":{"name":"Fiber Cloud"}},"pullRequestId":22,"status":"active","createdBy":{"displayName":"Grace","uniqueName":"grace@fabrikam.com"},"creationDate":"2026-12-01T10:00:00Z","title":"Tabs","sourceRefName":"refs/heads/tabs","targetRefName":"refs/heads/main","reviewers":[{"id":"ada-id","vote":0}]}]}"#
+            } else {
+                "{}"
+            };
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.as_bytes().to_vec(),
+                })
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn opens_azure_devops_pull_requests_in_their_clone(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("app");
+        std::fs::create_dir(&local).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://fabrikam@dev.azure.com/fabrikam/Fiber%20Cloud/_git/app",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&local)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let mut accounts = Accounts::load(accounts_path(dir.path()), store);
+        accounts
+            .add(
+                Connected {
+                    account: Account {
+                        kind: ProviderKind::AzureDevOps,
+                        host: "dev.azure.com".into(),
+                        api_url: "https://dev.azure.com/fabrikam".into(),
+                        username: "ada@fabrikam.com".into(),
+                        display_name: None,
+                        avatar_url: None,
+                    },
+                    method: SignInMethod::Token,
+                },
+                &Secret::new("t"),
+            )
+            .unwrap();
+        let shared: Arc<dyn HttpClient> = Arc::new(AzureAnswers);
+        let (browser, cx) = cx.add_window_view(|window, cx| {
+            RemoteBrowser::new(accounts, shared, vec![local.clone()], window, cx)
+        });
+        cx.run_until_parked();
+        browser.update(cx, |browser, cx| browser.show(Showing::ReviewRequests, cx));
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.showing(), Showing::ReviewRequests);
+            let rows: Vec<(&str, u64)> = browser
+                .pulls()
+                .iter()
+                .map(|p| (p.repository.as_str(), p.pull.number))
+                .collect();
+            assert_eq!(rows, [("fabrikam/Fiber Cloud/app", 22)]);
+            assert_eq!(browser.pull_path(&browser.pulls()[0]), Some(&local));
+        });
     }
 
     struct Scopes(Mutex<Vec<String>>);
