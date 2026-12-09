@@ -1638,6 +1638,25 @@ impl HistoryView {
                     }),
             );
         }
+        items.extend([
+            MenuItem::new("history.copy-patches", "Copy as Patches")
+                .icon(LucideIcon::ClipboardCopy)
+                .disabled(has_merge)
+                .on_click(with_this(&this, {
+                    let oids = oids.clone();
+                    move |view, cx| view.copy_patches(oids.clone(), cx)
+                })),
+            MenuItem::new(
+                "history.save-patches",
+                format!("Save {count} Commits as Patches…"),
+            )
+            .icon(LucideIcon::FileDown)
+            .disabled(has_merge)
+            .on_click(with_this(&this, {
+                let oids = oids.clone();
+                move |view, cx| view.save_patches(oids.clone(), cx)
+            })),
+        ]);
         if let Some(current) = self.current_branch(cx) {
             items.extend([
                 MenuItem::separator(),
@@ -1705,6 +1724,50 @@ impl HistoryView {
             if let Ok(patch) = patch.await {
                 cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(patch)));
             }
+        })
+        .detach();
+    }
+
+    /// Copies the commits, newest first, as one patch series, oldest first.
+    pub fn copy_patches(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let patch = cx.background_spawn(async move {
+            let commits: Vec<&str> = oids.iter().map(Oid::as_str).collect();
+            repository.format_patches(&commits)
+        });
+        cx.spawn(async move |_, cx| {
+            if let Ok(patch) = patch.await {
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(patch)));
+            }
+        })
+        .detach();
+    }
+
+    /// Asks for a new folder, then saves the commits there as numbered
+    /// patch files, oldest first.
+    pub fn save_patches(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
+        let root = self.model.read(cx).repository().root().to_path_buf();
+        let Some(newest) = oids.first() else {
+            return;
+        };
+        let name = format!("{}-patches-to-{}", oids.len(), short(newest));
+        let path = cx.prompt_for_new_path(&root, Some(&name));
+        let model = self.model.downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(folder))) = path.await else {
+                return;
+            };
+            let _ = model.update(cx, |model, cx| {
+                let count = oids.len();
+                model.run_read_only(
+                    format!("Save {count} commits as patches"),
+                    move |repository| {
+                        let commits: Vec<&str> = oids.iter().map(Oid::as_str).collect();
+                        repository.save_patch_series(&commits, &folder).map(drop)
+                    },
+                    cx,
+                );
+            });
         })
         .detach();
     }

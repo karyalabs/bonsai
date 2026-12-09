@@ -1969,23 +1969,26 @@ impl Workspace {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: Some("Apply".into()),
         });
         cx.spawn(async move |_, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
+            let Ok(Ok(Some(mut paths))) = paths.await else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
+            // Numbered patches (0001-…, 0002-…) apply in their order.
+            paths.sort();
+            let name = match &paths[..] {
+                [] => return,
+                [path] => path
+                    .file_name()
+                    .map_or_default(|n| n.to_string_lossy().into_owned()),
+                paths => format!("{} patches", paths.len()),
             };
-            let name = path
-                .file_name()
-                .map_or_default(|n| n.to_string_lossy().into_owned());
             model.update(cx, |model, cx| {
                 model.run(
                     format!("Apply {name}"),
-                    move |repository| repository.apply_patch_file(&path).map(drop),
+                    move |repository| repository.apply_patch_files(&paths).map(drop),
                     cx,
                 );
             });

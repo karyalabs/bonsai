@@ -670,3 +670,97 @@ fn reads_paths_quoted_with_control_characters() {
     repository.apply_patch(&partial, ApplyMode::Stage).unwrap();
     assert_eq!(indexed(root, name).unwrap(), b"one\ntwo\n");
 }
+
+#[test]
+fn saves_and_applies_a_patch_series() {
+    let (dir, repository) = repo("base\n");
+    let root = dir.path();
+    // Same-second commits, so date order can't be what sorts them.
+    for (n, text) in ["one", "two", "three"].iter().enumerate() {
+        std::fs::write(root.join(format!("{text}.txt")), text).unwrap();
+        run(root, &["add", "--all"]);
+        run(
+            root,
+            &[
+                "-c",
+                "user.name=Ada",
+                "commit",
+                "-qm",
+                text,
+                "--date",
+                "2026-12-01T00:00:00",
+            ],
+        );
+        assert_eq!(
+            run(root, &["rev-list", "--count", "HEAD"]).trim(),
+            (n + 2).to_string()
+        );
+    }
+    // History lists newest first; skip "two".
+    let three = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let one = run(root, &["rev-parse", "HEAD~2"]).trim().to_owned();
+
+    let out = tempfile::tempdir().unwrap();
+    let folder = out.path().join("patches");
+    let files = repository
+        .save_patch_series(&[&three, &one], &folder)
+        .unwrap();
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["0001-one.patch", "0002-three.patch"]);
+    let first = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(first.contains("Subject: [PATCH 1/2] one"), "{first}");
+
+    // Not into a folder that already has files.
+    let error = repository
+        .save_patch_series(&[&three], &folder)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already has files"), "{error}");
+
+    let series = repository.format_patches(&[&three, &one]).unwrap();
+    assert!(series.find("[PATCH 1/2] one").unwrap() < series.find("[PATCH 2/2] three").unwrap());
+
+    // Applied elsewhere, they become the same commits in order.
+    let (other, applied) = repo("base\n");
+    let result = applied.apply_patch_files(&files).unwrap();
+    assert_eq!(result, bonsai_git::Integration::Completed);
+    assert_eq!(
+        run(other.path(), &["log", "--format=%s", "-3"])
+            .lines()
+            .collect::<Vec<_>>(),
+        ["three", "one", "base"]
+    );
+
+    // Plain diffs and email patches don't mix.
+    let plain = out.path().join("plain.diff");
+    std::fs::write(&plain, "diff --git a/x b/x\n").unwrap();
+    let error = applied
+        .apply_patch_files(&[files[0].clone(), plain])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Apply each kind"), "{error}");
+}
+
+#[test]
+fn refuses_merges_in_a_patch_series() {
+    let (dir, repository) = repo("base\n");
+    let root = dir.path();
+    run(root, &["checkout", "-qb", "side"]);
+    std::fs::write(root.join("side.txt"), "side").unwrap();
+    run(root, &["add", "--all"]);
+    run(root, &["commit", "-qm", "side"]);
+    run(root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("main.txt"), "main").unwrap();
+    run(root, &["add", "--all"]);
+    run(root, &["commit", "-qm", "main"]);
+    run(root, &["merge", "-q", "--no-edit", "side"]);
+    let merge = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let error = repository
+        .format_patches(&[&merge, "HEAD~1"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("merge"), "{error}");
+}

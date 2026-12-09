@@ -497,6 +497,150 @@ impl Repository {
         })
     }
 
+    /// `commits`, newest first as History lists them, as one email-style
+    /// patch series (oldest first, numbered `[PATCH n/m]`), the way
+    /// `git am` applies it in one go.
+    pub fn format_patches(&self, commits: &[&str]) -> Result<String> {
+        self.refuse_merges_in_series(commits)?;
+        let output = self
+            .git()
+            .run(&self.patch_series_command(commits, None).cwd(self.root()))?;
+        Ok(output.stdout_lossy())
+    }
+
+    /// Writes `commits`, newest first as History lists them, into the new
+    /// or empty folder `folder` as numbered patch files (`0001-….patch`,
+    /// oldest first), and returns their paths.
+    pub fn save_patch_series(
+        &self,
+        commits: &[&str],
+        folder: &std::path::Path,
+    ) -> Result<Vec<std::path::PathBuf>> {
+        self.refuse_merges_in_series(commits)?;
+        match std::fs::read_dir(folder) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Err(crate::Error::Refused(format!(
+                        "{} already has files in it. Choose a new or empty folder for the patches.",
+                        folder.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(crate::Error::Io {
+                    path: folder.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        let output = self.git().run(
+            &self
+                .patch_series_command(commits, Some(folder))
+                .cwd(self.root()),
+        )?;
+        Ok(output
+            .stdout_lossy()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| self.root().join(line))
+            .collect())
+    }
+
+    fn patch_series_command(
+        &self,
+        commits: &[&str],
+        folder: Option<&std::path::Path>,
+    ) -> crate::runner::GitCommand {
+        let mut args: Vec<std::ffi::OsString> = vec!["format-patch".into()];
+        if commits.len() > 1 {
+            args.push("--numbered".into());
+        }
+        match folder {
+            Some(folder) => {
+                args.push("-o".into());
+                args.push(folder.as_os_str().to_owned());
+            }
+            None => args.push("--stdout".into()),
+        }
+        // Unsorted keeps the order given, and format-patch writes the
+        // commits in reverse of it, so newest first comes out oldest first.
+        args.push("--no-walk=unsorted".into());
+        args.extend(commits.iter().map(std::ffi::OsString::from));
+        args.push("--".into());
+        self.git().command(args)
+    }
+
+    /// `git format-patch` leaves merges out without a word, so a series
+    /// with one would quietly be missing changes.
+    fn refuse_merges_in_series(&self, commits: &[&str]) -> Result<()> {
+        if commits.is_empty() {
+            return Err(crate::Error::Refused(
+                "Choose commits to save as patches.".to_owned(),
+            ));
+        }
+        if commits.iter().any(|commit| commit.starts_with('-')) {
+            return Err(crate::Error::Refused("That isn't a commit.".to_owned()));
+        }
+        let mut args = vec!["rev-list", "--no-walk=unsorted", "--min-parents=2"];
+        args.extend(commits.iter().copied());
+        args.push("--");
+        let output = self.git().run(&self.git().command(args).cwd(self.root()))?;
+        if output.stdout_lossy().trim().is_empty() {
+            Ok(())
+        } else {
+            Err(crate::Error::Refused(
+                "A patch can't hold a merge, so leave merges out of the selection.".to_owned(),
+            ))
+        }
+    }
+
+    /// Applies several patch files in the order given. Email-style patches
+    /// become commits in one `git am` session that stops on a conflict like
+    /// a rebase; plain diffs all apply to the work tree and index, or none
+    /// do. Mixing the two is refused.
+    pub fn apply_patch_files(&self, paths: &[std::path::PathBuf]) -> Result<crate::Integration> {
+        let mut mailbox = 0;
+        for path in paths {
+            let mut head = [0_u8; 5];
+            let read = std::fs::File::open(path)
+                .and_then(|mut file| std::io::Read::read(&mut file, &mut head))
+                .map_err(|source| crate::Error::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            if head[..read] == *b"From " {
+                mailbox += 1;
+            }
+        }
+        if paths.is_empty() {
+            return Ok(crate::Integration::Completed);
+        }
+        let mut args: Vec<std::ffi::OsString> = if mailbox == paths.len() {
+            vec!["am".into(), "--3way".into(), "--".into()]
+        } else if mailbox == 0 {
+            vec![
+                "apply".into(),
+                "--3way".into(),
+                "--whitespace=nowarn".into(),
+                "--".into(),
+            ]
+        } else {
+            return Err(crate::Error::Refused(
+                "Some of these are email-style patches that become commits and some are plain \
+                 diffs. Apply each kind on its own."
+                    .to_owned(),
+            ));
+        };
+        args.extend(paths.iter().map(|path| path.as_os_str().to_owned()));
+        if mailbox > 0 {
+            return self.integrate(args);
+        }
+        let git = self.git();
+        git.run(&git.command(args).cwd(self.work_tree()?))?;
+        Ok(crate::Integration::Completed)
+    }
+
     /// Applies a patch file. One made by `git format-patch` becomes commits
     /// with their messages and authors (`git am`), stopping on conflicts
     /// like a rebase; a plain diff changes the work tree and index, with
