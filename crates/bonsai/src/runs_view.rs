@@ -675,7 +675,16 @@ impl RunsView {
                 c => c,
             })
             .collect();
-        format!("{}.log", safe.trim())
+        // No leading dot, which would hide the file (a workflow with no
+        // name is called by its path, `.github/workflows/…`), and short
+        // enough for a file name.
+        let mut safe = safe.trim().trim_start_matches('.').trim_start();
+        let mut end = safe.len().min(200);
+        while !safe.is_char_boundary(end) {
+            end -= 1;
+        }
+        safe = safe[..end].trim_end();
+        format!("{}.log", if safe.is_empty() { "job" } else { safe })
     }
 
     /// The open log's job id and its viewer, once read.

@@ -5154,6 +5154,9 @@ impl Render for Workspace {
                         && keys.modifiers.secondary(cx)
                         && !keys.modifiers.shift
                         && !keys.modifiers.alt
+                        // Not from a dialog over the view, such as the
+                        // command palette.
+                        && !window.context_stack().iter().any(|c| c.contains("Dialog"))
                         && let Some(runs) = this.runs_view()
                         && runs.update(cx, |runs, cx| runs.find_in_log(window, cx))
                     {

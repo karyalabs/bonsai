@@ -82,6 +82,8 @@ impl JobLog {
     /// Reads a log as a CI service sends it.
     #[must_use]
     pub fn parse(text: &str) -> Self {
+        // GitHub's logs start with a byte order mark.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         // Keep the end: skip whole lines from the start past the limits.
         let mut from = 0;
         let mut dropped = 0;
@@ -397,34 +399,42 @@ impl Builder {
         // A carriage return redraws the line: only the last part shows.
         let shown = raw.rsplit('\r').next().unwrap_or(raw);
         // GitLab's sections: `section_start:<time>:<name>[options]\r` and
-        // the header after it, or `section_end:<time>:<name>\r`.
-        if let Some(at) = raw.find("section_start:") {
-            let marker = raw[at..].split('\r').next().unwrap_or_default();
-            let name = section_name(marker);
-            strip_ansi(shown, &mut self.scratch);
-            let header = if self.scratch.trim().is_empty() {
-                name.to_owned()
-            } else {
-                std::mem::take(&mut self.scratch)
-            };
-            self.open(
-                log,
-                header,
-                name.to_owned(),
-                marker.contains("collapsed=true"),
-            );
-            return;
-        }
-        if let Some(at) = raw.find("section_end:") {
-            let marker = raw[at..].split('\r').next().unwrap_or_default();
-            let name = section_name(marker);
-            if let Some(found) = self.stack.iter().rposition(|(_, open)| open == name) {
-                for _ in found..self.stack.len() {
-                    self.close(log);
+        // the header after it, or `section_end:<time>:<name>\r`. The
+        // runner ends one section and starts the next on one line, so
+        // every marker in the line counts, in order.
+        if raw.contains("section_") {
+            let mut start = None;
+            let mut ended = false;
+            for part in raw.split('\r') {
+                if let Some(at) = part.find("section_end:") {
+                    ended = true;
+                    let name = section_name(&part[at..]);
+                    if let Some(found) = self.stack.iter().rposition(|(_, open)| open == name) {
+                        for _ in found..self.stack.len() {
+                            self.close(log);
+                        }
+                    }
+                } else if let Some(at) = part.find("section_start:") {
+                    start = Some(&part[at..]);
                 }
             }
             strip_ansi(shown, &mut self.scratch);
-            if self.scratch.trim().is_empty() {
+            if let Some(marker) = start {
+                let name = section_name(marker);
+                let header = if self.scratch.trim().is_empty() || shown.contains("section_start:") {
+                    name.to_owned()
+                } else {
+                    std::mem::take(&mut self.scratch)
+                };
+                self.open(
+                    log,
+                    header,
+                    name.to_owned(),
+                    marker.contains("collapsed=true"),
+                );
+                return;
+            }
+            if ended && self.scratch.trim().is_empty() {
                 return;
             }
         } else {
@@ -582,14 +592,33 @@ fn strip_ansi(line: &str, out: &mut String) {
             out.push(c);
             continue;
         }
-        if chars.peek() == Some(&'[') {
-            chars.next();
-            // Parameters, then one final letter.
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                // Parameters, then one final character, `@` to `~`.
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
                 }
             }
+            Some(']') => {
+                // An operating system command, such as a link: up to a
+                // bell or `ESC \`.
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' {
+                        break;
+                    }
+                    if c == '\u{1b}' {
+                        if chars.peek() == Some(&'\\') {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -814,6 +843,41 @@ mod tests {
         let full = log.full_text();
         assert!(full.starts_with("line 5\nline 6\n"));
         assert_eq!(full.lines().count(), MAX_LINES);
+    }
+
+    #[test]
+    fn a_gitlab_section_ends_and_the_next_starts_on_one_line() {
+        let text = "\u{1b}[0Ksection_start:1:prepare\r\u{1b}[0K\u{1b}[36;1mPreparing\u{1b}[0;m\n\
+                    Using Docker\n\
+                    \u{1b}[0Ksection_end:2:prepare\r\u{1b}[0K\u{1b}[0Ksection_start:2:script\r\u{1b}[0K\u{1b}[36;1mRunning\u{1b}[0;m\n\
+                    $ make\n\
+                    \u{1b}[0Ksection_end:3:script\r\u{1b}[0K\u{1b}[31;1mERROR: Job failed\u{1b}[0;m\n";
+        let log = JobLog::parse(text);
+        assert_eq!(
+            lines(&log),
+            [
+                ("Preparing", LineKind::Group),
+                ("Using Docker", LineKind::Plain),
+                ("Running", LineKind::Group),
+                ("$ make", LineKind::Plain),
+                ("ERROR: Job failed", LineKind::Error),
+            ]
+        );
+        let groups: Vec<_> = log.groups().iter().map(|g| (g.header, g.end)).collect();
+        assert_eq!(groups, [(0, 2), (2, 4)]);
+        assert_eq!((log.depth(2), log.depth(3), log.depth(4)), (0, 1, 0));
+    }
+
+    #[test]
+    fn drops_the_byte_order_mark_links_and_any_escape_sequence() {
+        let log = JobLog::parse(
+            "\u{feff}2026-12-08T21:58:01.1234567Z a\u{1b}[200~b\n\
+             \u{1b}]8;;https://example.com\u{1b}\\link\u{1b}]8;;\u{7} é\n",
+        );
+        assert_eq!(
+            lines(&log),
+            [("ab", LineKind::Plain), ("link é", LineKind::Plain)]
+        );
     }
 
     #[test]
