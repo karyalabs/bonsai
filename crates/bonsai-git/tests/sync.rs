@@ -663,3 +663,69 @@ fn stops_a_push_whose_submodule_commits_are_not_pushed_and_pushes_them_first() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn pulls_from_the_upstream_and_pushes_to_a_fork() {
+    let s = setup();
+    let root = s.a.root();
+    let fork = tempfile::tempdir().unwrap();
+    run(fork.path(), &["init", "-q", "--bare", "-b", "main"]);
+    s.a.add_remote("fork", fork.path().to_str().unwrap())
+        .unwrap();
+    let head = |repository: &Repository| {
+        let snapshot = repository.snapshot().unwrap();
+        (
+            snapshot.branches.into_iter().find(|b| b.is_head).unwrap(),
+            snapshot.push_default,
+        )
+    };
+    // Without a push default, pushes go to the upstream.
+    assert_eq!(head(&s.a).0.push, None);
+    // A default naming a remote this repository lacks changes nothing.
+    s.a.set_push_default(Some("elsewhere")).unwrap();
+    assert_eq!(head(&s.a).0.push, None);
+
+    s.a.set_push_default(Some("fork")).unwrap();
+    commit(root, "two.txt", "2");
+    let (branch, push_default) = head(&s.a);
+    assert_eq!(push_default.as_deref(), Some("fork"));
+    let push = branch.push.clone().unwrap();
+    assert_eq!(
+        (push.remote.as_str(), push.branch.as_str()),
+        ("fork", "main")
+    );
+    // Not there yet, so nothing to count against.
+    assert_eq!(push.tracking, None);
+    assert_eq!(branch.outgoing(), None);
+    assert_eq!(branch.upstream.as_ref().unwrap().ahead, 1);
+
+    s.a.push(&PushRequest::new("fork", "main"), None, None)
+        .unwrap();
+    let (branch, _) = head(&s.a);
+    let tracking = branch.outgoing().unwrap();
+    assert_eq!((tracking.name.as_str(), tracking.ahead), ("fork/main", 0));
+    // Still one ahead of the upstream, which the push didn't change.
+    assert_eq!(upstream(&s.a, "main"), Some(("origin/main".into(), 1, 0)));
+
+    // Counted by Git once the fork and the upstream differ from both.
+    commit(root, "three.txt", "3");
+    let (branch, _) = head(&s.a);
+    assert_eq!(branch.outgoing().map(|t| (t.ahead, t.behind)), Some((1, 0)));
+
+    // A branch's own push remote wins over the default.
+    run(root, &["config", "branch.main.pushRemote", "origin"]);
+    assert_eq!(head(&s.a).0.push, None);
+    run(root, &["config", "--unset", "branch.main.pushRemote"]);
+
+    // Removing the remote takes the default with it.
+    s.a.remove_remote("fork").unwrap();
+    let (branch, push_default) = head(&s.a);
+    assert_eq!(push_default, None);
+    assert_eq!(branch.push, None);
+
+    s.a.add_remote("fork", fork.path().to_str().unwrap())
+        .unwrap();
+    s.a.set_push_default(Some("fork")).unwrap();
+    s.a.set_push_default(None).unwrap();
+    assert_eq!(head(&s.a).1, None);
+}

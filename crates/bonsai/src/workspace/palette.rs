@@ -86,13 +86,22 @@ pub fn suggestions(snapshot: Option<&Snapshot>, hosted: bool) -> Vec<Suggestion>
                     ),
                 ));
             }
-            if upstream.ahead > 0 {
+            // Where it pushes, which for a fork isn't the upstream.
+            let pushes_to = branch.and_then(|b| b.push.as_ref());
+            let (ahead, to) = match pushes_to {
+                Some(push) => (
+                    push.tracking.as_ref().map_or(upstream.ahead, |t| t.ahead),
+                    format!("{}/{}", push.remote, push.branch),
+                ),
+                None => (upstream.ahead, upstream.name.clone()),
+            };
+            if ahead > 0 {
                 out.push(suggest(
                     "repository.push",
                     format!(
                         "Push {} to {}",
-                        plural(upstream.ahead as usize, "commit", "commits"),
-                        upstream.name
+                        plural(ahead as usize, "commit", "commits"),
+                        to
                     ),
                 ));
             }

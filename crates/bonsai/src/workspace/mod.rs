@@ -4166,7 +4166,28 @@ impl Workspace {
         let mut notice = notice.persistent().cancel("Dismiss");
         let this = cx.entity().downgrade();
         let rejected = message.starts_with(bonsai_git::SyncFailure::Rejected.message());
-        if rejected && let Some(sync) = self.active_sync() {
+        if rejected
+            && let Some(sync) = self.active_sync()
+            && let Some(remote) = sync.read(cx).unfetched_push_remote(cx)
+        {
+            // The branch is there already, from somewhere Bonsai hasn't
+            // fetched: see it first.
+            let sync = sync.downgrade();
+            notice = notice.action(format!("Fetch {remote}"), move |_, cx| {
+                let remote = remote.clone();
+                let _ = sync.update(cx, |sync, cx| sync.fetch_remote(remote, cx));
+            });
+        } else if rejected
+            && let Some(sync) = self.active_sync()
+            && sync.read(cx).pushes_elsewhere(cx)
+        {
+            // Pulling comes from the upstream, which can't bring in what
+            // the fork has; usually the branch was rebased since.
+            let sync = sync.downgrade();
+            notice = notice.action("Force Push with Lease…", move |window, cx| {
+                let _ = sync.update(cx, |sync, cx| sync.confirm_force_push(window, cx));
+            });
+        } else if rejected && let Some(sync) = self.active_sync() {
             // Offer the fix itself; the full output stays in Activity.
             let sync = sync.downgrade();
             notice = notice.action("Pull and Push", move |_, cx| {

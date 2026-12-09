@@ -1200,7 +1200,43 @@ impl Repository {
     }
 
     pub fn remove_remote(&self, name: &str) -> Result<()> {
+        // Git (2.26+) also unsets this repository's `remote.pushDefault`
+        // and `branch.*.pushRemote` when they name it.
         self.config_remote(&["remote", "remove", "--", name])
+    }
+
+    /// Makes pushes go to `remote` when a branch names no push remote of
+    /// its own (`remote.pushDefault`), while pulls still come from each
+    /// branch's upstream; `None` pushes to the upstream again.
+    ///
+    /// # Errors
+    /// Refused when turning it off and it is set outside this
+    /// repository's own config, which Bonsai leaves alone.
+    pub fn set_push_default(&self, remote: Option<&str>) -> Result<()> {
+        if let Some(remote) = remote {
+            return self.set_local_config("remote.pushDefault", Some(remote));
+        }
+        // Checked first, so a refusal changes nothing.
+        let git = self.git();
+        let scopes = git.run_unchecked(
+            &git.command(["config", "--show-scope", "--get-all", "remote.pushDefault"])
+                .cwd(self.root()),
+        )?;
+        let elsewhere = scopes
+            .stdout_lossy()
+            .lines()
+            .find(|line| !line.starts_with("local\t"))
+            .map(|line| {
+                line.split_once('\t')
+                    .map_or(line, |(scope, _)| scope)
+                    .to_owned()
+            });
+        if let Some(scope) = elsewhere {
+            return Err(Error::Refused(format!(
+                "Pushes default to a remote set in your {scope} Git config, outside this repository, so Bonsai can't turn it off here. Pick another remote here, or change it there."
+            )));
+        }
+        self.set_local_config("remote.pushDefault", None)
     }
 }
 
