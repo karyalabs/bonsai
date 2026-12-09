@@ -72,7 +72,12 @@ fn is_relevant(path: &Path, git_dir: &Path) -> bool {
     }
     if let Ok(inside) = path.strip_prefix(git_dir) {
         let first: PathBuf = inside.components().take(1).collect();
-        return !matches!(first.to_str(), Some("objects" | "logs" | "lfs"));
+        let Some(first) = first.to_str() else {
+            return true;
+        };
+        // Bonsai's own function-context attributes change no snapshot.
+        return !matches!(first, "objects" | "logs" | "lfs")
+            && !first.starts_with("bonsai-function-context.");
     }
     true
 }
@@ -91,5 +96,9 @@ mod tests {
         assert!(!is_relevant(Path::new("/r/.git/objects/ab/cdef"), git_dir));
         assert!(!is_relevant(Path::new("/r/.git/logs/HEAD"), git_dir));
         assert!(!is_relevant(Path::new("/r/.git/index.lock"), git_dir));
+        assert!(!is_relevant(
+            Path::new("/r/.git/bonsai-function-context.gitattributes"),
+            git_dir
+        ));
     }
 }

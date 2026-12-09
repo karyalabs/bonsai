@@ -219,10 +219,13 @@ pub enum PaneStatus {
     Failed(SharedString),
 }
 
+#[allow(clippy::struct_excessive_bools, reason = "independent view options")]
 pub struct DiffPane {
     model: Entity<RepositoryModel>,
     /// The algorithm the shown diff was lined up with.
     algorithm: bonsai_git::DiffAlgorithm,
+    /// Whether the shown diff includes the whole function around each change.
+    function_context: bool,
     state: Entity<DiffState>,
     target: Option<DiffTarget>,
     title: SharedString,
@@ -380,6 +383,7 @@ impl DiffPane {
         });
         Self {
             algorithm: crate::settings::get(cx).diff_algorithm,
+            function_context: crate::settings::get(cx).diff_function_context,
             model,
             state,
             target: None,
@@ -615,9 +619,16 @@ impl DiffPane {
         }
         let repository = self.model.read(cx).repository().clone();
         self.algorithm = crate::settings::get(cx).diff_algorithm;
+        self.function_context = crate::settings::get(cx).diff_function_context;
+        // The viewer folds unchanged lines past three of a change; whole
+        // functions show every line git sends.
+        let context = (!self.function_context).then_some(3);
+        self.state
+            .update(cx, |state, cx| state.set_context_lines(context, cx));
         let options = DiffOptions {
             whitespace: self.whitespace,
             algorithm: self.algorithm,
+            function_context: self.function_context,
             max_bytes: if any_size {
                 None
             } else {
@@ -997,7 +1008,26 @@ impl DiffPane {
                 })
             }),
         ));
+        let whole = crate::settings::get(cx).diff_function_context;
+        items.push(
+            MenuItem::new("diff.more.function-context", "Show Whole Functions")
+                .description("Each change's whole function")
+                .checked(whole)
+                .on_click(move |_, _, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.set_function_context(!whole, cx));
+                }),
+        );
         self.more.update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Shows the whole function around each change from now on, in every
+    /// repository, or goes back to a few lines, and shows this diff again.
+    pub fn set_function_context(&mut self, whole: bool, cx: &mut Context<Self>) {
+        let _ = crate::settings::update(cx, |settings| settings.diff_function_context = whole);
+        if self.function_context != whole {
+            self.load(false, cx);
+        }
+        self.rebuild_more(cx);
     }
 
     /// Lines up diffs with `algorithm` from now on, in every repository,
@@ -3151,6 +3181,62 @@ index 0000000..2222222
                 bonsai_git::DiffAlgorithm::Patience,
                 "remembered for every diff"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn shows_whole_functions_when_asked(cx: &mut TestAppContext) {
+        use std::fmt::Write as _;
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        let body = |n: &str| {
+            let mut text = String::from("struct Counter;\n\nimpl Counter {\n");
+            for name in ["first", "second", "third"] {
+                let _ = writeln!(text, "    fn {name}(&self) -> u32 {{");
+                for i in 0..8 {
+                    let _ = writeln!(text, "        let v{i} = {i};");
+                }
+                let value = if name == "second" { n } else { "1" };
+                let _ = write!(text, "        {value}\n    }}\n\n");
+            }
+            text.push_str("}\n");
+            text
+        };
+        std::fs::write(dir.path().join("a.rs"), body("1")).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        std::fs::write(dir.path().join("a.rs"), body("2")).unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["a.rs".into()])),
+                "a.rs".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let shows = |pane: &DiffPane, line: &str| pane.patch.as_deref().unwrap().contains(line);
+        pane.read_with(cx, |pane, _| {
+            assert!(!shows(pane, " fn second(&self)"), "{:?}", pane.patch);
+        });
+
+        pane.update(cx, |pane, cx| pane.set_function_context(true, cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.status(), &PaneStatus::Ready);
+            assert!(shows(pane, " fn second(&self)"), "{:?}", pane.patch);
+            let patch = pane.patch.as_deref().unwrap();
+            assert_eq!(patch.matches("let v0 = 0;").count(), 1, "{patch}");
+            assert!(crate::settings::get(cx).diff_function_context);
+            assert_eq!(pane.state.read(cx).context_lines(), None, "nothing folded");
         });
     }
 

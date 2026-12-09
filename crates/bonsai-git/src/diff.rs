@@ -95,6 +95,9 @@ pub struct DiffOptions {
     pub algorithm: DiffAlgorithm,
     /// Lines of context around each change.
     pub context: u32,
+    /// Shows the whole function around each change (`--function-context`),
+    /// finding functions with Git's own patterns for common languages.
+    pub function_context: bool,
     /// Patches larger than this are not returned; `None` loads any size.
     pub max_bytes: Option<usize>,
 }
@@ -105,10 +108,56 @@ impl Default for DiffOptions {
             whitespace: Whitespace::Show,
             algorithm: DiffAlgorithm::Default,
             context: 3,
+            function_context: false,
             max_bytes: Some(4 * 1024 * 1024),
         }
     }
 }
+
+/// Git's built-in function patterns (`diff=<driver>`) for common file
+/// types, which `--function-context` uses to find where functions begin.
+/// Only languages whose pattern narrows the result: Markdown, HTML and
+/// TeX patterns only match headings, so a change far from one would show
+/// the whole file. These come ahead of the system-wide attributes too.
+const FUNCTION_DRIVERS: &str = "\
+*.c diff=cpp
+*.h diff=cpp
+*.cc diff=cpp
+*.cpp diff=cpp
+*.cxx diff=cpp
+*.hh diff=cpp
+*.hpp diff=cpp
+*.hxx diff=cpp
+*.c++ diff=cpp
+*.h++ diff=cpp
+*.m diff=objc
+*.mm diff=objc
+*.cs diff=csharp
+*.css diff=css
+*.scss diff=css
+*.ex diff=elixir
+*.exs diff=elixir
+*.go diff=golang
+*.java diff=java
+*.kt diff=kotlin
+*.kts diff=kotlin
+*.pl diff=perl
+*.pm diff=perl
+*.php diff=php
+*.py diff=python
+*.pyi diff=python
+*.rb diff=ruby
+*.rake diff=ruby
+*.rs diff=rust
+*.sh diff=bash
+*.bash diff=bash
+*.zsh diff=bash
+*.f90 diff=fortran
+*.pas diff=pascal
+*.adb diff=ada
+*.ads diff=ada
+*.scm diff=scheme
+";
 
 /// A loaded diff.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,9 +203,99 @@ impl Repository {
         Ok(output.status.success().then_some(output.stdout))
     }
 
-    /// Builds the patch for `target`.
+    /// An attributes file that names Git's built-in function patterns for
+    /// common languages, so `--function-context` finds functions such as
+    /// indented methods, followed by the user's own global attributes,
+    /// which win. A repository's `.gitattributes` still wins over both.
+    /// `None` when it can't be written.
+    fn function_attributes(&self) -> Option<std::path::PathBuf> {
+        let output = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["config", "--path", "--get", "core.attributesFile"])
+                    .cwd(self.root()),
+            )
+            .ok()?;
+        let mut configured = output.stdout;
+        while configured
+            .last()
+            .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+        {
+            configured.pop();
+        }
+        let configured = if configured.is_empty() {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|dir| !dir.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(|home| std::path::PathBuf::from(home).join(".config"))
+                })?;
+            base.join("git").join("attributes")
+        } else {
+            // Git reads a relative path from the top of the work tree.
+            self.root().join(bytes_to_path(configured))
+        };
+        let mut own = match std::fs::read(&configured) {
+            Ok(own) => own,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            // Their attributes would be lost; show plain function context.
+            Err(_) => return None,
+        };
+        // Git skips a byte-order mark only at the very start of a file.
+        if own.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            own.drain(..3);
+        }
+        let mut text = FUNCTION_DRIVERS.as_bytes().to_vec();
+        text.push(b'\n');
+        text.extend_from_slice(&own);
+        text.push(b'\n');
+        // Kept in the repository's own git directory, which only its
+        // owner can write, and rewritten whenever it differs.
+        let path = self.git_dir().join("bonsai-function-context.gitattributes");
+        if std::fs::read(&path).ok().as_deref() != Some(text.as_slice()) {
+            // Written aside and moved in place, so a reader never sees
+            // half of it.
+            static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let partial = path.with_extension(format!("{}-{write}.tmp", std::process::id()));
+            if std::fs::write(&partial, &text).is_err() || std::fs::rename(&partial, &path).is_err()
+            {
+                let _ = std::fs::remove_file(&partial);
+                return None;
+            }
+        }
+        Some(path)
+    }
+
+    /// Builds the patch for `target`. With `function_context`, a patch
+    /// too large to show falls back to the usual few lines of context.
     pub fn diff(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
+        let output = self.diff_once(target, options)?;
+        if options.function_context && matches!(output, DiffOutput::TooLarge { .. }) {
+            return self.diff_once(
+                target,
+                DiffOptions {
+                    function_context: false,
+                    ..options
+                },
+            );
+        }
+        Ok(output)
+    }
+
+    fn diff_once(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
         let mut args: Vec<OsString> = Vec::new();
+        if options.function_context
+            && let Some(attributes) = self.function_attributes()
+        {
+            args.push("-c".into());
+            let mut setting = OsString::from("core.attributesFile=");
+            setting.push(attributes.as_os_str());
+            args.push(setting);
+        }
         let push = |args: &mut Vec<OsString>, values: &[&str]| {
             args.extend(values.iter().map(OsString::from));
         };
@@ -178,6 +317,9 @@ impl Repository {
                 ],
             );
             args.push(format!("--unified={}", options.context).into());
+            if options.function_context {
+                push(args, &["--function-context"]);
+            }
             if let Some(algorithm) = options.algorithm.arg() {
                 push(args, &[algorithm]);
             }
@@ -333,6 +475,17 @@ impl Repository {
             unstaged: read(false)?,
         })
     }
+}
+
+#[cfg(unix)]
+fn bytes_to_path(bytes: Vec<u8>) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStringExt as _;
+    std::path::PathBuf::from(OsString::from_vec(bytes))
+}
+
+#[cfg(not(unix))]
+fn bytes_to_path(bytes: Vec<u8>) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]

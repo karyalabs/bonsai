@@ -230,3 +230,109 @@ fn lines_up_with_the_chosen_algorithm_and_still_stages() {
     assert_eq!(run(&root, &["diff", "--name-only"]), "");
     assert_eq!(run(&root, &["diff", "--cached", "--name-only"]), "frob.c\n");
 }
+
+fn three_methods(changed: &str) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::from("struct Counter;\n\nimpl Counter {\n");
+    for name in ["first", "second", "third"] {
+        let _ = writeln!(text, "    fn {name}(&self) -> u32 {{");
+        for i in 0..8 {
+            let _ = writeln!(text, "        let v{i} = {i};");
+        }
+        let value = if name == "second" { changed } else { "1" };
+        let _ = write!(text, "        {value}\n    }}\n\n");
+    }
+    text.push_str("}\n");
+    text
+}
+
+fn whole_functions(repository: &Repository) -> String {
+    let options = DiffOptions {
+        function_context: true,
+        ..DiffOptions::default()
+    };
+    match repository
+        .diff(&DiffTarget::Unstaged(Vec::new()), options)
+        .unwrap()
+    {
+        DiffOutput::Patch(patch) => patch,
+        DiffOutput::TooLarge { bytes } => panic!("unexpectedly large: {bytes}"),
+    }
+}
+
+#[test]
+fn shows_the_whole_function_around_a_change() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(root.join("count.rs"), three_methods("1")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "count"]);
+    std::fs::write(root.join("count.rs"), three_methods("2")).unwrap();
+
+    let short = patch(&repository, &DiffTarget::Unstaged(Vec::new()));
+    assert!(!short.contains(" fn second(&self)"), "{short}");
+
+    // Indented methods only start a function with Rust's own pattern,
+    // which Bonsai brings along; git alone would show the whole file.
+    let whole = whole_functions(&repository);
+    assert!(whole.contains(" fn second(&self)"), "{whole}");
+    assert!(whole.contains("-        1\n+        2"), "{whole}");
+    // Only that method's body, not its neighbours'.
+    assert_eq!(whole.matches("let v0 = 0;").count(), 1, "{whole}");
+}
+
+#[test]
+fn whole_functions_keep_the_users_own_attributes() {
+    let (_dir, root, repository) = fixture();
+    // The person says their .txt files are Rust; Bonsai's list comes
+    // first, so theirs wins.
+    let attributes = root.join("..").join("attributes");
+    std::fs::write(&attributes, "*.txt diff=rust\n").unwrap();
+    run(
+        &root,
+        &[
+            "config",
+            "core.attributesFile",
+            attributes.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(root.join("count.txt"), three_methods("1")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "count"]);
+    std::fs::write(root.join("count.txt"), three_methods("2")).unwrap();
+
+    let whole = whole_functions(&repository);
+    assert!(whole.contains(" fn second(&self)"), "{whole}");
+    assert_eq!(whole.matches("let v0 = 0;").count(), 1, "{whole}");
+}
+
+#[test]
+fn whole_functions_too_large_to_show_fall_back_to_a_few_lines() {
+    let (_dir, root, repository) = fixture();
+    // No function starts anywhere, so the whole file would show.
+    let lines = |changed: &str| {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        for i in 0..2000 {
+            let _ = writeln!(text, "    line {i}");
+        }
+        text.push_str(changed);
+        text
+    };
+    std::fs::write(root.join("big.json"), lines("    end\n")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "big"]);
+    std::fs::write(root.join("big.json"), lines("    END\n")).unwrap();
+    let options = DiffOptions {
+        function_context: true,
+        max_bytes: Some(4096),
+        ..DiffOptions::default()
+    };
+    let DiffOutput::Patch(patch) = repository
+        .diff(&DiffTarget::Unstaged(Vec::new()), options)
+        .unwrap()
+    else {
+        panic!("expected the short patch");
+    };
+    assert!(patch.contains("+    END"), "{patch}");
+    assert!(!patch.contains("line 10\n"), "{patch}");
+}
