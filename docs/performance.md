@@ -347,6 +347,56 @@ section starts at the top (the old box kept the last one's scroll
 offset), and a pull request selected from elsewhere (a `#12` in a
 comment, the inbox) has its row in the list scrolled into view.
 
+## Watching what runs
+
+Measured on 2026-12-09 by `workspace::tests::hosted::polls`, which counts
+what a fake GitHub is sent while a run is going (CI Runs) or a pull
+request's check is running (Pull Requests), over time the test moves by
+hand. Both are read again every 20 seconds.
+
+| What | Before | After |
+|---|---|---|
+| A pull request's checks, five minutes on another screen | 45 requests | 0, and read as it shows again |
+| The same, five minutes behind another repository's tab | 45 | 0 |
+| The CI runs, five minutes behind another repository's tab, or Welcome | 30 | 0 |
+| The CI runs, an hour behind other windows | 180 reads (378 requests) | 89 reads, none after half an hour; read at once on coming back |
+| The CI runs, half an hour offline | a failure page after the first read, and none after | 9 reads, the runs kept |
+| One failed read of the runs | "Bonsai could not read CI runs" in place of the list and the run; never read again | the runs stay, with why they weren't updated; read again after 40 s |
+| One failed read of a pull request's checks | never read again: "1 check running" for good | read again after 40 s |
+| A host that says `Retry-After: 600` | 28 reads in those ten minutes (CI Runs stopped at the first) | 0, then one |
+
+- **Only what shows is watched.** The workspace tells each tab's Pull
+  Requests, Issues and CI Runs which of them shows
+  (`Workspace::sync_hosted_shown`): the active tab's, for the section
+  chosen, and none behind Welcome. A pull request's checks were read on
+  as long as it stayed selected, whatever was on screen, and a tab's
+  runs as long as CI Runs was that tab's section. Each request is a
+  `curl` process.
+- **A failed read isn't the end of the watch.** `hosted::watch::Watch`
+  says when the next read is: twice as long after each failure, up to
+  five minutes, and not before the time a host that limits requests
+  gave (up to an hour). A sign-in that expired, or anything else the
+  host refuses, isn't asked about again until the screen is shown again
+  or reloaded.
+- **Behind other windows, half an hour.** A run can be watched beside an
+  editor, so reads go on there, as the Inbox's do; after 30 minutes they
+  stop, and the first thing back in front is a read.
+- **Every host's `Retry-After` is read**, as seconds or a date
+  (`http::retry_at`). Only GitHub's secondary limit and GitLab's
+  `RateLimit-Reset` were. A GitHub 429 with requests left took the
+  hour's `X-RateLimit-Reset` for its time; its `Retry-After` comes
+  first now. The Inbox's reads wait for that time too, where they tried
+  again after 2, 4, 8 and then every 15 minutes.
+
+What this changes for the reader: CI Runs keeps its runs under a line
+saying they weren't updated, and why, when a read fails; a rate limit's
+message says how long ("Try again in 10 minutes."); Pull Requests and
+Issues say when the sign-in has expired, with Sign In Again, where the
+list used to stay as it was, and read the list again once the accounts
+are closed; and CI Runs and Releases show on a repository's tab that
+hadn't shown them yet (they were blank until another section was
+chosen and chosen back).
+
 ## Known limits
 
 - A release's notes are one row, as a comment is, built whole while any

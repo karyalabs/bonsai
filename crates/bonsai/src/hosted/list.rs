@@ -315,6 +315,7 @@ impl HostedView {
         self.generation += 1;
         let generation = self.generation;
         self.error = None;
+        self.sign_in_expired = false;
         let Availability::Ready(target) = self.availability.clone() else {
             self.loading = false;
             cx.notify();
@@ -337,6 +338,7 @@ impl HostedView {
             None => {
                 self.loading = false;
                 self.error = Some("This account has no token. Sign in again in Accounts.".into());
+                self.sign_in_expired = true;
                 cx.notify();
                 return;
             }
@@ -457,8 +459,16 @@ impl HostedView {
             Err(bonsai_providers::Error::NotFound) if self.kind == HostedKind::Issues => {
                 self.error = Some("This repository has no issue tracker.".into());
             }
-            Err(_) if quiet && !self.items.is_empty() => {}
-            Err(error) => self.error = Some(error.to_string().into()),
+            // A sign-in that expired is said even then: the rows would
+            // stay as they were, with nothing to say why or what to do.
+            Err(error)
+                if quiet
+                    && !self.items.is_empty()
+                    && !matches!(error, bonsai_providers::Error::Unauthorized(_)) => {}
+            Err(error) => {
+                self.sign_in_expired = matches!(error, bonsai_providers::Error::Unauthorized(_));
+                self.error = Some(error.to_string().into());
+            }
         }
         cx.notify();
     }
@@ -563,6 +573,7 @@ impl HostedView {
 
     fn render_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let noun = self.kind.noun();
+        let sign_in = self.sign_in_expired;
         let (icon, title, description, accounts): (_, SharedString, SharedString, bool) =
             match &self.availability {
                 Availability::NoRemote => (
@@ -586,7 +597,7 @@ impl HostedView {
                             LucideIcon::TriangleExclamationPoint,
                             format!("Bonsai could not load the {noun}").into(),
                             error.clone(),
-                            false,
+                            sign_in,
                         )
                     } else if self.items.is_empty() && !self.loading {
                         (
@@ -643,10 +654,14 @@ impl HostedView {
                             this.child(
                                 Button::new("hosted.accounts")
                                     .variant(ButtonVariant::Default)
-                                    .label(format!(
-                                        "Connect {}…",
-                                        host.unwrap_or_else(|| "an account".into())
-                                    ))
+                                    .label(if sign_in {
+                                        "Sign In Again…".to_owned()
+                                    } else {
+                                        format!(
+                                            "Connect {}…",
+                                            host.unwrap_or_else(|| "an account".into())
+                                        )
+                                    })
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.emit(HostedEvent::ManageAccounts);
                                     })),

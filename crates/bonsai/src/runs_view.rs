@@ -10,7 +10,8 @@
 //! DevOps). A run's
 //! artifacts can be downloaded, and a failed GitHub job's annotations open
 //! their file at the line. A job's whole log opens below the run (see
-//! [`crate::log_viewer`]). Read again every 20 seconds while a run is going.
+//! [`crate::log_viewer`]). Read again every 20 seconds while a run is going
+//! and the view shows (see [`crate::hosted::watch`]).
 
 use std::{
     collections::HashMap,
@@ -38,6 +39,7 @@ use crate::{
     hosted::{
         HostedEnv, check_color, check_icon, parse_time, read_session,
         rows::{Row, Rows},
+        watch::{Watch, epoch_now},
     },
     job_log::JobLog,
     log_viewer::LogViewer,
@@ -157,6 +159,10 @@ pub struct RunsView {
     jobs_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
     poll: Option<Task<()>>,
+    /// When the runs are read again while one is going.
+    watch: Watch,
+    /// Why the runs shown couldn't be read again, when they couldn't.
+    stale: Option<SharedString>,
     /// The job whose log is open, by run id and job id, and its lines once
     /// read.
     log: Option<(u64, String, Option<LogResult>)>,
@@ -229,6 +235,8 @@ impl RunsView {
             jobs_task: None,
             action_task: None,
             poll: None,
+            watch: Watch::default(),
+            stale: None,
             log: None,
             auto_log: None,
             log_task: None,
@@ -259,6 +267,27 @@ impl RunsView {
     pub fn activate(&mut self, cx: &mut Context<Self>) {
         self.active = true;
         self.load(cx);
+    }
+
+    /// Whether the view shows, and so reads its runs.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// The window came to the front or went behind others: runs that
+    /// were going when reads stopped are read now.
+    pub fn set_in_front(&mut self, in_front: bool, cx: &mut Context<Self>) {
+        if self.watch.set_in_front(in_front) && self.active {
+            self.load(cx);
+        }
+    }
+
+    /// Why the runs shown couldn't be read again, when they couldn't:
+    /// they stay, as they were last read.
+    #[must_use]
+    pub fn stale(&self) -> Option<&str> {
+        self.stale.as_deref()
     }
 
     /// Hidden: stops reading them every 20 seconds.
@@ -348,6 +377,7 @@ impl RunsView {
 
     pub fn set_only_branch(&mut self, only: bool, cx: &mut Context<Self>) {
         self.only_branch = only;
+        self.stale = None;
         self.runs.clear();
         self.selected = None;
         self.jobs = None;
@@ -399,6 +429,8 @@ impl RunsView {
                 this.task = None;
                 match result {
                     Ok(runs) => {
+                        this.watch.succeeded();
+                        this.stale = None;
                         this.runs = runs;
                         this.status = Status::Ready;
                         if this.selected().is_none() {
@@ -406,6 +438,15 @@ impl RunsView {
                         }
                         this.load_jobs(cx);
                         this.schedule_poll(cx);
+                    }
+                    // The runs shown stay when reading them again fails,
+                    // and are read again later while one is going: a
+                    // moment offline mustn't end the watch.
+                    Err(error) if this.status == Status::Ready && !this.runs.is_empty() => {
+                        this.stale = Some(error.to_string().into());
+                        if this.watch.failed(&error, epoch_now()) {
+                            this.schedule_poll(cx);
+                        }
                     }
                     Err(error) => this.status = Status::Failed(error.to_string().into()),
                 }
@@ -655,18 +696,20 @@ impl RunsView {
     }
 
     /// Reads the runs again in 20 seconds while one is going and the view
-    /// is shown.
+    /// is shown: later after reads that failed, and not once the window
+    /// has long been behind others (see [`Watch`]).
     fn schedule_poll(&mut self, cx: &mut Context<Self>) {
         let going = self.runs.iter().any(|run| run.state == CheckState::Pending);
         if !going || !self.active {
             self.poll = None;
             return;
         }
+        let wait = self.watch.wait(POLL);
         self.poll = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(POLL).await;
+            cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |this, cx| {
                 this.poll = None;
-                if this.active {
+                if this.active && this.watch.due(wait) {
                     this.load(cx);
                 }
             });
@@ -702,7 +745,10 @@ impl RunsView {
             let result = provider.ci_run_jobs(&api, &full_name, id).await;
             let _ = this.update(cx, |this, cx| {
                 this.jobs_task = None;
-                this.jobs = Some((id, result.map_err(|e| e.to_string().into())));
+                // Jobs already shown stay when reading them again fails.
+                if result.is_ok() || !matches!(&this.jobs, Some((run, Ok(_))) if *run == id) {
+                    this.jobs = Some((id, result.map_err(|e| e.to_string().into())));
+                }
                 // Open the first failed job's log as the run's jobs are
                 // first read, unless one is open.
                 let first = this.jobs().is_some() && this.auto_log != Some(id);
@@ -744,7 +790,12 @@ impl RunsView {
             let result = provider.pending_approvals(&api, &full_name, id).await;
             let _ = this.update(cx, |this, cx| {
                 this.approvals_task = None;
-                if this.selected == Some(id) {
+                // Approvals already shown stay when reading them again
+                // fails.
+                if this.selected == Some(id)
+                    && (result.is_ok()
+                        || !matches!(&this.approvals, Some((run, Ok(_))) if *run == id))
+                {
                     this.approvals = Some((id, result.map_err(|e| e.to_string().into())));
                 }
                 cx.notify();
@@ -814,7 +865,11 @@ impl RunsView {
             let result = provider.ci_artifacts(&api, &full_name, id).await;
             let _ = this.update(cx, |this, cx| {
                 this.artifacts_task = None;
-                this.artifacts = Some((id, result.map_err(|e| e.to_string().into())));
+                // Artifacts already shown stay when reading them again
+                // fails.
+                if result.is_ok() || !matches!(&this.artifacts, Some((run, Ok(_))) if *run == id) {
+                    this.artifacts = Some((id, result.map_err(|e| e.to_string().into())));
+                }
                 cx.notify();
             });
         }));
@@ -2373,6 +2428,35 @@ impl Render for RunsView {
             .flex()
             .flex_col()
             .child(toolbar)
+            // The runs below are as they were last read.
+            .when_some(
+                self.stale
+                    .clone()
+                    .filter(|_| self.status == Status::Ready && !self.runs.is_empty()),
+                |this, why| {
+                    this.child(
+                        div()
+                            .id("runs.stale")
+                            .flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .border_b_1()
+                            .border_color(c.border)
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                div().pt(px(1.)).child(
+                                    lucide(LucideIcon::TriangleExclamationPoint)
+                                        .size(px(12.))
+                                        .text_color(c.warning),
+                                ),
+                            )
+                            .child(div().min_w_0().child(format!("Not updated. {why}"))),
+                    )
+                },
+            )
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_inputs(window, cx))
     }

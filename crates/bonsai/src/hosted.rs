@@ -52,6 +52,7 @@ mod reviewers;
 pub(crate) mod rows;
 mod search;
 mod unsent;
+pub(crate) mod watch;
 
 pub use actions::LeftoverBranch;
 pub use checks::Checks;
@@ -456,6 +457,7 @@ impl From<Issue> for Item {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct HostedView {
     kind: HostedKind,
     env: HostedEnv,
@@ -506,7 +508,16 @@ pub struct HostedView {
     /// Each pull request's CI checks, by number, loaded with its comments.
     checks: std::collections::HashMap<u64, Checks>,
     /// Reads the selected pull request's checks again while some run.
+    /// The list's error is a sign-in that expired or was revoked.
+    sign_in_expired: bool,
     checks_poll: Option<Task<()>>,
+    /// The pull request whose running checks are being read again: a read
+    /// or the wait for one is under way, or reading again can't help.
+    checks_watched: Option<u64>,
+    /// When they are read again.
+    checks_watch: watch::Watch,
+    /// Whether the view shows: its tab and section are the ones in front.
+    shown: bool,
     /// What each open pull request's host says stands between it and its
     /// merge, by number, asked each time it is selected.
     readiness: std::collections::HashMap<u64, merge_blockers::Readiness>,
@@ -840,7 +851,11 @@ impl HostedView {
             checks: std::collections::HashMap::new(),
             readiness: std::collections::HashMap::new(),
             readiness_refresh: None,
+            sign_in_expired: false,
             checks_poll: None,
+            checks_watched: None,
+            checks_watch: watch::Watch::default(),
+            shown: true,
             rerunning: None,
             files: std::collections::HashMap::new(),
             file_facts: std::collections::HashMap::new(),
@@ -1058,10 +1073,21 @@ impl HostedView {
             self.checks.clear();
             self.load_unsent(cx);
             self.restart_list(cx);
+        } else if self.error.is_some() && !self.loading {
+            // Shown again, or the accounts were looked at: a list that
+            // couldn't be read is read again, as after signing in again.
+            self.refresh(false, cx);
         } else if let Some(number) = self.selected {
             // Shown again: its merge may have moved on meanwhile.
             self.refresh_readiness(number, cx);
         }
+    }
+
+    /// Whether the list couldn't be read because the sign-in expired or
+    /// was revoked: the page offers to sign in again.
+    #[must_use]
+    pub fn sign_in_expired(&self) -> bool {
+        self.sign_in_expired
     }
 
     /// The signed-in account's username on the host.

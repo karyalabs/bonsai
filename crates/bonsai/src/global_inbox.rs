@@ -146,6 +146,14 @@ impl Schedule {
         self.next = Some(now + (self.interval * factor).min(MAX_BACKOFF));
     }
 
+    /// The host said when to ask again, as it limited requests: the next
+    /// read isn't before `at`.
+    pub fn not_before(&mut self, at: Instant) {
+        if self.next.is_some_and(|next| next < at) {
+            self.next = Some(at);
+        }
+    }
+
     /// Reads at the next look, without forgetting the validator. A read in
     /// flight stays the one.
     pub fn read_now(&mut self) {
@@ -587,6 +595,13 @@ impl GlobalInbox {
             }
             Err(error) => {
                 feed.schedule.fail(now);
+                // A host that limits requests isn't asked before it says.
+                if let Some(at) = error.retry_at() {
+                    let wait =
+                        Duration::from_secs(at.saturating_sub(crate::hosted::watch::epoch_now()))
+                            .min(crate::hosted::watch::MAX_RETRY_AFTER);
+                    feed.schedule.not_before(now + wait);
+                }
                 feed.error = Some(explain(&error, feed.connected.account.kind).into());
             }
         }

@@ -67,6 +67,24 @@ fn backs_off_while_reads_fail() {
 }
 
 #[test]
+fn a_limited_inbox_is_not_read_before_the_host_says() {
+    let start = Instant::now();
+    let mut schedule = Schedule::default();
+    schedule.start();
+    schedule.fail(start);
+    // The host said forty minutes: not in two, as after any failed read.
+    let at = start + Duration::from_mins(40);
+    schedule.not_before(at);
+    assert_eq!(schedule.next(), Some(at));
+    assert!(!schedule.is_due(start + Duration::from_mins(39)));
+    assert!(schedule.is_due(at));
+    // A time sooner than the wait already set doesn't bring it forward.
+    schedule.fail(start);
+    schedule.not_before(start + Duration::from_secs(5));
+    assert_eq!(schedule.next(), Some(start + MIN_INTERVAL * 4));
+}
+
+#[test]
 fn stops_reading_a_while_after_leaving_the_front() {
     let start = Instant::now();
     let mut activity = Activity::default();

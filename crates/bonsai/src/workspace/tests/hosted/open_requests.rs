@@ -33,9 +33,19 @@ pub(super) struct Seen {
 /// `ETag` of the body, and 304 when the request names that `ETag`.
 pub(super) struct Host {
     routes: Mutex<Vec<(&'static str, String)>>,
-    /// Paths answered 500 the next time they're asked for.
-    failing: Mutex<Vec<&'static str>>,
+    /// Paths answered with an error the next times they're asked for.
+    failing: Mutex<Vec<Failing>>,
     seen: Mutex<Vec<Seen>>,
+}
+
+/// An error a path is answered with.
+struct Failing {
+    path: &'static str,
+    /// How many more requests get it.
+    times: usize,
+    /// The answer's status; 0 is no answer at all, as when offline.
+    status: u16,
+    headers: Vec<(String, String)>,
 }
 
 impl Host {
@@ -58,7 +68,33 @@ impl Host {
 
     /// Answers the next request whose path ends with `path` with an error.
     pub(super) fn fail_once(&self, path: &'static str) {
-        self.failing.lock().unwrap().push(path);
+        self.fail(path, 1, 500, &[]);
+    }
+
+    /// Answers the next `times` requests whose path ends with `path`
+    /// with `status` and `headers`; a status of 0 is no answer at all, as
+    /// when offline.
+    pub(super) fn fail(
+        &self,
+        path: &'static str,
+        times: usize,
+        status: u16,
+        headers: &[(&str, &str)],
+    ) {
+        self.failing.lock().unwrap().push(Failing {
+            path,
+            times,
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+        });
+    }
+
+    /// Answers as it's set up to again.
+    pub(super) fn recover(&self) {
+        self.failing.lock().unwrap().clear();
     }
 
     pub(super) fn take(&self) -> Vec<Seen> {
@@ -101,10 +137,17 @@ impl HttpClient for Host {
         });
         let failed = {
             let mut failing = self.failing.lock().unwrap();
-            let found = failing.iter().position(|key| path.ends_with(key));
-            found.map(|i| failing.remove(i)).is_some()
+            let found = failing.iter().position(|f| path.ends_with(f.path));
+            found.map(|i| {
+                failing[i].times -= 1;
+                let answer = (failing[i].status, failing[i].headers.clone());
+                if failing[i].times == 0 {
+                    failing.remove(i);
+                }
+                answer
+            })
         };
-        let not_modified = !failed
+        let not_modified = failed.is_none()
             && request.method == Method::Get
             && request.header_value("If-None-Match") == Some(etag.as_str());
         self.seen.lock().unwrap().push(Seen {
@@ -112,10 +155,13 @@ impl HttpClient for Host {
             url: request.url.clone(),
             not_modified,
         });
-        let response = if failed {
+        let response = if let Some((status, headers)) = failed {
+            if status == 0 {
+                return Box::pin(async { Err("Could not resolve host".to_owned()) });
+            }
             Response {
-                status: 500,
-                headers: Vec::new(),
+                status,
+                headers,
                 body: br#"{"message":"Server Error"}"#.to_vec(),
             }
         } else {

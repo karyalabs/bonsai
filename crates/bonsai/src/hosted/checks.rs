@@ -9,7 +9,7 @@ use gpui_kit::{App, Context, SharedString};
 
 use crate::ui::theme::UiTheme;
 
-use super::{HostedView, fresh};
+use super::{HostedView, fresh, watch::epoch_now};
 
 /// How often running checks are read again.
 const CHECKS_POLL: Duration = Duration::from_secs(20);
@@ -98,6 +98,17 @@ impl HostedView {
         };
         let stamp = self.stamp(item);
         if self.checks.contains_key(&number) && self.is_fresh(number, fresh::Part::Checks, &stamp) {
+            // Checks left running are read again as they show again:
+            // after another pull request, another screen or tab, or a
+            // long while behind other windows.
+            if self.checks_watched != Some(number)
+                && self.checks_watch.reads()
+                && self.checks_running(number)
+            {
+                self.checks_watch.succeeded();
+                self.checks_watched = Some(number);
+                self.fetch_checks(number, sha, cx);
+            }
             return;
         }
         self.reading(number, fresh::Part::Checks, stamp);
@@ -105,11 +116,21 @@ impl HostedView {
         if !matches!(self.checks.get(&number), Some(Checks::Loaded(_))) {
             self.checks.insert(number, Checks::Loading);
         }
+        // Asked for anew: reads that failed before don't hold this one up.
+        self.checks_watch.succeeded();
+        self.checks_watched = Some(number);
         self.fetch_checks(number, sha, cx);
     }
 
+    /// Whether some of the checks shown for pull request `number` are
+    /// still running.
+    fn checks_running(&self, number: u64) -> bool {
+        matches!(self.checks.get(&number), Some(Checks::Loaded(checks))
+            if checks.iter().any(|c| c.state == CheckState::Pending))
+    }
+
     /// Reads a pull request's checks, and again every little while as long
-    /// as some are running and it is still selected.
+    /// as some are running and it is still shown: see [`super::watch::Watch`].
     fn fetch_checks(&mut self, number: u64, sha: String, cx: &mut Context<Self>) {
         let Ok((target, api, provider)) = self.session() else {
             return;
@@ -124,22 +145,43 @@ impl HostedView {
                 if this.head_of(number).is_some_and(|head| head != sha) {
                     return;
                 }
+                let watched = this.checks_watched == Some(number);
+                // Reading again helps after the network's or the host's
+                // trouble, later each time; not a sign-in that expired.
+                let again = match &result {
+                    Ok(_) => {
+                        if watched {
+                            this.checks_watch.succeeded();
+                        }
+                        true
+                    }
+                    Err(error) => !watched || this.checks_watch.failed(error, epoch_now()),
+                };
                 // Checks already shown stay when reading them again fails.
-                if result.is_err() && matches!(this.checks.get(&number), Some(Checks::Loaded(_))) {
+                if !(result.is_err() && matches!(this.checks.get(&number), Some(Checks::Loaded(_))))
+                {
+                    this.checks.insert(
+                        number,
+                        match result {
+                            Ok(checks) => Checks::Loaded(checks),
+                            Err(error) => Checks::Failed(error.to_string().into()),
+                        },
+                    );
+                }
+                if !watched {
+                    cx.notify();
                     return;
                 }
-                let running = result
-                    .as_ref()
-                    .is_ok_and(|checks| checks.iter().any(|c| c.state == CheckState::Pending));
-                this.checks.insert(
-                    number,
-                    match result {
-                        Ok(checks) => Checks::Loaded(checks),
-                        Err(error) => Checks::Failed(error.to_string().into()),
-                    },
-                );
-                if running && this.selected == Some(number) {
-                    this.poll_checks(number, sha, CHECKS_POLL, cx);
+                if again
+                    && this.shown
+                    && this.selected == Some(number)
+                    && this.checks_running(number)
+                {
+                    let wait = this.checks_watch.wait(CHECKS_POLL);
+                    this.poll_checks(number, sha, wait, cx);
+                } else if again {
+                    // Done, or not shown: read as they next show.
+                    this.checks_watched = None;
                 }
                 cx.notify();
             });
@@ -147,17 +189,47 @@ impl HostedView {
     }
 
     fn poll_checks(&mut self, number: u64, sha: String, after: Duration, cx: &mut Context<Self>) {
+        self.checks_watched = Some(number);
         self.checks_poll = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(after).await;
             let _ = this.update(cx, |this, cx| {
-                if this.selected == Some(number) {
-                    this.fetch_checks(number, sha, cx);
-                    if this.readiness.contains_key(&number) {
-                        this.fetch_readiness(number, cx);
-                    }
+                if this.checks_watched != Some(number) {
+                    return;
+                }
+                if !this.shown || this.selected != Some(number) || !this.checks_watch.due(after) {
+                    this.checks_watched = None;
+                    return;
+                }
+                this.fetch_checks(number, sha, cx);
+                if this.readiness.contains_key(&number) {
+                    this.fetch_readiness(number, cx);
                 }
             });
         }));
+    }
+
+    /// Whether the view shows: the checks of a pull request are read
+    /// again every little while only while it does.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        if shown {
+            // Checks left running are read as the view draws.
+            cx.notify();
+        } else {
+            self.checks_poll = None;
+            self.checks_watched = None;
+        }
+    }
+
+    /// The window came to the front or went behind others: checks that
+    /// were running when reads stopped are read now.
+    pub fn set_in_front(&mut self, in_front: bool, cx: &mut Context<Self>) {
+        if self.checks_watch.set_in_front(in_front) {
+            cx.notify();
+        }
     }
 
     /// Whether the selected pull request's host can start failed checks
