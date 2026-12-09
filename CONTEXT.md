@@ -251,6 +251,22 @@ on the host the account can see (Everywhere), or one organization's
 (a group's on GitLab, subgroups included).
 _Avoid_: Cloud repo, online repo
 
+**Inbox**:
+An account's unread notifications (to-dos on GitLab): review requests,
+mentions, assignments and the rest, on GitHub, GitLab, Gitea and Forgejo.
+A repository's Inbox lists the ones for that repository (This Repository),
+or every connected account's in every repository, grouped by repository
+(Everywhere); a repository with no hosted remote shows Everywhere. Welcome
+shows the Everywhere list too. Bonsai reads every account's inbox in the
+background at the pace the host asks for (at least a minute apart; GitHub's
+`X-Poll-Interval`, asking only for changes since the last read), backs off
+while a read fails, and stops reading after half an hour in the
+background. The Dock icon counts the unread ones, and a new review request
+or mention while Bonsai is in the background is a system notification
+(from the app bundle only). One cloned here opens in its tab, at the pull
+request or issue; one that isn't offers Clone and Open in Browser.
+_Avoid_: Notifications (for the view), feed
+
 **Pull request**:
 A request on a provider to merge one branch into another; GitLab calls it a
 merge request. Bonsai lists a repository's pull requests and issues from the

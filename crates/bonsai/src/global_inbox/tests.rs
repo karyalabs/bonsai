@@ -1,0 +1,520 @@
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use bonsai_keychain::{MemoryStore, Secret, TokenStore};
+use bonsai_providers::{
+    Account, BoxFuture, HttpClient, NotificationPoll, ProviderKind, Request, Response,
+};
+use gpui_kit::{AppContext as _, Entity, TestAppContext};
+
+use super::{Activity, GlobalInbox, IDLE_PAUSE, MAX_BACKOFF, MIN_INTERVAL, Schedule, tagged_item};
+use crate::{
+    accounts::{Accounts, Connected, SignInMethod, accounts_path},
+    hosted::HostedEnv,
+};
+
+fn poll(interval: Option<u64>, modified: Option<&str>) -> NotificationPoll {
+    NotificationPoll {
+        notifications: Some(Vec::new()),
+        last_modified: modified.map(str::to_owned),
+        poll_interval: interval,
+    }
+}
+
+#[test]
+fn reads_at_the_hosts_pace_but_never_more_than_once_a_minute() {
+    let start = Instant::now();
+    let mut schedule = Schedule::default();
+    assert!(schedule.is_due(start));
+    schedule.start();
+    assert!(!schedule.is_due(start), "one read at a time");
+    schedule.succeed(
+        start,
+        &poll(Some(20), Some("Tue, 08 Dec 2026 10:00:00 GMT")),
+    );
+    assert_eq!(schedule.interval(), MIN_INTERVAL);
+    assert!(!schedule.is_due(start + Duration::from_secs(59)));
+    assert!(schedule.is_due(start + MIN_INTERVAL));
+    schedule.succeed(start, &poll(Some(300), None));
+    assert_eq!(schedule.interval(), Duration::from_secs(300));
+    // A 304 without the header keeps the validator.
+    assert_eq!(
+        schedule.last_modified(),
+        Some("Tue, 08 Dec 2026 10:00:00 GMT")
+    );
+    schedule.read_now();
+    assert!(schedule.is_due(start));
+}
+
+#[test]
+fn backs_off_while_reads_fail() {
+    let start = Instant::now();
+    let mut schedule = Schedule::default();
+    schedule.start();
+    schedule.fail(start);
+    assert_eq!(schedule.next(), Some(start + MIN_INTERVAL * 2));
+    schedule.fail(start);
+    assert_eq!(schedule.next(), Some(start + MIN_INTERVAL * 4));
+    for _ in 0..10 {
+        schedule.fail(start);
+    }
+    assert_eq!(schedule.next(), Some(start + MAX_BACKOFF));
+    schedule.succeed(start, &poll(None, None));
+    assert_eq!(schedule.next(), Some(start + MIN_INTERVAL));
+}
+
+#[test]
+fn stops_reading_a_while_after_leaving_the_front() {
+    let start = Instant::now();
+    let mut activity = Activity::default();
+    assert!(activity.polls(start));
+    assert!(!activity.set_active(false, start));
+    // Leaving again doesn't move when it left.
+    activity.set_active(false, start + Duration::from_mins(10));
+    assert!(activity.polls(start + IDLE_PAUSE.saturating_sub(Duration::from_secs(1))));
+    assert!(!activity.polls(start + IDLE_PAUSE));
+    assert!(activity.set_active(true, start + IDLE_PAUSE));
+    assert!(activity.polls(start + IDLE_PAUSE * 4));
+}
+
+#[test]
+fn system_notification_tags_name_their_item() {
+    assert_eq!(
+        tagged_item("bonsai.inbox\ngithub.com/ada\n31"),
+        Some(("github.com/ada".to_owned(), "31".to_owned()))
+    );
+    assert_eq!(tagged_item("updater\nx\ny"), None);
+}
+
+/// Answers each request with the next response queued for the first key
+/// its URL contains, and keeps what it was sent.
+type Answer = Result<Response, String>;
+
+#[derive(Default)]
+struct Script {
+    queues: Mutex<Vec<(&'static str, VecDeque<Answer>)>>,
+    sent: Mutex<Vec<Request>>,
+}
+
+impl Script {
+    fn push(&self, key: &'static str, response: Response) {
+        self.answer(key, Ok(response));
+    }
+
+    fn answer(&self, key: &'static str, response: Answer) {
+        let mut queues = self.queues.lock().unwrap();
+        match queues.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, queue)) => queue.push_back(response),
+            None => queues.push((key, VecDeque::from([response]))),
+        }
+    }
+
+    fn sent(&self) -> Vec<Request> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl HttpClient for Script {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        self.sent.lock().unwrap().push(request.clone());
+        let next = self
+            .queues
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(key, queue)| request.url.contains(key) && !queue.is_empty())
+            .and_then(|(_, queue)| queue.pop_front());
+        Box::pin(async move {
+            next.unwrap_or_else(|| Err(format!("unexpected request: {}", request.url)))
+        })
+    }
+}
+
+fn ok(body: &str, headers: &[(&str, &str)]) -> Response {
+    Response {
+        status: 200,
+        headers: headers
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+            .collect(),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+fn not_modified() -> Response {
+    Response {
+        status: 304,
+        headers: vec![("X-Poll-Interval".into(), "60".into())],
+        body: Vec::new(),
+    }
+}
+
+fn thread(id: &str, reason: &str, repo: &str, kind: &str, number: u64, at: &str) -> String {
+    let path = if kind == "PullRequest" {
+        "pulls"
+    } else {
+        "issues"
+    };
+    format!(
+        r#"{{"id":"{id}","unread":true,"reason":"{reason}","updated_at":"{at}",
+           "repository":{{"full_name":"{repo}","html_url":"https://github.com/{repo}"}},
+           "subject":{{"title":"Thread {id}","url":"https://api.github.com/repos/{repo}/{path}/{number}","type":"{kind}"}}}}"#
+    )
+}
+
+fn connect(root: &std::path::Path, store: &Arc<dyn TokenStore>, kind: ProviderKind, host: &str) {
+    let api_url = match kind {
+        ProviderKind::GitHub => "https://api.github.com".to_owned(),
+        _ => format!("https://{host}/api/v4"),
+    };
+    let mut accounts = Accounts::load(accounts_path(root), store.clone());
+    accounts
+        .add(
+            Connected {
+                account: Account {
+                    kind,
+                    host: host.into(),
+                    api_url,
+                    username: "ada".into(),
+                    display_name: None,
+                    avatar_url: None,
+                },
+                method: SignInMethod::Token,
+            },
+            &Secret::new("t"),
+        )
+        .unwrap();
+}
+
+struct Harness {
+    inbox: Entity<GlobalInbox>,
+    client: Arc<Script>,
+    now: Arc<Mutex<Instant>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Harness {
+    fn advance(&self, by: Duration) {
+        *self.now.lock().unwrap() += by;
+    }
+}
+
+fn harness(cx: &mut TestAppContext, kinds: &[(ProviderKind, &str)]) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+    for (kind, host) in kinds {
+        connect(dir.path(), &store, *kind, host);
+    }
+    let client = Arc::new(Script::default());
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let clock = now.clone();
+    let env = HostedEnv {
+        accounts_path: accounts_path(dir.path()),
+        store,
+        client: client.clone(),
+    };
+    let inbox = cx.update(|cx| {
+        let inbox = cx.new(|_| GlobalInbox::new(env, Arc::new(move || *clock.lock().unwrap())));
+        cx.set_app_identity(super::APP_ID, "Bonsai");
+        super::set(inbox.clone(), cx);
+        inbox
+    });
+    Harness {
+        inbox,
+        client,
+        now,
+        _dir: dir,
+    }
+}
+
+fn tick(cx: &mut TestAppContext, h: &Harness) {
+    h.inbox.update(cx, GlobalInbox::tick);
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn reads_every_account_and_groups_by_repository(cx: &mut TestAppContext) {
+    let h = harness(
+        cx,
+        &[
+            (ProviderKind::GitHub, "github.com"),
+            (ProviderKind::GitLab, "gitlab.example.com"),
+            (ProviderKind::Bitbucket, "bitbucket.org"),
+        ],
+    );
+    h.client.push(
+        "api.github.com/notifications",
+        ok(
+            &format!(
+                "[{},{},{}]",
+                thread(
+                    "1",
+                    "review_requested",
+                    "ada/engine",
+                    "PullRequest",
+                    42,
+                    "2026-12-08T10:00:00Z"
+                ),
+                thread(
+                    "2",
+                    "subscribed",
+                    "kernel/graph",
+                    "Issue",
+                    7,
+                    "2026-12-07T10:00:00Z"
+                ),
+                thread(
+                    "3",
+                    "mention",
+                    "ada/engine",
+                    "Issue",
+                    9,
+                    "2026-12-06T10:00:00Z"
+                ),
+            ),
+            &[
+                ("X-Poll-Interval", "60"),
+                ("Last-Modified", "Tue, 08 Dec 2026 10:00:00 GMT"),
+            ],
+        ),
+    );
+    h.client.push(
+        "gitlab.example.com/api/v4/todos",
+        ok(
+            r#"[{"id":5,"project":{"path_with_namespace":"team/site"},"action_name":"assigned",
+                "target_type":"Issue","target":{"iid":3,"title":"Broken link"},
+                "target_url":"https://gitlab.example.com/team/site/-/issues/3","body":"",
+                "updated_at":"2026-12-07T12:00:00Z"}]"#,
+            &[],
+        ),
+    );
+    tick(cx, &h);
+    h.inbox.read_with(cx, |inbox, _| {
+        assert!(inbox.has_accounts());
+        assert!(!inbox.is_loading());
+        assert_eq!(inbox.unread(), 4);
+        assert_eq!(inbox.badge(), 4);
+        let groups = inbox.groups();
+        // ada/engine first (newest), then team/site, then kernel/graph.
+        let ids: Vec<(&str, Vec<&str>)> = groups
+            .iter()
+            .map(|g| {
+                (
+                    g.repository.as_str(),
+                    g.notifications.iter().map(|n| n.id.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("ada/engine", vec!["1", "3"]),
+                ("team/site", vec!["5"]),
+                ("kernel/graph", vec!["2"]),
+            ]
+        );
+        assert_eq!(inbox.groups()[1].host, "gitlab.example.com");
+    });
+    // Bitbucket has no inbox to read: two requests, no more.
+    assert_eq!(h.client.sent().len(), 2);
+}
+
+#[gpui_kit::test]
+fn waits_for_the_poll_interval_and_asks_only_for_changes(cx: &mut TestAppContext) {
+    let h = harness(cx, &[(ProviderKind::GitHub, "github.com")]);
+    h.client.push(
+        "/notifications",
+        ok(
+            &format!(
+                "[{}]",
+                thread(
+                    "1",
+                    "review_requested",
+                    "ada/engine",
+                    "PullRequest",
+                    42,
+                    "2026-12-08T10:00:00Z"
+                )
+            ),
+            &[
+                ("X-Poll-Interval", "120"),
+                ("Last-Modified", "Tue, 08 Dec 2026 10:00:00 GMT"),
+            ],
+        ),
+    );
+    tick(cx, &h);
+    assert_eq!(h.client.sent().len(), 1);
+    h.advance(Duration::from_secs(90));
+    tick(cx, &h);
+    assert_eq!(h.client.sent().len(), 1, "the host asked for two minutes");
+    h.advance(Duration::from_secs(30));
+    h.client.push("/notifications", not_modified());
+    tick(cx, &h);
+    let sent = h.client.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[1].header_value("If-Modified-Since"),
+        Some("Tue, 08 Dec 2026 10:00:00 GMT")
+    );
+    h.inbox.read_with(cx, |inbox, _| {
+        assert_eq!(inbox.unread(), 1, "unchanged keeps the list");
+        assert_eq!(
+            inbox.feeds()[0].schedule.interval(),
+            MIN_INTERVAL,
+            "the 304 asked for a minute"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn backs_off_offline_and_retries_on_return(cx: &mut TestAppContext) {
+    let h = harness(cx, &[(ProviderKind::GitHub, "github.com")]);
+    h.client
+        .answer("/notifications", Err("Could not resolve host".into()));
+    tick(cx, &h);
+    h.inbox.read_with(cx, |inbox, _| {
+        assert_eq!(inbox.errors().len(), 1);
+        assert!(inbox.errors()[0].contains("Could not resolve host"));
+    });
+    h.advance(MIN_INTERVAL);
+    tick(cx, &h);
+    assert_eq!(
+        h.client.sent().len(),
+        1,
+        "waits twice as long after a failure"
+    );
+    // Leaving and coming back tries again at once.
+    h.client.push("/notifications", ok("[]", &[]));
+    h.inbox.update(cx, |inbox, cx| inbox.set_active(false, cx));
+    h.inbox.update(cx, |inbox, cx| inbox.set_active(true, cx));
+    cx.run_until_parked();
+    assert_eq!(h.client.sent().len(), 2);
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.errors().len(), 0));
+}
+
+#[gpui_kit::test]
+fn tells_the_system_about_new_review_requests_while_in_the_background(cx: &mut TestAppContext) {
+    let h = harness(cx, &[(ProviderKind::GitHub, "github.com")]);
+    let first = thread(
+        "1",
+        "review_requested",
+        "ada/engine",
+        "PullRequest",
+        42,
+        "2026-12-08T10:00:00Z",
+    );
+    h.client
+        .push("/notifications", ok(&format!("[{first}]"), &[]));
+    tick(cx, &h);
+    // The first read says nothing: it isn't news.
+    assert_eq!(cx.shown_system_notifications().len(), 0);
+
+    h.inbox.update(cx, |inbox, cx| inbox.set_active(false, cx));
+    let mention = thread(
+        "2",
+        "mention",
+        "kernel/graph",
+        "Issue",
+        7,
+        "2026-12-08T11:00:00Z",
+    );
+    let watching = thread(
+        "3",
+        "subscribed",
+        "kernel/graph",
+        "Issue",
+        8,
+        "2026-12-08T11:00:00Z",
+    );
+    h.client.push(
+        "/notifications",
+        ok(&format!("[{mention},{watching},{first}]"), &[]),
+    );
+    h.advance(MIN_INTERVAL);
+    tick(cx, &h);
+    let shown = cx.shown_system_notifications();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0].title.as_ref(), "Mentioned · kernel/graph");
+    assert_eq!(shown[0].body.as_ref(), "Thread 2");
+    assert_eq!(h.inbox.read_with(cx, |inbox, _| inbox.badge()), 3);
+
+    // Clicking it asks the front window to show it.
+    cx.simulate_system_notification_response(gpui_kit::SystemNotificationResponse {
+        tag: shown[0].tag.clone(),
+        action_id: None,
+    });
+    h.inbox.update(cx, |inbox, _| {
+        assert_eq!(
+            inbox.take_pending_open(),
+            Some(("github.com/ada".to_owned(), "2".to_owned()))
+        );
+    });
+
+    // Long in the background, it stops reading.
+    h.advance(IDLE_PAUSE);
+    tick(cx, &h);
+    assert_eq!(h.client.sent().len(), 2);
+}
+
+#[gpui_kit::test]
+fn marks_one_or_everything_read(cx: &mut TestAppContext) {
+    let h = harness(cx, &[(ProviderKind::GitHub, "github.com")]);
+    h.client.push(
+        "/notifications?",
+        ok(
+            &format!(
+                "[{},{},{}]",
+                thread(
+                    "1",
+                    "review_requested",
+                    "ada/engine",
+                    "PullRequest",
+                    42,
+                    "2026-12-08T10:00:00Z"
+                ),
+                thread(
+                    "2",
+                    "mention",
+                    "kernel/graph",
+                    "Issue",
+                    7,
+                    "2026-12-07T10:00:00Z"
+                ),
+                thread(
+                    "3",
+                    "subscribed",
+                    "kernel/graph",
+                    "Issue",
+                    8,
+                    "2026-12-06T10:00:00Z"
+                ),
+            ),
+            &[],
+        ),
+    );
+    tick(cx, &h);
+    h.client.push("/notifications/threads/2", ok("", &[]));
+    h.inbox.update(cx, |inbox, cx| {
+        inbox.mark_read("github.com/ada", vec!["2".into()], cx, |_, _| {});
+    });
+    cx.run_until_parked();
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 2));
+    h.client.push("api.github.com/notifications", ok("", &[]));
+    h.inbox
+        .update(cx, |inbox, cx| inbox.mark_all_read(cx, |_, _| {}));
+    cx.run_until_parked();
+    h.inbox.read_with(cx, |inbox, _| {
+        assert_eq!(inbox.unread(), 0);
+        assert_eq!(inbox.badge(), 0);
+    });
+    let sent = h.client.sent();
+    let last = sent.last().unwrap();
+    assert_eq!(last.method, bonsai_providers::Method::Put);
+    let body: serde_json::Value = serde_json::from_slice(&last.body).unwrap();
+    assert_eq!(body["last_read_at"], "2026-12-08T10:00:00Z");
+}

@@ -2612,6 +2612,95 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn opens_notifications_from_every_repository(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+
+        use crate::{global_inbox::GlobalInbox, inbox_view::InboxScope};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let engine = root.join("engine");
+        let notes = root.join("notes");
+        for path in [&engine, &notes] {
+            Repository::init(&Git::locate(None).unwrap(), path, Some("main")).unwrap();
+            git(path, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        }
+        git(
+            &engine,
+            &["remote", "add", "origin", "git@github.com:ada/engine.git"],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let inbox_json = r#"[
+  {"id":"31","reason":"review_requested","updated_at":"2026-12-08T10:00:00Z",
+   "repository":{"full_name":"ada/engine","html_url":"https://github.com/ada/engine"},
+   "subject":{"title":"Add the sync bar","url":"https://api.github.com/repos/ada/engine/pulls/42","type":"PullRequest"}},
+  {"id":"32","reason":"mention","updated_at":"2026-12-07T10:00:00Z",
+   "repository":{"full_name":"kernel/graph","html_url":"https://github.com/kernel/graph"},
+   "subject":{"title":"Crash on open","url":"https://api.github.com/repos/kernel/graph/issues/7","type":"Issue"}}
+]"#;
+        let env = HostedEnv {
+            accounts_path: accounts_path(&root),
+            store,
+            client: Arc::new(Canned(vec![
+                ("/notifications/threads/", String::new()),
+                ("api.github.com/notifications?", inbox_json.to_owned()),
+                ("/repos/ada/engine/notifications", "[]".to_owned()),
+            ])),
+        };
+        let global = cx.update(|cx| {
+            let env = env.clone();
+            let inbox = cx.new(|_| GlobalInbox::new(env, Arc::new(std::time::Instant::now)));
+            crate::global_inbox::set(inbox.clone(), cx);
+            inbox
+        });
+        global.update(cx, GlobalInbox::tick);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(env, cx);
+            workspace.open_path(&engine, true, cx).unwrap();
+            workspace.open_path(&notes, true, cx).unwrap();
+            workspace.scan_inbox_clones(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(global.read_with(cx, |inbox, _| inbox.unread()), 2);
+
+        // A repository with no host lists every account's notifications.
+        cx.dispatch_action(commands::ShowInbox);
+        cx.run_until_parked();
+        let inbox = workspace.read_with(cx, |w, _| w.inbox_view()).unwrap();
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.scope(), InboxScope::Everywhere);
+        });
+        let everywhere = workspace.read_with(cx, |w, _| w.everywhere_view()).unwrap();
+        let item = |id: &str| ("github.com/ada".to_owned(), id.to_owned());
+        everywhere.read_with(cx, |view, cx| {
+            let inbox = view.inbox().read(cx);
+            let pull = inbox.find("github.com/ada", "31").unwrap();
+            let issue = inbox.find("github.com/ada", "32").unwrap();
+            assert_eq!(view.local_path(pull), Some(&engine));
+            assert_eq!(view.local_path(issue), None);
+            assert_eq!(view.selected_id(), Some(&item("31")));
+        });
+
+        // One that isn't cloned here only shows what can be done.
+        everywhere.update(cx, |view, cx| view.open(&item("32"), cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.section(), Section::Inbox);
+        });
+
+        // One that is opens its tab at the pull request, read.
+        everywhere.update(cx, |view, cx| view.open(&item("31"), cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.section(), Section::PullRequests);
+            let tab = &workspace.tabs[workspace.active];
+            assert_eq!(tab.model.read(cx).repository().root(), engine.as_path());
+        });
+        assert_eq!(global.read_with(cx, |inbox, _| inbox.unread()), 1);
+    }
+
+    #[gpui_kit::test]
     fn marks_commits_in_history_with_their_ci(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

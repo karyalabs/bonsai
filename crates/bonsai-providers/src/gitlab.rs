@@ -12,7 +12,7 @@ use crate::{
     CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient, InvolvedPull,
     Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
     LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository,
-    Notification, NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit,
+    Notification, NotificationPoll, NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit,
     PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
     RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
     draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
@@ -54,6 +54,48 @@ impl<C: HttpClient> GitLab<C> {
             api: format!("https://{host}/api/v4"),
             host,
         }
+    }
+
+    /// The account's pending to-dos, the newest 100, as notifications.
+    async fn pending_todos(&self, token: &str) -> Result<Vec<Notification>> {
+        let url = format!("{}/todos?state=pending&per_page=100", self.api);
+        let response = self.send(Request::get(url), Some(token)).await?;
+        let todos: Vec<TodoBody> = self.parse(&response.body)?;
+        Ok(todos
+            .into_iter()
+            .map(|todo| {
+                let subject = match todo.target_type.as_str() {
+                    "MergeRequest" => NotificationSubject::PullRequest,
+                    "Issue" => NotificationSubject::Issue,
+                    "Commit" => NotificationSubject::Commit,
+                    _ => NotificationSubject::Other,
+                };
+                let target = todo.target.unwrap_or_default();
+                let number = match subject {
+                    NotificationSubject::PullRequest | NotificationSubject::Issue => target.iid,
+                    _ => None,
+                };
+                let title = target
+                    .title
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(todo.body);
+                let repository = todo.project.map(|project| project.path_with_namespace);
+                let repository_url = repository
+                    .as_ref()
+                    .map(|path| format!("https://{}/{path}", self.host));
+                Notification {
+                    id: todo.id.to_string(),
+                    title,
+                    subject,
+                    number,
+                    reason: crate::types::reason_text(&todo.action_name),
+                    web_url: todo.target_url,
+                    updated_at: todo.updated_at,
+                    repository,
+                    repository_url,
+                }
+            })
+            .collect())
     }
 
     /// The page to open in the browser to sign in. The user returns to
@@ -1958,44 +2000,44 @@ impl<C: HttpClient> Provider for GitLab<C> {
         Box::pin(async move {
             // To-dos can be filtered by a project's numeric id only, so they
             // are filtered by path here.
-            let url = format!("{}/todos?state=pending&per_page=100", self.api);
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let todos: Vec<TodoBody> = self.parse(&response.body)?;
-            Ok(todos
+            Ok(self
+                .pending_todos(token)
+                .await?
                 .into_iter()
-                .filter(|todo| {
-                    todo.project
-                        .as_ref()
-                        .is_some_and(|project| project.path_with_namespace == full_name)
-                })
+                .filter(|todo| todo.repository.as_deref() == Some(full_name))
                 .take(50)
-                .map(|todo| {
-                    let subject = match todo.target_type.as_str() {
-                        "MergeRequest" => NotificationSubject::PullRequest,
-                        "Issue" => NotificationSubject::Issue,
-                        "Commit" => NotificationSubject::Commit,
-                        _ => NotificationSubject::Other,
-                    };
-                    let target = todo.target.unwrap_or_default();
-                    let number = match subject {
-                        NotificationSubject::PullRequest | NotificationSubject::Issue => target.iid,
-                        _ => None,
-                    };
-                    let title = target
-                        .title
-                        .filter(|title| !title.is_empty())
-                        .unwrap_or(todo.body);
-                    Notification {
-                        id: todo.id.to_string(),
-                        title,
-                        subject,
-                        number,
-                        reason: crate::types::reason_text(&todo.action_name),
-                        web_url: todo.target_url,
-                        updated_at: todo.updated_at,
-                    }
-                })
                 .collect())
+        })
+    }
+
+    fn can_list_all_notifications(&self) -> bool {
+        true
+    }
+
+    fn all_notifications<'a>(
+        &'a self,
+        token: &'a str,
+        _last_modified: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NotificationPoll>> {
+        Box::pin(async move {
+            Ok(NotificationPoll {
+                notifications: Some(self.pending_todos(token).await?),
+                last_modified: None,
+                poll_interval: None,
+            })
+        })
+    }
+
+    fn mark_all_notifications_read<'a>(
+        &'a self,
+        token: &'a str,
+        _read_before: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!("{}/todos/mark_as_done", self.api);
+            self.send(Request::post(url, Vec::new()), Some(token))
+                .await?;
+            Ok(())
         })
     }
 

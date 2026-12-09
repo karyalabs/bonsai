@@ -303,6 +303,39 @@ pub struct Notification {
     pub web_url: Option<String>,
     /// RFC 3339.
     pub updated_at: String,
+    /// The repository it's about, by its full name (`owner/name`, or the
+    /// whole namespace path on GitLab), when the host says.
+    pub repository: Option<String>,
+    /// The repository's page, such as `https://github.com/owner/name`, to
+    /// match it with a local clone by `host/path`.
+    pub repository_url: Option<String>,
+}
+
+impl Notification {
+    /// Whether it asks for the account's attention in person: a review
+    /// request, a mention or an assignment, worth a system notification.
+    #[must_use]
+    pub fn wants_attention(&self) -> bool {
+        matches!(
+            self.reason.as_str(),
+            "Review requested" | "Mentioned" | "Team mentioned" | "Assigned"
+        )
+    }
+}
+
+/// One read of the account's whole inbox, with what the host says about
+/// reading it again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationPoll {
+    /// The unread notifications in every repository, newest first; `None`
+    /// when the host said nothing changed since `last_modified`.
+    pub notifications: Option<Vec<Notification>>,
+    /// What to send back as `If-Modified-Since` on the next read (GitHub's
+    /// `Last-Modified`), so an unchanged inbox costs no rate limit.
+    pub last_modified: Option<String>,
+    /// The fewest seconds the host asks between reads (GitHub's
+    /// `X-Poll-Interval`).
+    pub poll_interval: Option<u64>,
 }
 
 /// Puts a host's reason for a notification into words.
@@ -1777,6 +1810,38 @@ pub trait Provider: Send + Sync {
         &'a self,
         _token: &'a str,
         _id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move { Err(Error::Rejected(format!("{name} has no notifications."))) })
+    }
+
+    /// Whether the account's whole inbox, every repository's, can be read
+    /// in one go and marked read at once: GitHub, GitLab (to-dos) and
+    /// Gitea can.
+    fn can_list_all_notifications(&self) -> bool {
+        false
+    }
+
+    /// The account's unread notifications in every repository, newest
+    /// first, each naming its repository. `last_modified` is the previous
+    /// read's [`NotificationPoll::last_modified`]: a host that can tell
+    /// answers `notifications: None` when nothing changed since.
+    fn all_notifications<'a>(
+        &'a self,
+        _token: &'a str,
+        _last_modified: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NotificationPoll>> {
+        let name = self.kind().name();
+        Box::pin(async move { Err(Error::Rejected(format!("{name} has no notifications."))) })
+    }
+
+    /// Marks every notification read, or every to-do done. `read_before`
+    /// (RFC 3339), where the host can take it, spares ones updated after
+    /// it: the newest the person has seen.
+    fn mark_all_notifications_read<'a>(
+        &'a self,
+        _token: &'a str,
+        _read_before: Option<&'a str>,
     ) -> BoxFuture<'a, Result<()>> {
         let name = self.kind().name();
         Box::pin(async move { Err(Error::Rejected(format!("{name} has no notifications."))) })

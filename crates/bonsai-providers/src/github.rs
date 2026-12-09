@@ -10,10 +10,10 @@ use crate::{
     CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
     FileViews, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
     ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
-    NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset,
-    ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result,
-    StateFilter, TimelineEvent, Verdict, Workflow, form_encode, percent_encode,
+    NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject,
+    Page, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release,
+    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
+    Response, Result, StateFilter, TimelineEvent, Verdict, Workflow, form_encode, percent_encode,
 };
 
 mod readiness;
@@ -26,6 +26,8 @@ const MAX_ANNOTATED_JOBS: usize = 20;
 const STARRED_PAGES: u32 = 10;
 /// The most pages of one long list that are read, at 100 a page.
 const MAX_PAGES: usize = 10;
+/// Pages of 50 read of the whole inbox: the newest 200.
+const MAX_NOTIFICATION_PAGES: usize = 4;
 /// The scopes Bonsai asks for: private repositories and organization lists.
 pub const SCOPES: &str = "repo read:org";
 
@@ -163,6 +165,71 @@ impl<C: HttpClient> GitHub<C> {
 
     fn web(&self) -> String {
         format!("https://{}", self.host)
+    }
+
+    /// A notification thread, about `full_name` when it's known already.
+    fn thread_notification(&self, thread: ThreadBody, full_name: Option<&str>) -> Notification {
+        let last = thread
+            .subject
+            .url
+            .as_deref()
+            .and_then(|url| url.rsplit('/').next())
+            .map(str::to_owned);
+        let number = last.as_deref().and_then(|last| last.parse().ok());
+        let full_name = thread
+            .repository
+            .as_ref()
+            .map(|repository| repository.full_name.clone())
+            .or_else(|| full_name.map(str::to_owned));
+        let repo = thread
+            .repository
+            .as_ref()
+            .and_then(|repository| repository.html_url.clone())
+            .or_else(|| {
+                full_name
+                    .as_ref()
+                    .map(|name| format!("{}/{name}", self.web()))
+            });
+        let (subject, web_url) = match thread.subject.kind.as_str() {
+            "PullRequest" => (
+                NotificationSubject::PullRequest,
+                repo.as_ref()
+                    .zip(number)
+                    .map(|(repo, n)| format!("{repo}/pull/{n}")),
+            ),
+            "Issue" => (
+                NotificationSubject::Issue,
+                repo.as_ref()
+                    .zip(number)
+                    .map(|(repo, n)| format!("{repo}/issues/{n}")),
+            ),
+            "Release" => (
+                NotificationSubject::Release,
+                repo.as_ref().map(|repo| format!("{repo}/releases")),
+            ),
+            "Commit" => (
+                NotificationSubject::Commit,
+                repo.as_ref()
+                    .zip(last)
+                    .map(|(repo, sha)| format!("{repo}/commit/{sha}")),
+            ),
+            _ => (NotificationSubject::Other, repo.clone()),
+        };
+        let number = match subject {
+            NotificationSubject::PullRequest | NotificationSubject::Issue => number,
+            _ => None,
+        };
+        Notification {
+            id: thread.id,
+            title: thread.subject.title,
+            subject,
+            number,
+            reason: crate::types::reason_text(&thread.reason),
+            web_url,
+            updated_at: thread.updated_at,
+            repository: full_name,
+            repository_url: repo,
+        }
     }
 
     /// Starts the device flow: show [`DeviceCode::user_code`] and open
@@ -2211,49 +2278,98 @@ impl<C: HttpClient> Provider for GitHub<C> {
             let threads: Vec<ThreadBody> = self.parse(&response.body)?;
             Ok(threads
                 .into_iter()
-                .map(|thread| {
-                    let last = thread
-                        .subject
-                        .url
-                        .as_deref()
-                        .and_then(|url| url.rsplit('/').next())
-                        .map(str::to_owned);
-                    let number = last.as_deref().and_then(|last| last.parse().ok());
-                    let repo = format!("https://{}/{full_name}", self.host);
-                    let (subject, web_url) = match thread.subject.kind.as_str() {
-                        "PullRequest" => (
-                            NotificationSubject::PullRequest,
-                            number.map(|n| format!("{repo}/pull/{n}")),
-                        ),
-                        "Issue" => (
-                            NotificationSubject::Issue,
-                            number.map(|n| format!("{repo}/issues/{n}")),
-                        ),
-                        "Release" => (
-                            NotificationSubject::Release,
-                            Some(format!("{repo}/releases")),
-                        ),
-                        "Commit" => (
-                            NotificationSubject::Commit,
-                            last.map(|sha| format!("{repo}/commit/{sha}")),
-                        ),
-                        _ => (NotificationSubject::Other, Some(repo)),
-                    };
-                    let number = match subject {
-                        NotificationSubject::PullRequest | NotificationSubject::Issue => number,
-                        _ => None,
-                    };
-                    Notification {
-                        id: thread.id,
-                        title: thread.subject.title,
-                        subject,
-                        number,
-                        reason: crate::types::reason_text(&thread.reason),
-                        web_url,
-                        updated_at: thread.updated_at,
-                    }
-                })
+                .map(|thread| self.thread_notification(thread, Some(full_name)))
                 .collect())
+        })
+    }
+
+    fn can_list_all_notifications(&self) -> bool {
+        true
+    }
+
+    fn all_notifications<'a>(
+        &'a self,
+        token: &'a str,
+        last_modified: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NotificationPoll>> {
+        Box::pin(async move {
+            // Sent by hand: 304 Not Modified, the answer to most polls, is
+            // not an error here.
+            let mut request = Request::get(format!("{}/notifications?per_page=50", self.api));
+            if let Some(since) = last_modified {
+                request = request.header("If-Modified-Since", since);
+            }
+            let response = self
+                .client
+                .send(Self::authorize(request, Some(token)))
+                .await
+                .map_err(|message| Error::Network {
+                    host: self.host.clone(),
+                    message,
+                })?;
+            let poll_interval = response
+                .header("x-poll-interval")
+                .and_then(|seconds| seconds.trim().parse().ok());
+            let modified = response.header("last-modified").map(str::to_owned);
+            if response.status == 304 {
+                return Ok(NotificationPoll {
+                    notifications: None,
+                    last_modified: modified.or_else(|| last_modified.map(str::to_owned)),
+                    poll_interval,
+                });
+            }
+            if !response.is_success() {
+                return Err(self.error(&response));
+            }
+            let mut threads: Vec<ThreadBody> = self.parse(&response.body)?;
+            // A few more pages, while they stay on this API.
+            let mut next = response
+                .header("link")
+                .and_then(next_link)
+                .filter(|next| next.starts_with(&format!("{}/", self.api)));
+            let mut pages = 1;
+            while let Some(url) = next.take() {
+                if pages == MAX_NOTIFICATION_PAGES {
+                    break;
+                }
+                let page = self.send(Request::get(url), Some(token)).await?;
+                threads.extend(self.parse::<Vec<ThreadBody>>(&page.body)?);
+                next = page
+                    .header("link")
+                    .and_then(next_link)
+                    .filter(|next| next.starts_with(&format!("{}/", self.api)));
+                pages += 1;
+            }
+            Ok(NotificationPoll {
+                notifications: Some(
+                    threads
+                        .into_iter()
+                        .map(|thread| self.thread_notification(thread, None))
+                        .collect(),
+                ),
+                last_modified: modified,
+                poll_interval,
+            })
+        })
+    }
+
+    fn mark_all_notifications_read<'a>(
+        &'a self,
+        token: &'a str,
+        read_before: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let body = match read_before {
+                Some(at) => json!({ "last_read_at": at, "read": true }),
+                None => json!({ "read": true }),
+            };
+            self.send(
+                Request::put(format!("{}/notifications", self.api), body.to_string())
+                    .header("Content-Type", "application/json"),
+                Some(token),
+            )
+            .await?;
+            Ok(())
         })
     }
 
@@ -3242,6 +3358,13 @@ struct ThreadBody {
     reason: String,
     updated_at: String,
     subject: ThreadSubject,
+    repository: Option<ThreadRepository>,
+}
+
+#[derive(Deserialize)]
+struct ThreadRepository {
+    full_name: String,
+    html_url: Option<String>,
 }
 
 #[derive(Deserialize)]

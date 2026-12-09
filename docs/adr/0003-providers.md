@@ -72,3 +72,14 @@ API features.
   from disk (`upload-file` for a raw body, `form` for multipart); a client
   that can't stream reads it into memory. Long lists that follow
   `Link: rel="next"` stop at ten pages and never leave the account's API.
+- The Inbox across every account reads `GET /notifications` on GitHub and
+  Gitea (unread only) and `GET /todos?state=pending` on GitLab. GitHub's
+  answer carries `Last-Modified`, sent back as `If-Modified-Since` so an
+  unchanged inbox is a `304` that costs no rate limit, and
+  `X-Poll-Interval`, which the poller honours (never under 60 s). GitHub
+  reads up to four pages of 50. These endpoints take classic and OAuth app
+  tokens only (Bonsai's `repo` scope covers them); a fine-grained token
+  gets a 403, which the Inbox explains. Mark All Read is
+  `PUT /notifications` with `last_read_at` set to the newest notification
+  shown (GitHub, Gitea), so one that arrives meanwhile stays unread, and
+  `POST /todos/mark_as_done` on GitLab, which takes no time.
