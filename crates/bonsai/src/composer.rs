@@ -5,8 +5,8 @@ use bonsai_git::{AbsorbPlan, CommitOptions, CommitWarning, Head, Signing};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window,
+    base::Button as BaseButton, div, prelude::FluentBuilder as _, px,
 };
 
 use bonsai_providers::{ItemQuery, StateFilter};
@@ -1435,7 +1435,9 @@ impl Render for CommitComposer {
                         )
                     })
                     .when(!self.amend && self.staged_count(cx) > 0, |this| {
-                        this.child(
+                        this.child(with_tip(
+                            "composer.absorb.tip",
+                            "Absorb into earlier commits",
                             Button::new("composer.absorb")
                                 .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::IconSm)
@@ -1447,19 +1449,24 @@ impl Render for CommitComposer {
                                         .text_color(c.muted_foreground),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.plan_absorb(cx))),
-                        )
+                        ))
                     })
                     .when(!self.authors.is_empty(), |this| {
                         let theme = theme.clone();
+                        let open = self.authors_menu.read(cx).is_open();
                         this.child(
                             Menu::new(&self.authors_menu, "Add co-author")
                                 .trigger_style_with(move |button| {
-                                    style_button(
-                                        button,
-                                        false,
-                                        ButtonVariant::Ghost,
-                                        ButtonSize::IconSm,
-                                        &theme,
+                                    with_menu_tip(
+                                        style_button(
+                                            button,
+                                            false,
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::IconSm,
+                                            &theme,
+                                        ),
+                                        "Add co-author",
+                                        open,
                                     )
                                 })
                                 .trigger(
@@ -1471,15 +1478,20 @@ impl Render for CommitComposer {
                     })
                     .when(!self.issues.is_empty(), |this| {
                         let theme = theme.clone();
+                        let open = self.issues_menu.read(cx).is_open();
                         this.child(
                             Menu::new(&self.issues_menu, "Close an issue")
                                 .trigger_style_with(move |button| {
-                                    style_button(
-                                        button,
-                                        false,
-                                        ButtonVariant::Ghost,
-                                        ButtonSize::IconSm,
-                                        &theme,
+                                    with_menu_tip(
+                                        style_button(
+                                            button,
+                                            false,
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::IconSm,
+                                            &theme,
+                                        ),
+                                        "Close an issue",
+                                        open,
                                     )
                                 })
                                 .trigger(
@@ -1491,15 +1503,20 @@ impl Render for CommitComposer {
                     })
                     .when(!self.recent.is_empty(), |this| {
                         let theme = theme.clone();
+                        let open = self.recent_menu.read(cx).is_open();
                         this.child(
                             Menu::new(&self.recent_menu, "Recent messages")
                                 .trigger_style_with(move |button| {
-                                    style_button(
-                                        button,
-                                        false,
-                                        ButtonVariant::Ghost,
-                                        ButtonSize::IconSm,
-                                        &theme,
+                                    with_menu_tip(
+                                        style_button(
+                                            button,
+                                            false,
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::IconSm,
+                                            &theme,
+                                        ),
+                                        "Recent messages",
+                                        open,
                                     )
                                 })
                                 .trigger(
@@ -1561,6 +1578,23 @@ impl Render for CommitComposer {
                     ),
             )
     }
+}
+
+/// Names an icon-only control on hover, as its accessible label does for
+/// screen readers.
+fn with_tip(id: &'static str, tip: &'static str, control: impl IntoElement) -> impl IntoElement {
+    div()
+        .id(id)
+        .child(control)
+        .tooltip(move |_, cx| text_tooltip(tip.into(), cx))
+}
+
+/// Names a menu's icon-only trigger on hover, as the menu's label does for
+/// screen readers, but not while the menu is open and covers it.
+fn with_menu_tip(button: BaseButton, tip: &'static str, open: bool) -> BaseButton {
+    button.when(!open, |button| {
+        button.tooltip(move |_, cx| text_tooltip(tip.into(), cx))
+    })
 }
 
 #[cfg(test)]
