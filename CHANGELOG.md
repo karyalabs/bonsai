@@ -195,6 +195,11 @@ screens in line.
 - **Push to other remotes.** The Push menu lists each other remote for
   the current branch, plus Push to All N Remotes for mirrors and
   backups. It reports any remote that refused. (#280)
+- **Fetch from one URL, push to another.** Edit URLs… in a remote's
+  menu has Fetch from and Push to fields, for example fetching over
+  HTTPS and pushing over SSH. Create Pull Request and Fork follow the
+  push URL, so a remote that pushes to your fork opens pull requests
+  from it. (#342)
 - **Update a branch without switching to it.** A branch's menu offers
   Fast-Forward to {upstream} when the branch is behind its upstream and
   has nothing of its own, and Rebase <branch> onto <current> for a local
