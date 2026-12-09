@@ -17,6 +17,7 @@ mod compare;
 mod conflict;
 mod deleted;
 mod diff;
+mod dropped;
 mod error;
 mod external_tool;
 mod files;
@@ -73,6 +74,7 @@ pub use diff::{
     DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts, Whitespace,
     parse_numstat,
 };
+pub use dropped::DroppedStash;
 pub use error::{Error, Result};
 pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
 pub use files::{GrepHit, GrepResults};

@@ -4,7 +4,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use bonsai_git::{Head, Oid, ReflogAction, ReflogEntry, ResetMode};
+use bonsai_git::{DroppedStash, Head, Oid, ReflogAction, ReflogEntry, ResetMode, stash_title};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
@@ -46,6 +46,16 @@ enum Status {
     Failed(SharedString),
 }
 
+/// The search for dropped stashes, which reads the whole object store and
+/// so runs only when asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Dropped {
+    NotSearched,
+    Searching,
+    Found(Vec<DroppedStash>),
+    Failed(SharedString),
+}
+
 pub struct ReflogView {
     model: Entity<RepositoryModel>,
     refs: Entity<RefsPanel>,
@@ -61,6 +71,8 @@ pub struct ReflogView {
     stale: bool,
     menu: Entity<MenuState>,
     load: Option<Task<()>>,
+    dropped: Dropped,
+    search: Option<Task<()>>,
     _model: Subscription,
 }
 
@@ -91,6 +103,8 @@ impl ReflogView {
             stale: true,
             menu: cx.new(|cx| MenuState::new(Vec::new(), cx)),
             load: None,
+            dropped: Dropped::NotSearched,
+            search: None,
             _model: subscription,
         }
     }
@@ -138,6 +152,177 @@ impl ReflogView {
                 cx.notify();
             });
         }));
+    }
+
+    /// Looks for stashes that were dropped or cleared but are still in the
+    /// object store.
+    pub fn find_dropped(&mut self, cx: &mut Context<Self>) {
+        self.dropped = Dropped::Searching;
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move { repository.dropped_stashes() });
+        self.search = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.dropped = match result {
+                    Ok(found) => Dropped::Found(found),
+                    Err(error) => Dropped::Failed(error.to_string().into()),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Puts a dropped stash back on the stash list.
+    pub fn restore_dropped(&mut self, stash: DroppedStash, cx: &mut Context<Self>) {
+        if let Dropped::Found(found) = &mut self.dropped {
+            found.retain(|other| other.oid != stash.oid);
+        }
+        let name = format!(
+            "Restore stash \u{201c}{}\u{201d}",
+            stash_title(&stash.message)
+        );
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.restore_dropped_stash(&stash),
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn render_dropped(
+        &self,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let c = &theme.colors;
+        let note = |text: String| {
+            div()
+                .px(px(14.))
+                .py(px(8.))
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child(text)
+        };
+        let section = div()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(c.border)
+            .child(
+                div()
+                    .px(px(14.))
+                    .pt(px(10.))
+                    .pb(px(2.))
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(c.muted_foreground)
+                    .child("Dropped stashes"),
+            );
+        let section = match &self.dropped {
+            Dropped::NotSearched => return None,
+            Dropped::Searching => section.child(note(
+                "Searching every object in the repository\u{2026}".to_owned(),
+            )),
+            Dropped::Failed(error) => section.child(note(error.to_string())),
+            Dropped::Found(found) if found.is_empty() => section.child(note(
+                "None found. Git may already have cleaned them up.".to_owned(),
+            )),
+            Dropped::Found(found) => {
+                let mut rows = div()
+                    .id("reflog.dropped.list")
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .pb(px(4.));
+                for (n, stash) in found.iter().enumerate() {
+                    let preview = (
+                        stash.oid.clone(),
+                        SharedString::from(stash_title(&stash.message).to_owned()),
+                    );
+                    let restore = stash.clone();
+                    rows = rows.child(
+                        div()
+                            .id(("reflog.dropped.row", n))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .mx(px(6.))
+                            .my(px(1.))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c.muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select(None, cx);
+                                cx.emit(ReflogEvent::Selected(Some(preview.clone())));
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(26.))
+                                    .rounded(px(999.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(c.warning.opacity(0.14))
+                                    .child(
+                                        lucide(LucideIcon::Archive)
+                                            .size(px(14.))
+                                            .text_color(c.warning),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child(stash_title(&stash.message).to_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(6.))
+                                            .text_xs()
+                                            .text_color(c.muted_foreground)
+                                            .child(
+                                                div()
+                                                    .font_family(theme.fonts.mono.clone())
+                                                    .child(short(&stash.oid)),
+                                            )
+                                            .child(ago(time(stash.time))),
+                                    ),
+                            )
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Button::new(("reflog.dropped.restore", n))
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm)
+                                        .label("Restore")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.restore_dropped(restore.clone(), cx);
+                                        })),
+                                ),
+                            ),
+                    );
+                }
+                section.child(rows)
+            }
+        };
+        Some(section.into_any_element())
     }
 
     #[must_use]
@@ -555,30 +740,50 @@ impl Render for ReflogView {
             )
             .child(
                 div()
-                    .id("reflog.only-lost.row")
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .text_xs()
-                    .text_color(c.muted_foreground)
-                    .tooltip(|_, cx| {
-                        text_tooltip("Commits no branch or tag points to any more".into(), cx)
-                    })
-                    .child("Only lost commits")
+                    .gap(px(12.))
                     .child(
-                        Switch::new("reflog.only-lost")
-                            .checked(self.only_lost)
-                            .aria_label("Only lost commits")
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.set_only_lost(*checked, cx);
-                            })),
+                        Button::new("reflog.find-dropped")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .disabled(self.dropped == Dropped::Searching)
+                            .child(lucide(LucideIcon::ArchiveRestore).size(px(14.)))
+                            .label("Find Dropped Stashes")
+                            .on_click(cx.listener(|this, _, _, cx| this.find_dropped(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("reflog.only-lost.row")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .tooltip(|_, cx| {
+                                text_tooltip(
+                                    "Commits no branch or tag points to any more".into(),
+                                    cx,
+                                )
+                            })
+                            .child("Only lost commits")
+                            .child(
+                                Switch::new("reflog.only-lost")
+                                    .checked(self.only_lost)
+                                    .aria_label("Only lost commits")
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.set_only_lost(*checked, cx);
+                                    })),
+                            ),
                     ),
             );
+        let dropped = self.render_dropped(&theme, cx);
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(toolbar)
+            .children(dropped)
             .child(div().flex_1().min_h_0().child(body))
             .when_some(restore, |this, lost| {
                 this.child(
