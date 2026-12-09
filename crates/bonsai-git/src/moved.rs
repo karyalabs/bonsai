@@ -46,8 +46,8 @@ pub fn moved_lines(patch: &str) -> Vec<MovedLines> {
     let sections: Vec<(String, &str)> = split_sections(patch)
         .into_iter()
         .filter_map(|section| {
-            let (_, path, body) = parse_section(section);
-            Some((path?, body?))
+            let (_, listed, body) = parse_section(section);
+            Some((listed?, body?))
         })
         .collect();
     let mut removed: Vec<Changed<'_>> = Vec::new();

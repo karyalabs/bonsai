@@ -48,6 +48,7 @@ impl PullSetting {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools, reason = "independent preferences")]
 pub struct Settings {
     /// A specific `git`; `None` uses the one on `PATH`.
     pub git_path: Option<PathBuf>,
