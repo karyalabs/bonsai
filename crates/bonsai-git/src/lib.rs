@@ -126,7 +126,7 @@ pub use submodules::{
     Submodule, SubmoduleCommit, SubmoduleMove, SubmoduleState, parse_submodule_patch,
     parse_submodule_status,
 };
-pub use sync::{Progress, PullMode, PushRequest, RewrittenBranch, SyncFailure};
+pub use sync::{Progress, PullMode, PushRequest, RewrittenBranch, SyncFailure, TagSync};
 pub use undo::{FileBackup, HeadRef, RefState, Undo, UndoReset, UndoStep, plan_undo};
 pub use version::GitVersion;
 pub use worktree::IgnoreRule;
