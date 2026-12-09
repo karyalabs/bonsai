@@ -2,7 +2,10 @@
 
 mod recorded;
 
-use bonsai_providers::{Bitbucket, GitHub, GitLab, Gitea, Method, NewRelease, Provider};
+use bonsai_providers::{
+    AssetUpload, Bitbucket, GitHub, GitLab, Gitea, Method, NewRelease, Provider, Release,
+    ReleaseEdit,
+};
 use futures::executor::block_on;
 use recorded::{Recorded, json};
 
@@ -158,4 +161,201 @@ fn gitlab_lists_and_deletes_releases_by_tag() {
     assert_eq!(releases[0].id, None);
     block_on(gitlab.delete_release("t", "team/engine", &releases[0])).unwrap();
     assert!(client.finished());
+}
+
+fn edit(draft: bool) -> ReleaseEdit {
+    ReleaseEdit {
+        name: "Bonsai 1.2.1".to_owned(),
+        body: "Fixed notes".to_owned(),
+        draft,
+        prerelease: false,
+    }
+}
+
+fn published(id: Option<u64>) -> Release {
+    Release {
+        id,
+        tag: "v1.2.0".to_owned(),
+        name: "Bonsai 1.2".to_owned(),
+        draft: true,
+        ..Release::default()
+    }
+}
+
+#[test]
+fn github_and_gitea_edit_and_publish_drafts() {
+    let answer = r#"{"id":71,"tag_name":"v1.2.0","name":"Bonsai 1.2.1","body":"Fixed notes","draft":false,"prerelease":false,
+  "html_url":"https://github.com/ada/engine/releases/tag/v1.2.0",
+  "upload_url":"https://uploads.github.com/repos/ada/engine/releases/71/assets{?name,label}"}"#;
+    let client = Recorded::new(vec![(
+        Method::Patch,
+        "https://api.github.com/repos/ada/engine/releases/71",
+        json(200, answer),
+    )]);
+    let github = GitHub::new(&client);
+    let updated =
+        block_on(github.update_release("t", "ada/engine", &published(Some(71)), &edit(false)))
+            .unwrap();
+    assert_eq!(updated.name, "Bonsai 1.2.1");
+    assert!(!updated.draft);
+    assert_eq!(
+        updated.upload_url.as_deref(),
+        Some("https://uploads.github.com/repos/ada/engine/releases/71/assets{?name,label}")
+    );
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
+    assert_eq!(sent["name"], "Bonsai 1.2.1");
+    assert_eq!(sent["body"], "Fixed notes");
+    assert_eq!(sent["draft"], false);
+    assert_eq!(sent["prerelease"], false);
+
+    let client = Recorded::new(vec![(
+        Method::Patch,
+        "https://codeberg.org/api/v1/repos/ada/engine/releases/71",
+        json(200, answer),
+    )]);
+    let gitea = Gitea::new(&client, "codeberg.org");
+    block_on(gitea.update_release("t", "ada/engine", &published(Some(71)), &edit(true))).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
+    assert_eq!(sent["draft"], true);
+
+    // A release with no id can't be edited by it.
+    let error = block_on(github.update_release("t", "ada/engine", &published(None), &edit(false)))
+        .unwrap_err();
+    assert!(error.to_string().contains("no id"));
+}
+
+#[test]
+fn gitlab_edits_releases_by_tag_without_flags() {
+    let client = Recorded::new(vec![(
+        Method::Put,
+        "https://gitlab.com/api/v4/projects/team%2Fengine/releases/v1.2.0",
+        json(
+            200,
+            r#"{"tag_name":"v1.2.0","name":"Bonsai 1.2.1","description":"Fixed notes"}"#,
+        ),
+    )]);
+    let gitlab = GitLab::new(&client);
+    let updated =
+        block_on(gitlab.update_release("t", "team/engine", &published(None), &edit(true))).unwrap();
+    assert_eq!(updated.body, "Fixed notes");
+    assert_eq!(
+        updated.web_url,
+        "https://gitlab.com/team/engine/-/releases/v1.2.0"
+    );
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
+    assert_eq!(sent["description"], "Fixed notes");
+    assert!(sent.get("draft").is_none());
+}
+
+#[test]
+fn only_github_generates_release_notes() {
+    let client = Recorded::new(vec![(
+        Method::Post,
+        "https://api.github.com/repos/ada/engine/releases/generate-notes",
+        json(
+            200,
+            r###"{"name":"v1.2.0","body":"## What's Changed\n* Export by @ada in #12"}"###,
+        ),
+    )]);
+    let github = GitHub::new(&client);
+    assert!(github.can_generate_release_notes());
+    let notes = block_on(github.generate_release_notes("t", "ada/engine", "v1.2.0")).unwrap();
+    assert_eq!(notes, "## What's Changed\n* Export by @ada in #12");
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
+    assert_eq!(sent["tag_name"], "v1.2.0");
+
+    let none = Recorded::new(Vec::new());
+    assert!(!GitLab::new(&none).can_generate_release_notes());
+    assert!(!Gitea::new(&none, "codeberg.org").can_generate_release_notes());
+    assert!(!Bitbucket::new(&none).can_generate_release_notes());
+    assert!(block_on(GitLab::new(&none).generate_release_notes("t", "a/b", "v1")).is_err());
+}
+
+fn upload() -> AssetUpload {
+    AssetUpload {
+        name: "Bonsai 1.2.dmg".to_owned(),
+        content_type: "application/x-apple-diskimage".to_owned(),
+        bytes: vec![0, 159, 146, 150],
+    }
+}
+
+const ASSET: &str = r#"{"name":"Bonsai.1.2.dmg","browser_download_url":"https://github.com/ada/engine/releases/download/v1.2.0/Bonsai.1.2.dmg","size":4,"download_count":0}"#;
+
+#[test]
+fn github_uploads_raw_assets_to_its_upload_server() {
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            "https://uploads.github.com/repos/ada/engine/releases/71/assets?name=Bonsai%201.2.dmg",
+            json(201, ASSET),
+        ),
+        // With no upload_url, the documented address for the id.
+        (
+            Method::Post,
+            "https://uploads.github.com/repos/ada/engine/releases/71/assets?name=Bonsai%201.2.dmg",
+            json(201, ASSET),
+        ),
+    ]);
+    let github = GitHub::new(&client);
+    assert!(github.can_upload_release_assets());
+    let mut release = published(Some(71));
+    release.upload_url = Some(
+        "https://uploads.github.com/repos/ada/engine/releases/71/assets{?name,label}".to_owned(),
+    );
+    let asset =
+        block_on(github.upload_release_asset("t", "ada/engine", &release, upload())).unwrap();
+    assert_eq!(asset.name, "Bonsai.1.2.dmg");
+    assert_eq!(asset.size, Some(4));
+    let sent = &client.requests()[0];
+    assert_eq!(sent.body, vec![0, 159, 146, 150]);
+    assert_eq!(
+        sent.header_value("Content-Type"),
+        Some("application/x-apple-diskimage")
+    );
+    block_on(github.upload_release_asset("t", "ada/engine", &published(Some(71)), upload()))
+        .unwrap();
+    assert!(client.finished());
+}
+
+#[test]
+fn github_never_sends_the_token_to_another_upload_host() {
+    let client = Recorded::new(vec![(
+        Method::Post,
+        "https://github.example.com/api/uploads/repos/ada/engine/releases/71/assets?name=Bonsai%201.2.dmg",
+        json(201, ASSET),
+    )]);
+    let github = GitHub::enterprise(&client, "github.example.com");
+    let mut release = published(Some(71));
+    release.upload_url = Some("https://evil.example.net/assets{?name,label}".to_owned());
+    block_on(github.upload_release_asset("t", "ada/engine", &release, upload())).unwrap();
+    assert!(client.finished());
+}
+
+#[test]
+fn gitea_uploads_assets_as_multipart_and_gitlab_does_not() {
+    let client = Recorded::new(vec![(
+        Method::Post,
+        "https://codeberg.org/api/v1/repos/ada/engine/releases/71/assets?name=Bonsai%201.2.dmg",
+        json(201, ASSET),
+    )]);
+    let gitea = Gitea::new(&client, "codeberg.org");
+    assert!(gitea.can_upload_release_assets());
+    block_on(gitea.upload_release_asset("t", "ada/engine", &published(Some(71)), upload()))
+        .unwrap();
+    let sent = &client.requests()[0];
+    let content_type = sent.header_value("Content-Type").unwrap();
+    assert!(content_type.starts_with("multipart/form-data; boundary="));
+    let boundary = content_type.rsplit('=').next().unwrap();
+    assert!(
+        sent.body
+            .starts_with(format!("--{boundary}\r\n").as_bytes())
+    );
+    assert!(sent.body.windows(4).any(|w| w == [0, 159, 146, 150]));
+    let head = String::from_utf8_lossy(&sent.body[..200.min(sent.body.len())]).into_owned();
+    assert!(head.contains(r#"name="attachment"; filename="Bonsai 1.2.dmg""#));
+
+    let none = Recorded::new(Vec::new());
+    let gitlab = GitLab::new(&none);
+    assert!(!gitlab.can_upload_release_assets());
+    assert!(block_on(gitlab.upload_release_asset("t", "a/b", &published(None), upload())).is_err());
 }
