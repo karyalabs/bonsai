@@ -48,6 +48,16 @@ pub struct LogFilter {
     pub since: Option<String>,
     /// Commits made on or before this date.
     pub until: Option<String>,
+    /// Only commits a branch, tag or other ref points at, joined to the
+    /// nearest such commit before them: a release-level outline of the
+    /// history (`--simplify-by-decoration`).
+    pub decorated_only: bool,
+}
+
+/// Whether `filter` asks for only decorated commits, which it can't
+/// combine with following a path or lines.
+fn outlines(filter: &LogFilter) -> bool {
+    filter.decorated_only && filter.path.is_none() && filter.lines.is_none()
 }
 
 /// Lines `start` to `end` (from 1, inclusive) of `path` as `revision` has
@@ -74,6 +84,7 @@ impl LogFilter {
             && !self.first_parent
             && self.since.is_none()
             && self.until.is_none()
+            && !self.decorated_only
     }
 }
 
@@ -123,7 +134,12 @@ impl SignatureStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitInfo {
     pub oid: Oid,
+    /// The commit's real parents.
     pub parents: Vec<Oid>,
+    /// The parents to draw when the history skips commits
+    /// ([`LogFilter::decorated_only`]): the nearest listed ancestors.
+    /// `None` when they are the real ones.
+    pub graph_parents: Option<Vec<Oid>>,
     pub author_name: String,
     pub author_email: String,
     /// Seconds since the Unix epoch.
@@ -152,6 +168,7 @@ fn parse(record: &str) -> Result<CommitInfo> {
     Ok(CommitInfo {
         oid,
         parents,
+        graph_parents: None,
         author_name,
         author_email,
         author_time,
@@ -181,12 +198,52 @@ impl Repository {
             .git()
             .run(&self.git().command(args).cwd(self.root()))
             .map_err(|error| bad_pattern(error, filter))?;
-        output
+        let mut commits = output
             .stdout_lossy()
             .split('\0')
             .filter(|record| !record.trim().is_empty())
             .map(parse)
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if outlines(filter) {
+            self.restore_real_parents(&mut commits)?;
+        }
+        Ok(commits)
+    }
+
+    /// Keeps the parents `git log` rewrote for the graph, and puts the
+    /// real ones back: actions such as Squash or Reword need those.
+    fn restore_real_parents(&self, commits: &mut [CommitInfo]) -> Result<()> {
+        if commits.is_empty() {
+            return Ok(());
+        }
+        let mut input = String::new();
+        for commit in commits.iter() {
+            input.push_str(commit.oid.as_str());
+            input.push('\n');
+        }
+        let output = self.git().run(
+            &self
+                .git()
+                .command(["rev-list", "--no-walk=unsorted", "--parents", "--stdin"])
+                .stdin(input.into_bytes())
+                .cwd(self.root()),
+        )?;
+        let real: std::collections::HashMap<String, Vec<Oid>> = output
+            .stdout_lossy()
+            .lines()
+            .filter_map(|line| {
+                let mut oids = line.split_whitespace();
+                let oid = oids.next()?.to_owned();
+                Some((oid, oids.map(Oid::new).collect()))
+            })
+            .collect();
+        for commit in commits {
+            if let Some(parents) = real.get(commit.oid.as_str()) {
+                let drawn = std::mem::replace(&mut commit.parents, parents.clone());
+                commit.graph_parents = Some(drawn);
+            }
+        }
+        Ok(())
     }
 
     /// Reads the history a page at a time from one `git log`, so each page
@@ -200,7 +257,10 @@ impl Repository {
             ),
             None => None,
         };
-        Ok(LogReader { stream })
+        Ok(LogReader {
+            stream,
+            outline: outlines(filter).then(|| self.clone()),
+        })
     }
 
     /// Whether the repository has the commit `sha`.
@@ -298,6 +358,23 @@ impl Repository {
         }
         if filter.no_merges {
             args.push("--no-merges".to_owned());
+        }
+        if outlines(filter) {
+            // Parents are rewritten to the nearest listed commit, so the
+            // graph still joins up. Only branches, remote branches, tags
+            // and HEAD count, not stashes or notes, and not hidden ones.
+            args.push("--simplify-by-decoration".to_owned());
+            if let LogScope::AllExcept(hidden) = scope {
+                args.extend(
+                    hidden
+                        .iter()
+                        .map(|r| format!("--decorate-refs-exclude={r}")),
+                );
+            }
+            args.extend(
+                ["refs/heads/", "refs/remotes/", "refs/tags/", "HEAD"]
+                    .map(|r| format!("--decorate-refs={r}")),
+            );
         }
         if let Some(code) = &filter.code {
             args.push(format!("-S{code}"));
@@ -405,6 +482,8 @@ impl Repository {
 #[derive(Debug)]
 pub struct LogReader {
     stream: Option<crate::OutputStream>,
+    /// Set when the history skips commits, to read their real parents.
+    outline: Option<Repository>,
 }
 
 impl LogReader {
@@ -424,6 +503,9 @@ impl LogReader {
                 continue;
             }
             page.push(parse(&record)?);
+        }
+        if let Some(repository) = &self.outline {
+            repository.restore_real_parents(&mut page)?;
         }
         Ok(page)
     }

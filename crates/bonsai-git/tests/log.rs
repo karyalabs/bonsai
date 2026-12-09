@@ -648,4 +648,50 @@ fn filters_by_committer_and_leaves_out_merges() {
     });
     assert_eq!(no_merges.len(), 3, "{no_merges:?}");
     assert!(!no_merges.iter().any(|s| s == "Merge topic"));
+
+    // Only what a ref points at, with parents joined past the rest.
+    run(
+        dir.path(),
+        &["commit", "-q", "--allow-empty", "-m", "Polish"],
+    );
+    run(
+        dir.path(),
+        &["commit", "-q", "--allow-empty", "-m", "Release"],
+    );
+    run(dir.path(), &["tag", "v1"]);
+    let outline = repository
+        .log_filtered(
+            &LogScope::All,
+            &LogFilter {
+                decorated_only: true,
+                ..LogFilter::default()
+            },
+            0,
+            100,
+        )
+        .unwrap();
+    let names: Vec<&str> = outline.iter().map(|c| c.summary.as_str()).collect();
+    assert_eq!(names[0], "Release", "{names:?}");
+    assert!(!names.contains(&"Polish"), "{names:?}");
+    assert!(names.contains(&"Topic work"), "{names:?}");
+    // Actions get the real parent; the graph skips to a listed one.
+    let polish = run(dir.path(), &["rev-parse", "HEAD^"]);
+    assert_eq!(outline[0].parents, [bonsai_git::Oid::new(polish.trim())]);
+    let drawn = outline[0].graph_parents.clone().unwrap();
+    assert!(
+        drawn.iter().all(|p| outline.iter().any(|c| c.oid == *p)),
+        "{drawn:?}"
+    );
+    // The same, read a page at a time.
+    let mut reader = repository
+        .log_reader(
+            &LogScope::All,
+            &LogFilter {
+                decorated_only: true,
+                ..LogFilter::default()
+            },
+        )
+        .unwrap();
+    let page = reader.next_page(1).unwrap();
+    assert_eq!(page[0].parents, outline[0].parents);
 }
