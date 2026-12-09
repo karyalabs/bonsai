@@ -1024,6 +1024,9 @@ fn a_conflict_from_an_earlier_rebase_step_isnt_offered_again() {
         "stopped to edit"
     );
     assert_eq!(snapshot.resolved_conflicts, Vec::<PathBuf>::new());
+}
+
+#[test]
 fn signs_off_commits_from_one_on() {
     let (dir, repository) = repo();
     let root = dir.path();
