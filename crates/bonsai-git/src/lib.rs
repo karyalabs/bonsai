@@ -53,6 +53,7 @@ mod submodules;
 mod subtree;
 mod suggestion;
 mod sync;
+mod tag_check;
 mod undo;
 mod version;
 mod worktree;
@@ -135,6 +136,7 @@ pub use subtree::{
     Subtree, SubtreeAction, parse_subtree_dirs, subtree_folder_for, subtree_prefix_problem,
 };
 pub use sync::{Progress, PullMode, PushRequest, RewrittenBranch, SyncFailure, TagSync};
+pub use tag_check::{TagCheck, TagSignature};
 pub use undo::{FileBackup, HeadRef, RefState, Undo, UndoReset, UndoStep, plan_undo};
 pub use version::GitVersion;
 pub use worktree::IgnoreRule;

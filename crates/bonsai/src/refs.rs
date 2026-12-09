@@ -133,6 +133,11 @@ pub enum RefDialog {
     },
     /// Add a subtree, or pull or push one.
     Subtrees,
+    /// Who made an annotated tag, its message, and whether its signature
+    /// holds up.
+    CheckTag {
+        name: String,
+    },
     /// Merge several branches into the current one in one merge commit.
     MergeSeveral {
         /// The branches to choose from, local ones first.
@@ -252,6 +257,112 @@ struct Inputs {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Check Tag's findings: the signature's verdict, who signed and who
+/// tagged, when, and the message.
+fn render_tag_check(check: &bonsai_git::TagCheck, theme: &UiTheme) -> gpui_kit::Div {
+    use bonsai_git::SignatureStatus as S;
+    let c = &theme.colors;
+    let (label, color, icon) = match check.signature.status {
+        S::Unsigned => ("Not signed", c.muted_foreground, LucideIcon::Shield),
+        S::Good => ("Verified", c.success, LucideIcon::ShieldCheck),
+        S::GoodUntrusted => (
+            "Untrusted key",
+            c.warning,
+            LucideIcon::ShieldExclamationPoint,
+        ),
+        S::Bad => ("Bad signature", c.destructive, LucideIcon::ShieldX),
+        S::Unknown => ("Can't check", c.muted_foreground, LucideIcon::Shield),
+    };
+    let when = check
+        .date
+        .and_then(|time| u64::try_from(time).ok())
+        .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
+        .map(crate::activity_panel::ago);
+    let row = |key: &'static str, value: String| {
+        div()
+            .flex()
+            .gap(px(8.))
+            .text_sm()
+            .child(
+                div()
+                    .w(px(72.))
+                    .flex_none()
+                    .text_color(c.muted_foreground)
+                    .child(key),
+            )
+            .child(div().min_w_0().child(value))
+    };
+    let raw =
+        matches!(check.signature.status, S::Bad | S::Unknown) && !check.signature.output.is_empty();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_sm()
+                .text_color(color)
+                .child(lucide(icon).size(px(16.)).text_color(color))
+                .child(label),
+        )
+        .children(check.notes.iter().map(|note| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .text_sm()
+                .text_color(c.warning)
+                .child(
+                    lucide(LucideIcon::TriangleExclamationPoint)
+                        .size(px(14.))
+                        .text_color(c.warning),
+                )
+                .child(div().min_w_0().child(note.clone()))
+        }))
+        .when_some(check.signature.signer.clone(), |this, signer| {
+            this.child(row("Key of", signer))
+        })
+        .when_some(check.tagger.clone(), |this, tagger| {
+            this.child(row(
+                "Tagged by",
+                match &when {
+                    Some(when) => format!("{tagger}, {when}"),
+                    None => tagger,
+                },
+            ))
+        })
+        .when(!check.message.is_empty(), |this| {
+            this.child(
+                div()
+                    .id("refs.check-tag.message")
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c.border)
+                    .p(px(8.))
+                    .text_sm()
+                    .whitespace_normal()
+                    .child(check.message.clone()),
+            )
+        })
+        .when(raw, |this| {
+            this.child(
+                div()
+                    .id("refs.check-tag.output")
+                    .max_h(px(96.))
+                    .overflow_y_scroll()
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .font_family(theme.fonts.mono.clone())
+                    .whitespace_normal()
+                    .child(check.signature.output.clone()),
+            )
+        })
+}
+
 /// What New Branch starts with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewHistory {
@@ -305,6 +416,8 @@ pub struct RefsPanel {
     subtree: SubtreeChoice,
     /// The subtrees here, once read.
     subtrees: Option<Result<Vec<bonsai_git::Subtree>, String>>,
+    /// Check Tag's findings, once read.
+    tag_check: Option<Result<bonsai_git::TagCheck, String>>,
     /// The branches ticked in Merge Branches, in the order ticked.
     merge_chosen: Vec<String>,
     /// A merge Git refused because the histories share no commit, for
@@ -459,6 +572,7 @@ impl RefsPanel {
             merge_chosen: Vec::new(),
             subtree: SubtreeChoice::default(),
             subtrees: None,
+            tag_check: None,
             unrelated: Arc::default(),
             branch_merges: None,
             tag_sync: None,
@@ -510,7 +624,38 @@ impl RefsPanel {
         self.load_branch_merges(cx);
         self.load_tag_sync(cx);
         self.load_subtrees(cx);
+        self.load_tag_check(cx);
         cx.notify();
+    }
+
+    /// Reads the tag and checks its signature for an open Check Tag.
+    fn load_tag_check(&mut self, cx: &mut Context<Self>) {
+        let Some(RefDialog::CheckTag { name }) = self.dialog.clone() else {
+            return;
+        };
+        self.tag_check = None;
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn({
+                    let name = name.clone();
+                    async move {
+                        repository
+                            .check_tag(&name)
+                            .map_err(|error| error.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // Only for the tag still open: another may have been since.
+                if matches!(&this.dialog, Some(RefDialog::CheckTag { name: open }) if *open == name)
+                {
+                    this.tag_check = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Reads the subtrees for an open Subtrees dialog.
@@ -1401,6 +1546,9 @@ impl RefsPanel {
                 matches!(self.subtrees, Some(Ok(_))) && self.subtree_problem(cx).is_none()
             }
             Some(RefDialog::AddSubmodule) => self.submodule_problem(cx).is_none(),
+            Some(RefDialog::CheckTag { .. }) => {
+                matches!(&self.tag_check, Some(Ok(check)) if check.commit.is_some())
+            }
             Some(RefDialog::SyncTags { remote }) => {
                 matches!(self.loaded_tag_sync(remote), Some(Ok(sync)) if !sync.only_here.is_empty() || !sync.only_there.is_empty())
             }
@@ -1679,6 +1827,13 @@ impl RefsPanel {
                 cx,
             ),
             RefDialog::ResetHard { target } => self.reset(target, ResetMode::Hard, cx),
+            RefDialog::CheckTag { .. } => {
+                if let Some(Ok(check)) = &self.tag_check
+                    && let Some(oid) = check.commit.clone()
+                {
+                    cx.emit(RefsEvent::ShowInHistory(oid));
+                }
+            }
             RefDialog::Subtrees => {
                 let (repository, branch, folder) = self.subtree_fields(cx);
                 let (action, squash) = (self.subtree.action, self.subtree.squash);
@@ -2370,6 +2525,14 @@ impl RefsPanel {
             .into_iter()
             .collect();
         items.push(self.hide_item(format!("refs/tags/{name}"), snapshot));
+        if snapshot.tags.iter().any(|t| t.name == name && t.annotated) {
+            items.push(
+                MenuItem::new("refs.tag.check", "Check Tag…")
+                    .description("Who made it, its message, and its signature")
+                    .icon(LucideIcon::ShieldCheck)
+                    .on_click(show(&this, RefDialog::CheckTag { name: name.clone() })),
+            );
+        }
         items.extend([
             MenuItem::new("refs.tag.checkout", "Switch to Tag (Detached)")
                 .icon(LucideIcon::Check)
@@ -2918,6 +3081,16 @@ impl RefsPanel {
                 "Remove",
                 true,
             ),
+            RefDialog::CheckTag { name } => (
+                format!("Tag {name}"),
+                match &self.tag_check {
+                    None => "Checking the tag's signature…".to_owned(),
+                    Some(Err(error)) => error.clone(),
+                    Some(Ok(check)) => check.signature.explanation.clone(),
+                },
+                "Show in History",
+                false,
+            ),
             RefDialog::Subtrees => match self.subtree.action {
                 bonsai_git::SubtreeAction::Add => (
                     "Add Subtree".to_owned(),
@@ -3265,6 +3438,13 @@ impl RefsPanel {
                 this.child(self.render_subtrees(&theme, cx))
             })
             .when_some(
+                self.tag_check
+                    .as_ref()
+                    .and_then(|c| c.as_ref().ok())
+                    .filter(|_| matches!(open, RefDialog::CheckTag { .. })),
+                |this, check| this.child(render_tag_check(check, &theme)),
+            )
+            .when_some(
                 match &open {
                     RefDialog::MergeSeveral { candidates } => Some(candidates.clone()),
                     _ => None,
@@ -3384,6 +3564,11 @@ impl RefsPanel {
                 )
                 .destructive(destructive)
                 .enabled(can_confirm)
+                .cancel_label(if matches!(open, RefDialog::CheckTag { .. }) {
+                    "Close"
+                } else {
+                    "Cancel"
+                })
                 .footer(cx),
             );
         let this = cx.entity().downgrade();
@@ -5121,6 +5306,49 @@ mod tests {
             "vendor-lib"
         );
         assert_eq!(submodule_folder("../shared/"), "shared");
+    }
+
+    #[gpui_kit::test]
+    fn checks_an_annotated_tag(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let g = Git::locate(None).unwrap();
+        let repository = Repository::init(&g, &root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada Lovelace"),
+            ("user.email", "ada@example.com"),
+            ("commit.gpgsign", "false"),
+            ("tag.gpgsign", "false"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&root, &["tag", "-a", "v1", "-m", "First release"]);
+        git(&root, &["tag", "light"]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| {
+            let snapshot = panel.snapshot(cx).unwrap().clone();
+            // Only annotated tags have something to check.
+            assert_eq!(
+                panel.tag_menu("v1", &snapshot, cx).len(),
+                panel.tag_menu("light", &snapshot, cx).len() + 1
+            );
+            panel.show(RefDialog::CheckTag { name: "v1".into() }, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            let check = panel.tag_check.clone().unwrap().unwrap();
+            assert_eq!(check.message, "First release");
+            assert_eq!(
+                check.signature.status,
+                bonsai_git::SignatureStatus::Unsigned
+            );
+            assert!(panel.can_confirm(cx));
+        });
     }
 
     #[gpui_kit::test]
