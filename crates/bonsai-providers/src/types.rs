@@ -1030,9 +1030,17 @@ pub trait Provider: Send + Sync {
     }
 
     /// Whether open pull requests across all repositories can be listed by
-    /// how the account is involved: GitHub, GitLab and Gitea can.
+    /// how the account is involved: GitHub, GitLab and Gitea can, and
+    /// Bitbucket can list the account's own.
     fn can_list_involved(&self) -> bool {
         false
+    }
+
+    /// Whether [`Provider::involved_pull_requests`] can list the pull
+    /// requests that ask the account for a review, not only the ones it
+    /// opened. Bitbucket has no search for them across repositories.
+    fn can_list_review_requests(&self) -> bool {
+        self.can_list_involved()
     }
 
     /// Open pull requests across the account's repositories that ask it
@@ -1194,6 +1202,12 @@ pub trait Provider: Send + Sync {
     /// Whether reviewers can be asked for on a pull request from Bonsai.
     fn can_request_reviewers(&self) -> bool {
         false
+    }
+
+    /// Whether listed pull requests say who was asked to review them.
+    /// Bitbucket only says on each pull request's own page.
+    fn lists_reviewers(&self) -> bool {
+        true
     }
 
     /// The people who can be asked to review a repository's pull requests,

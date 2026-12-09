@@ -200,6 +200,8 @@ impl RemoteBrowser {
         self.selected = index;
         if !self.can_list_pulls() {
             self.showing = Showing::Repositories;
+        } else if self.showing == Showing::ReviewRequests && !self.can_list_review_requests() {
+            self.showing = Showing::Authored;
         }
         self.reload(cx);
     }
@@ -229,7 +231,23 @@ impl RemoteBrowser {
         })
     }
 
+    /// Whether the selected account's provider can also list the pull
+    /// requests that ask it for a review: Bitbucket can't.
+    fn can_list_review_requests(&self) -> bool {
+        self.account().is_some_and(|connected| {
+            provider(
+                connected.account.kind,
+                &connected.account.host,
+                self.client.clone(),
+            )
+            .can_list_review_requests()
+        })
+    }
+
     pub fn show(&mut self, showing: Showing, cx: &mut Context<Self>) {
+        if showing == Showing::ReviewRequests && !self.can_list_review_requests() {
+            return;
+        }
         if self.showing != showing {
             self.showing = showing;
             self.reload(cx);
@@ -613,6 +631,7 @@ impl Render for RemoteBrowser {
             );
         }
         let showing = self.showing;
+        let reviews = self.can_list_review_requests();
         let views = self.can_list_pulls().then(|| {
             let view = |id: &'static str, label: &'static str, which: Showing| {
                 Button::new(id)
@@ -637,11 +656,13 @@ impl Render for RemoteBrowser {
                     "Repositories",
                     Showing::Repositories,
                 ))
-                .child(view(
-                    "remote.view.reviews",
-                    "Review Requests",
-                    Showing::ReviewRequests,
-                ))
+                .when(reviews, |this| {
+                    this.child(view(
+                        "remote.view.reviews",
+                        "Review Requests",
+                        Showing::ReviewRequests,
+                    ))
+                })
                 .child(view(
                     "remote.view.authored",
                     "Your Pull Requests",
