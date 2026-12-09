@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::BoxFuture;
+use crate::{BoxFuture, RunInputs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProviderKind {
@@ -686,6 +686,9 @@ pub enum CheckState {
     Failure,
     /// Skipped, cancelled or neutral: neither passed nor failed.
     Skipped,
+    /// Waiting for someone to start it by hand: a GitLab manual job, or a
+    /// pipeline stopped at one.
+    Manual,
 }
 
 /// One CI check (a check run, job or build status) on a commit.
@@ -1013,6 +1016,27 @@ pub enum Error {
         "The branch has moved since you looked: it has new commits. Review them, then merge again."
     )]
     HeadMoved,
+    /// The token lacks a scope the request needs: any one of `scopes`.
+    #[error(
+        "This token doesn't have the {} scope this needs. Add it to the token on {host}, or create a new token with it.",
+        crate::token::either(scopes)
+    )]
+    MissingScope { host: String, scopes: Vec<String> },
+    /// A GitHub fine-grained token lacks a permission the request needs:
+    /// any one of `permissions`, each in words such as "Contents (write)".
+    #[error(
+        "This fine-grained token doesn't have the {} permission this needs. Edit the token on {host} to grant it.",
+        crate::token::either(permissions)
+    )]
+    MissingPermission {
+        host: String,
+        permissions: Vec<String>,
+    },
+    /// The organization uses SAML single sign-on and the token isn't
+    /// authorized for it yet; `url` is where to authorize it, when the host
+    /// gave one.
+    #[error("{}", crate::token::sso_text(host, url.as_deref()))]
+    SsoRequired { host: String, url: Option<String> },
 }
 
 impl Error {
@@ -1036,6 +1060,13 @@ pub trait Provider: Send + Sync {
 
     /// The account the token belongs to.
     fn current_user<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Account>>;
+
+    /// What the host says about the token: its kind, scopes and expiry,
+    /// and what Bonsai can't do with it. Hosts that don't say report
+    /// [`crate::TokenInfo::unknown`].
+    fn token_info<'a>(&'a self, _token: &'a str) -> BoxFuture<'a, Result<crate::TokenInfo>> {
+        Box::pin(async { Ok(crate::TokenInfo::unknown(self.kind())) })
+    }
 
     /// Repositories the account owns, collaborates on, or sees through its
     /// organizations, most recently updated first.
@@ -1706,18 +1737,48 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// Starts a workflow on a branch.
+    /// Whether a run can be started with free-form variables, beyond the
+    /// inputs its file declares: GitLab pipeline variables can.
+    fn can_set_run_variables(&self) -> bool {
+        false
+    }
+
+    /// Starts a workflow on a branch, with values for the inputs its file
+    /// declares (see [`crate::workflow_inputs`]) and any variables.
     fn start_run<'a>(
         &'a self,
         _token: &'a str,
         _full_name: &'a str,
         _workflow: &'a str,
         _branch: &'a str,
+        _inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         let name = self.kind().name();
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} CI can't be started from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether a job waiting to be started by hand ([`CheckState::Manual`])
+    /// can be started from Bonsai: GitLab manual jobs can.
+    fn can_play_jobs(&self) -> bool {
+        false
+    }
+
+    /// Starts a job that waits to be started by hand, by its
+    /// [`Check::job`] id.
+    fn play_ci_job<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _job: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} jobs can't be started by hand from Bonsai."
             )))
         })
     }

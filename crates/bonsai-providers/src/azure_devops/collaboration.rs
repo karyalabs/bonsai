@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     Error, HttpClient, InvolvedPull, Involvement, MergeMethod, MergeOptions, Person, Request,
-    Result, Workflow, percent_encode,
+    Result, RunInputs, Workflow, percent_encode,
 };
 
 /// The most teams of a project whose members are offered as reviewers.
@@ -309,17 +309,23 @@ impl<C: HttpClient> AzureDevOps<C> {
         full_name: &str,
         definition: &str,
         branch: &str,
+        inputs: &RunInputs,
     ) -> Result<()> {
         let id: u64 = definition.parse().map_err(|_| Error::NotFound)?;
+        let mut body = json!({
+            "definition": { "id": id },
+            "sourceBranch": format!("refs/heads/{branch}"),
+        });
+        // A YAML pipeline's runtime parameters, as strings.
+        if !inputs.inputs.is_empty() {
+            body["templateParameters"] = serde_json::Value::Object(inputs.inputs_as_strings());
+        }
         let _: serde_json::Value = self
             .send_json(
                 Request::post,
                 token,
                 format!("{}/build/builds?{VERSION}", self.project_api(full_name)?),
-                &json!({
-                    "definition": { "id": id },
-                    "sourceBranch": format!("refs/heads/{branch}"),
-                }),
+                &body,
             )
             .await?;
         Ok(())

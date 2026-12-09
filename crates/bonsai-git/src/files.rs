@@ -104,6 +104,22 @@ fn parse_grep(output: &[u8], rev: Option<&str>, limit: usize) -> GrepResults {
 }
 
 impl Repository {
+    /// A file's text as `revision` has it, or `None` when that revision
+    /// doesn't have it (or isn't there, such as a branch never fetched). A
+    /// revision that starts with `-` is read as a revision, never an option.
+    ///
+    /// # Errors
+    /// When Git can't be run.
+    pub fn file_at(&self, revision: &str, path: &str) -> Result<Option<String>> {
+        let git = self.git();
+        let spec = format!("{revision}:{path}");
+        let output = git.run_unchecked(
+            &git.command(["cat-file", "blob", "--end-of-options", spec.as_str()])
+                .cwd(self.root()),
+        )?;
+        Ok(output.status.success().then(|| output.stdout_lossy()))
+    }
+
     /// Every path in the index, sorted as Git sorts them. Paths deleted in
     /// the work tree but not yet staged are still listed.
     ///

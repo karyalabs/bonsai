@@ -210,3 +210,58 @@ fn searches_with_regular_expressions_and_whole_words() {
         .unwrap();
     assert_eq!(literal.hits.len(), 0);
 }
+
+#[test]
+fn reads_a_file_as_a_revision_has_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repository = Repository::init(&git(), dir.path(), Some("main")).unwrap();
+    let root = dir.path();
+    for (key, value) in [
+        ("user.name", "Ada"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    std::fs::write(root.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+    run(root, &["add", "--all"]);
+    run(root, &["commit", "-qm", "first"]);
+    std::fs::write(
+        root.join(".github/workflows/ci.yml"),
+        "on: workflow_dispatch\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        repository
+            .file_at("main", ".github/workflows/ci.yml")
+            .unwrap()
+            .as_deref(),
+        Some("on: push\n")
+    );
+    assert_eq!(repository.file_at("main", "missing.yml").unwrap(), None);
+    assert_eq!(
+        repository.file_at("no-such-branch", "ci.yml").unwrap(),
+        None
+    );
+    // A branch can be named like an option, and a path can have spaces.
+    std::fs::write(root.join("my file.yml"), "a: 1\n").unwrap();
+    run(root, &["add", "--all"]);
+    run(root, &["commit", "-qm", "second"]);
+    run(root, &["update-ref", "refs/heads/--batch", "HEAD"]);
+    assert_eq!(
+        repository
+            .file_at("--batch", "my file.yml")
+            .unwrap()
+            .as_deref(),
+        Some("a: 1\n")
+    );
+    assert_eq!(
+        repository
+            .file_at("refs/heads/--batch", "my file.yml")
+            .unwrap()
+            .as_deref(),
+        Some("a: 1\n")
+    );
+}

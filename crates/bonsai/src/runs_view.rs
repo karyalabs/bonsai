@@ -1,7 +1,10 @@
 //! The CI Runs view: the repository's latest GitHub Actions workflow runs,
 //! GitLab pipelines, Bitbucket Pipelines or Gitea and Forgejo Actions runs,
 //! with each run's jobs, buttons to run one again or stop it, and a Run menu
-//! that starts a workflow or pipeline on the current branch. A run's
+//! that starts a workflow or pipeline on the current branch, asking first
+//! for the inputs its file declares (read at that branch) and, on GitLab,
+//! for pipeline variables (see [`crate::run_inputs_sheet`]). A GitLab job
+//! waiting to be run by hand has a Run button. A run's
 //! artifacts can be downloaded, and a failed GitHub job's annotations open
 //! their file at the line. A job's whole log opens below the run (see
 //! [`crate::log_viewer`]). Read again every 20 seconds while a run is going.
@@ -12,15 +15,17 @@ use std::{
     time::Duration,
 };
 
-use bonsai_git::Head;
+use bonsai_git::{Head, Repository};
 use bonsai_providers::{
-    AnnotationLevel, Check, CheckState, CiAnnotation, CiArtifact, CiRun, ProviderKind, Workflow,
+    AnnotationLevel, BITBUCKET_CUSTOM, Check, CheckState, CiAnnotation, CiArtifact, CiRun,
+    ProviderKind, RunInputs, Workflow,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -30,8 +35,10 @@ use crate::{
     log_viewer::LogViewer,
     releases_view::file_size,
     repository::RepositoryModel,
+    run_inputs_sheet::{RunInputsEvent, RunInputsSheet, RunRequest},
     ui::{
         button::{Button, ButtonSize, ButtonVariant, style_button},
+        dialog::{DialogHandle, dialog, dialog_popup},
         menu::{Menu, MenuItem, MenuState},
         resizable::{PaneLimits, Resizable},
         switch::Switch,
@@ -49,6 +56,15 @@ enum Status {
     /// Why runs can't be shown here, and what to do about it.
     Unavailable(SharedString),
     Failed(SharedString),
+}
+
+/// Whether jobs waiting to be run by hand can be started, and the one
+/// being started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Play {
+    Unsupported,
+    Idle,
+    Starting(String),
 }
 
 /// What the CI Runs view asks the workspace to do.
@@ -90,6 +106,14 @@ pub struct RunsView {
     workflows_task: Option<Task<()>>,
     /// Reads the runs a moment after one is started, so it shows.
     started_task: Option<Task<()>>,
+    /// Reads a workflow's file for its inputs before it starts.
+    prepare_task: Option<Task<()>>,
+    /// The form asking for a workflow's inputs, while it's open.
+    inputs_sheet: Option<(Entity<RunInputsSheet>, Subscription)>,
+    inputs_handle: DialogHandle,
+    /// Whether jobs waiting to be run by hand can be started from here,
+    /// and the one being started.
+    play: Play,
     /// The selected run's artifacts, by its id.
     artifacts: Option<(u64, Result<Vec<CiArtifact>, SharedString>)>,
     artifacts_task: Option<Task<()>>,
@@ -133,6 +157,10 @@ impl RunsView {
             workflows_menu: None,
             workflows_task: None,
             started_task: None,
+            prepare_task: None,
+            inputs_sheet: None,
+            inputs_handle: DialogHandle::new(false),
+            play: Play::Unsupported,
             artifacts: None,
             artifacts_task: None,
             annotations: None,
@@ -235,6 +263,11 @@ impl RunsView {
             return;
         };
         self.kind = Some(provider.kind());
+        if !provider.can_play_jobs() {
+            self.play = Play::Unsupported;
+        } else if self.play == Play::Unsupported {
+            self.play = Play::Idle;
+        }
         if !provider.can_list_runs() {
             self.status = Status::Unavailable(
                 format!(
@@ -282,48 +315,73 @@ impl RunsView {
     }
 
     /// Reads which workflows can be started by hand. A workflow whose file
-    /// is in the work tree is offered only when it allows that.
+    /// is in the work tree is offered only when it allows that. On
+    /// Bitbucket, each custom pipeline in the branch's
+    /// `bitbucket-pipelines.yml` is offered too.
     fn load_workflows(&mut self, cx: &mut Context<Self>) {
         let Some((full_name, api, provider)) =
             read_session(self.model.read(cx).snapshot(), &self.env)
         else {
             return;
         };
-        let root = self
-            .model
-            .read(cx)
-            .repository()
-            .work_dir()
-            .map(std::path::Path::to_path_buf);
+        let repository = self.model.read(cx).repository().clone();
+        let branch = self.branch(cx);
+        let kind = provider.kind();
         // GitHub, Gitea and Forgejo list every workflow, not only those
         // that can be started by hand.
-        let check_files = matches!(provider.kind(), ProviderKind::GitHub | ProviderKind::Gitea);
+        let check_files = matches!(kind, ProviderKind::GitHub | ProviderKind::Gitea);
         self.workflows_task = Some(cx.spawn(async move |this, cx| {
-            let result = provider.workflows(&api, &full_name).await;
+            let listed = provider
+                .workflows(&api, &full_name)
+                .await
+                .unwrap_or_default();
+            let workflows = cx
+                .background_spawn(async move {
+                    let mut workflows: Vec<Workflow> = listed
+                        .into_iter()
+                        .filter(|w| {
+                            !check_files
+                                || workflow_file(&repository, branch.as_deref(), &w.path)
+                                    .is_none_or(|text| text.contains("workflow_dispatch"))
+                        })
+                        .collect();
+                    if kind == ProviderKind::Bitbucket {
+                        let path = "bitbucket-pipelines.yml";
+                        let text = workflow_file(&repository, branch.as_deref(), path);
+                        workflows.extend(
+                            bonsai_providers::bitbucket_custom_pipelines(
+                                text.as_deref().unwrap_or_default(),
+                            )
+                            .into_iter()
+                            .map(|name| Workflow {
+                                id: format!("{BITBUCKET_CUSTOM}{name}"),
+                                name,
+                                path: path.to_owned(),
+                            }),
+                        );
+                    }
+                    workflows
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.workflows_task = None;
-                let workflows: Vec<Workflow> = result
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|w| {
-                        !check_files
-                            || root.as_ref().is_none_or(|root| {
-                                std::fs::read_to_string(root.join(&w.path))
-                                    .map_or(true, |text| text.contains("workflow_dispatch"))
-                            })
-                    })
-                    .collect();
                 let weak = cx.entity().downgrade();
                 let items: Vec<MenuItem> =
                     std::iter::once(MenuItem::label("runs.start.heading", "Run on This Branch"))
                         .chain(workflows.iter().enumerate().map(|(index, workflow)| {
                             let weak = weak.clone();
-                            let id = workflow.id.clone();
-                            let name = workflow.name.clone();
+                            let workflow = workflow.clone();
+                            let description = if workflow.id.starts_with(BITBUCKET_CUSTOM) {
+                                format!("Custom pipeline in {}", workflow.path)
+                            } else {
+                                workflow.path.clone()
+                            };
                             MenuItem::new(("runs.start", index), workflow.name.clone())
-                                .description(workflow.path.clone())
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |this, cx| this.start(&id, &name, cx));
+                                .description(description)
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.start(&workflow, window, cx);
+                                    });
                                 })
                         }))
                         .collect();
@@ -336,8 +394,109 @@ impl RunsView {
         }));
     }
 
-    /// Starts a workflow on the current branch.
-    pub fn start(&mut self, workflow: &str, name: &str, cx: &mut Context<Self>) {
+    /// Starts a workflow on the current branch: first asks for the inputs
+    /// its file declares at that branch, or for variables on hosts that
+    /// take them, and starts it at once when there's nothing to ask.
+    pub fn start(&mut self, workflow: &Workflow, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(branch) = self.branch(cx) else {
+            self.notice = Some((false, "Check out a branch to run CI on it.".into()));
+            cx.notify();
+            return;
+        };
+        let Some((_, _, provider)) = read_session(self.model.read(cx).snapshot(), &self.env) else {
+            return;
+        };
+        let kind = provider.kind();
+        let variables = provider.can_set_run_variables();
+        let repository = self.model.read(cx).repository().clone();
+        let workflow = workflow.clone();
+        self.prepare_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let (path, id, on) = (workflow.path.clone(), workflow.id.clone(), branch.clone());
+            let inputs = cx
+                .background_spawn(async move {
+                    workflow_file(&repository, Some(&on), &path).map_or_else(Vec::new, |text| {
+                        bonsai_providers::workflow_inputs(kind, &id, &text)
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.prepare_task = None;
+                if inputs.is_empty() && !variables {
+                    this.start_with(&workflow.id, &workflow.name, RunInputs::default(), cx);
+                } else {
+                    this.ask_inputs(
+                        RunRequest {
+                            workflow: workflow.id,
+                            name: workflow.name,
+                            branch,
+                            inputs,
+                            variables,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            });
+        }));
+    }
+
+    /// Opens the form for a workflow's inputs; Run starts it with them.
+    fn ask_inputs(&mut self, request: RunRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let (workflow, name) = (request.workflow.clone(), request.name.clone());
+        let sheet = cx.new(|cx| RunInputsSheet::new(request, window, cx));
+        let events = cx.subscribe_in(
+            &sheet,
+            window,
+            move |this, _, event: &RunInputsEvent, window, cx| {
+                if let RunInputsEvent::Start(inputs) = event {
+                    this.start_with(&workflow, &name, inputs.clone(), cx);
+                }
+                this.close_inputs(window, cx);
+            },
+        );
+        self.inputs_sheet = Some((sheet, events));
+        self.inputs_handle.open(window, cx);
+        cx.notify();
+    }
+
+    fn close_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inputs_handle.close(window, cx);
+        self.inputs_sheet = None;
+        cx.notify();
+    }
+
+    /// The open form for a workflow's inputs.
+    #[must_use]
+    pub fn inputs_sheet(&self) -> Option<&Entity<RunInputsSheet>> {
+        self.inputs_sheet.as_ref().map(|(sheet, _)| sheet)
+    }
+
+    fn render_inputs(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("runs.inputs.popup", "Run Workflow", cx)
+            .max_w(px(520.))
+            .when_some(self.inputs_sheet().cloned(), gpui_kit::ParentElement::child);
+        let this = cx.entity().downgrade();
+        dialog("runs.inputs", &self.inputs_handle, popup, window, cx).on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.inputs_sheet = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Starts a workflow on the current branch with `inputs`.
+    pub fn start_with(
+        &mut self,
+        workflow: &str,
+        name: &str,
+        inputs: RunInputs,
+        cx: &mut Context<Self>,
+    ) {
         let Some(branch) = self.branch(cx) else {
             self.notice = Some((false, "Check out a branch to run CI on it.".into()));
             cx.notify();
@@ -355,7 +514,7 @@ impl RunsView {
         cx.notify();
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let result = provider
-                .start_run(&api, &full_name, &workflow, &branch)
+                .start_run(&api, &full_name, &workflow, &branch, &inputs)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.acting = false;
@@ -716,6 +875,27 @@ impl RunsView {
         );
     }
 
+    /// Starts a job of the selected run that waits to be run by hand.
+    pub fn play(&mut self, job: String, cx: &mut Context<Self>) {
+        self.play = Play::Starting(job.clone());
+        self.act(
+            move |provider, api, full_name, _| {
+                Box::pin(async move { provider.play_ci_job(api, full_name, &job).await })
+            },
+            "Started. The job shows as running in a moment.",
+            cx,
+        );
+    }
+
+    /// The job being started by hand, by id.
+    #[must_use]
+    pub fn playing(&self) -> Option<&str> {
+        match &self.play {
+            Play::Starting(job) => Some(job),
+            _ => None,
+        }
+    }
+
     /// Stops the selected run.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.act(
@@ -754,6 +934,9 @@ impl RunsView {
             let _ = this.update(cx, |this, cx| {
                 this.acting = false;
                 this.action_task = None;
+                if matches!(this.play, Play::Starting(_)) {
+                    this.play = Play::Idle;
+                }
                 match result {
                     Ok(()) => {
                         this.notice = Some((true, done.into()));
@@ -926,6 +1109,33 @@ impl RunsView {
                                     .text_xs()
                                     .text_color(c.muted_foreground)
                                     .child(state_label(job.state)),
+                            )
+                            .when_some(
+                                job.job.clone().filter(|_| {
+                                    this.play != Play::Unsupported
+                                        && job.state == CheckState::Manual
+                                }),
+                                |row, id| {
+                                    let entity = entity.clone();
+                                    let starting = this.playing() == Some(id.as_str());
+                                    row.child(
+                                        Button::new(("runs.job.play", index))
+                                            .variant(ButtonVariant::Outline)
+                                            .size(ButtonSize::Sm)
+                                            .child(
+                                                lucide(LucideIcon::Play)
+                                                    .size(px(12.))
+                                                    .text_color(c.foreground),
+                                            )
+                                            .label(if starting { "Starting…" } else { "Run" })
+                                            .disabled(this.acting)
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let id = id.clone();
+                                                entity.update(cx, |this, cx| this.play(id, cx));
+                                            }),
+                                    )
+                                },
                             )
                             .when_some(job_url, |this, url| {
                                 this.child(
@@ -1406,6 +1616,23 @@ fn trigger(event: &str) -> String {
     }
 }
 
+/// A workflow file as `branch` has it, else as the work tree has it.
+fn workflow_file(repository: &Repository, branch: Option<&str>, path: &str) -> Option<String> {
+    branch
+        // The branch by its full name, so a tag of the same name isn't read.
+        .and_then(|branch| {
+            repository
+                .file_at(&format!("refs/heads/{branch}"), path)
+                .ok()
+                .flatten()
+        })
+        .or_else(|| {
+            repository
+                .work_dir()
+                .and_then(|root| std::fs::read_to_string(root.join(path)).ok())
+        })
+}
+
 fn when(text: &str) -> String {
     parse_time(text).map_or_else(|| text.get(..10).unwrap_or(text).to_owned(), ago)
 }
@@ -1416,11 +1643,12 @@ fn state_label(state: CheckState) -> &'static str {
         CheckState::Success => "Passed",
         CheckState::Failure => "Failed",
         CheckState::Skipped => "Cancelled or skipped",
+        CheckState::Manual => "Waiting to be run by hand",
     }
 }
 
 impl Render for RunsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let going = self
@@ -1633,6 +1861,7 @@ impl Render for RunsView {
             .flex_col()
             .child(toolbar)
             .child(div().flex_1().min_h_0().child(body))
+            .child(self.render_inputs(window, cx))
     }
 }
 

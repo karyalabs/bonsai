@@ -12,8 +12,8 @@ use crate::{
     MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository,
     Notification, NotificationPoll, NotificationSubject, Page, Person, Provider, ProviderKind,
     PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
-    RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
-    count_lines, draft_title, github::next_link, percent_encode,
+    RepositoryScope, Request, Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict,
+    Workflow, count_lines, draft_title, github::next_link, percent_encode,
 };
 
 mod readiness;
@@ -78,6 +78,13 @@ impl<C: HttpClient> Gitea<C> {
             401 => Error::Unauthorized(self.host.clone()),
             404 => Error::NotFound,
             429 => Error::RateLimited(self.host.clone(), None),
+            403 if message.as_deref().and_then(required_scopes).is_some() => Error::MissingScope {
+                host: self.host.clone(),
+                scopes: message
+                    .as_deref()
+                    .and_then(required_scopes)
+                    .unwrap_or_default(),
+            },
             403 | 405 | 409 | 422 => match message {
                 Some(message) => Error::Rejected(message),
                 None => self.status(response.status),
@@ -1876,6 +1883,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
         full_name: &'a str,
         workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!(
@@ -1883,10 +1891,12 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 self.repo_url(full_name)?,
                 percent_encode(workflow)
             );
-            match self
-                .send_json(Request::post, token, url, &json!({ "ref": branch }))
-                .await
-            {
+            // Both take inputs as a map of strings.
+            let mut body = json!({ "ref": branch });
+            if !inputs.inputs.is_empty() {
+                body["inputs"] = serde_json::Value::Object(inputs.inputs_as_strings());
+            }
+            match self.send_json(Request::post, token, url, &body).await {
                 Ok(_) => Ok(()),
                 Err(Error::NotFound) => Err(Error::Rejected(format!(
                     "{} couldn't find {workflow} on {branch}, or can't start workflows through its API.",
@@ -2861,6 +2871,16 @@ struct ThreadSubject {
     #[serde(rename = "type")]
     kind: String,
     state: Option<String>,
+}
+
+/// The scopes in Gitea's and Forgejo's refusal of a token without them:
+/// "token does not have at least one of required scope(s), required=[write:repository], token scope=read:repository",
+/// or in older versions "…required scope(s): [write:repository]".
+fn required_scopes(message: &str) -> Option<Vec<String>> {
+    let rest = message.strip_prefix("token does not have at least one of required scope(s)")?;
+    let list = rest.split_once('[')?.1.split_once(']')?.0;
+    let scopes = crate::token::scope_list(list);
+    (!scopes.is_empty()).then_some(scopes)
 }
 
 #[cfg(test)]

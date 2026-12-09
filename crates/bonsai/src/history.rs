@@ -697,13 +697,14 @@ pub struct HistoryView {
 const CI_STALE: Duration = Duration::from_secs(60);
 
 /// One state for several CI runs on a commit: a failure wins, then a run
-/// still going, then a pass.
+/// still going, then a pass, then one waiting to be run by hand.
 #[must_use]
 pub fn combine_checks(a: CheckState, b: CheckState) -> CheckState {
     let rank = |state| match state {
-        CheckState::Failure => 3,
-        CheckState::Pending => 2,
-        CheckState::Success => 1,
+        CheckState::Failure => 4,
+        CheckState::Pending => 3,
+        CheckState::Success => 2,
+        CheckState::Manual => 1,
         CheckState::Skipped => 0,
     };
     if rank(b) > rank(a) { b } else { a }
@@ -2644,6 +2645,7 @@ impl HistoryView {
                                 CheckState::Failure => c.destructive,
                                 CheckState::Pending => c.warning,
                                 CheckState::Skipped => c.muted_foreground,
+                                CheckState::Manual => c.info,
                             };
                             this.child(lucide(check_icon(state)).size(px(13.)).text_color(color))
                         }),
@@ -2995,11 +2997,13 @@ mod tests {
 
     #[test]
     fn a_failed_run_outweighs_the_others_on_a_commit() {
-        use CheckState::{Failure, Pending, Skipped, Success};
+        use CheckState::{Failure, Manual, Pending, Skipped, Success};
         assert_eq!(combine_checks(Success, Failure), Failure);
         assert_eq!(combine_checks(Failure, Pending), Failure);
         assert_eq!(combine_checks(Success, Pending), Pending);
         assert_eq!(combine_checks(Skipped, Success), Success);
+        assert_eq!(combine_checks(Manual, Success), Success);
+        assert_eq!(combine_checks(Skipped, Manual), Manual);
     }
 
     fn commit(oid: &str, parents: &[&str]) -> CommitInfo {

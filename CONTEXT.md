@@ -245,6 +245,13 @@ _Avoid_: Host, integration, forge
 
 **Account**:
 One signed-in identity on one provider host. Tokens live in the macOS Keychain.
+Accounts shows what the host says about each token: its kind and scopes,
+when it expires (a warning from 14 days out), and what Bonsai can't do
+with those scopes and which scope to add. GitHub reports a classic or
+OAuth token's scopes and expiry, GitLab an access or OAuth token's, and
+Bitbucket a token's scopes; a fine-grained GitHub token, Gitea, Forgejo
+and Azure DevOps report none, and Bonsai doesn't guess. A request a host
+refuses for a missing scope, permission or SSO authorization says which.
 
 **Remote repository**:
 A repository listed by a provider account. It may or may not be cloned
@@ -296,6 +303,20 @@ for the head commit shown: if the branch has moved on since, the host
 refuses and Bonsai reads the pull request again. Its base branch can be
 changed from the remote's branches in its header.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
+
+**Run input**:
+A value a CI workflow or pipeline asks for when it's started by hand,
+declared in its file as the branch has it: `on.workflow_dispatch.inputs`
+(GitHub, Gitea, Forgejo), `spec:inputs` (GitLab), a custom pipeline's
+`variables` (Bitbucket) or runtime `parameters` (Azure DevOps). Run
+Workflow asks for each as text, a checkbox, a choice or a number, from its
+default; on GitLab it also takes free-form pipeline variables.
+_Avoid_: Parameter (except on Azure DevOps), argument
+
+**Manual job**:
+A GitLab job that waits for someone to start it (`when: manual`), such as
+a deploy. CI Runs shows it as waiting to be run by hand, with Run.
+_Avoid_: Skipped, blocked
 
 **Line comment**:
 A review comment on a pull request's diff, under the line it's on. On

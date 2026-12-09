@@ -14,8 +14,12 @@ use crate::{
     LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease,
     NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person, Provider,
     ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
-    RepositoryQuery, RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent,
-    Verdict, Workflow, draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs, StateFilter,
+    TimelineEvent, Verdict, Workflow, draft_title, form_encode,
+    github::next_link,
+    oauth::Tokens,
+    percent_encode,
+    token::{Expiry, TokenInfo, TokenKind},
 };
 
 mod readiness;
@@ -256,6 +260,10 @@ impl<C: HttpClient> GitLab<C> {
                     .and_then(|r| r.parse().ok()),
             ),
             404 => Error::NotFound,
+            403 if insufficient_scope(&response.body).is_some() => Error::MissingScope {
+                host: self.host.clone(),
+                scopes: insufficient_scope(&response.body).unwrap_or_default(),
+            },
             400 | 403 | 409 | 422 => serde_json::from_slice::<Value>(&response.body)
                 .ok()
                 .and_then(|body| describe(&body))
@@ -375,6 +383,27 @@ fn head_moved(error: Error) -> Error {
     }
 }
 
+/// The scopes, any one of them, that GitLab's `insufficient_scope` refusal
+/// says would allow the request: `{"error": "insufficient_scope",
+/// "scope": "api read_api"}`.
+fn insufficient_scope(body: &[u8]) -> Option<Vec<String>> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    (body.get("error")?.as_str()? == "insufficient_scope").then_some(())?;
+    let scopes = crate::token::scope_list(body.get("scope")?.as_str()?);
+    (!scopes.is_empty()).then_some(scopes)
+}
+
+/// What Bonsai can't do with these scopes, and the token's details.
+fn gitlab_token_info(kind: TokenKind, scopes: Vec<String>, expiry: Expiry) -> TokenInfo {
+    TokenInfo {
+        kind,
+        shortfalls: crate::token::gitlab_shortfalls(&scopes),
+        scopes: Some(scopes),
+        expiry,
+        note: None,
+    }
+}
+
 /// GitLab's `message` is a string, or an object of field errors such as
 /// `{"name": ["has already been taken"]}`.
 fn describe(body: &Value) -> Option<String> {
@@ -433,6 +462,58 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 display_name: user.name.filter(|n| !n.is_empty()),
                 avatar_url: user.avatar_url,
             })
+        })
+    }
+
+    /// An access token (personal, project or group) describes itself at
+    /// `personal_access_tokens/self`; an OAuth token at `/oauth/token/info`.
+    fn token_info<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<TokenInfo>> {
+        Box::pin(async move {
+            let own = self
+                .send(
+                    Request::get(format!("{}/personal_access_tokens/self", self.api)),
+                    Some(token),
+                )
+                .await;
+            match own {
+                Ok(response) => {
+                    let body: AccessTokenBody = self.parse(&response.body)?;
+                    let expiry = match body.expires_at.as_deref() {
+                        None => Expiry::Never,
+                        // A date Bonsai can't read isn't "never".
+                        Some(date) => {
+                            crate::token::parse_date(date).map_or(Expiry::Unknown, Expiry::At)
+                        }
+                    };
+                    return Ok(gitlab_token_info(TokenKind::Personal, body.scopes, expiry));
+                }
+                Err(error @ (Error::Network { .. } | Error::RateLimited(..))) => {
+                    return Err(error);
+                }
+                // Not an access token: an OAuth one, perhaps.
+                Err(_) => {}
+            }
+            let oauth = self
+                .send(
+                    Request::get(format!("https://{}/oauth/token/info", self.host)),
+                    Some(token),
+                )
+                .await;
+            match oauth {
+                Ok(response) => {
+                    let body: OAuthInfoBody = self.parse(&response.body)?;
+                    let expiry = match body.expires_in {
+                        Some(seconds) => Expiry::At(crate::token::now() + seconds),
+                        None => Expiry::Never,
+                    };
+                    Ok(gitlab_token_info(TokenKind::OAuth, body.scope, expiry))
+                }
+                Err(error @ (Error::Network { .. } | Error::RateLimited(..))) => Err(error),
+                Err(_) => Ok(TokenInfo {
+                    note: Some("GitLab didn't report this token's scopes.".to_owned()),
+                    ..TokenInfo::unknown(ProviderKind::GitLab)
+                }),
+            }
         })
     }
 
@@ -1718,6 +1799,29 @@ impl<C: HttpClient> Provider for GitLab<C> {
         true
     }
 
+    fn can_set_run_variables(&self) -> bool {
+        true
+    }
+
+    fn can_play_jobs(&self) -> bool {
+        true
+    }
+
+    /// Runs a manual job (`POST /projects/:id/jobs/:job_id/play`).
+    fn play_ci_job<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        job: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let job: u64 = job.parse().map_err(|_| Error::NotFound)?;
+            let url = format!("{}/jobs/{job}/play", self.project_url(full_name));
+            self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
+        })
+    }
+
     fn workflows<'a>(
         &'a self,
         _token: &'a str,
@@ -1738,12 +1842,20 @@ impl<C: HttpClient> Provider for GitLab<C> {
         full_name: &'a str,
         _workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!("{}/pipeline", self.project_url(full_name));
+            // `spec:inputs` are typed; variables are strings.
+            let mut body = json!({ "ref": branch });
+            if !inputs.inputs.is_empty() {
+                body["inputs"] = serde_json::Value::Object(inputs.inputs_as_json());
+            }
+            if !inputs.variables.is_empty() {
+                body["variables"] = serde_json::Value::Array(inputs.variables_as_list());
+            }
             self.send(
-                Request::post(url, json!({ "ref": branch }).to_string())
-                    .header("Content-Type", "application/json"),
+                Request::post(url, body.to_string()).header("Content-Type", "application/json"),
                 Some(token),
             )
             .await?;
@@ -2805,7 +2917,8 @@ fn status_state(status: &str) -> CheckState {
     match status {
         "success" => CheckState::Success,
         "failed" => CheckState::Failure,
-        "canceled" | "skipped" | "manual" => CheckState::Skipped,
+        "canceled" | "skipped" => CheckState::Skipped,
+        "manual" => CheckState::Manual,
         _ => CheckState::Pending,
     }
 }
@@ -3277,6 +3390,24 @@ struct StateEvent {
     state: String,
     user: Option<EventUser>,
     created_at: String,
+}
+
+/// `GET /personal_access_tokens/self`.
+#[derive(Deserialize)]
+struct AccessTokenBody {
+    #[serde(default)]
+    scopes: Vec<String>,
+    /// `YYYY-MM-DD`, or none for a token that doesn't expire.
+    expires_at: Option<String>,
+}
+
+/// `GET /oauth/token/info`.
+#[derive(Deserialize)]
+struct OAuthInfoBody {
+    #[serde(default)]
+    scope: Vec<String>,
+    /// Seconds left, or none.
+    expires_in: Option<u64>,
 }
 
 #[cfg(test)]

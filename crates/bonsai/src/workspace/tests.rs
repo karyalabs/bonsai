@@ -2432,11 +2432,270 @@ mod hosted {
             let names: Vec<_> = view.workflows().iter().map(|w| w.name.as_str()).collect();
             assert_eq!(names, ["Release"]);
         });
-        view.update(cx, |view, cx| view.start("13", "Release", cx));
+        let release = view.read_with(cx, |view, _| view.workflows()[0].clone());
+        view.update_in(cx, |view, window, cx| view.start(&release, window, cx));
         cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |view, _| view.notice().map(str::to_owned)),
             Some("Started Release on main. It shows here once the host queues it.".to_owned())
+        );
+    }
+
+    /// Canned answers, keeping each request's method, URL and body.
+    struct Sent {
+        canned: Canned,
+        sent: std::sync::Mutex<Vec<(bonsai_providers::Method, String, Vec<u8>)>>,
+    }
+
+    impl HttpClient for Sent {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            self.sent.lock().unwrap().push((
+                request.method,
+                request.url.clone(),
+                request.body.clone(),
+            ));
+            self.canned.send(request)
+        }
+    }
+
+    impl Sent {
+        fn new(canned: Vec<(&'static str, String)>) -> Arc<Self> {
+            Arc::new(Self {
+                canned: Canned(canned),
+                sent: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        /// The JSON body of the last request to a URL containing `key`.
+        fn body(&self, key: &str) -> Option<serde_json::Value> {
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(method, url, _)| {
+                    *method == bonsai_providers::Method::Post && url.contains(key)
+                })
+                .map(|(_, _, body)| serde_json::from_slice(body).unwrap_or_default())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn asks_for_a_workflows_inputs_as_the_branch_has_them(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        let workflows = local.join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("deploy.yml"),
+            "on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        description: Where to\n        required: true\n      level:\n        type: choice\n        options: [info, debug]\n        default: info\n      dry_run:\n        type: boolean\n        default: true\n",
+        )
+        .unwrap();
+        git(&local, &["add", "--all"]);
+        git(&local, &["commit", "-q", "-m", "Deploy workflow"]);
+        // Edited but not committed: the branch's version is what runs.
+        std::fs::write(
+            workflows.join("deploy.yml"),
+            "on:\n  workflow_dispatch:\n    inputs:\n      other:\n",
+        )
+        .unwrap();
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada(&root, &store);
+        let client = Sent::new(vec![
+            ("/actions/runs?per_page=30", r#"{"workflow_runs":[]}"#.to_owned()),
+            (
+                "/actions/workflows?per_page=100",
+                r#"{"workflows":[{"id":13,"name":"Deploy","path":".github/workflows/deploy.yml","state":"active"}]}"#
+                    .to_owned(),
+            ),
+            ("/actions/workflows/13/dispatches", String::new()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowRuns);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+        let deploy = view.read_with(cx, |view, _| view.workflows()[0].clone());
+        view.update_in(cx, |view, window, cx| view.start(&deploy, window, cx));
+        cx.run_until_parked();
+        let sheet = view.read_with(cx, |view, _| view.inputs_sheet().cloned().unwrap());
+        sheet.read_with(cx, |sheet, _| {
+            let names: Vec<_> = sheet
+                .request()
+                .inputs
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect();
+            assert_eq!(names, ["environment", "level", "dry_run"]);
+            assert_eq!(sheet.request().branch, "main");
+            assert!(!sheet.request().variables);
+        });
+        // The required input is empty, so it doesn't start yet.
+        sheet.update(cx, crate::run_inputs_sheet::RunInputsSheet::submit);
+        assert_eq!(
+            sheet.read_with(cx, |sheet, _| sheet.error().map(ToString::to_string)),
+            Some("environment is required.".to_owned())
+        );
+        let environment = sheet.read_with(cx, |sheet, _| sheet.text_input(0).cloned().unwrap());
+        environment.update_in(cx, |input, window, cx| {
+            input.set_value("staging", window, cx);
+        });
+        sheet.update(cx, |sheet, cx| {
+            sheet.choose(1, 1, cx);
+            sheet.set_bool(2, false, cx);
+            sheet.submit(cx);
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.inputs_sheet().is_none()));
+        assert_eq!(
+            client.body("/dispatches"),
+            Some(serde_json::json!({
+                "ref": "main",
+                "inputs": { "environment": "staging", "level": "debug", "dry_run": "false" }
+            }))
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.notice().map(str::to_owned)),
+            Some("Started Deploy on main. It shows here once the host queues it.".to_owned())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn runs_a_gitlab_manual_job_and_a_pipeline_with_variables(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://gitlab.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let mut accounts = Accounts::load(accounts_path(&root), store.clone());
+        accounts
+            .add(
+                Connected {
+                    account: Account {
+                        kind: ProviderKind::GitLab,
+                        host: "gitlab.com".into(),
+                        api_url: "https://gitlab.com/api/v4".into(),
+                        username: "ada".into(),
+                        display_name: None,
+                        avatar_url: None,
+                    },
+                    method: SignInMethod::Token,
+                },
+                &Secret::new("t"),
+            )
+            .unwrap();
+        let client = Sent::new(vec![
+            (
+                "/pipelines?per_page=30",
+                r#"[{"id":500,"iid":41,"status":"manual","ref":"main","sha":"def456","source":"push",
+   "created_at":"2026-12-01T09:00:00.000Z","web_url":"https://gitlab.com/ada/engine/-/pipelines/500"}]"#
+                    .to_owned(),
+            ),
+            (
+                "/pipelines/500/jobs",
+                r#"[{"id":9,"name":"build","status":"success","web_url":"https://gitlab.com/ada/engine/-/jobs/9"},
+  {"id":10,"name":"deploy","status":"manual","web_url":"https://gitlab.com/ada/engine/-/jobs/10"}]"#
+                    .to_owned(),
+            ),
+            ("/jobs/10/play", r#"{"id":10,"status":"pending"}"#.to_owned()),
+            ("engine/pipeline", r#"{"id":501,"status":"created"}"#.to_owned()),
+        ]);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowRuns);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.selected().unwrap().state,
+                bonsai_providers::CheckState::Manual
+            );
+            let states: Vec<_> = view.jobs().unwrap().iter().map(|j| j.state).collect();
+            assert_eq!(
+                states,
+                [
+                    bonsai_providers::CheckState::Success,
+                    bonsai_providers::CheckState::Manual
+                ]
+            );
+        });
+        view.update(cx, |view, cx| view.play("10".into(), cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.playing().map(str::to_owned)),
+            Some("10".to_owned())
+        );
+        cx.run_until_parked();
+        assert!(client.body("/jobs/10/play").is_some());
+        assert!(view.read_with(cx, |view, _| {
+            view.playing().is_none() && view.notice().unwrap().starts_with("Started.")
+        }));
+
+        // GitLab takes variables, so Run asks for them even with no inputs.
+        let pipeline = view.read_with(cx, |view, _| view.workflows()[0].clone());
+        view.update_in(cx, |view, window, cx| view.start(&pipeline, window, cx));
+        cx.run_until_parked();
+        let sheet = view.read_with(cx, |view, _| view.inputs_sheet().cloned().unwrap());
+        let (key, value) = sheet.read_with(cx, |sheet, _| {
+            assert!(sheet.request().variables && sheet.request().inputs.is_empty());
+            sheet.variable_inputs()[0].clone()
+        });
+        key.update_in(cx, |input, window, cx| {
+            input.set_value("DEPLOY_TO", window, cx);
+        });
+        value.update_in(cx, |input, window, cx| {
+            input.set_value("staging", window, cx);
+        });
+        sheet.update(cx, crate::run_inputs_sheet::RunInputsSheet::submit);
+        cx.run_until_parked();
+        assert_eq!(
+            client.body("engine/pipeline"),
+            Some(serde_json::json!({
+                "ref": "main",
+                "variables": [{ "key": "DEPLOY_TO", "value": "staging" }]
+            }))
         );
     }
 

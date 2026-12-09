@@ -8,12 +8,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, MergeOptions, NewIssue,
-    NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict, Workflow,
-    form_encode, oauth::Tokens, percent_encode,
+    Account, BITBUCKET_CUSTOM, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
+    Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
+    ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, MergeOptions,
+    NewIssue, NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind, PullCommit,
+    PullRequest, RemoteRepository, RepositoryQuery, Request, Response, Result, RunInputs,
+    StateFilter, Verdict, Workflow, form_encode,
+    oauth::Tokens,
+    percent_encode,
+    token::{Expiry, TokenInfo, TokenKind},
 };
 
 const HOST: &str = "bitbucket.org";
@@ -293,6 +296,23 @@ fn decode_cursor(cursor: &str) -> Result<VecDeque<String>> {
     Ok(cursor.lines().map(str::to_owned).collect())
 }
 
+/// The scopes Bitbucket says a refused request needs, from
+/// `{"error": {"message": "Your credentials lack one or more required
+/// privilege scopes.", "detail": {"required": [...], "granted": [...]}}}`.
+fn required_scopes(body: &[u8]) -> Option<Vec<String>> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let scopes: Vec<String> = body
+        .get("error")?
+        .get("detail")?
+        .get("required")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    (!scopes.is_empty()).then_some(scopes)
+}
+
 fn error(response: &Response) -> Error {
     let message = serde_json::from_slice::<Value>(&response.body)
         .ok()
@@ -326,6 +346,10 @@ fn error(response: &Response) -> Error {
         401 => Error::Unauthorized(HOST.to_owned()),
         429 => Error::RateLimited("Bitbucket".to_owned(), None),
         404 => Error::NotFound,
+        403 if required_scopes(&response.body).is_some() => Error::MissingScope {
+            host: HOST.to_owned(),
+            scopes: required_scopes(&response.body).unwrap_or_default(),
+        },
         400 | 403 | 409 => message.map_or(
             Error::Status {
                 host: HOST.to_owned(),
@@ -560,6 +584,44 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 username: user.username,
                 display_name: user.display_name.filter(|n| !n.is_empty()),
                 avatar_url: user.links.and_then(|l| l.avatar).map(|a| a.href),
+            })
+        })
+    }
+
+    /// Bitbucket lists the credential's scopes in `X-OAuth-Scopes` and its
+    /// kind in `X-Credential-Type`; it reports no expiry.
+    fn token_info<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<TokenInfo>> {
+        Box::pin(async move {
+            let response = self
+                .send(Request::get(format!("{API}/user")), Some(token))
+                .await?;
+            let api_token = matches!(
+                BitbucketCredential::decode(token),
+                BitbucketCredential::ApiToken { .. }
+            );
+            let kind = if api_token {
+                TokenKind::ApiToken
+            } else if response
+                .header("x-credential-type")
+                .is_some_and(|kind| kind.ends_with("access_token"))
+            {
+                TokenKind::AccessToken
+            } else {
+                TokenKind::OAuth
+            };
+            let scopes = response
+                .header("x-oauth-scopes")
+                .map(crate::token::scope_list);
+            Ok(TokenInfo {
+                kind,
+                shortfalls: scopes
+                    .as_deref()
+                    .map_or_default(|scopes| crate::token::bitbucket_shortfalls(scopes, api_token)),
+                note: scopes
+                    .is_none()
+                    .then(|| "Bitbucket didn't report this token's scopes.".to_owned()),
+                scopes,
+                expiry: Expiry::Unknown,
             })
         })
     }
@@ -1224,18 +1286,33 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         &'a self,
         token: &'a str,
         full_name: &'a str,
-        _workflow: &'a str,
+        workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!("{}/pipelines/", repo_url(full_name)?);
-            let body = json!({
+            let mut body = json!({
                 "target": {
                     "type": "pipeline_ref_target",
                     "ref_type": "branch",
                     "ref_name": branch,
                 }
             });
+            // A custom pipeline is picked by name, and takes the variables
+            // it declares.
+            if let Some(custom) = workflow.strip_prefix(BITBUCKET_CUSTOM) {
+                body["target"]["selector"] = json!({ "type": "custom", "pattern": custom });
+                let variables: Vec<serde_json::Value> = inputs
+                    .inputs
+                    .iter()
+                    .map(|(key, value)| json!({ "key": key, "value": value.as_text() }))
+                    .chain(inputs.variables_as_list())
+                    .collect();
+                if !variables.is_empty() {
+                    body["variables"] = serde_json::Value::Array(variables);
+                }
+            }
             self.send(
                 Request::post(url, body.to_string()).header("Content-Type", "application/json"),
                 Some(token),

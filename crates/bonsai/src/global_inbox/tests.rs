@@ -600,3 +600,19 @@ fn a_notification_marked_read_stays_gone_while_the_host_catches_up(cx: &mut Test
     h.inbox
         .read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 1));
 }
+
+#[test]
+fn explains_a_token_that_cant_read_the_inbox() {
+    use bonsai_providers::Error;
+    let fine_grained = Error::MissingPermission {
+        host: "github.com".into(),
+        permissions: vec!["Notifications (read)".into()],
+    };
+    assert!(super::explain(&fine_grained).contains("classic token"));
+    // A missing scope the host named says which.
+    let scope = Error::MissingScope {
+        host: "gitlab.com".into(),
+        scopes: vec!["read_api".into()],
+    };
+    assert!(super::explain(&scope).contains("the read_api scope"));
+}

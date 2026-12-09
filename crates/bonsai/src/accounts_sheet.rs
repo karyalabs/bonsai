@@ -5,7 +5,9 @@
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use bonsai_keychain::{Secret, TokenKey};
-use bonsai_providers::{DeviceCode, DevicePoll, Error, GitHub, HttpClient, KeyUse, ProviderKind};
+use bonsai_providers::{
+    DeviceCode, DevicePoll, Error, Expiry, GitHub, HttpClient, KeyUse, ProviderKind, TokenInfo,
+};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
@@ -78,6 +80,14 @@ pub enum Phase {
     Keys,
 }
 
+/// How loud a line about a token is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Muted,
+    Warning,
+    Error,
+}
+
 /// Where adding one key to one account got to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyUpload {
@@ -94,6 +104,11 @@ pub struct AccountsSheet {
     accounts: Accounts,
     client: Arc<dyn HttpClient>,
     statuses: HashMap<TokenKey, Status>,
+    /// What each account's host says about its token.
+    health: HashMap<TokenKey, TokenInfo>,
+    /// Seconds since the epoch, for how long tokens have left; a fixed
+    /// time in tests and screenshots.
+    now: Option<u64>,
     phase: Phase,
     kind: ProviderKind,
     host: Entity<InputState>,
@@ -152,6 +167,8 @@ impl AccountsSheet {
             accounts,
             client,
             statuses: HashMap::new(),
+            health: HashMap::new(),
+            now: None,
             phase: Phase::List,
             kind: ProviderKind::GitHub,
             host,
@@ -337,6 +354,97 @@ impl AccountsSheet {
         self.statuses.get(key)
     }
 
+    /// What the host says about an account's token, once it's checked.
+    #[must_use]
+    pub fn token_info(&self, key: &TokenKey) -> Option<&TokenInfo> {
+        self.health.get(key)
+    }
+
+    /// Counts tokens' days left from `now` (seconds since the epoch)
+    /// instead of the clock.
+    pub fn set_now(&mut self, now: u64, cx: &mut Context<Self>) {
+        self.now = Some(now);
+        cx.notify();
+    }
+
+    fn now(&self) -> u64 {
+        self.now.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        })
+    }
+
+    /// The lines under an account about its token: kind and scopes, when
+    /// it expires, and what it can't do. Each with how loud it is.
+    #[must_use]
+    pub fn health_lines(&self, key: &TokenKey) -> Vec<(Tone, String)> {
+        let Some(info) = self.health.get(key) else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        let kind = info.kind.label();
+        match (&info.scopes, kind) {
+            (Some(scopes), kind) => {
+                let scopes = if scopes.is_empty() {
+                    "no scopes".to_owned()
+                } else {
+                    format!("Scopes: {}", scopes.join(", "))
+                };
+                lines.push((
+                    Tone::Muted,
+                    kind.map_or_else(|| scopes.clone(), |kind| format!("{kind} · {scopes}")),
+                ));
+            }
+            (None, kind) => {
+                let note = info.note.clone().unwrap_or_default();
+                lines.push((
+                    Tone::Muted,
+                    match kind {
+                        Some(kind) if !note.is_empty() => format!("{kind} · {note}"),
+                        Some(kind) => kind.to_owned(),
+                        None => note,
+                    },
+                ));
+            }
+        }
+        match (info.expiry, info.days_left(self.now())) {
+            (_, Some(days)) if days < 0 => lines.push((
+                Tone::Error,
+                if days == -1 {
+                    "Expired today. Create a new token and sign in again.".to_owned()
+                } else if days == -2 {
+                    "Expired yesterday. Create a new token and sign in again.".to_owned()
+                } else {
+                    format!(
+                        "Expired {} days ago. Create a new token and sign in again.",
+                        -days - 1
+                    )
+                },
+            )),
+            (_, Some(days)) => lines.push((
+                if days < 14 {
+                    Tone::Warning
+                } else {
+                    Tone::Muted
+                },
+                match days {
+                    0 => "Expires today".to_owned(),
+                    1 => "Expires tomorrow".to_owned(),
+                    days => format!("Expires in {days} days"),
+                },
+            )),
+            (Expiry::Never, None) => lines.push((Tone::Muted, "Doesn't expire".to_owned())),
+            _ => {}
+        }
+        lines.extend(
+            info.shortfalls
+                .iter()
+                .map(|shortfall| (Tone::Warning, shortfall.text())),
+        );
+        lines
+    }
+
     #[must_use]
     pub fn phase(&self) -> &Phase {
         &self.phase
@@ -356,24 +464,55 @@ impl AccountsSheet {
 
     fn check(&mut self, connected: Connected, cx: &mut Context<Self>) {
         let key = connected.key();
-        let Some(token) = self.accounts.token(&connected) else {
+        let Some(token) = self.replay_token(&connected) else {
             self.statuses.insert(key, Status::Missing);
             return;
         };
         self.statuses.insert(key.clone(), Status::Checking);
+        self.health.remove(&key);
         let provider = account_provider(&connected.account, self.client.clone());
         let api = connected.api_token(&token);
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.current_user(&api).await;
             let _ = this.update(cx, |this, cx| {
                 let status = match result {
-                    Ok(_) => Status::Connected,
+                    Ok(_) => {
+                        this.read_token_info(&connected, cx);
+                        Status::Connected
+                    }
                     Err(Error::Unauthorized(_)) => Status::Expired,
                     Err(error) => Status::Unreachable(error.to_string().into()),
                 };
                 this.statuses.insert(key, status);
                 cx.notify();
             });
+        }));
+    }
+
+    /// The account's token, or an empty one while requests are replayed
+    /// (debug builds, for screenshots).
+    fn replay_token(&self, connected: &Connected) -> Option<Secret> {
+        self.accounts
+            .token(connected)
+            .or_else(|| crate::http::replaying().then(|| Secret::new("")))
+    }
+
+    /// Asks the account's host what its token may do and until when.
+    fn read_token_info(&mut self, connected: &Connected, cx: &mut Context<Self>) {
+        let Some(token) = self.replay_token(connected) else {
+            return;
+        };
+        let key = connected.key();
+        let provider = account_provider(&connected.account, self.client.clone());
+        let api = connected.api_token(&token);
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            // Best effort: a token whose host can't say shows no line.
+            if let Ok(info) = provider.token_info(&api).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.health.insert(key, info);
+                    cx.notify();
+                });
+            }
         }));
     }
 
@@ -515,6 +654,7 @@ impl AccountsSheet {
                                 this.statuses.insert(connected.key(), Status::Connected);
                                 this.phase = Phase::List;
                                 this.token = None;
+                                this.read_token_info(&connected, cx);
                             }
                             Err(error) => {
                                 this.error = Some(error.into());
@@ -633,9 +773,9 @@ impl AccountsSheet {
         match self.kind {
             ProviderKind::GitHub => (
                 format!(
-                    "https://{host}/settings/tokens/new?scopes=repo,read:org,write:public_key,write:ssh_signing_key&description=Bonsai"
+                    "https://{host}/settings/tokens/new?scopes=repo,read:org,workflow,write:public_key,write:ssh_signing_key&description=Bonsai"
                 ),
-                "The page opens with the scopes Bonsai needs, repo, read:org, write:public_key and write:ssh_signing_key, already ticked.",
+                "The page opens with the scopes Bonsai needs, repo, read:org, workflow, write:public_key and write:ssh_signing_key, already ticked.",
             ),
             ProviderKind::GitLab => (
                 format!(
@@ -869,6 +1009,11 @@ impl AccountsSheet {
             .unwrap_or_else(|| account.username.clone());
         let kind = account.kind;
         let host = provider_host(account);
+        let health = if matches!(self.statuses.get(&key), Some(Status::Connected)) {
+            self.health_lines(&key)
+        } else {
+            Vec::new()
+        };
         div()
             .flex()
             .items_center()
@@ -916,7 +1061,35 @@ impl AccountsSheet {
                             .child(lucide(icon).size(px(11.)).flex_none().text_color(color))
                             .child(div().text_color(color).child(status))
                             .child(format!("· {}", provider_host(account))),
-                    ),
+                    )
+                    .children(health.into_iter().map(|(tone, line)| {
+                        let (color, icon) = match tone {
+                            Tone::Muted => (c.muted_foreground, None),
+                            Tone::Warning => {
+                                (c.warning, Some(LucideIcon::TriangleExclamationPoint))
+                            }
+                            Tone::Error => {
+                                (c.destructive, Some(LucideIcon::CircleExclamationPoint))
+                            }
+                        };
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(4.))
+                            .mt(px(2.))
+                            .text_xs()
+                            .text_color(color)
+                            .when_some(icon, |this, icon| {
+                                this.child(
+                                    lucide(icon)
+                                        .size(px(11.))
+                                        .flex_none()
+                                        .mt(px(2.))
+                                        .text_color(color),
+                                )
+                            })
+                            .child(div().min_w_0().child(line))
+                    })),
             )
             .when(needs_sign_in, |this| {
                 this.child(
@@ -1747,7 +1920,18 @@ mod tests {
                 Ok(if ok {
                     Response {
                         status: 200,
-                        headers: Vec::new(),
+                        // A classic token with some of Bonsai's scopes, due
+                        // to expire on 2026-12-15.
+                        headers: vec![
+                            (
+                                "X-OAuth-Scopes".into(),
+                                "repo, read:org, write:public_key".into(),
+                            ),
+                            (
+                                "GitHub-Authentication-Token-Expiration".into(),
+                                "2026-12-15 00:00:00 UTC".into(),
+                            ),
+                        ],
                         body: br#"{"login":"ada","name":"Ada Lovelace","avatar_url":null}"#
                             .to_vec(),
                     }
@@ -1811,6 +1995,63 @@ mod tests {
         sheet.update(cx, |sheet, cx| sheet.sign_out(&key, cx));
         assert_eq!(store.get(&key).unwrap(), None);
         sheet.read_with(cx, |sheet, _| assert_eq!(sheet.accounts(), []));
+    }
+
+    #[gpui_kit::test]
+    fn shows_the_tokens_scopes_expiry_and_what_it_cant_do(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let client: Arc<dyn HttpClient> = Arc::new(FakeGitHub(Mutex::new(Vec::new())));
+        let accounts = Accounts::load(accounts_path(dir.path()), store);
+        let (sheet, cx) = cx
+            .add_window_view(|window, cx| AccountsSheet::new(accounts, client.clone(), window, cx));
+        // 2026-12-09 00:00 UTC: six days left.
+        let today = 1_796_774_400;
+        sheet.update_in(cx, |sheet, window, cx| {
+            sheet.set_now(today, cx);
+            sheet.show_add(ProviderKind::GitHub, window, cx);
+            sheet.set_token(Secret::new("good"), cx);
+            sheet.sign_in(cx);
+        });
+        cx.run_until_parked();
+        let key = TokenKey::new("github.com", "ada");
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(sheet.token_info(&key).unwrap().kind, bonsai_providers::TokenKind::Unknown);
+            assert_eq!(
+                sheet.health_lines(&key),
+                [
+                    (Tone::Muted, "Scopes: repo, read:org, write:public_key".to_owned()),
+                    (Tone::Warning, "Expires in 6 days".to_owned()),
+                    (
+                        Tone::Warning,
+                        "Can't push changes to workflows in .github/workflows: add the workflow scope"
+                            .to_owned()
+                    ),
+                    (
+                        Tone::Warning,
+                        "Can't add SSH signing keys: add the write:ssh_signing_key scope".to_owned()
+                    ),
+                ]
+            );
+        });
+        // Further off it's no warning; past it, an error.
+        sheet.update(cx, |sheet, cx| sheet.set_now(today - 30 * 86_400, cx));
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(
+                sheet.health_lines(&key)[1],
+                (Tone::Muted, "Expires in 36 days".to_owned())
+            );
+        });
+        sheet.update(cx, |sheet, cx| sheet.set_now(today + 9 * 86_400, cx));
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(sheet.health_lines(&key)[1].0, Tone::Error);
+            assert!(
+                sheet.health_lines(&key)[1]
+                    .1
+                    .starts_with("Expired 3 days ago")
+            );
+        });
     }
 
     #[gpui_kit::test]
