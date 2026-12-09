@@ -1521,6 +1521,18 @@ impl RefsPanel {
     /// Applies a stash; `pop` drops it too when it applied without
     /// conflicts. Conflicts show up in Changes, and the stash stays.
     pub fn apply_stash(&mut self, stash: &Stash, pop: bool, cx: &mut Context<Self>) {
+        self.apply_stash_with(stash, pop, false, cx);
+    }
+
+    /// [`Self::apply_stash`], staging again what was staged when the stash
+    /// was made when `keep_staged`.
+    pub fn apply_stash_with(
+        &mut self,
+        stash: &Stash,
+        pop: bool,
+        keep_staged: bool,
+        cx: &mut Context<Self>,
+    ) {
         let (index, oid) = (stash.index, stash.oid.clone());
         let name = format!(
             "{} stash {}",
@@ -1529,10 +1541,14 @@ impl RefsPanel {
         );
         self.run(
             name,
-            move |repository| match repository.stash_apply(index, &oid, pop)? {
+            move |repository| match repository.stash_apply_with(index, &oid, pop, keep_staged)? {
                 Integration::Completed => Ok(()),
                 Integration::Conflicts if pop => Err(bonsai_git::Error::Refused(
                     "The stash conflicts with your changes. Resolve the conflicts in Changes; the stash was kept."
+                        .to_owned(),
+                )),
+                Integration::Conflicts if keep_staged => Err(bonsai_git::Error::Refused(
+                    "The stash conflicts with your changes, so what was staged wasn't staged again. Resolve the conflicts in Changes."
                         .to_owned(),
                 )),
                 Integration::Conflicts => Err(bonsai_git::Error::Refused(
@@ -1558,6 +1574,7 @@ impl RefsPanel {
             MenuItem::new(id, label).icon(icon)
         };
         let (apply, pop, view) = (stash.clone(), stash.clone(), stash.clone());
+        let staged = stash.clone();
         vec![
             item("refs.stash.apply", "Apply", LucideIcon::ArchiveArrowUp).on_click(with(
                 &this,
@@ -1571,6 +1588,15 @@ impl RefsPanel {
                     view.apply_stash(&pop, true, cx);
                 },
             )),
+            item(
+                "refs.stash.apply-staged",
+                "Apply, Keeping What Was Staged",
+                LucideIcon::ListChecks,
+            )
+            .description("Stages again what was staged when you stashed")
+            .on_click(with(&this, move |view, _, cx| {
+                view.apply_stash_with(&staged, false, true, cx);
+            })),
             item("refs.stash.view", "View Changes", LucideIcon::FileDiff)
                 .on_click(with(&this, move |panel, _, cx| panel.view_stash(&view, cx))),
             item(
@@ -6408,7 +6434,7 @@ mod tests {
         let again = stashes(cx)[0].clone();
         panel.update(cx, |panel, cx| {
             let items = panel.stash_menu(&again, cx);
-            assert_eq!(items.len(), 7);
+            assert_eq!(items.len(), 8);
             panel.show(
                 RefDialog::DropStash {
                     index: again.index,
