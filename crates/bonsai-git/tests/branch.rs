@@ -327,3 +327,44 @@ fn creates_branches_with_no_history() {
     assert!(repository.create_orphan_branch("during", true).is_err());
     run(root, &["bisect", "reset"]);
 }
+
+#[test]
+fn fast_forwards_a_branch_without_switching() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["branch", "--track", "old", "main"]);
+    commit(root, "a.txt", "2\n", "second");
+    commit(root, "a.txt", "3\n", "third");
+    let rev = |spec: &str| run(root, &["rev-parse", spec]).trim().to_owned();
+
+    repository.fast_forward_branch("old").unwrap();
+    assert_eq!(rev("old"), rev("main"));
+    assert_eq!(head(&repository), "main");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "3\n");
+    let log = run(root, &["reflog", "-1", "--format=%gs", "refs/heads/old"]);
+    assert_eq!(log.trim(), "fast-forward: refs/heads/main");
+    // Up to date already: nothing to do.
+    repository.fast_forward_branch("old").unwrap();
+
+    // Diverged: refused, and left alone.
+    let tree = rev("old^{tree}");
+    let own = run(root, &["commit-tree", &tree, "-p", "old", "-m", "own work"]);
+    run(root, &["update-ref", "refs/heads/old", own.trim()]);
+    commit(root, "a.txt", "4\n", "fourth");
+    let error = repository
+        .fast_forward_branch("old")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("can't just move forward"), "{error}");
+    assert_eq!(rev("old"), own.trim());
+
+    // No upstream, or checked out: refused.
+    assert!(repository.fast_forward_branch("main").is_err());
+    run(root, &["branch", "-f", "old", "main~1"]);
+    run(root, &["switch", "-q", "old"]);
+    let error = repository
+        .fast_forward_branch("old")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("checked out"), "{error}");
+}

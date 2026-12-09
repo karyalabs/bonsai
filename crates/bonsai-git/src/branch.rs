@@ -150,6 +150,71 @@ impl Repository {
         }
     }
 
+    /// Moves the local branch `name` forward to its upstream, without
+    /// switching to it or touching any file. Refuses when the branch has
+    /// commits its upstream doesn't, or is checked out anywhere.
+    ///
+    /// # Errors
+    /// When it has no upstream, can't fast-forward, or is checked out.
+    pub fn fast_forward_branch(&self, name: &str) -> Result<()> {
+        let git = self.git();
+        let read = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .run(&git.command(args.iter().copied()).cwd(self.root()))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        let branch = format!("refs/heads/{name}");
+        let upstream = read(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            &format!("{name}@{{upstream}}"),
+        ])
+        .ok()
+        .filter(|full| !full.is_empty())
+        .ok_or_else(|| Error::Refused(format!("{name} doesn't track another branch.")))?;
+        let checked_out = read(&["worktree", "list", "--porcelain"])?
+            .lines()
+            .any(|line| line.strip_prefix("branch ") == Some(branch.as_str()));
+        if checked_out {
+            return Err(Error::Refused(format!(
+                "{name} is checked out, so it moves with a pull there instead."
+            )));
+        }
+        let old = read(&["rev-parse", "--verify", &format!("{branch}^{{commit}}")])?;
+        let new = read(&["rev-parse", "--verify", &format!("{upstream}^{{commit}}")])?;
+        if old == new {
+            return Ok(());
+        }
+        let ancestor = git.run_unchecked(
+            &git.command(["merge-base", "--is-ancestor", &old, &new])
+                .cwd(self.root()),
+        )?;
+        if !ancestor.status.success() {
+            return Err(Error::Refused(format!(
+                "{name} has commits that {} doesn't, so it can't just move forward. Switch to it and pull to merge or rebase.",
+                upstream
+                    .strip_prefix("refs/remotes/")
+                    .or_else(|| upstream.strip_prefix("refs/heads/"))
+                    .unwrap_or(&upstream)
+            )));
+        }
+        // Only if it hasn't moved since it was read.
+        git.run(
+            &git.command([
+                "update-ref",
+                "-m",
+                &format!("fast-forward: {upstream}"),
+                &branch,
+                &new,
+                &old,
+            ])
+            .cwd(self.root()),
+        )?;
+        Ok(())
+    }
+
     pub fn rename_branch(&self, old: &str, new: &str) -> Result<()> {
         self.run_args(["branch", "-m", "--", old, new])
     }
