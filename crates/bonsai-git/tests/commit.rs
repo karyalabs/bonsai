@@ -203,3 +203,25 @@ fn reads_the_comment_prefix() {
     config(dir.path(), "core.commentChar", ";");
     assert_eq!(repository.comment_prefix(), ";");
 }
+
+#[test]
+fn commits_with_no_changes_when_asked() {
+    let (dir, repository) = repository();
+    std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+    repository.stage_all().unwrap();
+    repository.commit("Add a", false).unwrap();
+    assert!(repository.commit("Nothing", false).is_err());
+    let oid = repository
+        .commit_with_options(
+            "Run CI again",
+            bonsai_git::CommitOptions {
+                allow_empty: true,
+                ..bonsai_git::CommitOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        repository.commit_message(oid.as_str()).unwrap(),
+        "Run CI again"
+    );
+}

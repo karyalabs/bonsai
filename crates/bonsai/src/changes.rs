@@ -2417,7 +2417,11 @@ impl Render for ChangesView {
             .map(|this| {
                 // With nothing to commit, the composer only matters for
                 // amending; until then a slim bar offers that.
-                if total == 0 && operation.is_none() && !composer.read(cx).is_amending() {
+                let writing = {
+                    let composer = composer.read(cx);
+                    composer.is_amending() || composer.is_committing_empty()
+                };
+                if total == 0 && operation.is_none() && !writing {
                     let unborn = self.model.read(cx).snapshot().is_some_and(|s| {
                         matches!(s.head, bonsai_git::Head::Branch { oid: None, .. })
                     });
@@ -2434,6 +2438,21 @@ impl Render for ChangesView {
                             .py(px(8.))
                             .border_t_1()
                             .border_color(c.border)
+                            .gap(px(4.))
+                            .child(
+                                Button::new("changes.clean.empty")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label("Commit Without Changes…")
+                                    .on_click({
+                                        let composer = composer.clone();
+                                        move |_, window, cx| {
+                                            let _ = composer.update(cx, |composer, cx| {
+                                                composer.set_empty(true, window, cx);
+                                            });
+                                        }
+                                    }),
+                            )
                             .child(
                                 Button::new("changes.clean.amend")
                                     .variant(ButtonVariant::Ghost)

@@ -26,6 +26,10 @@ const SIGN_OFF_KEY: &str = "bonsai.signoff";
 
 /// How a commit is made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent commit flags, as Git's"
+)]
 pub struct CommitOptions {
     /// Replaces the last commit.
     pub amend: bool,
@@ -33,6 +37,9 @@ pub struct CommitOptions {
     pub sign_off: bool,
     /// Skips the pre-commit and commit-msg hooks (`--no-verify`).
     pub skip_hooks: bool,
+    /// Commits even when nothing changed (`--allow-empty`), such as to
+    /// run CI again.
+    pub allow_empty: bool,
 }
 
 impl Repository {
@@ -68,6 +75,9 @@ impl Repository {
         }
         if options.skip_hooks {
             args.push("--no-verify");
+        }
+        if options.allow_empty {
+            args.push("--allow-empty");
         }
         self.git().run(
             &self
