@@ -135,7 +135,8 @@ jobs:
       # The shared action can't lock installs on macOS; repair a toolchain
       # that two jobs broke by installing it at once.
       - name: Check the Rust toolchain
-        run: script/ci/repair_toolchain.sh
+        # Keep in step with the toolchain above. Older commits lack the script.
+        run: if [ -x script/ci/repair_toolchain.sh ]; then script/ci/repair_toolchain.sh 1.100.1; fi
 
       - name: Show toolchain
         run: |
@@ -207,7 +208,8 @@ jobs:
       # The shared action can't lock installs on macOS; repair a toolchain
       # that two jobs broke by installing it at once.
       - name: Check the Rust toolchain
-        run: script/ci/repair_toolchain.sh
+        # Keep in step with the toolchain above. Older commits lack the script.
+        run: if [ -x script/ci/repair_toolchain.sh ]; then script/ci/repair_toolchain.sh 1.100.1; fi
 
       - name: Show toolchain
         run: |
