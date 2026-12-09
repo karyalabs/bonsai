@@ -32,27 +32,28 @@ impl Repository {
                 "Only files can be made executable, not folders, links or submodules.".into(),
             ));
         }
+        // The index first: if Git can't take it (say, another process holds
+        // the index), nothing has changed on disk either.
+        let index = staged || cfg!(not(unix)) || !self.file_mode_on_disk();
+        if index && !tracked.is_empty() {
+            let mut args: Vec<std::ffi::OsString> = vec![
+                "update-index".into(),
+                if executable {
+                    "--chmod=+x"
+                } else {
+                    "--chmod=-x"
+                }
+                .into(),
+                "--".into(),
+            ];
+            args.extend(tracked.iter().map(|path| path.as_os_str().to_owned()));
+            let git = self.git();
+            git.run(&git.command(args).cwd(root))?;
+        }
         for path in &files {
             let full = root.join(path);
             set_mode_bit(&full, executable).map_err(|source| Error::Io { path: full, source })?;
         }
-        let index = staged || cfg!(not(unix)) || !self.file_mode_on_disk();
-        if tracked.is_empty() || !index {
-            return Ok(());
-        }
-        let mut args: Vec<std::ffi::OsString> = vec![
-            "update-index".into(),
-            if executable {
-                "--chmod=+x"
-            } else {
-                "--chmod=-x"
-            }
-            .into(),
-            "--".into(),
-        ];
-        args.extend(tracked.iter().map(|path| path.as_os_str().to_owned()));
-        let git = self.git();
-        git.run(&git.command(args).cwd(root))?;
         Ok(())
     }
 
@@ -142,7 +143,7 @@ fn parse_regular_entries(output: &[u8], asked: &[PathBuf]) -> Vec<PathBuf> {
         if !matches!(mode, b"100644" | b"100755") || stage != b"0" {
             continue;
         }
-        let path = PathBuf::from(String::from_utf8_lossy(path).into_owned());
+        let path = crate::path::path_from_bytes(path);
         if asked.contains(&path) && !found.contains(&path) {
             found.push(path);
         }

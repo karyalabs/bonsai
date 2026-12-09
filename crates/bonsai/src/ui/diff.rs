@@ -274,22 +274,23 @@ fn status_label(status: DiffFileStatus) -> Option<&'static str> {
     }
 }
 
-/// What a file header says about a change of mode, from Git's `old mode` /
-/// `new mode` lines: the executable bit, or a file turning into a symbolic
-/// link or back. `None` when the mode stays.
+/// What a file header says about a file's mode: a change of the
+/// executable bit, from Git's `old mode` / `new mode` lines, or a new file
+/// added as executable. `None` when there's nothing to say.
 pub(crate) fn mode_label(headers: &[SharedString]) -> Option<SharedString> {
     let mode = |prefix: &str| {
         headers
             .iter()
             .find_map(|line| line.strip_prefix(prefix).map(str::trim))
     };
+    if mode("new file mode ") == Some("100755") {
+        return Some("Executable".into());
+    }
     let (old, new) = (mode("old mode ")?, mode("new mode ")?);
     Some(match (old, new) {
         (_, _) if old == new => return None,
         ("100644", "100755") => "Made executable".into(),
         ("100755", "100644") => "No longer executable".into(),
-        (_, "120000") => "Now a symbolic link".into(),
-        ("120000", _) => "No longer a symbolic link".into(),
         _ => format!("Mode {old} → {new}").into(),
     })
 }
@@ -691,8 +692,12 @@ index 1111111..2222222 100644
             Some("No longer executable".into())
         );
         assert_eq!(
-            label("diff --git a/a b/a\nold mode 100644\nnew mode 120000\n"),
-            Some("Now a symbolic link".into())
+            label("diff --git a/a b/a\nold mode 100644\nnew mode 100600\n"),
+            Some("Mode 100644 → 100600".into())
+        );
+        assert_eq!(
+            label("diff --git a/a b/a\nnew file mode 100755\nindex 0000000..e69de29\n"),
+            Some("Executable".into())
         );
         assert_eq!(label(PATCH), None);
     }

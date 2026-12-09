@@ -5,7 +5,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use bonsai_git::{Git, Repository, file_is_executable};
+use bonsai_git::{FileModes, Git, Repository, file_is_executable};
 
 fn git_output(root: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
@@ -56,6 +56,14 @@ fn makes_a_file_executable_on_disk_and_when_asked_in_the_index() {
     assert_eq!(index_mode(&repo, "run.sh"), "100644");
     let diff = git_output(root, &["diff"]);
     assert!(diff.contains("new mode 100755"), "{diff}");
+    let snapshot = repo.snapshot().unwrap();
+    assert_eq!(
+        snapshot.changes[0].modes,
+        Some(FileModes {
+            index: FileModes::REGULAR,
+            work_tree: FileModes::EXECUTABLE,
+        })
+    );
 
     repo.set_executable(&paths, true, true).unwrap();
     assert_eq!(index_mode(&repo, "run.sh"), "100755");

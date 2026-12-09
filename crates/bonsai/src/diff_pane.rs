@@ -3446,7 +3446,7 @@ impl Render for DiffPane {
                 Self::render_message(
                     LucideIcon::SquareTerminal,
                     &label,
-                    Some("Only the file’s mode changed. Its contents are the same.".to_owned()),
+                    Some("Only its permissions changed. The contents are the same.".to_owned()),
                     &theme,
                 )
                 .into_any_element()
@@ -3563,10 +3563,15 @@ impl Render for DiffPane {
     }
 }
 
-/// Whether a file's change is its mode alone: no lines, and no binary
-/// contents. (Kit counts a mode change as a change of its own.)
+/// Whether a file's change is its mode alone. Git names the blobs on an
+/// `index` line only when the contents differ, which also holds when hidden
+/// whitespace leaves no lines to show.
 fn mode_only(file: &DiffFile) -> bool {
-    file.additions() == 0
+    !file
+        .extended_headers()
+        .iter()
+        .any(|line| line.starts_with("index "))
+        && file.additions() == 0
         && file.deletions() == 0
         && !file.is_binary()
         && file.status() == gpui_kit::component::diff::DiffFileStatus::Modified

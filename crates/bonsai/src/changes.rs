@@ -907,7 +907,7 @@ impl ChangesView {
             if executable {
                 "Make executable:"
             } else {
-                "Remove executable:"
+                "Make not executable:"
             },
             &all,
         );
@@ -928,49 +928,82 @@ impl ChangesView {
         });
     }
 
-    /// The selected regular files whose executable bit can change: whether
-    /// they all have it now, then the staged ones and the others. `None` when
-    /// none fits, or the selection is too large to check on each menu.
+    /// The selected regular files whose executable bit would change: whether
+    /// the item removes the bit (every file has it) or adds it (to those
+    /// without), then the staged files and the others. A staged file goes by
+    /// its index mode, an unstaged one by its mode as Git sees it, an
+    /// untracked one by its mode on disk. `None` when none fits, or the
+    /// selection is too large to check on each menu.
     fn mode_targets(
         &self,
         targets: &Targets,
         cx: &gpui_kit::App,
     ) -> Option<(bool, Vec<PathBuf>, Vec<PathBuf>)> {
         const MOST: usize = 100;
+        let candidates = targets.staged.len() + targets.unstaged.len() + targets.untracked.len();
+        if candidates == 0 || candidates > MOST {
+            return None;
+        }
         let model = self.model.read(cx);
         let snapshot = model.snapshot()?;
         let root = model.repository().root();
-        let submodules: HashSet<&Path> = snapshot
+        let file_modes: HashMap<&Path, bonsai_git::FileModes> = snapshot
             .changes
             .iter()
-            .filter(|change| change.submodule)
-            .map(|change| change.path.as_path())
+            .filter(|change| !change.submodule)
+            .filter_map(|change| Some((change.path.as_path(), change.modes?)))
             .collect();
-        let candidates = targets.staged.len() + targets.unstaged.len() + targets.untracked.len();
-        if candidates == 0 || candidates > MOST || !targets.conflicted.is_empty() {
+        let executable = |mode: u32| match mode {
+            bonsai_git::FileModes::EXECUTABLE => Some(true),
+            bonsai_git::FileModes::REGULAR => Some(false),
+            _ => None,
+        };
+        let mut staged = Vec::new();
+        let mut rest = Vec::new();
+        // Each file with whether it has the bit now.
+        let mut found: Vec<(bool, bool, &PathBuf)> = Vec::new();
+        for path in &targets.staged {
+            if let Some(now) = file_modes
+                .get(path.as_path())
+                .and_then(|m| executable(m.index))
+            {
+                found.push((true, now, path));
+            }
+        }
+        for path in &targets.unstaged {
+            if targets.staged.contains(path) {
+                continue;
+            }
+            if let Some(now) = file_modes
+                .get(path.as_path())
+                .and_then(|m| executable(m.work_tree))
+            {
+                found.push((false, now, path));
+            }
+        }
+        // Without Unix permissions there is no bit on disk to read or set.
+        if cfg!(unix) {
+            for path in &targets.untracked {
+                if let Some(now) = bonsai_git::file_is_executable(&root.join(path)) {
+                    found.push((false, now, path));
+                }
+            }
+        }
+        if found.is_empty() {
             return None;
         }
-        let mut all_executable = true;
-        let mut pick = |paths: &[PathBuf], skip: &[PathBuf]| -> Vec<PathBuf> {
-            paths
-                .iter()
-                .filter(|path| !skip.contains(path) && !submodules.contains(path.as_path()))
-                .filter(
-                    |path| match bonsai_git::file_is_executable(&root.join(path)) {
-                        Some(executable) => {
-                            all_executable &= executable;
-                            true
-                        }
-                        None => false,
-                    },
-                )
-                .cloned()
-                .collect()
-        };
-        let staged = pick(&targets.staged, &[]);
-        let mut rest = pick(&targets.unstaged, &staged);
-        rest.extend(pick(&targets.untracked, &staged));
-        (!staged.is_empty() || !rest.is_empty()).then_some((all_executable, staged, rest))
+        let remove = found.iter().all(|(_, now, _)| *now);
+        for (in_index, now, path) in found {
+            if now != remove {
+                continue;
+            }
+            if in_index {
+                staged.push(path.clone());
+            } else {
+                rest.push(path.clone());
+            }
+        }
+        Some((remove, staged, rest))
     }
 
     /// The selected files Git can skip: tracked, edited only in the work
@@ -1472,27 +1505,30 @@ impl ChangesView {
                 MenuItem::submenu("changes.ignore", "Ignore", ignore).icon(LucideIcon::EyeOff),
             );
         }
-        if let Some((executable, staged, rest)) = self.mode_targets(&targets, cx) {
-            let label = match (executable, staged.len() + rest.len()) {
-                (true, 1) => "Remove Executable".to_owned(),
+        if let Some((remove, staged, rest)) = self.mode_targets(&targets, cx) {
+            let count = staged.len() + rest.len();
+            let label = match (remove, count) {
+                (true, 1) => "Make Not Executable".to_owned(),
                 (false, 1) => "Make Executable".to_owned(),
-                (true, count) => format!("Remove Executable from {count} Files"),
+                (true, count) => format!("Make {count} Files Not Executable"),
                 (false, count) => format!("Make {count} Files Executable"),
+            };
+            let description = match (remove, count) {
+                (true, 1) => "Stops it running as a program",
+                (true, _) => "Stops them running as programs",
+                (false, 1) => "Lets it run as a program, such as a script",
+                (false, _) => "Lets them run as programs, such as scripts",
             };
             items.push(
                 MenuItem::new("changes.executable", label)
                     .icon(LucideIcon::SquareTerminal)
-                    .description(if executable {
-                        "Stops it running as a program"
-                    } else {
-                        "Lets it run as a program, such as a script"
-                    })
+                    .description(description)
                     .on_click({
                         let this = this.clone();
                         move |_, _, cx| {
                             let (staged, rest) = (staged.clone(), rest.clone());
                             let _ = this.update(cx, |view, cx| {
-                                view.set_executable(staged, rest, !executable, cx);
+                                view.set_executable(staged, rest, !remove, cx);
                             });
                         }
                     }),
@@ -2576,6 +2612,7 @@ mod tests {
             original_path: None,
             kind,
             submodule: false,
+            modes: None,
         }
     }
 
