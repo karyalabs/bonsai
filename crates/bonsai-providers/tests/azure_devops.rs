@@ -6,7 +6,7 @@ mod recorded;
 use bonsai_providers::{
     AzureDevOps, CheckState, Error, FileChange, Involvement, ItemEdit, ItemKind, ItemQuery,
     ItemState, LineTarget, MergeMethod, MergeOptions, Method, NewIssue, NewPullRequest, Provider,
-    ProviderKind, RepositoryQuery, StateFilter, Verdict,
+    ProviderKind, RepositoryQuery, RunInputs, StateFilter, Verdict,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json};
@@ -1365,7 +1365,7 @@ fn queues_pipelines_and_edits_own_comments() {
             ("6", "Nightly", "Classic pipeline")
         ]
     );
-    block_on(azure.start_run("pat", FULL, "5", "feature/x")).unwrap();
+    block_on(azure.start_run("pat", FULL, "5", "feature/x", &RunInputs::default())).unwrap();
     let body = |i: usize| -> serde_json::Value {
         serde_json::from_slice(&client.requests()[i].body).unwrap()
     };

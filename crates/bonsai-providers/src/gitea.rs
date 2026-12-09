@@ -12,8 +12,8 @@ use crate::{
     MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository,
     Notification, NotificationPoll, NotificationSubject, Page, Person, Provider, ProviderKind,
     PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
-    RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
-    count_lines, draft_title, github::next_link, percent_encode,
+    RepositoryScope, Request, Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict,
+    Workflow, count_lines, draft_title, github::next_link, percent_encode,
 };
 
 mod readiness;
@@ -1883,6 +1883,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
         full_name: &'a str,
         workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!(
@@ -1890,10 +1891,12 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 self.repo_url(full_name)?,
                 percent_encode(workflow)
             );
-            match self
-                .send_json(Request::post, token, url, &json!({ "ref": branch }))
-                .await
-            {
+            // Both take inputs as a map of strings.
+            let mut body = json!({ "ref": branch });
+            if !inputs.inputs.is_empty() {
+                body["inputs"] = serde_json::Value::Object(inputs.inputs_as_strings());
+            }
+            match self.send_json(Request::post, token, url, &body).await {
                 Ok(_) => Ok(()),
                 Err(Error::NotFound) => Err(Error::Rejected(format!(
                     "{} couldn't find {workflow} on {branch}, or can't start workflows through its API.",

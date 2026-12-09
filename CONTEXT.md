@@ -304,6 +304,20 @@ refuses and Bonsai reads the pull request again. Its base branch can be
 changed from the remote's branches in its header.
 _Avoid_: PR (in UI text), merge request (except on GitLab)
 
+**Run input**:
+A value a CI workflow or pipeline asks for when it's started by hand,
+declared in its file as the branch has it: `on.workflow_dispatch.inputs`
+(GitHub, Gitea, Forgejo), `spec:inputs` (GitLab), a custom pipeline's
+`variables` (Bitbucket) or runtime `parameters` (Azure DevOps). Run
+Workflow asks for each as text, a checkbox, a choice or a number, from its
+default; on GitLab it also takes free-form pipeline variables.
+_Avoid_: Parameter (except on Azure DevOps), argument
+
+**Manual job**:
+A GitLab job that waits for someone to start it (`when: manual`), such as
+a deploy. CI Runs shows it as waiting to be run by hand, with Run.
+_Avoid_: Skipped, blocked
+
 **Line comment**:
 A review comment on a pull request's diff, under the line it's on. On
 GitHub, GitLab and Azure DevOps one can cover several lines of one hunk

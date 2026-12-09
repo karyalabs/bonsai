@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::BoxFuture;
+use crate::{BoxFuture, RunInputs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProviderKind {
@@ -686,6 +686,9 @@ pub enum CheckState {
     Failure,
     /// Skipped, cancelled or neutral: neither passed nor failed.
     Skipped,
+    /// Waiting for someone to start it by hand: a GitLab manual job, or a
+    /// pipeline stopped at one.
+    Manual,
 }
 
 /// One CI check (a check run, job or build status) on a commit.
@@ -1734,18 +1737,48 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// Starts a workflow on a branch.
+    /// Whether a run can be started with free-form variables, beyond the
+    /// inputs its file declares: GitLab pipeline variables can.
+    fn can_set_run_variables(&self) -> bool {
+        false
+    }
+
+    /// Starts a workflow on a branch, with values for the inputs its file
+    /// declares (see [`crate::workflow_inputs`]) and any variables.
     fn start_run<'a>(
         &'a self,
         _token: &'a str,
         _full_name: &'a str,
         _workflow: &'a str,
         _branch: &'a str,
+        _inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         let name = self.kind().name();
         Box::pin(async move {
             Err(Error::Rejected(format!(
                 "{name} CI can't be started from Bonsai."
+            )))
+        })
+    }
+
+    /// Whether a job waiting to be started by hand ([`CheckState::Manual`])
+    /// can be started from Bonsai: GitLab manual jobs can.
+    fn can_play_jobs(&self) -> bool {
+        false
+    }
+
+    /// Starts a job that waits to be started by hand, by its
+    /// [`Check::job`] id.
+    fn play_ci_job<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _job: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} jobs can't be started by hand from Bonsai."
             )))
         })
     }

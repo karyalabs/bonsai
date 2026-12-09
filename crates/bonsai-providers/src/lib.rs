@@ -8,9 +8,11 @@ mod gitea;
 mod github;
 mod gitlab;
 mod http;
+mod mini_yaml;
 mod oauth;
 mod readiness;
 mod remote_url;
+mod run_inputs;
 mod search;
 mod token;
 mod types;
@@ -28,6 +30,10 @@ pub use http::{
 pub use oauth::{Pkce, Tokens};
 pub use readiness::{Bypass, ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
 pub use remote_url::hosted_repository;
+pub use run_inputs::{
+    BITBUCKET_CUSTOM, InputKind, InputValue, RunInputs, WorkflowInput, bitbucket_custom_pipelines,
+    workflow_inputs,
+};
 pub use search::ItemSearch;
 pub use token::{Expiry, Shortfall, TokenInfo, TokenKind};
 /// Azure DevOps helpers for the app: its host, an account's organization

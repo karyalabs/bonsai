@@ -14,8 +14,8 @@ use crate::{
     LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease,
     NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person, Provider,
     ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
-    RepositoryQuery, RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent,
-    Verdict, Workflow, draft_title, form_encode,
+    RepositoryQuery, RepositoryScope, Request, Response, Result, RunInputs, StateFilter,
+    TimelineEvent, Verdict, Workflow, draft_title, form_encode,
     github::next_link,
     oauth::Tokens,
     percent_encode,
@@ -1799,6 +1799,29 @@ impl<C: HttpClient> Provider for GitLab<C> {
         true
     }
 
+    fn can_set_run_variables(&self) -> bool {
+        true
+    }
+
+    fn can_play_jobs(&self) -> bool {
+        true
+    }
+
+    /// Runs a manual job (`POST /projects/:id/jobs/:job_id/play`).
+    fn play_ci_job<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        job: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let job: u64 = job.parse().map_err(|_| Error::NotFound)?;
+            let url = format!("{}/jobs/{job}/play", self.project_url(full_name));
+            self.send(Request::post(url, ""), Some(token)).await?;
+            Ok(())
+        })
+    }
+
     fn workflows<'a>(
         &'a self,
         _token: &'a str,
@@ -1819,12 +1842,20 @@ impl<C: HttpClient> Provider for GitLab<C> {
         full_name: &'a str,
         _workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!("{}/pipeline", self.project_url(full_name));
+            // `spec:inputs` are typed; variables are strings.
+            let mut body = json!({ "ref": branch });
+            if !inputs.inputs.is_empty() {
+                body["inputs"] = serde_json::Value::Object(inputs.inputs_as_json());
+            }
+            if !inputs.variables.is_empty() {
+                body["variables"] = serde_json::Value::Array(inputs.variables_as_list());
+            }
             self.send(
-                Request::post(url, json!({ "ref": branch }).to_string())
-                    .header("Content-Type", "application/json"),
+                Request::post(url, body.to_string()).header("Content-Type", "application/json"),
                 Some(token),
             )
             .await?;
@@ -2886,7 +2917,8 @@ fn status_state(status: &str) -> CheckState {
     match status {
         "success" => CheckState::Success,
         "failed" => CheckState::Failure,
-        "canceled" | "skipped" | "manual" => CheckState::Skipped,
+        "canceled" | "skipped" => CheckState::Skipped,
+        "manual" => CheckState::Manual,
         _ => CheckState::Pending,
     }
 }

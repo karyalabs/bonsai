@@ -502,7 +502,8 @@ fn reads_ci_checks_on_each_provider() {
     let checks =
         block_on(GitLab::new(&gitlab_client).checks("t", "team/engine", "abc123")).unwrap();
     assert_eq!(checks[0].state, CheckState::Failure);
-    assert_eq!(checks[1].state, CheckState::Skipped);
+    // A manual job waits to be run by hand; it neither passed nor failed.
+    assert_eq!(checks[1].state, CheckState::Manual);
 
     let bitbucket_client = Recorded::new(vec![(
         Method::Get,

@@ -8,12 +8,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, MergeOptions, NewIssue,
-    NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, Verdict, Workflow,
-    form_encode,
+    Account, BITBUCKET_CUSTOM, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
+    Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
+    ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, MergeOptions,
+    NewIssue, NewPullRequest, NewRepository, Page, Person, Provider, ProviderKind, PullCommit,
+    PullRequest, RemoteRepository, RepositoryQuery, Request, Response, Result, RunInputs,
+    StateFilter, Verdict, Workflow, form_encode,
     oauth::Tokens,
     percent_encode,
     token::{Expiry, TokenInfo, TokenKind},
@@ -1286,18 +1286,33 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         &'a self,
         token: &'a str,
         full_name: &'a str,
-        _workflow: &'a str,
+        workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let url = format!("{}/pipelines/", repo_url(full_name)?);
-            let body = json!({
+            let mut body = json!({
                 "target": {
                     "type": "pipeline_ref_target",
                     "ref_type": "branch",
                     "ref_name": branch,
                 }
             });
+            // A custom pipeline is picked by name, and takes the variables
+            // it declares.
+            if let Some(custom) = workflow.strip_prefix(BITBUCKET_CUSTOM) {
+                body["target"]["selector"] = json!({ "type": "custom", "pattern": custom });
+                let variables: Vec<serde_json::Value> = inputs
+                    .inputs
+                    .iter()
+                    .map(|(key, value)| json!({ "key": key, "value": value.as_text() }))
+                    .chain(inputs.variables_as_list())
+                    .collect();
+                if !variables.is_empty() {
+                    body["variables"] = serde_json::Value::Array(variables);
+                }
+            }
             self.send(
                 Request::post(url, body.to_string()).header("Content-Type", "application/json"),
                 Some(token),

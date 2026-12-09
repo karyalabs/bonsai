@@ -13,10 +13,13 @@ use crate::{
     Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll,
     NotificationSubject, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS,
     Reaction, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
-    RepositoryScope, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
-    form_encode, percent_encode,
+    RepositoryScope, Request, Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict,
+    Workflow, form_encode, percent_encode,
     token::{self, Expiry, TokenInfo, TokenKind},
 };
+
+/// The most inputs a `workflow_dispatch` takes.
+const MAX_DISPATCH_INPUTS: usize = 25;
 
 mod readiness;
 mod search;
@@ -1997,16 +2000,26 @@ impl<C: HttpClient> Provider for GitHub<C> {
         full_name: &'a str,
         workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            // GitHub takes at most 25 inputs, each as a string.
+            if inputs.inputs.len() > MAX_DISPATCH_INPUTS {
+                return Err(Error::Rejected(format!(
+                    "GitHub starts a workflow with at most {MAX_DISPATCH_INPUTS} inputs."
+                )));
+            }
             let url = format!(
                 "{}/actions/workflows/{}/dispatches",
                 self.repo_url(full_name)?,
                 percent_encode(workflow)
             );
+            let mut body = json!({ "ref": branch });
+            if !inputs.inputs.is_empty() {
+                body["inputs"] = serde_json::Value::Object(inputs.inputs_as_strings());
+            }
             self.send(
-                Request::post(url, json!({ "ref": branch }).to_string())
-                    .header("Content-Type", "application/json"),
+                Request::post(url, body.to_string()).header("Content-Type", "application/json"),
                 Some(token),
             )
             .await?;

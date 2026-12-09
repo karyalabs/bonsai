@@ -1467,6 +1467,12 @@ pub(crate) fn checks_summary(checks: &[Check]) -> (CheckState, String) {
         )
     } else if passed > 0 {
         (CheckState::Success, "All checks passed".to_owned())
+    } else if count(CheckState::Manual) > 0 {
+        let manual = count(CheckState::Manual);
+        (
+            CheckState::Manual,
+            format!("{manual} {} waiting to be run by hand", checks_word(manual)),
+        )
     } else {
         (CheckState::Skipped, "All checks skipped".to_owned())
     }
@@ -1478,6 +1484,7 @@ pub(crate) fn check_icon(state: CheckState) -> LucideIcon {
         CheckState::Failure => LucideIcon::CircleX,
         CheckState::Pending => LucideIcon::CircleDashed,
         CheckState::Skipped => LucideIcon::CircleMinus,
+        CheckState::Manual => LucideIcon::CirclePlay,
     }
 }
 
@@ -1488,6 +1495,7 @@ pub(crate) fn check_color(state: CheckState, cx: &App) -> gpui_kit::Hsla {
         CheckState::Failure => c.destructive,
         CheckState::Pending => c.warning,
         CheckState::Skipped => c.muted_foreground,
+        CheckState::Manual => c.info,
     }
     .into()
 }

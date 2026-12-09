@@ -125,7 +125,7 @@ fn readiness(
                     match state {
                         CheckState::Failure => failing.push(name.clone()),
                         CheckState::Pending => pending.push(name.clone()),
-                        CheckState::Success | CheckState::Skipped => {}
+                        CheckState::Success | CheckState::Skipped | CheckState::Manual => {}
                     }
                 }
             }

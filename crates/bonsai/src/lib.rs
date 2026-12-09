@@ -45,6 +45,7 @@ pub mod remote_browser;
 pub mod repo_settings_sheet;
 pub mod repository;
 pub mod review_progress;
+pub mod run_inputs_sheet;
 pub mod runs_view;
 pub mod session;
 pub mod settings;

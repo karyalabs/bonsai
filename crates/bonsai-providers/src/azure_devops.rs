@@ -24,8 +24,8 @@ use crate::{
     FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
     ItemState, Label, LineComment, LineTarget, MergeOptions, NewIssue, NewPullRequest,
     NewRepository, Page, Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, StateFilter, Verdict, Workflow, commit_title,
-    percent_encode, remote_url,
+    RepositoryQuery, Request, Response, Result, RunInputs, StateFilter, Verdict, Workflow,
+    commit_title, percent_encode, remote_url,
 };
 
 /// The web and API host of Azure DevOps Services.
@@ -1594,8 +1594,9 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         full_name: &'a str,
         workflow: &'a str,
         branch: &'a str,
+        inputs: &'a RunInputs,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.queue_build(token, full_name, workflow, branch))
+        Box::pin(self.queue_build(token, full_name, workflow, branch, inputs))
     }
 
     /// Needs the account's organization or collection to search in.
