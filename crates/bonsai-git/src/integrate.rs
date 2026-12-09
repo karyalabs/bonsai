@@ -1,7 +1,11 @@
 //! Merge, rebase, cherry-pick, revert and reset, and continuing, skipping or
 //! aborting an operation that stopped (CONTEXT.md: Operation in progress).
 
-use std::{collections::HashMap, ffi::OsString, path::PathBuf};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use crate::{Error, InProgress, Repository, Result};
 
@@ -782,6 +786,154 @@ impl Repository {
         Ok(())
     }
 
+    /// Paths whose conflict in the step now stopped was marked resolved:
+    /// Git keeps their conflicted versions (resolve-undo), so
+    /// [`Self::resolve_again`] can bring them back. A record left from an
+    /// earlier step, already committed, isn't listed: its "ours" no longer
+    /// matches HEAD.
+    ///
+    /// # Errors
+    /// When Git can't read the index or HEAD.
+    pub fn resolved_conflicts(&self) -> Result<Vec<PathBuf>> {
+        let records = self.resolve_undo()?;
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<OsString> = vec![
+            "--literal-pathspecs".into(),
+            "ls-files".into(),
+            "-s".into(),
+            "-z".into(),
+            "--".into(),
+        ];
+        args.extend(records.iter().map(|(path, _)| path.as_os_str().to_owned()));
+        let index = self.git().run(&self.git().command(args).cwd(self.root()))?;
+        let index = parse_stage_lines(&index.stdout);
+        let mut args: Vec<OsString> = vec![
+            "--literal-pathspecs".into(),
+            "ls-tree".into(),
+            "-z".into(),
+            "HEAD".into(),
+            "--".into(),
+        ];
+        args.extend(records.iter().map(|(path, _)| path.as_os_str().to_owned()));
+        let head = self
+            .git()
+            .run_unchecked(&self.git().command(args).cwd(self.root()))?;
+        // `<mode> <type> <oid>\t<path>`
+        let head: Vec<(PathBuf, String)> = head
+            .stdout
+            .split(|b| *b == 0)
+            .filter_map(|entry| {
+                let tab = entry.iter().position(|b| *b == b'\t')?;
+                let oid = String::from_utf8_lossy(&entry[..tab])
+                    .split(' ')
+                    .nth(2)?
+                    .to_owned();
+                Some((crate::path::path_from_bytes(&entry[tab + 1..]), oid))
+            })
+            .collect();
+        Ok(records
+            .into_iter()
+            .filter(|(path, stages)| {
+                // Still marked resolved, not in conflict again.
+                let resolved = index
+                    .iter()
+                    .filter(|entry| entry.path == *path)
+                    .all(|entry| entry.stage == 0);
+                let ours = stages
+                    .iter()
+                    .find(|entry| entry.stage == 2)
+                    .map(|entry| entry.oid.as_str());
+                let at_head = head
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, oid)| oid.as_str());
+                resolved && ours == at_head
+            })
+            .map(|(path, _)| path)
+            .collect())
+    }
+
+    /// Git's resolve-undo records: each path's conflicted index entries.
+    fn resolve_undo(&self) -> Result<Vec<(PathBuf, Vec<StageEntry>)>> {
+        let output = self.git().run(
+            &self
+                .git()
+                .command(["ls-files", "--resolve-undo", "-z"])
+                .cwd(self.root()),
+        )?;
+        let mut records: Vec<(PathBuf, Vec<StageEntry>)> = Vec::new();
+        for entry in parse_stage_lines(&output.stdout) {
+            match records.last_mut() {
+                Some((path, stages)) if *path == entry.path => stages.push(entry),
+                _ => records.push((entry.path.clone(), vec![entry])),
+            }
+        }
+        Ok(records)
+    }
+
+    /// Puts the conflict back in paths marked resolved, from Git's record
+    /// of it: the index holds the conflicted versions again, and a text file
+    /// gets its conflict markers back (its resolution in the work tree is
+    /// replaced). A resolution `rerere` remembered is forgotten, or it would
+    /// fill the file in again next time. A conflict without both sides,
+    /// such as a file one side deleted, keeps the file as it is.
+    ///
+    /// # Errors
+    /// When Git has no record of the conflict, or fails.
+    pub fn resolve_again(&self, paths: &[PathBuf]) -> Result<()> {
+        let records = self.resolve_undo()?;
+        let mut info = Vec::new();
+        let mut text = Vec::new();
+        for path in paths {
+            let Some((_, stages)) = records.iter().find(|(p, _)| p == path) else {
+                return Err(Error::Refused(format!(
+                    "Git no longer has the conflict in {} to bring back.",
+                    path.display()
+                )));
+            };
+            let bytes = path.as_os_str().as_encoded_bytes();
+            // Out goes the resolved entry, in come the conflicted ones.
+            info.extend_from_slice(b"0 0000000000000000000000000000000000000000\t");
+            info.extend_from_slice(bytes);
+            info.push(0);
+            for entry in stages {
+                info.extend_from_slice(
+                    format!("{} {} {}\t", entry.mode, entry.oid, entry.stage).as_bytes(),
+                );
+                info.extend_from_slice(bytes);
+                info.push(0);
+            }
+            let has = |stage| stages.iter().any(|entry| entry.stage == stage);
+            if has(2) && has(3) && stages.iter().all(|entry| entry.mode.starts_with("100")) {
+                text.push(path.clone());
+            }
+        }
+        self.git().run(
+            &self
+                .git()
+                .command(["update-index", "-z", "--index-info"])
+                .stdin(info)
+                .cwd(self.root()),
+        )?;
+        let command = |args: &[&str], path: &Path| {
+            let mut all: Vec<OsString> = vec!["--literal-pathspecs".into()];
+            all.extend(args.iter().map(OsString::from));
+            all.push("--".into());
+            all.push(path.as_os_str().to_owned());
+            self.git().command(all).cwd(self.root())
+        };
+        for path in &text {
+            // Fails harmlessly when rerere is off or remembers nothing.
+            let _ = self
+                .git()
+                .run_unchecked(&command(&["rerere", "forget"], path));
+            self.git().run(&command(&["checkout", "--merge"], path))?;
+        }
+        Ok(())
+    }
+
     /// Marks conflicted paths resolved as they are in the work tree.
     pub fn mark_resolved(&self, paths: &[PathBuf]) -> Result<()> {
         self.stage(paths)
@@ -811,4 +963,34 @@ impl BranchMerges {
     pub fn keep_by_default(self) -> bool {
         self.branches > 0 && self.catching_up == 0 && self.from_fork_point
     }
+}
+
+/// One `<mode> <oid> <stage>\t<path>` line of `ls-files -s` or
+/// `--resolve-undo`.
+#[derive(Clone, Debug)]
+struct StageEntry {
+    path: PathBuf,
+    mode: String,
+    oid: String,
+    stage: u8,
+}
+
+fn parse_stage_lines(bytes: &[u8]) -> Vec<StageEntry> {
+    bytes
+        .split(|b| *b == 0)
+        .filter_map(|entry| {
+            let tab = entry.iter().position(|b| *b == b'\t')?;
+            let head = String::from_utf8_lossy(&entry[..tab]).into_owned();
+            let mut fields = head.split(' ');
+            let mode = fields.next()?.to_owned();
+            let oid = fields.next()?.to_owned();
+            let stage = fields.next()?.parse().ok()?;
+            Some(StageEntry {
+                path: crate::path::path_from_bytes(&entry[tab + 1..]),
+                mode,
+                oid,
+                stage,
+            })
+        })
+        .collect()
 }

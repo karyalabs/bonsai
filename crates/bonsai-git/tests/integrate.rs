@@ -904,3 +904,124 @@ fn stops_before_committing_even_when_it_could_fast_forward() {
             .is_err()
     );
 }
+
+#[test]
+fn brings_back_a_conflict_marked_resolved() {
+    let (dir, repository) = diverged();
+    let root = dir.path();
+    run(root, &["config", "rerere.enabled", "true"]);
+    let _ = git().run(&git().command(["merge", "-q", "topic"]).cwd(root));
+    assert_eq!(
+        repository.snapshot().unwrap().resolved_conflicts,
+        Vec::<PathBuf>::new()
+    );
+    std::fs::write(root.join("a.txt"), "both\n").unwrap();
+    repository.mark_resolved(&["a.txt".into()]).unwrap();
+    assert_eq!(conflicted(&repository), Vec::<PathBuf>::new());
+    assert_eq!(
+        repository.snapshot().unwrap().resolved_conflicts,
+        [PathBuf::from("a.txt")]
+    );
+
+    repository.resolve_again(&["a.txt".into()]).unwrap();
+
+    assert_eq!(conflicted(&repository), [PathBuf::from("a.txt")]);
+    let text = std::fs::read_to_string(root.join("a.txt")).unwrap();
+    assert!(text.contains("<<<<<<<") && text.contains("topic"), "{text}");
+    assert_eq!(
+        repository.snapshot().unwrap().resolved_conflicts,
+        Vec::<PathBuf>::new()
+    );
+
+    // Resolved again, rerere doesn't put the old resolution back.
+    std::fs::write(root.join("a.txt"), "main and topic\n").unwrap();
+    repository.mark_resolved(&["a.txt".into()]).unwrap();
+    repository.resolve_again(&["a.txt".into()]).unwrap();
+    let text = std::fs::read_to_string(root.join("a.txt")).unwrap();
+    assert!(text.contains("<<<<<<<"), "{text}");
+}
+
+#[test]
+fn brings_back_a_conflict_over_a_deleted_file() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-qc", "topic"]);
+    run(root, &["rm", "-q", "a.txt"]);
+    run(root, &["commit", "-qm", "delete"]);
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "a.txt", "changed\n", "change");
+    let _ = git().run(&git().command(["merge", "-q", "topic"]).cwd(root));
+    assert_eq!(conflicted(&repository), [PathBuf::from("a.txt")]);
+    repository.mark_resolved(&["a.txt".into()]).unwrap();
+    assert_eq!(conflicted(&repository), Vec::<PathBuf>::new());
+
+    repository.resolve_again(&["a.txt".into()]).unwrap();
+
+    assert_eq!(conflicted(&repository), [PathBuf::from("a.txt")]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "changed\n"
+    );
+}
+
+#[test]
+fn brings_back_a_conflict_resolved_by_deleting_the_file() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-qc", "topic"]);
+    run(root, &["rm", "-q", "a.txt"]);
+    run(root, &["commit", "-qm", "delete"]);
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "a.txt", "changed\n", "change");
+    let _ = git().run(&git().command(["merge", "-q", "topic"]).cwd(root));
+    run(root, &["rm", "-q", "a.txt"]);
+    assert_eq!(conflicted(&repository), Vec::<PathBuf>::new());
+    assert_eq!(
+        repository.snapshot().unwrap().resolved_conflicts,
+        [PathBuf::from("a.txt")]
+    );
+
+    repository.resolve_again(&["a.txt".into()]).unwrap();
+
+    assert_eq!(conflicted(&repository), [PathBuf::from("a.txt")]);
+}
+
+#[test]
+fn a_conflict_from_an_earlier_rebase_step_isnt_offered_again() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["switch", "-qc", "topic"]);
+    commit(root, "a.txt", "topic\n", "topic edit");
+    commit(root, "b.txt", "b\n", "add b");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "a.txt", "main\n", "main edit");
+    run(root, &["switch", "-q", "topic"]);
+    let rebase = git().run(
+        &git()
+            .command(["rebase", "-i", "main"])
+            .env("GIT_SEQUENCE_EDITOR", "sed -i -e '2s/^pick/edit/'")
+            .cwd(root),
+    );
+    assert!(rebase.is_err(), "the first step conflicts");
+    std::fs::write(root.join("a.txt"), "both\n").unwrap();
+    repository.mark_resolved(&["a.txt".into()]).unwrap();
+    assert_eq!(
+        repository.snapshot().unwrap().resolved_conflicts,
+        [PathBuf::from("a.txt")]
+    );
+    git()
+        .run(
+            &git()
+                .command(["rebase", "--continue"])
+                .env("GIT_EDITOR", "true")
+                .cwd(root),
+        )
+        .unwrap();
+    let snapshot = repository.snapshot().unwrap();
+    assert_eq!(
+        snapshot.operation,
+        Some(InProgress::Rebase),
+        "stopped to edit"
+    );
+    assert_eq!(snapshot.resolved_conflicts, Vec::<PathBuf>::new());
+}

@@ -1712,6 +1712,7 @@ mod tests {
             worktrees: Vec::new(),
             submodules: Vec::new(),
             operation: None,
+            resolved_conflicts: Vec::new(),
             descriptions: std::collections::BTreeMap::new(),
             push_default: None,
             hidden: Vec::new(),

@@ -5933,6 +5933,7 @@ mod tests {
             worktrees,
             submodules: Vec::new(),
             operation: None,
+            resolved_conflicts: Vec::new(),
             descriptions: std::collections::BTreeMap::new(),
             push_default: None,
             hidden: hidden.iter().map(|r| (*r).to_owned()).collect(),
