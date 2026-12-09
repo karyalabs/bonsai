@@ -592,7 +592,7 @@ fn label_color_for(name: &str) -> &'static str {
     COLORS[sum % COLORS.len()]
 }
 
-fn label_color(label: &Label) -> Option<gpui_kit::Rgba> {
+pub(crate) fn label_color(label: &Label) -> Option<gpui_kit::Rgba> {
     let hex = label.color.as_deref()?.trim_start_matches('#');
     (hex.len() == 6)
         .then(|| u32::from_str_radix(hex, 16).ok())
@@ -2118,22 +2118,7 @@ impl HostedView {
         else {
             return Vec::new();
         };
-        let mut owners: Vec<String> = Vec::new();
-        for file in files {
-            for owner in rules.owners(&file.path) {
-                let Some(name) = owner.strip_prefix('@') else {
-                    continue;
-                };
-                if name.contains('/')
-                    || name.eq_ignore_ascii_case(&item.author.username)
-                    || owners.iter().any(|o| o.eq_ignore_ascii_case(name))
-                {
-                    continue;
-                }
-                owners.push(name.to_owned());
-            }
-        }
-        owners
+        rules.people(files.iter().map(|f| f.path.as_str()), &item.author.username)
     }
 
     /// The people who can still be asked to review `item`: not its author
@@ -2395,6 +2380,7 @@ impl HostedView {
                 return;
             }
         };
+        let kind = self.item_kind();
         let id = id.to_owned();
         let content = content.to_owned();
         self.reacting = Some(id.clone());
@@ -2403,7 +2389,7 @@ impl HostedView {
         cx.notify();
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider
-                .toggle_reaction(&api, &target.full_name, &id, &content, &me)
+                .toggle_reaction(&api, &target.full_name, kind, number, &id, &content, &me)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.reacting = None;
@@ -3345,9 +3331,16 @@ impl HostedView {
         self.reviewed.get(&number).copied()
     }
 
+    /// Whether the host can ask for changes, asked without reading the
+    /// account's token, since it is shown on every frame.
     fn can_request_changes(&self) -> bool {
-        !matches!(&self.availability, Availability::Ready(t)
-            if t.connected.account.kind == ProviderKind::GitLab)
+        match &self.availability {
+            Availability::Ready(target) => {
+                account_provider(&target.connected.account, self.env.client.clone())
+                    .can_request_changes()
+            }
+            _ => false,
+        }
     }
 
     /// Approves the selected pull request, or asks for changes, with the

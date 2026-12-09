@@ -79,6 +79,43 @@ fn compares_commits_and_changes_on_each_side() {
 }
 
 #[test]
+fn lists_the_paths_a_branch_changed_since_it_left_its_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    run(root, &["config", "user.name", "Ada Lovelace"]);
+    run(root, &["config", "user.email", "ada@example.com"]);
+    commit(root, "README.md", "hi\n", "Start");
+    commit(root, "old.rs", "fn old() {}\n", "Add old");
+    run(root, &["checkout", "-q", "-b", "feature"]);
+    commit(root, "a b.rs", "a\n", "Add a file with a space");
+    run(root, &["mv", "old.rs", "new.rs"]);
+    run(root, &["commit", "-q", "-m", "Move old"]);
+    run(root, &["checkout", "-q", "main"]);
+    commit(root, "main.rs", "fn main() {}\n", "Add main");
+
+    // Not what main changed meanwhile; a moved file at both its paths.
+    assert_eq!(
+        repository.changed_paths("main", "feature").unwrap(),
+        ["a b.rs", "new.rs", "old.rs"]
+    );
+    assert!(repository.changed_paths("main", "nope").is_err());
+    // One revision each, and never an option.
+    for (base, head) in [
+        ("", "feature"),
+        ("--output=x", "feature"),
+        ("main", "-h"),
+        ("main..feature", "feature"),
+    ] {
+        assert!(
+            repository.changed_paths(base, head).is_err(),
+            "{base} {head}"
+        );
+    }
+    assert!(!root.join("x").exists());
+}
+
+#[test]
 fn knows_which_commits_the_base_already_has() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
