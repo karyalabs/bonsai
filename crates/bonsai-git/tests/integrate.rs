@@ -382,3 +382,65 @@ fn refuses_to_move_commits_off_the_branch_or_across_a_merge() {
     run(root, &["switch", "-q", "main"]);
     assert_eq!(run(root, &["rev-parse", "HEAD"]), before);
 }
+
+#[test]
+fn signs_commits_from_one_on() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    commit(root, "a.txt", "one\n", "one");
+    commit(root, "a.txt", "two\n", "two");
+    commit(root, "a.txt", "three\n", "three");
+    let key = root.join(".git").join("test-key");
+    let made = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+        .arg(&key)
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("ssh-keygen isn't available; skipping");
+        return;
+    }
+    run(root, &["config", "gpg.format", "ssh"]);
+    run(root, &["config", "user.signingkey", key.to_str().unwrap()]);
+    std::fs::write(root.join("a.txt"), "dirty\n").unwrap();
+    let first = run(root, &["rev-parse", "HEAD~1"]).trim().to_owned();
+
+    let result = repository.sign_commits_from(&first).unwrap();
+
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(subjects(root), ["three", "two", "one", "base"]);
+    let signed = |rev: &str| run(root, &["cat-file", "commit", rev]).contains("\ngpgsig ");
+    assert!(signed("HEAD") && signed("HEAD~1"));
+    assert!(!signed("HEAD~2"), "earlier commits stay as they were");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "dirty\n"
+    );
+}
+
+#[test]
+fn a_signing_failure_changes_nothing() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    commit(root, "a.txt", "one\n", "one");
+    commit(root, "a.txt", "two\n", "two");
+    for (key, value) in [
+        ("gpg.format", "openpgp"),
+        ("gpg.program", "false"),
+        ("gpg.ssh.program", "false"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    std::fs::write(root.join("a.txt"), "dirty\n").unwrap();
+    let before = run(root, &["rev-parse", "HEAD"]);
+    let first = run(root, &["rev-parse", "HEAD~1"]).trim().to_owned();
+
+    let result = repository.sign_commits_from(&first);
+
+    assert!(matches!(result, Err(bonsai_git::Error::Refused(_))));
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), before);
+    assert_eq!(repository.in_progress(), None);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "dirty\n"
+    );
+}
