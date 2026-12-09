@@ -66,11 +66,11 @@ use crate::{
     reflog_view::{ReflogEvent, ReflogView},
     refs::{RefDialog, RefsEvent, RefsPanel},
     release_sheet::{ReleaseEvent, ReleaseSheet},
-    releases_view::ReleasesView,
+    releases_view::{ReleasesEvent, ReleasesView},
     remote_browser::{RemoteBrowser, RemoteBrowserEvent},
     repo_settings_sheet::{RepoSettingsEvent, RepoSettingsSheet},
     repository::{RepositoryEvent, RepositoryModel, UndoNote},
-    runs_view::RunsView,
+    runs_view::{RunsEvent, RunsView},
     session::Session,
     settings_sheet::{SettingsEvent, SettingsSheet},
     sync_bar::SyncBar,
@@ -167,8 +167,8 @@ struct RepositoryTab {
     /// Built the first time their section opens.
     pulls: Option<(Entity<HostedView>, Subscription)>,
     issues: Option<(Entity<HostedView>, Subscription)>,
-    runs: Option<Entity<RunsView>>,
-    releases: Option<Entity<ReleasesView>>,
+    runs: Option<(Entity<RunsView>, Subscription)>,
+    releases: Option<(Entity<ReleasesView>, Subscription)>,
     inbox: Entity<InboxView>,
     _inbox_events: Subscription,
     _events: Subscription,
@@ -253,6 +253,8 @@ pub struct Workspace {
     purge_requested: Option<PathBuf>,
     /// A tag a release was asked for, opened on the next render.
     release_requested: Option<String>,
+    /// A release the Releases view asked to edit.
+    release_edit_requested: Option<bonsai_providers::Release>,
     release_handle: DialogHandle,
     release: Option<(Entity<ReleaseSheet>, Subscription)>,
     /// Accounts and HTTP for pull requests and issues; built when first
@@ -362,6 +364,7 @@ impl Workspace {
             recent_summaries_at: None,
             purge_requested: None,
             release_requested: None,
+            release_edit_requested: None,
             release_handle: DialogHandle::new(false),
             release: None,
             hosted_env: None,
@@ -2545,6 +2548,26 @@ impl Workspace {
 
     /// Opens Create Release for `tag` in the active repository.
     pub fn show_release(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_release_sheet(Err(tag), window, cx);
+    }
+
+    /// Opens Edit Release for a release of the active repository.
+    pub fn show_release_edit(
+        &mut self,
+        release: bonsai_providers::Release,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_release_sheet(Ok(release), window, cx);
+    }
+
+    /// The release sheet: editing a release, or creating one for a tag.
+    fn open_release_sheet(
+        &mut self,
+        release: Result<bonsai_providers::Release, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(model) = self.active_model().cloned() else {
             return;
         };
@@ -2557,8 +2580,17 @@ impl Workspace {
                 crate::hosted::release_target(model.snapshot(), accounts.list()),
             )
         };
-        let sheet = cx.new(|cx| {
-            ReleaseSheet::new(
+        let sheet = cx.new(|cx| match release {
+            Ok(release) => ReleaseSheet::edit(
+                release,
+                target,
+                repository,
+                &accounts,
+                env.client.clone(),
+                window,
+                cx,
+            ),
+            Err(tag) => ReleaseSheet::new(
                 tag,
                 target,
                 repository,
@@ -2566,12 +2598,19 @@ impl Workspace {
                 env.client.clone(),
                 window,
                 cx,
-            )
+            ),
         });
         let events = cx.subscribe_in(
             &sheet,
             window,
             move |this, _, event: &ReleaseEvent, window, cx| {
+                if let ReleaseEvent::Saved(release) = event {
+                    if let Some(view) = this.releases_view() {
+                        let release = (**release).clone();
+                        view.update(cx, |view, cx| view.saved(release, cx));
+                    }
+                    return;
+                }
                 this.release_handle.close(window, cx);
                 this.release = None;
                 if matches!(event, ReleaseEvent::ManageAccounts) {
@@ -2595,7 +2634,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let popup = dialog_popup("workspace.release.popup", "Create Release", cx)
+        let editing = self.release_sheet().is_some_and(|sheet| {
+            matches!(sheet.read(cx).mode(), crate::release_sheet::Mode::Edit(_))
+        });
+        let label = if editing {
+            "Edit Release"
+        } else {
+            "Create Release"
+        };
+        let popup = dialog_popup("workspace.release.popup", label, cx)
             .max_w(px(600.))
             .when_some(
                 self.release_sheet().cloned(),
@@ -2908,7 +2955,7 @@ impl Workspace {
                 tab.insights.update(cx, |insights, _| insights.deactivate());
             }
             if previous == Section::Runs
-                && let Some(runs) = &tab.runs
+                && let Some((runs, _)) = &tab.runs
             {
                 runs.update(cx, |runs, _| runs.deactivate());
             }
@@ -3048,13 +3095,16 @@ impl Workspace {
     fn ensure_runs(&mut self, cx: &mut Context<Self>) -> Option<Entity<RunsView>> {
         let active = self.active;
         let tab = self.tabs.get(active)?;
-        if let Some(runs) = &tab.runs {
+        if let Some((runs, _)) = &tab.runs {
             return Some(runs.clone());
         }
         let model = tab.model.clone();
         let env = self.hosted_env();
         let runs = cx.new(|_| RunsView::new(model, env));
-        self.tabs[active].runs = Some(runs.clone());
+        let events = cx.subscribe(&runs, |this, _, event: &RunsEvent, cx| match event {
+            RunsEvent::OpenFile(path, line) => this.show_file_line(path, *line, cx),
+        });
+        self.tabs[active].runs = Some((runs.clone(), events));
         Some(runs)
     }
 
@@ -3062,13 +3112,21 @@ impl Workspace {
     fn ensure_releases(&mut self, cx: &mut Context<Self>) -> Option<Entity<ReleasesView>> {
         let active = self.active;
         let tab = self.tabs.get(active)?;
-        if let Some(releases) = &tab.releases {
+        if let Some((releases, _)) = &tab.releases {
             return Some(releases.clone());
         }
         let model = tab.model.clone();
         let env = self.hosted_env();
         let releases = cx.new(|_| ReleasesView::new(model, env));
-        self.tabs[active].releases = Some(releases.clone());
+        let events = cx.subscribe(&releases, |this, _, event: &ReleasesEvent, cx| {
+            match event {
+                ReleasesEvent::Edit(release) => {
+                    this.release_edit_requested = Some((**release).clone());
+                }
+            }
+            cx.notify();
+        });
+        self.tabs[active].releases = Some((releases.clone(), events));
         Some(releases)
     }
 
@@ -3081,13 +3139,17 @@ impl Workspace {
     /// The active tab's Releases view, if it is built.
     #[must_use]
     pub fn releases_view(&self) -> Option<Entity<ReleasesView>> {
-        self.tabs.get(self.active)?.releases.clone()
+        self.tabs
+            .get(self.active)?
+            .releases
+            .as_ref()
+            .map(|(view, _)| view.clone())
     }
 
     /// The active tab's CI Runs view, if it is built.
     #[must_use]
     pub fn runs_view(&self) -> Option<Entity<RunsView>> {
-        self.tabs.get(self.active)?.runs.clone()
+        Some(self.tabs.get(self.active)?.runs.as_ref()?.0.clone())
     }
 
     /// Opens Pull Requests at the current branch's pull request.
@@ -3150,6 +3212,19 @@ impl Workspace {
                 }),
                 cx,
             );
+        });
+        self.set_section(Section::Files, cx);
+        cx.notify();
+    }
+
+    /// Shows a work tree file in Files, scrolled to `line`.
+    pub fn show_file_line(&mut self, path: &Path, line: usize, cx: &mut Context<Self>) {
+        let Some(files) = self.files_view() else {
+            return;
+        };
+        files.update(cx, |files, cx| {
+            files.show_path(path, cx);
+            files.open_hit(path, line, cx);
         });
         self.set_section(Section::Files, cx);
         cx.notify();
@@ -4686,6 +4761,9 @@ impl Render for Workspace {
         }
         if let Some(tag) = self.release_requested.take() {
             self.show_release(tag, window, cx);
+        }
+        if let Some(release) = self.release_edit_requested.take() {
+            self.show_release_edit(release, window, cx);
         }
         self.show_message_toast(cx);
         let title_bar = self.render_title_bar(window, cx);

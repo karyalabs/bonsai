@@ -5,13 +5,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, Error,
-    EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
+    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiArtifact, CiRun, Comment,
+    Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
     ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent, Verdict, Workflow,
-    draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
+    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent,
+    Verdict, Workflow, draft_title, form_encode, github::next_link, oauth::Tokens, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
@@ -102,6 +102,27 @@ impl<C: HttpClient> GitLab<C> {
             )
             .await?;
         self.parse(&response.body)
+    }
+
+    /// Like [`Self::send`], but writes the body to `dest`.
+    async fn download(&self, request: Request, token: &str, dest: &std::path::Path) -> Result<()> {
+        let request = request
+            .header("Accept", "*/*")
+            .header("User-Agent", "Bonsai")
+            .header("Authorization", format!("Bearer {token}"));
+        let response = self
+            .client
+            .download(request, dest)
+            .await
+            .map_err(|message| Error::Network {
+                host: self.host.clone(),
+                message,
+            })?;
+        if response.is_success() {
+            Ok(())
+        } else {
+            Err(self.error(&response))
+        }
     }
 
     async fn send(&self, request: Request, token: Option<&str>) -> Result<Response> {
@@ -556,6 +577,31 @@ impl<C: HttpClient> Provider for GitLab<C> {
             );
             self.send(Request::delete(url), Some(token)).await?;
             Ok(())
+        })
+    }
+
+    fn update_release<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        release: &'a Release,
+        edit: &'a ReleaseEdit,
+    ) -> BoxFuture<'a, Result<Release>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/releases/{}",
+                self.project_url(full_name),
+                percent_encode(&release.tag)
+            );
+            let body = json!({ "name": edit.name, "description": edit.body });
+            let response = self
+                .send(
+                    Request::put(url, body.to_string()).header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let updated: ReleaseBody = self.parse(&response.body)?;
+            Ok(self.release(full_name, updated))
         })
     }
 
@@ -1277,6 +1323,71 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn can_list_artifacts(&self) -> bool {
+        true
+    }
+
+    /// Each job's artifacts archive, for the jobs that kept one. GitLab
+    /// lists `artifacts_file` for as long as the archive can be downloaded.
+    fn ci_artifacts<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<CiArtifact>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/pipelines/{run}/jobs?per_page=100",
+                self.project_url(full_name)
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let jobs: Vec<PipelineJob> = self.parse(&response.body)?;
+            Ok(jobs
+                .into_iter()
+                .filter_map(|job| {
+                    let file = job.artifacts_file?;
+                    let id = job.id?;
+                    // The host's own extension, if it is plainly one.
+                    let extension = file
+                        .filename
+                        .rsplit_once('.')
+                        .map(|(_, extension)| extension)
+                        .filter(|e| {
+                            (1..=8).contains(&e.len())
+                                && e.chars().all(|c| c.is_ascii_alphanumeric())
+                        })
+                        .unwrap_or("zip")
+                        .to_owned();
+                    Some(CiArtifact {
+                        id: id.to_string(),
+                        file_name: format!("{}-artifacts.{extension}", file_name(&job.name)),
+                        name: job.name,
+                        size: file.size,
+                        expired: false,
+                        expires_at: job.artifacts_expire_at,
+                    })
+                })
+                .collect())
+        })
+    }
+
+    fn download_ci_artifact<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        artifact: &'a CiArtifact,
+        dest: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/jobs/{}/artifacts",
+                self.project_url(full_name),
+                percent_encode(&artifact.id)
+            );
+            self.download(Request::get(url), token, dest).await
+        })
+    }
+
     fn can_request_reviewers(&self) -> bool {
         true
     }
@@ -1778,6 +1889,7 @@ impl<C: HttpClient> GitLab<C> {
                     downloads: None,
                 })
                 .collect(),
+            upload_url: None,
         }
     }
 
@@ -1997,6 +2109,38 @@ struct PipelineJob {
     name: String,
     status: String,
     web_url: Option<String>,
+    /// Present while the job's artifacts archive can be downloaded.
+    #[serde(default)]
+    artifacts_file: Option<ArtifactsFile>,
+    #[serde(default)]
+    artifacts_expire_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactsFile {
+    filename: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+/// A job name as a file name: path separators and spaces become `-`.
+fn file_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let name = name.trim_matches(['-', '.']);
+    if name.is_empty() {
+        "job".to_owned()
+    } else {
+        name.to_owned()
+    }
 }
 
 /// How far a pipeline, job or commit status has got.

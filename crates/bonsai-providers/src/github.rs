@@ -6,16 +6,19 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun, Comment, DraftComment,
-    Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
-    ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue,
-    NewPullRequest, NewRelease, NewRepository, Notification, NotificationSubject, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset,
+    Account, AnnotationLevel, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
+    CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileChange,
+    HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
+    Label, LineComment, LineTarget, MergeMethod, Milestone, NewIssue, NewPullRequest, NewRelease,
+    NewRepository, Notification, NotificationSubject, Page, Person, Provider, ProviderKind,
+    PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit,
     RemoteRepository, RepositoryQuery, Request, Response, Result, StateFilter, TimelineEvent,
     Verdict, Workflow, form_encode, percent_encode,
 };
 
 const PER_PAGE: u32 = 50;
+/// The most failed jobs of one run whose annotations are read.
+const MAX_ANNOTATED_JOBS: usize = 20;
 /// The scopes Bonsai asks for: private repositories and organization lists.
 pub const SCOPES: &str = "repo read:org";
 
@@ -46,7 +49,7 @@ impl<C: HttpClient> GitHub<C> {
         }
     }
 
-    async fn send(&self, request: Request, token: Option<&str>) -> Result<Response> {
+    fn authorize(request: Request, token: Option<&str>) -> Request {
         let mut request = request
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -54,9 +57,34 @@ impl<C: HttpClient> GitHub<C> {
         if let Some(token) = token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
+        request
+    }
+
+    /// Like [`Self::send`], but writes the body to `dest`.
+    async fn download(&self, request: Request, token: &str, dest: &std::path::Path) -> Result<()> {
         let response = self
             .client
-            .send(request)
+            .download(Self::authorize(request, Some(token)), dest)
+            .await
+            .map_err(|message| Error::Network {
+                host: self.host.clone(),
+                message,
+            })?;
+        if response.is_success() {
+            Ok(())
+        } else if response.status == 410 {
+            Err(Error::Rejected(
+                "This artifact has expired, so GitHub no longer has it.".into(),
+            ))
+        } else {
+            Err(self.error(&response))
+        }
+    }
+
+    async fn send(&self, request: Request, token: Option<&str>) -> Result<Response> {
+        let response = self
+            .client
+            .send(Self::authorize(request, token))
             .await
             .map_err(|message| Error::Network {
                 host: self.host.clone(),
@@ -271,6 +299,33 @@ impl<C: HttpClient> GitHub<C> {
                 resolved: t.is_resolved,
             })
             .collect())
+    }
+
+    /// Where a release's files go: its `upload_url` without the
+    /// `{?name,label}` template, when that is on this host's upload server,
+    /// or the documented address for its id. The token never goes to
+    /// another host.
+    fn upload_url(&self, full_name: &str, release: &Release) -> Result<String> {
+        let uploads = if self.host == "github.com" {
+            "https://uploads.github.com".to_owned()
+        } else {
+            format!("https://{}/api/uploads", self.host)
+        };
+        if let Some(url) = &release.upload_url {
+            let url = url.split('{').next().unwrap_or_default();
+            if url.starts_with(&format!("{uploads}/")) {
+                return Ok(url.to_owned());
+            }
+        }
+        let id = release
+            .id
+            .ok_or_else(|| Error::Rejected("This release has no id to attach files to.".into()))?;
+        let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
+        Ok(format!(
+            "{uploads}/repos/{}/{}/releases/{id}/assets",
+            percent_encode(owner),
+            percent_encode(name)
+        ))
     }
 
     fn repo_url(&self, full_name: &str) -> Result<String> {
@@ -496,6 +551,8 @@ struct ReleaseBody {
     author: Option<ReleaseAuthor>,
     #[serde(default)]
     assets: Vec<ReleaseAssetBody>,
+    #[serde(default)]
+    upload_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -528,18 +585,26 @@ impl From<ReleaseBody> for Release {
             prerelease: release.prerelease,
             published_at: release.published_at.or(release.created_at),
             author: release.author.map(|author| author.login),
-            assets: release
-                .assets
-                .into_iter()
-                .map(|asset| ReleaseAsset {
-                    name: asset.name,
-                    url: asset.browser_download_url,
-                    size: asset.size,
-                    downloads: asset.download_count,
-                })
-                .collect(),
+            assets: release.assets.into_iter().map(ReleaseAsset::from).collect(),
+            upload_url: release.upload_url,
         }
     }
+}
+
+impl From<ReleaseAssetBody> for ReleaseAsset {
+    fn from(asset: ReleaseAssetBody) -> Self {
+        Self {
+            name: asset.name,
+            url: asset.browser_download_url,
+            size: asset.size,
+            downloads: asset.download_count,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GeneratedNotes {
+    body: String,
 }
 
 #[derive(Deserialize)]
@@ -819,6 +884,90 @@ impl<C: HttpClient> Provider for GitHub<C> {
             let url = format!("{}/releases/{id}", self.repo_url(full_name)?);
             self.send(Request::delete(url), Some(token)).await?;
             Ok(())
+        })
+    }
+
+    fn update_release<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        release: &'a Release,
+        edit: &'a ReleaseEdit,
+    ) -> BoxFuture<'a, Result<Release>> {
+        Box::pin(async move {
+            let id = release
+                .id
+                .ok_or_else(|| Error::Rejected("This release has no id to edit it by.".into()))?;
+            let body = json!({
+                "name": edit.name,
+                "body": edit.body,
+                "draft": edit.draft,
+                "prerelease": edit.prerelease,
+            });
+            let response = self
+                .send(
+                    Request::patch(
+                        format!("{}/releases/{id}", self.repo_url(full_name)?),
+                        body.to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            let release: ReleaseBody = self.parse(&response.body)?;
+            Ok(release.into())
+        })
+    }
+
+    fn can_generate_release_notes(&self) -> bool {
+        true
+    }
+
+    fn generate_release_notes<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        tag: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    Request::post(
+                        format!("{}/releases/generate-notes", self.repo_url(full_name)?),
+                        json!({ "tag_name": tag }).to_string(),
+                    )
+                    .header("Content-Type", "application/json"),
+                    Some(token),
+                )
+                .await?;
+            Ok(self.parse::<GeneratedNotes>(&response.body)?.body)
+        })
+    }
+
+    fn can_upload_release_assets(&self) -> bool {
+        true
+    }
+
+    fn upload_release_asset<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        release: &'a Release,
+        file: AssetUpload,
+    ) -> BoxFuture<'a, Result<ReleaseAsset>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}?name={}",
+                self.upload_url(full_name, release)?,
+                percent_encode(&file.name)
+            );
+            let response = self
+                .send(
+                    Request::post(url, file.bytes).header("Content-Type", file.content_type),
+                    Some(token),
+                )
+                .await?;
+            Ok(self.parse::<ReleaseAssetBody>(&response.body)?.into())
         })
     }
 
@@ -1446,6 +1595,120 @@ impl<C: HttpClient> Provider for GitHub<C> {
             let url = format!("{}/actions/runs/{id}/cancel", self.repo_url(full_name)?);
             self.send(Request::post(url, ""), Some(token)).await?;
             Ok(())
+        })
+    }
+
+    fn can_list_artifacts(&self) -> bool {
+        true
+    }
+
+    fn ci_artifacts<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<CiArtifact>>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/runs/{run}/artifacts?per_page=100",
+                self.repo_url(full_name)?
+            );
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let list: ArtifactList = self.parse(&response.body)?;
+            let mut artifacts: Vec<CiArtifact> = list
+                .artifacts
+                .into_iter()
+                .map(|artifact| CiArtifact {
+                    id: artifact.id.to_string(),
+                    file_name: format!(
+                        "{}.zip",
+                        crate::types::safe_file_name(&artifact.name, "artifact")
+                    ),
+                    name: artifact.name,
+                    size: artifact.size_in_bytes,
+                    expired: artifact.expired,
+                    expires_at: artifact.expires_at,
+                })
+                .collect();
+            // The ones that can still be downloaded first.
+            artifacts.sort_by(|a, b| (a.expired, &a.name).cmp(&(b.expired, &b.name)));
+            Ok(artifacts)
+        })
+    }
+
+    /// GitHub answers with a redirect to blob storage on another host,
+    /// which the client follows without the token.
+    fn download_ci_artifact<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        artifact: &'a CiArtifact,
+        dest: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/actions/artifacts/{}/zip",
+                self.repo_url(full_name)?,
+                percent_encode(&artifact.id)
+            );
+            self.download(Request::get(url), token, dest).await
+        })
+    }
+
+    fn can_read_annotations(&self) -> bool {
+        true
+    }
+
+    /// Each job of a workflow run is a check run; its annotations hang off
+    /// that, at the job's `check_run_url`.
+    fn ci_annotations<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        run: u64,
+    ) -> BoxFuture<'a, Result<Vec<CiAnnotation>>> {
+        Box::pin(async move {
+            let repo = self.repo_url(full_name)?;
+            let url = format!("{repo}/actions/runs/{run}/jobs?per_page=100");
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let jobs: WorkflowJobs = self.parse(&response.body)?;
+            let mut annotations = Vec::new();
+            let mut asked = 0;
+            for job in jobs.jobs {
+                let Some(id) = job.id else { continue };
+                if run_state(&job.status, job.conclusion.as_deref()) != CheckState::Failure {
+                    continue;
+                }
+                // One request a failed job, so a large failed matrix stops
+                // here; the rest still have their logs.
+                if asked == MAX_ANNOTATED_JOBS {
+                    break;
+                }
+                asked += 1;
+                let check_run = job
+                    .check_run_url
+                    .as_deref()
+                    .and_then(|url| url.rsplit('/').next())
+                    .and_then(|id| id.parse::<u64>().ok())
+                    .unwrap_or(id);
+                let url = format!("{repo}/check-runs/{check_run}/annotations?per_page=100");
+                let response = self.send(Request::get(url), Some(token)).await?;
+                let list: Vec<AnnotationBody> = self.parse(&response.body)?;
+                annotations.extend(list.into_iter().map(|a| CiAnnotation {
+                    job: id.to_string(),
+                    path: a.path,
+                    start_line: a.start_line.unwrap_or(0),
+                    end_line: a.end_line.or(a.start_line).unwrap_or(0),
+                    level: match a.annotation_level.as_deref() {
+                        Some("failure") => AnnotationLevel::Failure,
+                        Some("warning") => AnnotationLevel::Warning,
+                        _ => AnnotationLevel::Notice,
+                    },
+                    title: a.title.filter(|t| !t.is_empty()),
+                    message: a.message.unwrap_or_default(),
+                }));
+            }
+            Ok(annotations)
         })
     }
 
@@ -2377,6 +2640,41 @@ struct WorkflowJob {
     status: String,
     conclusion: Option<String>,
     html_url: Option<String>,
+    /// `…/check-runs/{id}`: the check run the job reports as.
+    #[serde(default)]
+    check_run_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactList {
+    artifacts: Vec<ArtifactBody>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactBody {
+    id: u64,
+    name: String,
+    #[serde(default)]
+    size_in_bytes: Option<u64>,
+    #[serde(default)]
+    expired: bool,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AnnotationBody {
+    path: String,
+    #[serde(default)]
+    start_line: Option<u32>,
+    #[serde(default)]
+    end_line: Option<u32>,
+    #[serde(default)]
+    annotation_level: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 /// Whether a finished check run counts as failed.
