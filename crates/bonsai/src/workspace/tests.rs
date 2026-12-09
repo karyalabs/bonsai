@@ -2168,6 +2168,13 @@ mod hosted {
         let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
         view.update(cx, |view, cx| view.select(1, cx));
         cx.run_until_parked();
+        // Who can review is read as the menu opens.
+        assert_eq!(
+            view.read_with(cx, |view, _| view.candidates().cloned()),
+            None
+        );
+        view.update(cx, HostedView::load_reviewer_choices);
+        cx.run_until_parked();
         let choices = |cx: &mut gpui_kit::VisualTestContext| {
             view.read_with(cx, |view, _| {
                 let item = view.selected().unwrap();
@@ -2338,7 +2345,11 @@ mod hosted {
                 ("Core".to_owned(), ReviewState::Requested),
             ]
         );
-        // Core is asked already, so only Docs is offered.
+        // Core is asked already, so only Docs is offered, once the menu
+        // opens.
+        assert!(view.read_with(cx, |view, _| view.teams().is_none()));
+        view.update(cx, HostedView::load_reviewer_choices);
+        cx.run_until_parked();
         let teams = view.read_with(cx, |view, _| view.team_choices(view.selected().unwrap()));
         assert_eq!(
             teams,
@@ -3498,6 +3509,9 @@ mod hosted {
         });
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.can_assign()));
+        // Who can be assigned is read as the menu opens.
+        view.update(cx, HostedView::load_assignee_choices);
+        cx.run_until_parked();
         let choices = |cx: &mut gpui_kit::VisualTestContext| {
             view.read_with(cx, |view, _| {
                 view.assignee_choices(view.selected().unwrap())
@@ -3672,6 +3686,10 @@ mod hosted {
         view.update(cx, |view, cx| view.select(4, cx));
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.can_set_milestone()));
+        // The milestones are read as the menu opens.
+        assert!(view.read_with(cx, |view, _| view.milestones().is_none()));
+        view.update(cx, HostedView::load_milestone_choices);
+        cx.run_until_parked();
         let titles = |cx: &mut gpui_kit::VisualTestContext| {
             view.read_with(cx, |view, _| {
                 view.milestone_choices(view.selected().unwrap())

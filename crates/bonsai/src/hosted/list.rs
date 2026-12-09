@@ -26,11 +26,14 @@ use crate::{
 };
 
 use super::{
-    Availability, HostedEvent, HostedKind, HostedView, Item,
+    Availability, HostedEvent, HostedKind, HostedView, Item, Target,
     actions::ForkState,
     display::{comment_count, item_color, item_icon, state_icon, when},
     host_name,
 };
+
+/// A page of the list, and where the next one starts.
+type ListPage = (Vec<Item>, Option<String>);
 
 /// Whose pull requests or issues the list shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -279,6 +282,17 @@ impl HostedView {
             cx.notify();
             return;
         };
+        // The view's first list is the page the branch badges, or the
+        // commit composer, just read.
+        if first
+            && !replace
+            && self.listed_at.is_none()
+            && let Some((page, read_at)) = self.shared_page(&target, cx)
+        {
+            self.loading = false;
+            self.page_read(first, replace, quiet, Ok(page), read_at, cx);
+            return;
+        }
         let token = match self.accounts().token(&target.connected) {
             Some(token) => token,
             None if crate::http::replaying() => Secret::new(""),
@@ -314,55 +328,100 @@ impl HostedView {
                     return;
                 }
                 this.loading = false;
-                if first {
-                    this.listed(Instant::now());
-                }
-                match result {
-                    Ok((items, next)) => {
-                        let items: Vec<Item> = items;
-                        // A later page, or a newer first one, holds the
-                        // item kept listed: its row there takes over.
-                        if let Some(kept) = this.kept_shown
-                            && items.iter().any(|item| item.number == kept)
-                        {
-                            this.items.retain(|item| item.number != kept);
-                            this.kept_shown = None;
-                        }
-                        let shown = if replace {
-                            let shown = this.selected.and_then(|n| this.item(n).cloned());
-                            this.keep_only_found();
-                            this.kept_shown = None;
-                            shown
-                        } else {
-                            None
-                        };
-                        this.add_listed(items);
-                        // The item shown stays listed when the first page
-                        // no longer holds it (it was on a later page, or
-                        // was closed), so its detail and what is being
-                        // written there don't vanish.
-                        if let Some(shown) = shown
-                            && !this.items.iter().any(|item| item.number == shown.number)
-                        {
-                            this.kept_shown = Some(shown.number);
-                            this.add_listed(vec![shown]);
-                        }
-                        this.relist();
-                        this.next = next;
-                        if this.selected.is_none() {
-                            this.selected = this.items.first().map(|item| item.number);
-                        }
-                        this.seek(cx);
-                    }
-                    Err(bonsai_providers::Error::NotFound) if kind == HostedKind::Issues => {
-                        this.error = Some("This repository has no issue tracker.".into());
-                    }
-                    Err(_) if quiet && !this.items.is_empty() => {}
-                    Err(error) => this.error = Some(error.to_string().into()),
-                }
-                cx.notify();
+                this.page_read(first, replace, quiet, result, Instant::now(), cx);
             });
         }));
+        cx.notify();
+    }
+
+    /// The first page of the open pull requests as the branch badges read
+    /// it, or of the open issues as the commit composer read it, under a
+    /// minute ago for this repository and account, and when.
+    fn shared_page(&self, target: &Target, cx: &Context<Self>) -> Option<(ListPage, Instant)> {
+        if self.filter != StateFilter::Open {
+            return None;
+        }
+        let account = crate::global_inbox::feed_key(&target.connected);
+        match self.kind {
+            HostedKind::PullRequests => {
+                let (page, read_at) = self
+                    .branch_pull
+                    .as_ref()?
+                    .read(cx)
+                    .open_pulls(&target.full_name, &account)?;
+                let items = page.items.iter().cloned().map(Item::from).collect();
+                Some(((items, page.next.clone()), read_at))
+            }
+            HostedKind::Issues => {
+                let (page, read_at) = self
+                    .changes
+                    .as_ref()?
+                    .read(cx)
+                    .composer()?
+                    .read(cx)
+                    .open_issues(&target.full_name, &account)?;
+                let items = page.items.iter().cloned().map(Item::from).collect();
+                Some(((items, page.next.clone()), read_at))
+            }
+        }
+    }
+
+    /// A page of the list is in, or failed, as the host had it at
+    /// `read_at`.
+    fn page_read(
+        &mut self,
+        first: bool,
+        replace: bool,
+        quiet: bool,
+        result: Result<ListPage, bonsai_providers::Error>,
+        read_at: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        if first {
+            self.listed(read_at);
+        }
+        match result {
+            Ok((items, next)) => {
+                // A later page, or a newer first one, holds the item kept
+                // listed: its row there takes over.
+                if let Some(kept) = self.kept_shown
+                    && items.iter().any(|item| item.number == kept)
+                {
+                    self.items.retain(|item| item.number != kept);
+                    self.kept_shown = None;
+                }
+                let shown = if replace {
+                    let shown = self.selected.and_then(|n| self.item(n).cloned());
+                    self.keep_only_found();
+                    self.kept_shown = None;
+                    shown
+                } else {
+                    None
+                };
+                self.add_listed(items);
+                // The item shown stays listed when the first page no
+                // longer holds it (it was on a later page, or was
+                // closed), so its detail and what is being written there
+                // don't vanish.
+                if let Some(shown) = shown
+                    && !self.items.iter().any(|item| item.number == shown.number)
+                {
+                    self.kept_shown = Some(shown.number);
+                    self.add_listed(vec![shown]);
+                }
+                self.relist();
+                self.next = next;
+                if self.selected.is_none() {
+                    self.selected = self.items.first().map(|item| item.number);
+                }
+                self.seek(cx);
+            }
+            Err(bonsai_providers::Error::NotFound) if self.kind == HostedKind::Issues => {
+                self.error = Some("This repository has no issue tracker.".into());
+            }
+            Err(_) if quiet && !self.items.is_empty() => {}
+            Err(error) => self.error = Some(error.to_string().into()),
+        }
         cx.notify();
     }
 

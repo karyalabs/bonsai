@@ -45,8 +45,9 @@ impl HostedView {
     }
 
     /// Reads the selected pull request's changed files when they show, or
-    /// when `CODEOWNERS` needs them to say who should review; and, while
-    /// they show, its line comments, viewed files and your last review.
+    /// when its reviewer menu has opened and `CODEOWNERS` needs them to
+    /// say who should review; and, while they show, its line comments,
+    /// viewed files and your last review.
     pub(super) fn load_files(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.selected() else {
             return;
@@ -76,8 +77,10 @@ impl HostedView {
                 });
             }));
         }
-        // With code owners, the files also say who should review.
-        let owned = self.code_owners.as_ref().is_some_and(|o| !o.is_empty());
+        // With code owners, the files also say who should review, which
+        // the reviewer menu shows once it has been opened here.
+        let owned = self.owners_wanted == Some(number)
+            && self.code_owners.as_ref().is_some_and(|o| !o.is_empty());
         let showing = self.section == DetailSection::Files;
         if !showing && !owned {
             return;

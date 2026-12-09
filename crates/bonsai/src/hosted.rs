@@ -6,20 +6,22 @@
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bonsai_git::{CodeOwners, MergePreview, Snapshot};
 use bonsai_keychain::{Secret, TokenStore};
 use bonsai_providers::{
     HttpClient, Issue, ItemKind, ItemState, Label, LineComment, LineTarget, MergeMethod, Milestone,
-    Person, Provider, ProviderKind, PullRequest, Reviewer, ReviewerStatus, StateFilter,
+    Page, Person, Provider, ProviderKind, PullRequest, Reviewer, ReviewerStatus, StateFilter,
     TimelineEvent, Verdict, hosted_repository,
 };
 use gpui_kit::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task, px};
 
 use crate::{
     accounts::{Accounts, Connected, account_provider},
+    branch_pull::BranchPull,
+    changes::ChangesView,
     pending_comments::{HeldComment, Unsent},
     repository::{RepositoryEvent, RepositoryModel},
     review_progress::ReviewProgress,
@@ -252,6 +254,48 @@ pub fn read_account(snapshot: Option<&Snapshot>, env: &HostedEnv) -> Option<Stri
     }
 }
 
+/// The first page of a repository's open pull requests or issues, as an
+/// account last read it: a view opening within a minute shows it rather
+/// than ask for it again.
+pub struct OpenPage<T> {
+    full_name: String,
+    /// The account that read it, as [`read_account`] names it.
+    account: String,
+    read_at: Instant,
+    page: Page<T>,
+}
+
+impl<T> OpenPage<T> {
+    /// How long a page read for something else is shown rather than read
+    /// again.
+    const FRESH: Duration = Duration::from_secs(60);
+
+    #[must_use]
+    pub fn new(full_name: String, account: String, read_at: Instant, page: Page<T>) -> Self {
+        Self {
+            full_name,
+            account,
+            read_at,
+            page,
+        }
+    }
+
+    /// The page and when it was read, when `account` read it for
+    /// `full_name` under a minute ago.
+    #[must_use]
+    pub fn get(&self, full_name: &str, account: &str) -> Option<(&Page<T>, Instant)> {
+        self.get_at(full_name, account, Instant::now())
+    }
+
+    /// [`Self::get`], as of `now`.
+    fn get_at(&self, full_name: &str, account: &str, now: Instant) -> Option<(&Page<T>, Instant)> {
+        (self.full_name == full_name
+            && self.account == account
+            && now.saturating_duration_since(self.read_at) < Self::FRESH)
+            .then_some((&self.page, self.read_at))
+    }
+}
+
 /// Whether the repository has a remote on a host Bonsai reads, with an
 /// account for it or not.
 #[must_use]
@@ -438,6 +482,9 @@ pub struct HostedView {
     code_owners_reads: u64,
     /// The count `code_owners` was read, or is being read, for.
     code_owners_for: Option<u64>,
+    /// The pull request whose reviewer menu last opened: its changed
+    /// files are read for `CODEOWNERS` to say who should review.
+    owners_wanted: Option<u64>,
     /// Counts clicks on a pull request's commits, so only the newest one
     /// opens, and only while its pull request's commits are still shown.
     opening_commit: u64,
@@ -525,6 +572,8 @@ pub struct HostedView {
     composer: Option<Entity<TextareaState>>,
     /// The box around it that offers people for `@` and items for `#`.
     comment_box: Option<Entity<ComposerState>>,
+    /// What follows the `@` the comment's caret is in, while it is.
+    mention_query: Option<SharedString>,
     /// The item whose comment the composer holds, and the unsent comments
     /// of the others, so a draft stays with the item it was written for.
     composer_for: Option<u64>,
@@ -640,6 +689,12 @@ pub struct HostedView {
     replies_menu: Entity<MenuState>,
     /// Searching the host from the filter.
     host_search: search::HostSearch,
+    /// The repository's branch badges, which read the open pull requests
+    /// too: the list first opens on a page they read under a minute ago.
+    branch_pull: Option<Entity<BranchPull>>,
+    /// The repository's Changes, whose commit composer reads the open
+    /// issues for Close an Issue: the list first opens on that page too.
+    changes: Option<Entity<ChangesView>>,
 }
 
 impl EventEmitter<HostedEvent> for HostedView {}
@@ -656,6 +711,41 @@ impl HostedView {
         let assignees_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let milestone_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let base_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
+        // What a menu offers is read when it first opens, and kept. Only
+        // as it opens: a read that failed isn't tried again while it shows.
+        cx.observe(&reviewers_menu, {
+            let mut was_open = false;
+            move |this: &mut Self, menu, cx| {
+                let open = menu.read(cx).is_open();
+                if open && !was_open {
+                    this.load_reviewer_choices(cx);
+                }
+                was_open = open;
+            }
+        })
+        .detach();
+        cx.observe(&assignees_menu, {
+            let mut was_open = false;
+            move |this: &mut Self, menu, cx| {
+                let open = menu.read(cx).is_open();
+                if open && !was_open {
+                    this.load_assignee_choices(cx);
+                }
+                was_open = open;
+            }
+        })
+        .detach();
+        cx.observe(&milestone_menu, {
+            let mut was_open = false;
+            move |this: &mut Self, menu, cx| {
+                let open = menu.read(cx).is_open();
+                if open && !was_open {
+                    this.load_milestone_choices(cx);
+                }
+                was_open = open;
+            }
+        })
+        .detach();
         // A comment still being written is kept as the view or the app
         // goes, without waiting for typing to pause.
         cx.on_release(|this: &mut Self, cx| this.keep_written(cx))
@@ -723,6 +813,7 @@ impl HostedView {
             code_owners: None,
             code_owners_reads: 0,
             code_owners_for: None,
+            owners_wanted: None,
             opening_commit: 0,
             checks: std::collections::HashMap::new(),
             readiness: std::collections::HashMap::new(),
@@ -761,6 +852,7 @@ impl HostedView {
             action_error: None,
             composer: None,
             comment_box: None,
+            mention_query: None,
             composer_for: None,
             unsent: std::collections::HashMap::new(),
             attaching: std::collections::HashMap::new(),
@@ -814,7 +906,21 @@ impl HostedView {
             saved_replies,
             replies_menu,
             host_search: search::HostSearch::default(),
+            branch_pull: None,
+            changes: None,
         }
+    }
+
+    /// Has the list of pull requests first open on the page the branch
+    /// badges read, when that was under a minute ago.
+    pub fn set_branch_pull(&mut self, branch_pull: Entity<BranchPull>) {
+        self.branch_pull = Some(branch_pull);
+    }
+
+    /// Has the list of issues first open on the page the commit composer
+    /// read for Close an Issue, when that was under a minute ago.
+    pub fn set_changes(&mut self, changes: Entity<ChangesView>) {
+        self.changes = Some(changes);
     }
 
     #[must_use]
@@ -913,8 +1019,16 @@ impl HostedView {
             self.files_head.clear();
             self.line_comments.clear();
             self.file_facts.clear();
-            // Another repository has its own.
+            // Another repository has its own, and another account may
+            // see others; a read still out for the old one is dropped.
             self.forget_code_owners();
+            self.candidates = None;
+            self.teams = None;
+            self.milestones = None;
+            self.owners_wanted = None;
+            self.reviewers_menu_for = None;
+            self.assignees_menu_for = None;
+            self.milestone_menu_for = None;
             self.commits.clear();
             self.checks.clear();
             self.load_unsent(cx);
@@ -1164,5 +1278,38 @@ mod tests {
         };
         assert_eq!(target.connected, cloud);
         assert_eq!(target.full_name, "fabrikam/Fiber/app");
+    }
+
+    #[test]
+    fn a_kept_open_page_is_for_its_repository_and_account_for_a_minute() {
+        let read_at = Instant::now();
+        let kept = OpenPage::new(
+            "ada/engine".into(),
+            "github.com/ada".into(),
+            read_at,
+            Page {
+                items: vec![1_u64, 2],
+                next: None,
+            },
+        );
+        let (page, at) = kept
+            .get_at("ada/engine", "github.com/ada", read_at)
+            .expect("just read");
+        assert_eq!(page.items, [1, 2]);
+        assert_eq!(at, read_at);
+        let later = read_at + Duration::from_secs(59);
+        assert!(kept.get_at("ada/engine", "github.com/ada", later).is_some());
+        // Another repository, or another account.
+        assert!(
+            kept.get_at("ada/other", "github.com/ada", read_at)
+                .is_none()
+        );
+        assert!(
+            kept.get_at("ada/engine", "github.com/grace", read_at)
+                .is_none()
+        );
+        // Over a minute old.
+        let old = read_at + Duration::from_secs(61);
+        assert!(kept.get_at("ada/engine", "github.com/ada", old).is_none());
     }
 }

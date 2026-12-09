@@ -122,6 +122,27 @@ in the same list (the repository's menus are already read), with a
 | Reload it, nothing changed (GitHub) | 9 full answers | 6 answers of 304 Not Modified |
 | Reload it, nothing changed (GitLab) | 8 full answers | 7 answers of 304 |
 
+A second pass the same day, counted by the same test (which now also
+counts what showing Pull Requests itself asks for, the repository already
+open):
+
+| What | Before | After |
+|---|---|---|
+| Show Pull Requests, GitHub (the list and its first pull request) | 13, 1 of them a 304 | 8 |
+| Show Pull Requests, GitLab | 12, 1 of them a 304 | 8 |
+| Open a GitHub pull request | 8 | 7 |
+| Open a GitLab merge request | 9, 1 of them a 304 | 8, 1 of them a 304 |
+| Reload it, nothing changed (GitHub) | 6 answers of 304 | 5 |
+| Reload it, nothing changed (GitLab) | 7 answers of 304 | 6 |
+
+A third pass, the same test counting what showing Issues asks for (the
+list and its first issue, the repository already open):
+
+| What | Before | After |
+|---|---|---|
+| Show Issues, GitHub | 3, 1 of them a 304 | 2 |
+| Show Issues, GitLab | 5, 1 of them a 304 | 4 |
+
 - **GETs are conditional.** `ConditionalClient` (bonsai-providers) keeps
   each answer that carries an `ETag` or `Last-Modified` and asks again
   with `If-None-Match`, or `If-Modified-Since` where there is no `ETag`
@@ -145,6 +166,27 @@ in the same list (the repository's menus are already read), with a
 - **A load's requests go at once**: GitHub's check runs and statuses, and
   who's asked and who reviewed; GitLab's merge request and approvals, and
   its three event lists.
+- **The list is read once.** The branch badges read the open pull
+  requests when the repository opens; Pull Requests then asked for the same
+  page again. Its first list is now that page when the badges read it
+  under a minute ago (the age at which coming back to the window reads
+  the list again, counted from the badges' read) and no newer read of
+  theirs has started. Reload, another filter and every later read ask the
+  host. Issues does the same with the open issues the commit composer
+  reads for Close an Issue when the repository opens (and after each
+  commit): the same request, so the same page.
+- **Menus read what they offer as they open.** Who can review or be
+  assigned, the teams and the milestones were read with the first pull
+  request or issue shown; each is now read when its menu first opens (the
+  people also when `@` is typed in a comment), and kept for the
+  repository. A read that failed is tried again the next time the menu
+  opens. Where the host gives names with the people (not GitHub), they
+  are still read with an item whose assignees have no name yet, so its
+  assignees read as before.
+- **The files for `CODEOWNERS` wait for the reviewer menu.** They put code
+  owners first in that menu and nowhere else, so they are read when it
+  opens on a pull request (or when Files shows), not with each pull
+  request.
 
 ## Known limits
 

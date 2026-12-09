@@ -11,12 +11,12 @@ use std::{
 };
 
 use bonsai_git::Head;
-use bonsai_providers::{CheckState, CiRun, ItemQuery, ItemState, PullRequest, StateFilter};
+use bonsai_providers::{CheckState, CiRun, ItemQuery, ItemState, Page, PullRequest, StateFilter};
 use gpui_kit::{Context, Entity, Subscription, Task};
 
 use crate::{
     ci_notify::{self, CiTarget, CiWatch, Reading, Wants},
-    hosted::{HostedEnv, checks_summary, read_session},
+    hosted::{HostedEnv, OpenPage, checks_summary, read_account, read_session},
     repository::{RepositoryEvent, RepositoryModel},
 };
 
@@ -51,6 +51,9 @@ pub struct BranchPull {
     branch: Option<String>,
     found: Option<BranchPullRequest>,
     read_at: Option<Instant>,
+    /// The page the badges were last read from, until the next read
+    /// starts: Pull Requests opens on it rather than ask for it again.
+    open_pulls: Option<OpenPage<PullRequest>>,
     task: Option<Task<()>>,
     /// The CI seen on heads pushed from here, for notifications.
     ci: CiWatch,
@@ -95,6 +98,7 @@ impl BranchPull {
             branch: None,
             found: None,
             read_at: None,
+            open_pulls: None,
             task: None,
             ci: CiWatch::default(),
             watch_task: None,
@@ -118,6 +122,18 @@ impl BranchPull {
     #[must_use]
     pub fn found(&self) -> Option<&BranchPullRequest> {
         self.found.as_ref()
+    }
+
+    /// The first page of `full_name`'s open pull requests as `account`
+    /// read it for the badges, and when: only while it is the newest read
+    /// (none has started since) and under a minute old.
+    #[must_use]
+    pub fn open_pulls(
+        &self,
+        full_name: &str,
+        account: &str,
+    ) -> Option<(&Page<PullRequest>, Instant)> {
+        self.open_pulls.as_ref()?.get(full_name, account)
     }
 
     /// Reads the pull request again when the branch changed, when `force`
@@ -149,6 +165,9 @@ impl BranchPull {
             return;
         };
         self.read_at = Some(Instant::now());
+        // A read is asked for because the page may have changed.
+        self.open_pulls = None;
+        let account = read_account(self.model.read(cx).snapshot(), &env);
         let root = self.model.read(cx).repository().root().to_path_buf();
         let push = ci_notify::latest_push(&root, &branch);
         let settings = crate::settings::get(cx);
@@ -194,6 +213,7 @@ impl BranchPull {
                 });
                 return;
             };
+            let read_at = Instant::now();
             let badges: HashMap<String, PullBadge> = page
                 .items
                 .iter()
@@ -249,6 +269,8 @@ impl BranchPull {
                 this.task = None;
                 this.tell_ci(push.as_ref(), ci, &full_name, wants, cx);
                 this.badges = badges;
+                this.open_pulls =
+                    account.map(|account| OpenPage::new(full_name, account, read_at, page));
                 cx.notify();
                 if this.branch.as_deref() == Some(branch.as_str()) {
                     this.found = found;

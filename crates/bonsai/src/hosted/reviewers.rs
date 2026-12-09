@@ -178,10 +178,12 @@ impl HostedView {
         self.teams.as_ref()
     }
 
-    /// Reads the teams that can review, with the people, where the host
-    /// asks teams.
+    /// Reads the teams that can review, once for the repository, where
+    /// the host asks teams; a read that failed is tried again.
     pub(super) fn load_teams(&mut self, cx: &mut Context<Self>) {
-        if self.teams.is_some() || self.selected().is_none_or(|item| item.pull.is_none()) {
+        if matches!(self.teams, Some(Teams::Loading | Teams::Loaded(_)))
+            || self.selected().is_none_or(|item| item.pull.is_none())
+        {
             return;
         }
         let Ok((target, api, provider)) = self.session() else {
@@ -194,6 +196,9 @@ impl HostedView {
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.reviewer_teams(&api, &target.full_name).await;
             let _ = this.update(cx, |this, cx| {
+                if this.target() != Some(&target) {
+                    return;
+                }
                 this.teams = Some(match result {
                     Ok(teams) => Teams::Loaded(teams),
                     Err(error) => Teams::Failed(error.to_string().into()),
@@ -202,6 +207,9 @@ impl HostedView {
                 cx.notify();
             });
         }));
+        // The menu says they're loading.
+        self.reviewers_menu_for = None;
+        cx.notify();
     }
 
     /// The teams that can still be asked to review `item`.
