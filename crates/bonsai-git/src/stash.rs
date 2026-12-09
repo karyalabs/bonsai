@@ -87,6 +87,111 @@ impl Repository {
         }
     }
 
+    /// Stashes some lines of the unstaged changes as a stash of their own,
+    /// and takes them out of the work tree. `stage` is the lines as a patch
+    /// onto the index (as staging them would apply it), `discard` the same
+    /// lines as discarding them from the work tree would reverse-apply it.
+    /// The stash is built on the last commit when the lines apply there,
+    /// so applying it later brings back just these lines; otherwise on the
+    /// staged version, as `git stash` would.
+    ///
+    /// # Errors
+    /// When there is no commit yet, the lines don't apply, or Git fails.
+    /// Nothing changes then.
+    pub fn stash_lines(&self, message: &str, stage: &str, discard: &str) -> Result<()> {
+        let git = self.git();
+        let run = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .run(&git.command(args).cwd(self.root()))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        let head = run(&["rev-parse", "--verify", "-q", "HEAD"])
+            .map_err(|_| Error::Refused("Make a first commit before stashing lines.".to_owned()))?;
+        let branch = run(&["symbolic-ref", "-q", "--short", "HEAD"])
+            .unwrap_or_else(|_| "(no branch)".to_owned());
+        let subject = run(&["log", "-1", "--format=%h %s", "HEAD"])?;
+        let index = self
+            .git_dir()
+            .join(format!("bonsai-stash-lines-{}.index", std::process::id()));
+        let with_lines = |base: &str| -> Result<String> {
+            let scratch = |command: crate::GitCommand| {
+                git.run(
+                    &command
+                        .cwd(self.root())
+                        .env("GIT_INDEX_FILE", index.as_os_str()),
+                )
+            };
+            scratch(git.command(["read-tree", base]))?;
+            scratch(
+                git.command(["apply", "--cached", "--whitespace=nowarn", "--recount", "-"])
+                    .stdin(stage.as_bytes().to_vec()),
+            )?;
+            Ok(scratch(git.command(["write-tree"]))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        let head_tree = run(&["rev-parse", "HEAD^{tree}"])?;
+        let built = match with_lines(&head_tree) {
+            Ok(tree) => Ok((head_tree.clone(), tree)),
+            Err(_) => run(&["write-tree"]).and_then(|staged| {
+                let tree = with_lines(&staged)?;
+                Ok((staged, tree))
+            }),
+        };
+        let _ = std::fs::remove_file(&index);
+        let (index_tree, work_tree) = built.map_err(|_| {
+            Error::Refused(
+                "Those lines don't match the file any more. Refresh and try again.".to_owned(),
+            )
+        })?;
+        let index_commit = run(&[
+            "commit-tree",
+            &index_tree,
+            "-p",
+            &head,
+            "-m",
+            &format!("index on {branch}: {subject}"),
+        ])?;
+        let title = if message.trim().is_empty() {
+            format!("WIP on {branch}: {subject}")
+        } else {
+            format!("On {branch}: {}", message.trim())
+        };
+        let stash = run(&[
+            "commit-tree",
+            &work_tree,
+            "-p",
+            &head,
+            "-p",
+            &index_commit,
+            "-m",
+            &title,
+        ])?;
+        run(&["stash", "store", "-m", &title, &stash])?;
+        let removed = git.run(
+            &git.command([
+                "apply",
+                "--reverse",
+                "--whitespace=nowarn",
+                "--recount",
+                "-",
+            ])
+            .cwd(self.work_tree()?)
+            .stdin(discard.as_bytes().to_vec()),
+        );
+        if let Err(error) = removed {
+            // Keep the work tree and the stash list as they were.
+            if run(&["rev-parse", "stash@{0}"]).is_ok_and(|top| top == stash) {
+                let _ = run(&["stash", "drop", "-q", "stash@{0}"]);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Stashes uncommitted changes with a message (Git writes one when it
     /// is empty), including untracked files when asked.
     pub fn stash_save(&self, message: &str, include_untracked: bool) -> Result<()> {

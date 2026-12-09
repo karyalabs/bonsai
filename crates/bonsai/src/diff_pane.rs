@@ -1251,6 +1251,7 @@ impl DiffPane {
         let mut actions = match self.target {
             Some(DiffTarget::Unstaged(_)) => vec![
                 DiffAction::new("stage", "Stage Lines").icon(LucideIcon::Plus),
+                DiffAction::new("stash", "Stash Lines").icon(LucideIcon::Archive),
                 DiffAction::new("discard", "Discard Lines…")
                     .icon(LucideIcon::Undo2)
                     .destructive(true),
@@ -1350,6 +1351,10 @@ impl DiffPane {
                 }
             }
             cx.notify();
+            return;
+        }
+        if intent.action.as_ref() == "stash" {
+            self.stash_lines(range, cx);
             return;
         }
         let mode = match intent.action.as_ref() {
@@ -1458,6 +1463,34 @@ impl DiffPane {
     /// revert of just those lines would, or with [`ApplyMode::Apply`] brings
     /// them in, as a cherry-pick of them would. The file is saved first, so
     /// ⌘Z puts it back.
+    /// Stashes the selected unstaged lines on their own and takes them out
+    /// of the file.
+    fn stash_lines(&mut self, range: &DiffLineRange, cx: &mut Context<Self>) {
+        let (Some(stage), Some(discard)) = (
+            self.partial(range, ApplyMode::Stage),
+            self.partial(range, ApplyMode::Discard),
+        ) else {
+            self.error = Some("Select at least one added or removed line.".into());
+            cx.notify();
+            return;
+        };
+        self.error = None;
+        let path = PathBuf::from(range.path().as_ref());
+        let file = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let message = format!("Lines from {file}");
+        // Undo pops the new stash, which puts the lines back.
+        self.model.update(cx, |model, cx| {
+            model.run(
+                "Stash lines",
+                move |repository| repository.stash_lines(&message, &stage, &discard),
+                cx,
+            );
+        });
+    }
+
     /// Whether the shown commit is on the current branch and has one
     /// parent, so lines can be taken out of it by rewriting the branch.
     fn commit_on_current_branch(&self, cx: &gpui_kit::App) -> bool {
@@ -3788,7 +3821,11 @@ index 0000000..2222222
         assert_eq!(searched.borrow().as_deref(), Some("code:Y"));
 
         pane.update_in(cx, |pane, window, cx| {
-            assert_eq!(pane.line_actions().len(), 3);
+            assert_eq!(
+                pane.line_actions().len(),
+                4,
+                "Stage, Stash, Discard and Find"
+            );
             assert_eq!(pane.hunks().len(), 1, "X and Y share a hunk");
             assert!(pane.hunk_action().is_some());
             pane.act(&intent("stage", 2), window, cx);

@@ -270,3 +270,60 @@ fn a_failed_staged_only_stash_leaves_nothing_behind() {
             .is_err()
     );
 }
+
+#[test]
+fn stashes_chosen_lines_and_brings_back_only_them() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    let lines = |changed: &[usize]| -> String {
+        (1..=12)
+            .map(|n| {
+                if changed.contains(&n) {
+                    format!("L{n}\n")
+                } else {
+                    format!("l{n}\n")
+                }
+            })
+            .collect()
+    };
+    commit(root, "long.txt", &lines(&[]), "long");
+    // Line 11 staged, lines 2 and 11 in the work tree.
+    std::fs::write(root.join("long.txt"), lines(&[11])).unwrap();
+    run(root, &["add", "long.txt"]);
+    std::fs::write(root.join("long.txt"), lines(&[2, 11])).unwrap();
+    let unstaged = run(root, &["diff", "--", "long.txt"]);
+    assert!(
+        !unstaged.contains("@@ -8"),
+        "only line 2 is unstaged: {unstaged}"
+    );
+
+    repository
+        .stash_lines("just line 2", &unstaged, &unstaged)
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(root.join("long.txt")).unwrap(),
+        lines(&[11])
+    );
+    assert_eq!(
+        status(root),
+        "M  long.txt\n",
+        "the staged line stays staged"
+    );
+    assert_eq!(
+        run(root, &["stash", "list", "--format=%gs"]),
+        "On main: just line 2\n"
+    );
+    let stashed = run(root, &["stash", "show", "-p", "stash@{0}"]);
+    assert!(
+        stashed.contains("+L2") && !stashed.contains("L11"),
+        "{stashed}"
+    );
+
+    run(root, &["commit", "-qm", "line 11"]);
+    run(root, &["stash", "pop", "-q"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("long.txt")).unwrap(),
+        lines(&[2, 11])
+    );
+}
