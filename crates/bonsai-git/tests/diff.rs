@@ -467,3 +467,42 @@ fn leaves_out_new_files_whose_every_change_is_hidden() {
         "{error}"
     );
 }
+
+#[test]
+fn names_files_shown_through_a_text_converter_and_can_show_them_raw() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.bin diff=hexy\n").unwrap();
+    std::fs::write(root.join("f.bin"), b"A\0\x01one\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "plain\n").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "Add"]);
+    std::fs::write(root.join("f.bin"), b"A\0\x01two\n").unwrap();
+    let paths = [PathBuf::from("f.bin"), PathBuf::from("notes.txt")];
+
+    // An attribute alone converts nothing.
+    assert_eq!(repository.text_converters(&paths).unwrap(), []);
+    run(root, &["config", "diff.hexy.textconv", "od -c"]);
+    assert_eq!(
+        repository.text_converters(&paths).unwrap(),
+        [(PathBuf::from("f.bin"), "hexy".to_owned())]
+    );
+
+    let target = DiffTarget::Unstaged(vec![PathBuf::from("f.bin")]);
+    assert!(patch(&repository, &target).contains("t   w   o"));
+    let raw = match repository
+        .diff(
+            &target,
+            DiffOptions {
+                no_textconv: true,
+                ..DiffOptions::default()
+            },
+        )
+        .unwrap()
+    {
+        DiffOutput::Patch(patch) => patch,
+        DiffOutput::TooLarge { .. } => unreachable!(),
+    };
+    assert!(raw.contains("GIT binary patch"), "{raw}");
+}

@@ -293,6 +293,11 @@ pub struct DiffPane {
     /// Whether the person asked to see the lines of an ending-only change,
     /// kept until another target is shown.
     show_ending_lines: bool,
+    /// Files shown converted to text by a `textconv` driver, with its
+    /// name: their lines can't be applied back.
+    converted: Vec<(PathBuf, String)>,
+    /// Shows converted files as stored instead.
+    show_raw: bool,
     /// The commits a submodule moved across, instead of its one-line patch.
     submodule: Option<SubmoduleMove>,
     /// A Git LFS file's pointers, instead of their text.
@@ -461,6 +466,8 @@ impl DiffPane {
             mode_change: None,
             endings_only: None,
             show_ending_lines: false,
+            converted: Vec::new(),
+            show_raw: false,
             submodule: None,
             lfs: None,
             wrap: false,
@@ -744,6 +751,7 @@ impl DiffPane {
         // The old stash's time would show under the new one until it loads.
         self.stash_time = None;
         self.show_ending_lines = false;
+        self.show_raw = false;
         self.target = target;
         self.title = title;
         self.rebuild_more(cx);
@@ -783,6 +791,7 @@ impl DiffPane {
             remerge: self.remerge,
             ignore_blank_lines: self.hide_blank,
             ignore_matching: self.hide_pattern.clone(),
+            no_textconv: self.show_raw,
             max_bytes: if any_size {
                 None
             } else {
@@ -834,7 +843,34 @@ impl DiffPane {
                         } else {
                             Vec::new()
                         };
-                        (files, patch, (preview, submodule, lfs, hunks, moved))
+                        // Git converts each side by its own path.
+                        let mut paths: Vec<PathBuf> = Vec::new();
+                        for file in &files {
+                            let new = PathBuf::from(file.path().as_ref());
+                            let old = file.original_path().map(|p| PathBuf::from(p.as_ref()));
+                            for path in std::iter::once(new).chain(old) {
+                                if !paths.contains(&path) {
+                                    paths.push(path);
+                                }
+                            }
+                        }
+                        // Unsure means converted: a converted patch can't
+                        // be applied back.
+                        let converted =
+                            preview_repository
+                                .text_converters(&paths)
+                                .unwrap_or_else(|_| {
+                                    paths
+                                        .iter()
+                                        .take(1)
+                                        .map(|path| (path.clone(), "an unknown driver".to_owned()))
+                                        .collect()
+                                });
+                        (
+                            files,
+                            patch,
+                            (preview, submodule, lfs, hunks, moved, converted),
+                        )
                     })
                 })
         });
@@ -856,13 +892,15 @@ impl DiffPane {
                 this.lfs = None;
                 this.mode_change = None;
                 this.endings_only = None;
+                this.converted = Vec::new();
                 this.status = match result {
                     Ok(Ok((files, _, _))) if files.is_empty() => {
                         this.state
                             .update(cx, |state, cx| state.set_files(Vec::new(), cx));
                         PaneStatus::Empty
                     }
-                    Ok(Ok((files, patch, (preview, submodule, lfs, hunks, moved)))) => {
+                    Ok(Ok((files, patch, (preview, submodule, lfs, hunks, moved, converted)))) => {
+                        this.converted = converted;
                         this.hunks = hunks;
                         this.moved = Arc::new(moved);
                         this.patch = Some(patch);
@@ -1272,7 +1310,36 @@ impl DiffPane {
     /// Whether some changes are left out, so the patch on screen can't be
     /// applied back line by line.
     fn hides_changes(&self) -> bool {
-        self.whitespace != Whitespace::Show || self.hide_blank || self.hide_pattern.is_some()
+        self.whitespace != Whitespace::Show
+            || self.hide_blank
+            || self.hide_pattern.is_some()
+            || (!self.converted.is_empty() && !self.show_raw)
+    }
+
+    /// Shows converted files as stored, or converted again.
+    pub fn set_show_raw(&mut self, raw: bool, cx: &mut Context<Self>) {
+        self.show_raw = raw;
+        self.load(false, cx);
+        cx.notify();
+    }
+
+    /// The strip about a text converter: what it does to the diff.
+    fn converted_text(&self) -> Option<String> {
+        let ((path, driver), more) = self.converted.split_first()?;
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        Some(match (self.show_raw, more.len()) {
+            (false, 0) => format!(
+                "{name} is shown converted to text by \u{201c}{driver}\u{201d}, so its lines can't be staged or applied."
+            ),
+            (false, n) => format!(
+                "{name} and {n} more are shown converted to text by their diff drivers, so no lines in this diff can be staged or applied."
+            ),
+            (true, 0) => format!("Showing {name} as stored, without \u{201c}{driver}\u{201d}."),
+            (true, _) => "Showing files as stored, without their diff drivers.".to_owned(),
+        })
     }
 
     /// What is left out of the diff, such as "Whitespace changes".
@@ -3593,6 +3660,43 @@ impl Render for DiffPane {
                     )
                 },
             )
+            .when_some(
+                self.converted_text()
+                    .filter(|_| matches!(self.status, PaneStatus::Ready)),
+                |this, text| {
+                    let raw = self.show_raw;
+                    this.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_sm()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::FileType)
+                                    .size(px(14.))
+                                    .flex_none()
+                                    .text_color(c.muted_foreground),
+                            )
+                            .child(div().flex_1().min_w_0().child(text))
+                            .child(
+                                Button::new("diff.textconv")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label(if raw {
+                                        "Show Converted"
+                                    } else {
+                                        "Show as Stored"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_show_raw(!raw, cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(
                     div()
@@ -4034,6 +4138,52 @@ index 0000000..2222222
                 crate::settings::get(cx).diff_algorithm,
                 bonsai_git::DiffAlgorithm::Patience,
                 "remembered for every diff"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn converted_files_offer_no_line_actions_until_shown_as_stored(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin diff=hexy\n").unwrap();
+        std::fs::write(dir.path().join("f.bin"), b"A\0\x01one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        run(&["config", "diff.hexy.textconv", "od -c"]);
+        std::fs::write(dir.path().join("f.bin"), b"A\0\x01two\n").unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["f.bin".into()])),
+                "f.bin".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.converted.len(), 1, "{:?}", pane.converted);
+            assert_eq!(pane.line_actions().len(), 0);
+            assert!(pane.hunk_action().is_none());
+            assert!(pane.converted_text().unwrap().contains("hexy"));
+        });
+
+        pane.update(cx, |pane, cx| pane.set_show_raw(true, cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.patch.as_deref().unwrap().contains("GIT binary patch"));
+            assert!(
+                pane.converted_text()
+                    .unwrap()
+                    .starts_with("Showing f.bin as stored")
             );
         });
     }

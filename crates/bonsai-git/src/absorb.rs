@@ -190,6 +190,9 @@ impl Repository {
             "-U0",
             "--no-color",
             "--no-ext-diff",
+            // Line numbers of the stored bytes, which get rewritten, not
+            // of a text converter's output.
+            "--no-textconv",
             "--no-renames",
             // A submodule as one `Subproject commit` change, which
             // `parse_hunks` skips, not the diff of its files that
@@ -208,6 +211,7 @@ impl Repository {
                 let blame = self.run_text(&[
                     "blame",
                     "--porcelain",
+                    "--no-textconv",
                     "-L",
                     &range,
                     "HEAD",
