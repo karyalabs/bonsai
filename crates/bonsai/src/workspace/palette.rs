@@ -162,7 +162,7 @@ pub fn command_icon(id: &str) -> Option<LucideIcon> {
         "repository.switch-branch" => LucideIcon::GitBranch,
         "repository.new-branch" => LucideIcon::GitBranchPlus,
         "repository.copy-path" => LucideIcon::Copy,
-        "file.clear-recents" => LucideIcon::Trash2,
+        "file.clear-recents" => LucideIcon::Trash,
         "app.settings" => LucideIcon::Settings,
         "app.about" | "help.release-notes" => LucideIcon::Sparkles,
         "app.check-updates" => LucideIcon::CircleArrowDown,

@@ -814,14 +814,18 @@ impl AccountsSheet {
             Some(Status::Expired) => (
                 "Token expired".to_owned(),
                 c.destructive,
-                LucideIcon::CircleAlert,
+                LucideIcon::CircleExclamationPoint,
             ),
             Some(Status::Missing) => (
                 "Token missing".to_owned(),
                 c.destructive,
-                LucideIcon::CircleAlert,
+                LucideIcon::CircleExclamationPoint,
             ),
-            Some(Status::Unreachable(e)) => (e.to_string(), c.warning, LucideIcon::TriangleAlert),
+            Some(Status::Unreachable(e)) => (
+                e.to_string(),
+                c.warning,
+                LucideIcon::TriangleExclamationPoint,
+            ),
             Some(Status::Checking) | None => (
                 "Checking…".to_owned(),
                 c.muted_foreground,
@@ -1511,7 +1515,7 @@ impl AccountsSheet {
                         .text_xs()
                         .text_color(c.destructive)
                         .child(
-                            lucide(LucideIcon::CircleAlert)
+                            lucide(LucideIcon::CircleExclamationPoint)
                                 .size(px(12.))
                                 .text_color(c.destructive),
                         )

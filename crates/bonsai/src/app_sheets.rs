@@ -187,7 +187,7 @@ fn update(updater: &gpui_kit::Entity<Updater>, close: Close, cx: &mut App) -> gp
             .max_w(px(460.))
             .child(heading(
                 if matches!(status, Status::Failed(_)) {
-                    LucideIcon::CircleAlert
+                    LucideIcon::CircleExclamationPoint
                 } else {
                     LucideIcon::BadgeCheck
                 },
@@ -319,7 +319,7 @@ fn update(updater: &gpui_kit::Entity<Updater>, close: Close, cx: &mut App) -> gp
                     .text_color(color.unwrap_or(c.muted_foreground))
                     .child(
                         lucide(if color.is_some() {
-                            LucideIcon::CircleAlert
+                            LucideIcon::CircleExclamationPoint
                         } else {
                             LucideIcon::ShieldCheck
                         })

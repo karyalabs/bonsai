@@ -431,7 +431,7 @@ impl SyncBar {
                 push.push(MenuItem::separator());
                 push.push(
                     MenuItem::new("sync.push.force", "Force Push with Lease…")
-                        .icon(LucideIcon::TriangleAlert)
+                        .icon(LucideIcon::TriangleExclamationPoint)
                         .on_click(with(&this, |bar, window, cx| {
                             bar.confirm_force_push(window, cx);
                         })),

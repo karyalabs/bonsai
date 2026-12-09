@@ -451,7 +451,7 @@ impl ConflictView {
                         lucide(if resolution.is_some() {
                             LucideIcon::CircleCheck
                         } else {
-                            LucideIcon::TriangleAlert
+                            LucideIcon::TriangleExclamationPoint
                         })
                         .size(px(13.))
                         .text_color(if resolution.is_some() {
@@ -675,7 +675,7 @@ impl Render for ConflictView {
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .child(
-                        lucide(LucideIcon::SquareArrowOutUpRight)
+                        lucide(LucideIcon::SquareArrowUpRightExit)
                             .size(px(13.))
                             .text_color(c.foreground),
                     )

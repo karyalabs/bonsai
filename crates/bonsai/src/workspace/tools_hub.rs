@@ -94,7 +94,7 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 "view.reflog",
                 "Recover Lost Commits",
                 "Every place HEAD has been, so a reset, rebase or deleted branch can be undone.",
-                LucideIcon::ArchiveRestore,
+                LucideIcon::ArchiveArrowUp,
             ),
             tool(
                 "repository.restore-deleted",
@@ -118,7 +118,7 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 "repository.scan-history",
                 "Find Secrets and Large Files",
                 "Scan every commit for credentials, .env files and big blobs.",
-                LucideIcon::ShieldAlert,
+                LucideIcon::ShieldExclamationPoint,
             ),
             tool(
                 "repository.purge",

@@ -512,7 +512,7 @@ impl Render for ReleasesView {
                 Self::placeholder(LucideIcon::Package, "No releases here", why, cx)
             }
             Status::Failed(why) => Self::placeholder(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read releases",
                 why,
                 cx,

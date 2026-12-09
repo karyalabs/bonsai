@@ -4861,7 +4861,7 @@ impl HostedView {
                 Availability::Ready(_) => {
                     if let Some(error) = &self.error {
                         (
-                            LucideIcon::TriangleAlert,
+                            LucideIcon::TriangleExclamationPoint,
                             format!("Bonsai could not load the {noun}").into(),
                             error.clone(),
                             false,
@@ -5116,7 +5116,7 @@ impl HostedView {
                             "You approved this pull request.",
                         ),
                         Verdict::RequestChanges => {
-                            (LucideIcon::CircleAlert, c.warning, "You asked for changes.")
+                            (LucideIcon::CircleExclamationPoint, c.warning, "You asked for changes.")
                         }
                     };
                     this.child(
@@ -5730,7 +5730,7 @@ impl HostedView {
                                         .variant(ButtonVariant::Ghost)
                                         .size(ButtonSize::Sm)
                                         .child(
-                                            lucide(LucideIcon::Trash2)
+                                            lucide(LucideIcon::Trash)
                                                 .size(px(14.))
                                                 .text_color(c.foreground),
                                         )
@@ -5890,7 +5890,7 @@ impl HostedView {
             EventKind::Reopened => LucideIcon::CircleDot,
             EventKind::Merged => LucideIcon::GitMerge,
             EventKind::ForcePushed => LucideIcon::GitCommitHorizontal,
-            EventKind::BranchDeleted => LucideIcon::Trash2,
+            EventKind::BranchDeleted => LucideIcon::Trash,
             EventKind::Locked => LucideIcon::Lock,
             EventKind::Unlocked => LucideIcon::LockOpen,
         };
@@ -6038,7 +6038,7 @@ impl HostedView {
                     .size(ButtonSize::IconSm)
                     .aria_label("Delete comment")
                     .child(
-                        lucide(LucideIcon::Trash2)
+                        lucide(LucideIcon::Trash)
                             .size(px(13.))
                             .text_color(c.muted_foreground),
                     )

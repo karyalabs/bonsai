@@ -489,7 +489,7 @@ impl Render for InboxView {
                 Self::placeholder(LucideIcon::Inbox, "No inbox here", why, cx)
             }
             Status::Failed(why) => Self::placeholder(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read your notifications",
                 why,
                 cx,

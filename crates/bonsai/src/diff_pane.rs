@@ -881,7 +881,7 @@ impl DiffPane {
                 let model = self.model.clone();
                 items.push(
                     MenuItem::new("diff.more.diff-tool", "Open in Diff Tool")
-                        .icon(LucideIcon::SquareArrowOutUpRight)
+                        .icon(LucideIcon::SquareArrowUpRightExit)
                         .on_click(move |_, _, cx| {
                             open_diff_tool(&model, path.clone(), staged, cx);
                         }),
@@ -1176,9 +1176,11 @@ impl DiffPane {
         let (signature, signature_color, signature_icon) = match details.signature {
             SignatureStatus::Unsigned => (None, c.muted_foreground, LucideIcon::Shield),
             SignatureStatus::Good => (Some("Verified"), c.success, LucideIcon::ShieldCheck),
-            SignatureStatus::GoodUntrusted => {
-                (Some("Untrusted key"), c.warning, LucideIcon::ShieldAlert)
-            }
+            SignatureStatus::GoodUntrusted => (
+                Some("Untrusted key"),
+                c.warning,
+                LucideIcon::ShieldExclamationPoint,
+            ),
             SignatureStatus::Bad => (Some("Bad signature"), c.destructive, LucideIcon::ShieldX),
             SignatureStatus::Unknown => {
                 (Some("Unverified"), c.muted_foreground, LucideIcon::Shield)
@@ -1960,9 +1962,9 @@ impl DiffPane {
                     tool_button(
                         "diff.full-file",
                         if self.full_file {
-                            LucideIcon::FoldVertical
+                            LucideIcon::ArrowsToAxisDashedHorizontal
                         } else {
-                            LucideIcon::UnfoldVertical
+                            LucideIcon::ArrowsFromAxisDashedHorizontal
                         },
                         if self.full_file {
                             "Show Changes Only"
@@ -2500,7 +2502,7 @@ impl Render for DiffPane {
             )
             .into_any_element(),
             PaneStatus::TooLarge { bytes } => Self::render_message(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "This diff is large",
                 Some(format!(
                     "It is {} MB. Showing it may take a moment.",
@@ -2516,7 +2518,7 @@ impl Render for DiffPane {
             )
             .into_any_element(),
             PaneStatus::Failed(error) => Self::render_message(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not load this diff",
                 Some(error.to_string()),
                 &theme,

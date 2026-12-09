@@ -696,7 +696,7 @@ impl Render for CompareView {
             ),
             Status::Loading => message(LucideIcon::GitCompareArrows, "Comparing…", "", &theme),
             Status::Failed(error) => message(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Couldn't compare these",
                 error,
                 &theme,

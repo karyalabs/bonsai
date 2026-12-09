@@ -502,7 +502,7 @@ impl InsightsView {
                 theme,
             )),
             Status::Failed(error) => Some(Self::render_message(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 error.to_string(),
                 None,
                 theme,

@@ -672,7 +672,7 @@ impl AuthorsSheet {
                         ),
                 )
                 .child(callout(
-                    LucideIcon::TriangleAlert,
+                    LucideIcon::TriangleExclamationPoint,
                     c.warning,
                     &warnings,
                     &theme,
@@ -686,7 +686,7 @@ impl AuthorsSheet {
                     .text_sm()
                     .text_color(c.destructive)
                     .child(
-                        lucide(LucideIcon::CircleAlert)
+                        lucide(LucideIcon::CircleExclamationPoint)
                             .size(px(14.))
                             .flex_none()
                             .text_color(c.destructive),

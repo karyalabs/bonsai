@@ -400,7 +400,7 @@ impl Render for RebaseSheet {
             }
             Status::Failed(error) => {
                 body = body.child(callout(
-                    LucideIcon::CircleAlert,
+                    LucideIcon::CircleExclamationPoint,
                     c.destructive,
                     &[error.as_str()],
                     &theme,
@@ -500,7 +500,7 @@ impl Render for RebaseSheet {
                         if pushed == 1 { "is" } else { "are" }
                     );
                     body = body.child(callout(
-                        LucideIcon::TriangleAlert,
+                        LucideIcon::TriangleExclamationPoint,
                         c.warning,
                         &[line.as_str()],
                         &theme,

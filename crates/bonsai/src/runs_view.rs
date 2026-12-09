@@ -999,7 +999,7 @@ impl Render for RunsView {
                 Self::placeholder(LucideIcon::Workflow, "No CI runs here", why, cx)
             }
             Status::Failed(why) => Self::placeholder(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read CI runs",
                 why,
                 cx,

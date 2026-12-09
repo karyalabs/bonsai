@@ -637,7 +637,7 @@ impl RefsPanel {
             items.push(MenuItem::separator());
             items.push(
                 MenuItem::new("refs.worktree.remove", "Remove…")
-                    .icon(LucideIcon::Trash2)
+                    .icon(LucideIcon::Trash)
                     .disabled(worktree.locked.is_some())
                     .on_click(show(
                         &this,
@@ -689,7 +689,7 @@ impl RefsPanel {
         };
         let (apply, pop, view) = (stash.clone(), stash.clone(), stash.clone());
         vec![
-            item("refs.stash.apply", "Apply", LucideIcon::ArchiveRestore).on_click(with(
+            item("refs.stash.apply", "Apply", LucideIcon::ArchiveArrowUp).on_click(with(
                 &this,
                 move |view, _, cx| {
                     view.apply_stash(&apply, false, cx);
@@ -727,7 +727,7 @@ impl RefsPanel {
                 },
             )),
             MenuItem::separator(),
-            item("refs.stash.drop", "Drop…", LucideIcon::Trash2).on_click(show(
+            item("refs.stash.drop", "Drop…", LucideIcon::Trash).on_click(show(
                 &this,
                 RefDialog::DropStash {
                     index: stash.index,
@@ -1059,7 +1059,7 @@ impl RefsPanel {
         items.push(MenuItem::separator());
         items.push(
             MenuItem::new("refs.submodule.remove", "Remove…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .on_click(show(&this, RefDialog::RemoveSubmodule { path })),
         );
         items
@@ -1591,7 +1591,7 @@ impl RefsPanel {
         if branch.upstream.is_some() {
             items.push(
                 MenuItem::new("refs.unset-upstream", "Stop Tracking Upstream")
-                    .icon(LucideIcon::Unlink)
+                    .icon(LucideIcon::LinkBroken)
                     .on_click(with(&this, {
                         let name = name.clone();
                         move |view, _, cx| {
@@ -1646,7 +1646,7 @@ impl RefsPanel {
         items.push(MenuItem::separator());
         items.push(
             MenuItem::new("refs.delete", "Delete…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .disabled(branch.is_head || elsewhere.is_some())
                 .on_click(show(
                     &this,
@@ -1699,7 +1699,7 @@ impl RefsPanel {
                 "refs.remote.delete",
                 format!("Delete {branch} on {remote}…"),
             )
-            .icon(LucideIcon::Trash2)
+            .icon(LucideIcon::Trash)
             .on_click(show(
                 &this,
                 RefDialog::DeleteRemoteBranch {
@@ -1770,7 +1770,7 @@ impl RefsPanel {
                 .icon(LucideIcon::Pencil)
                 .on_click(show(&this, RefDialog::RenameRemote { name: name.clone() })),
             MenuItem::new("refs.remote.remove", "Remove…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .on_click(show(&this, RefDialog::RemoveRemote { name: name.clone() })),
             MenuItem::separator(),
             MenuItem::new("refs.remote.copy-url", "Copy URL")
@@ -1867,7 +1867,7 @@ impl RefsPanel {
         items.push(MenuItem::separator());
         items.push(
             MenuItem::new("refs.tag.delete", "Delete…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .on_click(show(&this, RefDialog::DeleteTag { name: name.clone() })),
         );
         for (i, remote) in snapshot.remotes.iter().enumerate() {
@@ -2548,7 +2548,10 @@ impl RefsPanel {
                         == worktree.path
             });
             let (icon, trailing) = if worktree.prunable {
-                (LucideIcon::TriangleAlert, Some("missing".to_owned()))
+                (
+                    LucideIcon::TriangleExclamationPoint,
+                    Some("missing".to_owned()),
+                )
             } else if worktree.locked.is_some() {
                 (LucideIcon::Lock, (!usual).then_some(folder))
             } else {
@@ -2678,7 +2681,7 @@ impl RefsPanel {
                     format!("at {}", submodule.oid.short()),
                 ),
                 SubmoduleState::Conflicted => (
-                    LucideIcon::TriangleAlert,
+                    LucideIcon::TriangleExclamationPoint,
                     c.destructive,
                     "conflicted".to_owned(),
                 ),

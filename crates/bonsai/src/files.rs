@@ -955,7 +955,7 @@ impl FilesView {
             let restore = path.clone();
             items.push(
                 MenuItem::new("files.restore", "Restore This Version")
-                    .icon(LucideIcon::ArchiveRestore)
+                    .icon(LucideIcon::ArchiveArrowUp)
                     .on_click({
                         let this = this.clone();
                         move |_, _, cx| {
@@ -1422,7 +1422,7 @@ impl FilesView {
                 &theme,
             ),
             Some(Content::Failed(error)) => message(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read this file",
                 &error,
                 &theme,

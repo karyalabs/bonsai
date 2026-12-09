@@ -102,7 +102,7 @@ pub fn run() {
         let window_bounds = restored_bounds(session.window.as_ref(), cx).unwrap_or_else(|| {
             WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(820.)), cx))
         });
-        cx.open_window(
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),
                 window_min_size: Some(size(px(900.), px(560.))),
@@ -114,8 +114,12 @@ pub fn run() {
                     workspace::Workspace::new(session, Some(session_path), true, window, cx)
                 })
             },
-        )
-        .expect("open the Bonsai window");
+        );
+        // GPUI opens windows asynchronously; dropping the task would cancel it.
+        cx.spawn(async move |_| {
+            window.await.expect("open the Bonsai window");
+        })
+        .detach();
         cx.activate(true);
     });
 }

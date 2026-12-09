@@ -3881,7 +3881,7 @@ impl Workspace {
         let c = &theme.colors;
         let body = match (self.section, snapshot, error) {
             (_, None, Some(error)) => message_panel(
-                LucideIcon::TriangleAlert,
+                LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read this repository",
                 error.clone(),
                 cx,
@@ -4974,7 +4974,7 @@ fn welcome_highlights(c: &UiColors) -> impl IntoElement + use<> {
                     "Undo a commit, a branch switch, a discard or a deleted branch.",
                 ))
                 .child(card(
-                    LucideIcon::ShieldAlert,
+                    LucideIcon::ShieldExclamationPoint,
                     "Purge a leaked secret",
                     "Find .env files and credentials in history and remove them from every commit.",
                 ))

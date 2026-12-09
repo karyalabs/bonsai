@@ -1075,7 +1075,7 @@ impl PurgeSheet {
                         .child(pills(refs, 12)),
                 )
                 .child(callout(
-                    LucideIcon::TriangleAlert,
+                    LucideIcon::TriangleExclamationPoint,
                     c.warning,
                     &[
                         "Commit hashes change from the first affected commit onward, and signatures on rewritten commits and tags are dropped.",
@@ -1091,7 +1091,7 @@ impl PurgeSheet {
                     .gap(px(6.))
                     .text_sm()
                     .text_color(c.destructive)
-                    .child(lucide(LucideIcon::CircleAlert).size(px(14.))
+                    .child(lucide(LucideIcon::CircleExclamationPoint).size(px(14.))
 .flex_none().text_color(c.destructive))
                     .child(b.message())
             }))

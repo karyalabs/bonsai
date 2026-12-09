@@ -430,7 +430,7 @@ impl RemoteBrowser {
                 lucide(if repository.private {
                     LucideIcon::Lock
                 } else {
-                    LucideIcon::BookMarked
+                    LucideIcon::BookBookmark
                 })
                 .size(px(16.))
                 .text_color(c.muted_foreground),

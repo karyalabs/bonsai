@@ -1738,7 +1738,7 @@ impl HistoryView {
         }
         items.push(
             MenuItem::new("history.drop", "Drop…")
-                .icon(LucideIcon::Trash2)
+                .icon(LucideIcon::Trash)
                 .on_click(edit(preset(RebaseAction::Drop))),
         );
         items

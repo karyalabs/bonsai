@@ -497,7 +497,7 @@ impl Render for ReflogView {
                 .px(px(24.))
                 .py(px(48.))
                 .child(
-                    lucide(LucideIcon::ArchiveRestore)
+                    lucide(LucideIcon::ArchiveArrowUp)
                         .size(px(22.))
                         .text_color(c.muted_foreground),
                 )

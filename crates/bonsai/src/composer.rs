@@ -1156,7 +1156,7 @@ impl CommitComposer {
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .child(
-                        lucide(LucideIcon::ShieldAlert)
+                        lucide(LucideIcon::ShieldExclamationPoint)
                             .size(px(14.))
                             .text_color(c.warning),
                     )
