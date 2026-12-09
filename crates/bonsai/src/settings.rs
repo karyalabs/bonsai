@@ -70,6 +70,8 @@ pub struct Settings {
     pub skipped_update: Option<String>,
     /// Shell commands the person added to Bonsai's menus.
     pub custom_commands: Vec<crate::custom_commands::CustomCommand>,
+    /// How far Blame looks for where moved or copied lines came from.
+    pub blame_moves: bonsai_git::BlameMoves,
 }
 
 impl Default for Settings {
@@ -86,6 +88,7 @@ impl Default for Settings {
             check_for_updates: true,
             skipped_update: None,
             custom_commands: Vec::new(),
+            blame_moves: bonsai_git::BlameMoves::Off,
         }
     }
 }
