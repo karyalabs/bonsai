@@ -57,4 +57,21 @@ fn finds_conflicts_and_how_far_behind_a_branch_is() {
     assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "three\n");
 
     assert!(repository.merge_preview("main", "missing").is_err());
+    assert_eq!(conflicted.ahead, 2);
+
+    // main is already in feature: nothing to bring in.
+    let merged = repository.merge_preview("feature", "main~1").unwrap();
+    assert_eq!(merged.ahead, 0);
+
+    // A tag on a tree isn't something to merge.
+    run(root, &["tag", "tree-tag", "main^{tree}"]);
+    assert!(repository.merge_preview("main", "tree-tag").is_err());
+
+    // Odd names arrive as they are, not quoted.
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "sp ace\"q.txt", "mine\n");
+    run(root, &["switch", "-q", "feature"]);
+    commit(root, "sp ace\"q.txt", "theirs\n");
+    let odd = repository.merge_preview("main", "feature").unwrap();
+    assert_eq!(odd.conflicts, ["a", "sp ace\"q.txt"]);
 }

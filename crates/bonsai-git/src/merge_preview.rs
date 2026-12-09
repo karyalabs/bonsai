@@ -11,32 +11,59 @@ pub struct MergePreview {
     pub conflicts: Vec<String>,
     /// Commits on `base` that `head` doesn't have yet.
     pub behind: u32,
+    /// Commits on `head` that `base` doesn't have yet: none means `head`
+    /// is already merged.
+    pub ahead: u32,
 }
 
 impl Repository {
     /// Works out what merging `head` into `base` would meet, with
-    /// `git merge-tree`, which writes no files and moves no branch.
+    /// `git merge-tree` (Git 2.38 or later), which moves no branch and
+    /// touches no file; it only adds objects. In a partial clone it fetches
+    /// nothing, and fails instead where it would need to.
     ///
     /// # Errors
-    /// When either revision is missing or Git can't merge their histories.
+    /// When Git can't tell, such as for a missing revision, one that isn't
+    /// a commit, unrelated histories, or an older Git.
     pub fn merge_preview(&self, base: &str, head: &str) -> Result<MergePreview> {
         let git = self.git();
+        let (base, head) = (format!("{base}^{{commit}}"), format!("{head}^{{commit}}"));
         let merge = git.run_unchecked(
             &git.command([
                 "merge-tree",
                 "--write-tree",
+                "-z",
                 "--name-only",
                 "--no-messages",
-                base,
-                head,
+                &base,
+                &head,
             ])
+            .env("GIT_NO_LAZY_FETCH", "1")
             .cwd(self.root()),
         )?;
-        // 0 is a clean merge and 1 one with conflicts; anything else is a
-        // failure, such as a missing revision.
+        // 0 is a clean merge and 1 one with conflicts, after the tree it
+        // wrote; anything else, or a 1 without that, is a failure.
+        let fields: Vec<&[u8]> = merge.stdout.split(|&b| b == 0).collect();
+        let wrote_tree = fields
+            .first()
+            .is_some_and(|tree| tree.len() >= 40 && tree.iter().all(u8::is_ascii_hexdigit));
         let conflicts = match merge.status.code() {
-            Some(0) => Vec::new(),
-            Some(1) => parse_conflicted(&merge.stdout_lossy()),
+            Some(0) if wrote_tree => Vec::new(),
+            Some(1) if wrote_tree => {
+                let mut files: Vec<String> = Vec::new();
+                for file in fields[1..].iter().take_while(|f| !f.is_empty()) {
+                    let file = String::from_utf8_lossy(file).into_owned();
+                    if !files.contains(&file) {
+                        files.push(file);
+                    }
+                }
+                if files.is_empty() {
+                    return Err(Error::Failed {
+                        record: Box::new(merge.record),
+                    });
+                }
+                files
+            }
             _ => {
                 return Err(Error::Failed {
                     record: Box::new(merge.record),
@@ -44,37 +71,22 @@ impl Repository {
             }
         };
         let count = git.run(
-            &git.command(["rev-list", "--count", &format!("{head}..{base}")])
-                .cwd(self.root()),
+            &git.command([
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{base}...{head}"),
+            ])
+            .cwd(self.root()),
         )?;
-        let behind = count.stdout_lossy().trim().parse().unwrap_or(0);
-        Ok(MergePreview { conflicts, behind })
-    }
-}
-
-/// The conflicted files `merge-tree --name-only` lists after the tree it
-/// wrote, each once.
-fn parse_conflicted(stdout: &str) -> Vec<String> {
-    let mut files: Vec<String> = Vec::new();
-    for line in stdout.lines().skip(1) {
-        if line.is_empty() {
-            break;
-        }
-        if !files.iter().any(|f| f == line) {
-            files.push(line.to_owned());
-        }
-    }
-    files
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_conflicted;
-
-    #[test]
-    fn lists_each_conflicted_file_once() {
-        let out =
-            "4b825dc642cb6eb9a060e54bf8d69288fbee4904\nsrc/a.rs\nsrc/a.rs\nREADME.md\n\nignored\n";
-        assert_eq!(parse_conflicted(out), ["src/a.rs", "README.md"]);
+        let counts = count.stdout_lossy();
+        let mut counts = counts.split_whitespace().map(|n| n.parse().unwrap_or(0));
+        let behind = counts.next().unwrap_or(0);
+        let ahead = counts.next().unwrap_or(0);
+        Ok(MergePreview {
+            conflicts,
+            behind,
+            ahead,
+        })
     }
 }
