@@ -227,4 +227,31 @@ fn rebases_a_branch_that_isnt_checked_out() {
         other => panic!("{other:?}"),
     }
     assert_eq!(run(root, &["rev-parse", "clash"]), before);
+
+    // A commit that was empty to begin with stays, as in git rebase.
+    run(root, &["branch", "notes", "main~1"]);
+    run(root, &["checkout", "-q", "notes"]);
+    run(
+        root,
+        &["commit", "-q", "--allow-empty", "-m", "Empty marker"],
+    );
+    run(root, &["checkout", "-q", "main"]);
+    assert_eq!(
+        repository.rebase_elsewhere("notes", "main").unwrap(),
+        RebasedElsewhere::Done {
+            copied: 1,
+            skipped: 0
+        }
+    );
+    assert_eq!(
+        run(root, &["log", "--format=%s", "main..notes"]),
+        "Empty marker"
+    );
+
+    // Merges would be flattened, so those branches are refused.
+    run(root, &["checkout", "-q", "-b", "merged", "main~2"]);
+    run(root, &["merge", "-q", "--no-ff", "--no-edit", "clash"]);
+    run(root, &["checkout", "-q", "main"]);
+    let error = repository.rebase_elsewhere("merged", "main").unwrap_err();
+    assert!(error.to_string().contains("merge commits"), "{error}");
 }

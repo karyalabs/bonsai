@@ -60,6 +60,15 @@ enum Copied {
     },
 }
 
+/// How [`Repository::copy_commits`] words its refusals, and whether it
+/// keeps commits that were empty to begin with.
+#[derive(Clone, Copy)]
+struct CopyHints<'a> {
+    root: &'a str,
+    merge: &'a str,
+    keep_empty: bool,
+}
+
 /// What rebasing a branch that isn't checked out did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RebasedElsewhere {
@@ -70,8 +79,9 @@ pub enum RebasedElsewhere {
     Done { copied: usize, skipped: usize },
     /// A commit would conflict on the new base; the branch didn't move.
     Conflicts {
-        /// Which commit, counting from 1, oldest first.
+        /// Which commit, counting from 1, oldest first, of `total`.
         position: usize,
+        total: usize,
         oid: Oid,
         summary: String,
         files: Vec<String>,
@@ -100,8 +110,13 @@ impl Repository {
             }
             oids.push(self.text(&["rev-parse", "--verify", &format!("{commit}^{{commit}}")])?);
         }
-        let merge_hint = format!("Switch to {branch} to cherry-pick it there.");
-        match self.copy_commits(&old, &oids, &merge_hint)? {
+        let merge = format!("Switch to {branch} to cherry-pick it there.");
+        let hints = CopyHints {
+            root: "There's nothing to copy it from.",
+            merge: &merge,
+            keep_empty: false,
+        };
+        match self.copy_commits(&old, &oids, hints)? {
             Copied::Conflicts {
                 position,
                 oid,
@@ -140,20 +155,27 @@ impl Repository {
     }
 
     /// Rebases `branch`, a local branch that isn't checked out or in use
-    /// anywhere, onto `onto`, without switching to it: as `git rebase onto
-    /// branch` would, its commits since `onto` (merges left out, and any
-    /// whose change `onto` already has) are replayed there with their
-    /// authors and messages, and the branch moves once at the end. Nothing
-    /// moves if a commit would conflict. Hooks don't run.
+    /// anywhere, onto `onto`, without switching to it. Like `git rebase onto
+    /// branch`, its commits since `onto` (less any whose change `onto`
+    /// already has) are replayed there with their authors and messages, and
+    /// the branch moves once at the end. Nothing moves if a commit would
+    /// conflict. Hooks don't run.
     ///
     /// # Errors
-    /// As [`Self::pick_onto`], and when `onto` isn't a commit.
+    /// As [`Self::pick_onto`]; when `onto` isn't a commit; and when the
+    /// branch has merges since `onto`, which this would flatten.
     pub fn rebase_elsewhere(&self, branch: &str, onto: &str) -> Result<RebasedElsewhere> {
         let (refname, old) = self.branch_to_move(branch, "Rebase it there instead.")?;
         if onto.starts_with('-') {
             return Err(Error::Refused(format!("{onto} isn't a commit.")));
         }
         let base = self.text(&["rev-parse", "--verify", &format!("{onto}^{{commit}}")])?;
+        let merges = self.text(&["rev-list", "--count", "--merges", &format!("{base}..{old}")])?;
+        if merges != "0" {
+            return Err(Error::Refused(format!(
+                "{branch} has merge commits, which rebasing here would flatten. Switch to it to rebase keeping them."
+            )));
+        }
         if self.is_ancestor(&base, &old) {
             return Ok(RebasedElsewhere::UpToDate);
         }
@@ -179,8 +201,14 @@ impl Repository {
             .parse::<usize>()
             .unwrap_or_default()
             .saturating_sub(oids.len());
-        let merge_hint = format!("Switch to {branch} to rebase it.");
-        match self.copy_commits(&base, &oids, &merge_hint)? {
+        let root =
+            format!("Switch to {branch} to rebase it, since it shares no history with {onto}.");
+        let hints = CopyHints {
+            root: &root,
+            merge: "",
+            keep_empty: true,
+        };
+        match self.copy_commits(&base, &oids, hints)? {
             Copied::Conflicts {
                 position,
                 oid,
@@ -188,6 +216,7 @@ impl Repository {
                 files,
             } => Ok(RebasedElsewhere::Conflicts {
                 position,
+                total: oids.len(),
                 oid,
                 summary,
                 files,
@@ -268,7 +297,7 @@ impl Repository {
     /// Copies `oids` (full ids, oldest first) onto `base`, each merged on
     /// with `merge-tree` and committed with `commit-tree`, keeping its
     /// author and message. Moves no ref.
-    fn copy_commits(&self, base: &str, oids: &[String], merge_hint: &str) -> Result<Copied> {
+    fn copy_commits(&self, base: &str, oids: &[String], hints: CopyHints<'_>) -> Result<Copied> {
         let git = self.git();
         let run = |args: &[&str]| git.run(&git.command(args).cwd(self.root()));
         let text = |args: &[&str]| self.text(args);
@@ -313,12 +342,14 @@ impl Repository {
                 2 => {}
                 1 => {
                     return Err(Error::Refused(format!(
-                        "“{summary}” is the first commit, so there's nothing to copy it from."
+                        "“{summary}” is the first commit. {}",
+                        hints.root
                     )));
                 }
                 _ => {
                     return Err(Error::Refused(format!(
-                        "“{summary}” is a merge. {merge_hint}"
+                        "“{summary}” is a merge. {}",
+                        hints.merge
                     )));
                 }
             }
@@ -333,7 +364,14 @@ impl Repository {
                     });
                 }
             };
-            if tree == text(&["rev-parse", &format!("{tip}^{{tree}}")])? {
+            // A commit that changes nothing here is left out, as rebase and
+            // cherry-pick do; one that changed nothing to begin with is kept
+            // when the hints say so.
+            if tree == text(&["rev-parse", &format!("{tip}^{{tree}}")])?
+                && !(hints.keep_empty
+                    && text(&["rev-parse", &format!("{oid}^{{tree}}")])?
+                        == text(&["rev-parse", &format!("{oid}^^{{tree}}")])?)
+            {
                 skipped += 1;
                 continue;
             }
