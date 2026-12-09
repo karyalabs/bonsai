@@ -80,6 +80,9 @@ pub enum HistoryEvent {
 pub struct EditCommits {
     pub base: Option<Oid>,
     pub preset: Vec<(Oid, RebaseAction)>,
+    /// Opens with the command to run after each commit in focus, to test
+    /// them.
+    pub test: bool,
 }
 
 /// Which commits History shows.
@@ -773,6 +776,7 @@ fn squash_request(commits: &[&CommitInfo]) -> Option<EditCommits> {
             .iter()
             .map(|c| (c.oid.clone(), RebaseAction::Squash))
             .collect(),
+        test: false,
     })
 }
 
@@ -1910,6 +1914,7 @@ impl HistoryView {
         let preset = |action| EditCommits {
             base: base.clone(),
             preset: vec![(commit.oid.clone(), action)],
+            test: false,
         };
         // Squashing into the parent edits from the grandparent, if the
         // parent is loaded and isn't a merge.
@@ -1925,6 +1930,7 @@ impl HistoryView {
                 .on_click(edit(EditCommits {
                     base: base.clone(),
                     preset: Vec::new(),
+                    test: false,
                 })),
             MenuItem::new("history.reword", "Reword…")
                 .icon(LucideIcon::PencilLine)
@@ -1960,6 +1966,7 @@ impl HistoryView {
                     .on_click(edit(EditCommits {
                         base: grandparent,
                         preset: vec![(commit.oid.clone(), RebaseAction::Squash)],
+                        test: false,
                     })),
             );
         }
@@ -1980,6 +1987,16 @@ impl HistoryView {
                     })),
             );
         }
+        items.push(
+            MenuItem::new("history.test", "Test Commits from Here…")
+                .icon(LucideIcon::FlaskConical)
+                .description("Runs a command on this and each later commit")
+                .on_click(edit(EditCommits {
+                    base: base.clone(),
+                    preset: Vec::new(),
+                    test: true,
+                })),
+        );
         items.push(
             MenuItem::new("history.drop", "Drop…")
                 .icon(LucideIcon::Trash)

@@ -56,6 +56,10 @@ pub struct RebaseSheet {
     message: Entity<TextareaState>,
     /// The reworded commit's author, as `Name <email>`.
     author: Entity<InputState>,
+    /// A shell command to run after each commit, such as `cargo test`.
+    run: Entity<InputState>,
+    /// Put the cursor in `run` once the commits load, to test them.
+    focus_run: bool,
     /// Applied to commits once the steps load, from a History shortcut.
     preset: Vec<(Oid, RebaseAction)>,
     /// How many `fixup!` and `squash!` commits were lined up under their
@@ -106,12 +110,24 @@ impl RebaseSheet {
                     }
                     Err(error) => this.status = Status::Failed(error),
                 }
+                if this.focus_run && this.status == Status::Ready {
+                    this.run.update(cx, |input, cx| input.focus(window, cx));
+                }
                 cx.notify();
             });
         })
         .detach();
         let message = cx.new(|cx| TextareaState::new(window, cx).rows(4));
         let author = cx.new(|cx| InputState::new(window, cx).placeholder("Name <email>"));
+        let run = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Optional, such as cargo test or npm run build")
+        });
+        cx.subscribe(&run, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&author, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.sync_message(cx);
@@ -135,6 +151,8 @@ impl RebaseSheet {
             editing: None,
             message,
             author,
+            run,
+            focus_run: false,
             preset,
             lined_up: 0,
         }
@@ -247,7 +265,21 @@ impl RebaseSheet {
             })
     }
 
-    fn changed(&self) -> bool {
+    /// Opens with the cursor in the command to run after each commit, once
+    /// the commits load.
+    pub fn focus_run(&mut self) {
+        self.focus_run = true;
+    }
+
+    /// The command to run after each commit, if any.
+    fn run_command(&self, cx: &gpui_kit::App) -> Option<String> {
+        let run = self.run.read(cx).value().trim().to_owned();
+        (!run.is_empty()).then_some(run)
+    }
+
+    /// Whether the plan rewrites any commit, rather than only running a
+    /// command on each.
+    fn rewrites(&self) -> bool {
         self.steps.iter().any(|s| {
             s.action != RebaseAction::Pick
                 && !(s.action == RebaseAction::Reword
@@ -256,25 +288,41 @@ impl RebaseSheet {
         }) || self.steps.iter().map(|s| &s.oid).ne(self.original.iter())
     }
 
+    fn changed(&self, cx: &gpui_kit::App) -> bool {
+        self.rewrites() || self.run_command(cx).is_some()
+    }
+
     #[must_use]
-    pub fn can_confirm(&self) -> bool {
-        self.status == Status::Ready && self.changed() && self.problem().is_none()
+    pub fn can_confirm(&self, cx: &gpui_kit::App) -> bool {
+        self.status == Status::Ready && self.changed(cx) && self.problem().is_none()
     }
 
     /// Starts the rebase and closes the sheet.
     pub fn confirm(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.sync_message(cx);
-        if !self.can_confirm() {
+        if !self.can_confirm(cx) {
             return;
         }
         let (base, steps) = (self.base.clone(), self.steps.clone());
         let count = steps.len();
+        let run = self.run_command(cx);
+        let plural = if count == 1 { "" } else { "s" };
+        let name = match &run {
+            Some(run) if !self.rewrites() => {
+                format!("Test {count} commit{plural} with \u{201c}{run}\u{201d}")
+            }
+            _ => format!("Edit {count} commit{plural}"),
+        };
         self.model.update(cx, |model, cx| {
             model.run(
-                format!("Edit {count} commit{}", if count == 1 { "" } else { "s" }),
+                name,
                 move |repository| {
                     repository
-                        .rebase_interactive(base.as_ref().map(Oid::as_str), &steps)
+                        .rebase_interactive_running(
+                            base.as_ref().map(Oid::as_str),
+                            &steps,
+                            run.as_deref(),
+                        )
                         .map(drop)
                 },
                 cx,
@@ -512,6 +560,22 @@ impl Render for RebaseSheet {
                         .text_color(c.muted_foreground)
                         .child(counts.join(" · ")),
                 );
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child("Run after each commit"),
+                        )
+                        .child(Input::new(&self.run).aria_label("Command to run after each commit"))
+                        .child(div().text_xs().text_color(c.muted_foreground).child(
+                            "If it fails, the rebase stops at that commit so you can look into it. Uncommitted changes are set aside until it finishes.",
+                        )),
+                );
                 if self.lined_up > 0 {
                     let line = if self.lined_up == 1 {
                         "A fixup! or squash! commit is already lined up under the commit it names."
@@ -532,7 +596,7 @@ impl Render for RebaseSheet {
                 if let Some(problem) = self.problem() {
                     body = body.child(div().text_xs().text_color(c.destructive).child(problem));
                 }
-                if let Some((pushed, upstream)) = self.pushed(cx) {
+                if let Some((pushed, upstream)) = self.pushed(cx).filter(|_| self.rewrites()) {
                     let line = format!(
                         "{pushed} of these commits {} already on {upstream}. Rewriting them means force pushing, which changes history for anyone who pulled them.",
                         if pushed == 1 { "is" } else { "are" }
@@ -547,24 +611,26 @@ impl Render for RebaseSheet {
             }
         }
         let count = self.steps.len();
-        let pushed = self.status == Status::Ready && self.pushed(cx).is_some();
+        let pushed = self.status == Status::Ready && self.rewrites() && self.pushed(cx).is_some();
+        let verb = if self.rewrites() || self.run_command(cx).is_none() {
+            "Rewrite"
+        } else {
+            "Test"
+        };
         body.child(
             Confirm::new(
                 "rebase",
                 if count > 0 {
-                    format!(
-                        "Rewrite {count} Commit{}",
-                        if count == 1 { "" } else { "s" }
-                    )
+                    format!("{verb} {count} Commit{}", if count == 1 { "" } else { "s" })
                 } else {
-                    "Rewrite".to_owned()
+                    verb.to_owned()
                 },
                 |_: &mut Self, _, cx| cx.emit(RebaseEvent::Dismissed),
                 Self::confirm,
             )
             // Red only when it rewrites commits others may have.
             .destructive(pushed)
-            .enabled(self.can_confirm())
+            .enabled(self.can_confirm(cx))
             .footer(cx),
         )
     }
@@ -633,7 +699,7 @@ mod tests {
             )
         });
         cx.run_until_parked();
-        sheet.read_with(cx, |sheet, _| {
+        sheet.read_with(cx, |sheet, cx| {
             let plan: Vec<(&str, RebaseAction)> = sheet
                 .steps()
                 .iter()
@@ -647,14 +713,14 @@ mod tests {
                     ("three", RebaseAction::Drop),
                 ]
             );
-            assert!(sheet.can_confirm());
+            assert!(sheet.can_confirm(cx));
         });
 
         // Squashing the first commit has nothing to join.
         sheet.update_in(cx, |sheet, window, cx| {
             sheet.set_action(0, RebaseAction::Squash, window, cx);
         });
-        sheet.read_with(cx, |sheet, _| assert!(!sheet.can_confirm()));
+        sheet.read_with(cx, |sheet, cx| assert!(!sheet.can_confirm(cx)));
         // two moves first and is reworded; one folds into it.
         sheet.update_in(cx, |sheet, window, cx| {
             sheet.set_action(0, RebaseAction::Fixup, window, cx);
@@ -717,7 +783,7 @@ mod tests {
             RebaseSheet::new(model.clone(), Some(base), Vec::new(), window, cx)
         });
         cx.run_until_parked();
-        sheet.read_with(cx, |sheet, _| {
+        sheet.read_with(cx, |sheet, cx| {
             let plan: Vec<(&str, RebaseAction)> = sheet
                 .steps()
                 .iter()
@@ -732,7 +798,7 @@ mod tests {
                 ]
             );
             assert_eq!(sheet.lined_up, 1);
-            assert!(sheet.can_confirm(), "lining up is a change to apply");
+            assert!(sheet.can_confirm(cx), "lining up is a change to apply");
         });
         sheet.update_in(cx, RebaseSheet::confirm);
         cx.run_until_parked();

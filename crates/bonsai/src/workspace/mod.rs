@@ -1209,6 +1209,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let sheet = cx.new(|cx| RebaseSheet::new(model, request.base, request.preset, window, cx));
+        if request.test {
+            sheet.update(cx, |sheet, _| sheet.focus_run());
+        }
         self.rebase_events = Some(cx.subscribe_in(
             &sheet,
             window,
@@ -4757,7 +4760,8 @@ fn commit_notice(
 /// small, frequent ones (staging) show nothing.
 #[must_use]
 pub fn success_title(operation: &str) -> Option<String> {
-    const CONFIRMED: [&str; 15] = [
+    const CONFIRMED: [&str; 16] = [
+        "Test",
         "Export",
         "Split",
         "Save",
@@ -4800,6 +4804,7 @@ pub fn past_tense(operation: &str) -> String {
         ("Stash", "Stashed"),
         ("Apply", "Applied"),
         ("Restore", "Restored"),
+        ("Test", "Tested"),
         ("Drop", "Dropped"),
         ("Reset", "Reset"),
         ("Fetch all remotes", "Fetched all remotes"),

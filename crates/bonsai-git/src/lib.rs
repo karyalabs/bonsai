@@ -104,7 +104,7 @@ pub use purge::{
 };
 pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
 pub use reach::CommitReach;
-pub use rebase::{RebaseAction, RebaseStep, autosquash, rebase_todo};
+pub use rebase::{RebaseAction, RebaseStep, autosquash, rebase_todo, rebase_todo_running};
 pub use reflog::{ReflogAction, ReflogEntry};
 pub use release::ReleaseDraft;
 pub use remote::RemoteFailure;

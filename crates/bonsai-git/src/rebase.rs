@@ -133,6 +133,44 @@ fn quote(value: &str) -> String {
 /// When the first kept commit would fold into a commit outside the rebase,
 /// or the message files can't be written.
 pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<String> {
+    rebase_todo_running(git, steps, dir, None)
+}
+
+/// [`rebase_todo`], running the shell command `run` once each kept commit
+/// is complete (its squashes folded in and its message and author set), so
+/// a failing command stops the rebase at the commit it failed on.
+///
+/// # Errors
+/// As [`rebase_todo`], and when `run` spans more than one line.
+pub fn rebase_todo_running(
+    git: &Path,
+    steps: &[RebaseStep],
+    dir: &Path,
+    run: Option<&str>,
+) -> Result<String> {
+    let run = run.map(str::trim).filter(|run| !run.is_empty());
+    if run.is_some_and(|run| run.chars().any(char::is_control)) {
+        return Err(Error::Refused(
+            "The command to run must fit on one line.".to_owned(),
+        ));
+    }
+    if run.is_some_and(|run| run.starts_with('#')) {
+        return Err(Error::Refused(
+            "The command to run starts with #, so the shell would skip it.".to_owned(),
+        ));
+    }
+    let test = |todo: &mut String| {
+        if let Some(run) = run {
+            // Git exports these to exec lines (GIT_DIR in a linked
+            // worktree), and a command that runs Git in another repository,
+            // as test suites with Git fixtures do, would write into this one.
+            let _ = writeln!(
+                todo,
+                "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
+                 GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; {run}"
+            );
+        }
+    };
     let io = |source| Error::Io {
         path: dir.to_path_buf(),
         source,
@@ -175,6 +213,9 @@ pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<Strin
             }
         } else {
             flush(&mut todo, &mut pending);
+            if started {
+                test(&mut todo);
+            }
         }
         started = true;
         let word = if step.action.joins() {
@@ -229,6 +270,9 @@ pub fn rebase_todo(git: &Path, steps: &[RebaseStep], dir: &Path) -> Result<Strin
         }
     }
     flush(&mut todo, &mut pending);
+    if started {
+        test(&mut todo);
+    }
     Ok(todo)
 }
 
@@ -291,7 +335,82 @@ impl Repository {
         base: Option<&str>,
         steps: &[RebaseStep],
     ) -> Result<Integration> {
-        self.rebase_interactive_as(base, steps, None)
+        self.rebase_interactive_as(base, steps, None, None)
+    }
+
+    /// [`Self::rebase_interactive`], running the shell command `run` after
+    /// each kept commit. Commits nothing else changes keep their hashes, so
+    /// with no other edits this only tests them. A failing command stops the
+    /// rebase at that commit, to look into before continuing or aborting.
+    ///
+    /// # Errors
+    /// As [`Self::rebase_interactive`]; [`Error::Refused`] naming the commit
+    /// when `run` fails on one.
+    pub fn rebase_interactive_running(
+        &self,
+        base: Option<&str>,
+        steps: &[RebaseStep],
+        run: Option<&str>,
+    ) -> Result<Integration> {
+        let result = self.rebase_interactive_as(base, steps, None, run);
+        let (Err(Error::Failed { record }), Some(run)) = (&result, run) else {
+            return result;
+        };
+        if self.in_progress() != Some(crate::InProgress::Rebase) {
+            return result;
+        }
+        let run = run.trim();
+        let commit = self
+            .git()
+            .run(
+                &self
+                    .git()
+                    .command(["log", "-1", "--format=%h \u{201c}%s\u{201d}", "HEAD"])
+                    .cwd(self.root()),
+            )
+            .map_or_default(|output| output.stdout_lossy().trim().to_owned());
+        let stderr = &record.stderr;
+        let output = format!("{}\n{}", record.stdout, stderr);
+        let tail: Vec<&str> = output
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter(|line| !line.starts_with("hint:") && !line.contains("git rebase --continue"))
+            .collect();
+        let tail = tail[tail.len().saturating_sub(12)..].join("\n");
+        let message = if stderr.contains("left changes to the index and/or the working tree") {
+            format!(
+                "\u{201c}{run}\u{201d} passed on {commit} but changed files, so the rebase stopped \
+                 there. Discard those changes and Continue, or Abort to put everything back."
+            )
+        } else if stderr.contains("execution failed:") && stderr.contains(run) {
+            let missing = if stderr.contains("command not found") || stderr.contains("not found") {
+                " Bonsai couldn't find the command; try its full path."
+            } else {
+                ""
+            };
+            format!(
+                "\u{201c}{run}\u{201d} failed on {commit}. The rebase stopped there so you can look \
+                 into it: Continue goes on with the rest, Abort puts everything back.{missing}\n\n{tail}"
+            )
+        } else {
+            return result;
+        };
+        Err(Error::Refused(message))
+    }
+
+    /// Whether a rebase stopped after a command it runs between commits
+    /// failed or changed files, rather than at a conflict.
+    #[must_use]
+    pub fn rebase_stopped_on_command(&self) -> bool {
+        std::fs::read_to_string(self.git_dir().join("rebase-merge").join("done"))
+            .ok()
+            .and_then(|done| {
+                done.lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .map(|line| line.starts_with("exec ") || line.starts_with("x "))
+            })
+            .unwrap_or(false)
     }
 
     /// [`Self::rebase_interactive`], naming `reflog_action` in the reflog.
@@ -300,6 +419,7 @@ impl Repository {
         base: Option<&str>,
         steps: &[RebaseStep],
         reflog_action: Option<&str>,
+        run: Option<&str>,
     ) -> Result<Integration> {
         if steps.iter().all(|s| s.action == RebaseAction::Drop) && base.is_none() {
             return Err(Error::Refused(
@@ -313,7 +433,7 @@ impl Repository {
         };
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(io)?;
-        let todo = rebase_todo(self.git().program(), steps, &dir)?;
+        let todo = rebase_todo_running(self.git().program(), steps, &dir, run)?;
         let todo_file = dir.join("todo");
         std::fs::write(&todo_file, todo).map_err(io)?;
         let mut args: Vec<OsString> = vec!["rebase".into(), "-i".into(), "--autostash".into()];
@@ -358,7 +478,7 @@ impl Repository {
         if let Some(step) = steps.iter_mut().find(|step| step.oid == target) {
             step.action = RebaseAction::Edit;
         }
-        let result = self.rebase_interactive_as(Some(&parent), &steps, None)?;
+        let result = self.rebase_interactive_as(Some(&parent), &steps, None, None)?;
         if result == Integration::Completed && self.in_progress() == Some(crate::InProgress::Rebase)
         {
             run(&["reset", "-q", "HEAD^"])?;
@@ -429,7 +549,12 @@ impl Repository {
         );
         // Named so undoing it is a soft reset that leaves the changes staged
         // again, as undoing a commit does.
-        self.rebase_interactive_as(parent.as_deref(), &steps, Some(crate::undo::AMEND_ACTION))
+        self.rebase_interactive_as(
+            parent.as_deref(),
+            &steps,
+            Some(crate::undo::AMEND_ACTION),
+            None,
+        )
     }
 
     /// Runs a commit that needs no message from an editor.
@@ -548,6 +673,31 @@ mod tests {
             std::fs::read_to_string(dir.path().join("message-0")).unwrap(),
             "New A"
         );
+    }
+
+    #[test]
+    fn runs_the_command_after_each_finished_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = [
+            step(RebaseAction::Reword, "a", Some("New A")),
+            step(RebaseAction::Fixup, "b", None),
+            step(RebaseAction::Drop, "c", None),
+            step(RebaseAction::Pick, "d", None),
+        ];
+        let todo =
+            rebase_todo_running(Path::new("git"), &steps, dir.path(), Some(" make test ")).unwrap();
+        let lines: Vec<&str> = todo.lines().collect();
+        let exec = "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
+                    GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; make test";
+        let test = |n: usize| lines.iter().position(|l| *l == exec) == Some(n);
+        // After a's fixup and new message, then after d.
+        assert!(lines[4].contains("commit --amend"));
+        assert!(test(5), "{todo}");
+        assert_eq!(lines[6], "pick d");
+        assert_eq!(lines[7], exec);
+        assert_eq!(lines.len(), 8);
+        assert!(rebase_todo_running(Path::new("git"), &steps, dir.path(), Some("a\nb")).is_err());
+        assert!(rebase_todo_running(Path::new("git"), &steps, dir.path(), Some("# x")).is_err());
     }
 
     #[test]

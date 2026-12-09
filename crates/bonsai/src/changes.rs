@@ -396,6 +396,9 @@ pub struct ChangesView {
     /// Whether a rebase stopped at an `edit` step, checked once per
     /// snapshot rather than on every frame.
     stopped_to_edit: bool,
+    /// A rebase stopped because the command it runs after each commit
+    /// failed, and whether it set uncommitted changes aside to do so.
+    stopped_on_command: Option<bool>,
     _events: Subscription,
 }
 
@@ -544,6 +547,7 @@ impl ChangesView {
             filter: None,
             filter_text: String::new(),
             stopped_to_edit: false,
+            stopped_on_command: None,
             _events: events,
         };
         this.read_stopped_to_edit(cx);
@@ -557,6 +561,17 @@ impl ChangesView {
             .snapshot()
             .is_some_and(|s| s.operation == Some(InProgress::Rebase))
             && model.repository().rebase_stopped_to_edit();
+        let rebasing = model
+            .snapshot()
+            .is_some_and(|s| s.operation == Some(InProgress::Rebase));
+        let repository = model.repository();
+        self.stopped_on_command = (rebasing && repository.rebase_stopped_on_command()).then(|| {
+            repository
+                .git_dir()
+                .join("rebase-merge")
+                .join("autostash")
+                .exists()
+        });
     }
 
     /// Commits with the composer's message, as Cmd+Enter does.
@@ -1034,6 +1049,16 @@ impl ChangesView {
             )
         } else if operation == InProgress::Bisect {
             "Bisect in progress.".to_owned()
+        } else if let (InProgress::Rebase, Some(set_aside)) = (operation, self.stopped_on_command) {
+            format!(
+                "Rebase paused: the command failed on the last commit. Continue goes on with \
+                 the rest.{}",
+                if set_aside {
+                    " Your uncommitted changes come back when the rebase finishes or is aborted."
+                } else {
+                    ""
+                }
+            )
         } else if operation == InProgress::Rebase && self.stopped_to_edit {
             "Rebase paused. Commit the parts, then continue.".to_owned()
         } else {
@@ -1046,6 +1071,11 @@ impl ChangesView {
             (OperationAction::Continue, "Continue", "changes.op.continue"),
         ] {
             if !action.applies_to(operation) {
+                continue;
+            }
+            // Skipping after a failed command throws away whatever the
+            // command left in the work tree, so it isn't offered there.
+            if action == OperationAction::Skip && self.stopped_on_command.is_some() {
                 continue;
             }
             buttons = buttons.child(
