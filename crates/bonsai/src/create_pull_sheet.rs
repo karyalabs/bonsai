@@ -9,17 +9,19 @@ use std::{sync::Arc, time::Duration};
 use bonsai_git::{Head, PushRequest, Snapshot};
 use bonsai_keychain::Secret;
 use bonsai_providers::{
-    HttpClient, ItemEdit, ItemKind, Label, Milestone, NewPullRequest, Person, Provider, PullRequest,
+    AttachTo, HttpClient, ItemEdit, ItemKind, Label, Milestone, NewPullRequest, Person, Provider,
+    PullRequest,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, Styled, Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _,
-    px,
+    AppContext as _, Context, Entity, EventEmitter, ExternalPaths, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled, Subscription, Task, WeakEntity,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     accounts::{Accounts, account_provider},
+    attach::{self, AttachSession, Finished},
     hosted::{Candidates, Milestones, RepoLabels, Target, due_text, label_color},
     repository::{RepositoryEvent, RepositoryModel},
     templates::{self, Template},
@@ -420,6 +422,8 @@ pub struct CreatePullSheet {
     unapplied: Vec<(Extra, SharedString)>,
     /// Setting the extras on the open pull request.
     applying: bool,
+    /// Files being attached to the description.
+    uploading: usize,
     tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -547,6 +551,7 @@ impl CreatePullSheet {
             milestone_menu: menu(cx),
             unapplied: Vec::new(),
             applying: false,
+            uploading: 0,
             tasks: Vec::new(),
             _subscriptions: subscriptions,
         };
@@ -1115,9 +1120,79 @@ impl CreatePullSheet {
     pub fn can_submit(&self, cx: &gpui_kit::App) -> bool {
         let base = Self::value(&self.base, cx);
         self.phase == Phase::Form
+            && self.uploading == 0
             && self.head.as_deref().is_some_and(|head| head != base)
             && !base.is_empty()
             && !Self::value(&self.title, cx).is_empty()
+    }
+
+    /// Whether files can be attached to the description: on hosts that
+    /// take them before the pull request exists.
+    #[must_use]
+    pub fn can_attach(&self) -> bool {
+        account_provider(&self.target.connected.account, self.client.clone())
+            .can_upload_attachments(AttachTo::New(ItemKind::PullRequest))
+    }
+
+    /// The files being attached.
+    #[must_use]
+    pub fn uploading(&self) -> usize {
+        self.uploading
+    }
+
+    #[must_use]
+    pub fn description(&self) -> &Entity<TextareaState> {
+        &self.body
+    }
+
+    /// Asks for files to attach to the description.
+    pub fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = attach::pick(cx, window, Self::attach_files);
+        self.tasks.push(task);
+    }
+
+    /// Uploads files for the description, each at the caret.
+    pub fn attach_files(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_attach() {
+            return;
+        }
+        let Some(token) = self.token.clone() else {
+            self.error = Some("This account has no token. Sign in again in Accounts.".into());
+            cx.notify();
+            return;
+        };
+        let connected = &self.target.connected;
+        let session = AttachSession {
+            provider: account_provider(&connected.account, self.client.clone()),
+            api: connected.api_token(&token),
+            full_name: self.target.full_name.clone(),
+            to: AttachTo::New(ItemKind::PullRequest),
+        };
+        let body = self.body.clone();
+        let (tasks, error) = attach::upload(&body, session, paths, window, cx, Self::attached);
+        self.uploading += tasks.len();
+        self.tasks.extend(tasks);
+        self.error = error.map(Into::into);
+        cx.notify();
+    }
+
+    fn attached(&mut self, finished: Finished, window: &mut Window, cx: &mut Context<Self>) {
+        self.uploading = self.uploading.saturating_sub(1);
+        let with = match &finished.result {
+            Ok(markdown) => markdown.as_str(),
+            Err(error) => {
+                self.error = Some(error.clone().into());
+                ""
+            }
+        };
+        let body = self.body.clone();
+        attach::finish_in(&body, &finished.placeholder, with, window, cx);
+        cx.notify();
     }
 
     /// Pushes the branch when the remote lacks commits, then creates the
@@ -1434,6 +1509,8 @@ impl CreatePullSheet {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let busy = matches!(self.phase, Phase::Pushing | Phase::Creating);
+        let can_attach = self.can_attach();
+        let view = cx.entity();
         let (remote, fork) = self.head_remote(cx);
         let pushes = self.head.as_deref().is_some_and(|head| {
             self.model
@@ -1532,7 +1609,38 @@ impl CreatePullSheet {
                     &theme,
                 )))
             })
-            .child(Textarea::new(&self.body).aria_label("Description"))
+            .child({
+                let description = div().id("create-pull.body").child(
+                    Textarea::new(&self.body).aria_label("Description").when(
+                        can_attach,
+                        |textarea| {
+                            let view = view.clone();
+                            textarea.on_paste(move |item, window, cx| {
+                                let Some(paths) = attach::pasted_files(item) else {
+                                    return false;
+                                };
+                                view.update(cx, |this, cx| this.attach_files(paths, window, cx));
+                                true
+                            })
+                        },
+                    ),
+                );
+                if can_attach {
+                    description.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.attach_files(paths.paths().to_vec(), window, cx);
+                    }))
+                } else {
+                    description
+                }
+            })
+            .when(can_attach, |this| {
+                this.child(div().flex().child(attach::button(
+                    "create-pull.attach",
+                    self.uploading,
+                    cx.listener(|this, _, window, cx| this.pick_files(window, cx)),
+                    cx,
+                )))
+            })
             .children(self.render_pickers(busy, cx))
             .child(
                 div()

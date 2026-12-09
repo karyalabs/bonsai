@@ -467,10 +467,10 @@ impl HttpClient for CurlClient {
 
 /// Debug builds only: answers requests from a JSON file named by
 /// `BONSAI_HTTP_REPLAY`, `{"url substring": "body", ...}`, so screenshots
-/// and demos show hosted data with no network or account. An answer that
-/// needs a status or headers is an object with `$body` and either of
-/// `$status` and `$headers`, such as
-/// `{"$headers": {"X-OAuth-Scopes": "repo"}, "$body": {...}}`.
+/// and demos show hosted data with no network or account. The most
+/// specific key wins. An answer can also be an object with `$status`,
+/// `$headers` (an object), and `$body` or `$file` (a file whose bytes are
+/// the body, such as an image).
 #[cfg(debug_assertions)]
 pub struct Replay(Vec<(String, Response)>);
 
@@ -485,42 +485,56 @@ impl Replay {
 
     fn parse(text: &str) -> Option<Self> {
         let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).ok()?;
-        let body = |v: &serde_json::Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
         Some(Self(
             map.into_iter()
-                .map(|(k, v)| {
-                    let response = match v.get("$body") {
-                        Some(answer)
-                            if v.get("$status").is_some() || v.get("$headers").is_some() =>
-                        {
-                            Response {
-                                status: v
-                                    .get("$status")
-                                    .and_then(serde_json::Value::as_u64)
-                                    .and_then(|s| u16::try_from(s).ok())
-                                    .unwrap_or(200),
-                                headers: v
-                                    .get("$headers")
-                                    .and_then(serde_json::Value::as_object)
-                                    .map_or_default(|headers| {
-                                        headers
-                                            .iter()
-                                            .map(|(name, value)| (name.clone(), body(value)))
-                                            .collect()
-                                    }),
-                                body: body(answer).into_bytes(),
-                            }
-                        }
-                        _ => Response {
-                            status: 200,
-                            headers: Vec::new(),
-                            body: body(&v).into_bytes(),
-                        },
-                    };
-                    (k, response)
-                })
+                .map(|(k, v)| (k, Self::answer(&v)))
                 .collect(),
         ))
+    }
+
+    fn answer(value: &serde_json::Value) -> Response {
+        let ok = |body: Vec<u8>| Response {
+            status: 200,
+            headers: Vec::new(),
+            body,
+        };
+        let Some(object) = value
+            .as_object()
+            .filter(|o| o.keys().any(|k| k.starts_with('$')))
+        else {
+            return ok(value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned)
+                .into_bytes());
+        };
+        let body = match (object.get("$body"), object.get("$file")) {
+            (_, Some(file)) => file
+                .as_str()
+                .and_then(|path| std::fs::read(path).ok())
+                .unwrap_or_default(),
+            (Some(body), None) => body
+                .as_str()
+                .map_or_else(|| body.to_string(), str::to_owned)
+                .into_bytes(),
+            (None, None) => Vec::new(),
+        };
+        Response {
+            status: object
+                .get("$status")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|s| u16::try_from(s).ok())
+                .unwrap_or(200),
+            headers: object
+                .get("$headers")
+                .and_then(serde_json::Value::as_object)
+                .map_or_else(Vec::new, |headers| {
+                    headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
+                        .collect()
+                }),
+            body,
+        }
     }
 }
 

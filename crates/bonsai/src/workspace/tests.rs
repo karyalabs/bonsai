@@ -3682,6 +3682,199 @@ mod hosted {
             "Half a thought"
         );
         assert!(!view.read_with(cx, |view, _| view.has_unsent(7)));
+        // GitHub has no API to attach files with.
+        assert!(!view.read_with(cx, |view, _| view.can_attach()));
+    }
+
+    /// A GitLab account for `ada`.
+    fn ada_on_gitlab(root: &std::path::Path, store: &Arc<dyn TokenStore>) {
+        let mut accounts = Accounts::load(accounts_path(root), store.clone());
+        accounts
+            .add(
+                Connected {
+                    account: Account {
+                        kind: ProviderKind::GitLab,
+                        host: "gitlab.com".into(),
+                        api_url: "https://gitlab.com/api/v4".into(),
+                        username: "ada".into(),
+                        display_name: None,
+                        avatar_url: None,
+                    },
+                    method: SignInMethod::Token,
+                },
+                &Secret::new("t"),
+            )
+            .unwrap();
+    }
+
+    /// Answers like [`Canned`], and fails uploads while `refuse` is set.
+    struct Uploads {
+        canned: Canned,
+        refuse: std::sync::atomic::AtomicBool,
+        sent: std::sync::Mutex<Vec<Request>>,
+    }
+
+    impl HttpClient for Uploads {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            self.sent.lock().unwrap().push(request.clone());
+            if request.url.ends_with("/uploads")
+                && self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Box::pin(async {
+                    Ok(Response {
+                        status: 403,
+                        headers: Vec::new(),
+                        body: br#"{"message":"403 Forbidden"}"#.to_vec(),
+                    })
+                });
+            }
+            self.canned.send(request)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn attaches_files_to_comments_and_new_issues(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://gitlab.com/ada/engine.git",
+            ],
+        );
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        ada_on_gitlab(&root, &store);
+        let merge_request = r#"[{"iid":4,"title":"Crash on start","description":null,"author":{"username":"ada","name":"Ada Lovelace","avatar_url":null},
+   "state":"opened","draft":false,"source_branch":"b","target_branch":"main","source_project_id":1,"target_project_id":1,
+   "labels":[],"user_notes_count":0,"created_at":"2026-11-01T09:00:00Z","updated_at":"2026-11-02T09:00:00Z",
+   "web_url":"https://gitlab.com/ada/engine/-/merge_requests/4"}]"#;
+        let client = Arc::new(Uploads {
+            canned: Canned(vec![
+                ("/merge_requests?", merge_request.to_owned()),
+                ("/notes", "[]".to_owned()),
+                (
+                    "/uploads",
+                    r#"{"id":5,"url":"/uploads/66db/shot.png","markdown":"![shot](/uploads/66db/shot.png)"}"#
+                        .to_owned(),
+                ),
+            ]),
+            refuse: std::sync::atomic::AtomicBool::new(false),
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(
+                HostedEnv {
+                    accounts_path: accounts_path(&root),
+                    store,
+                    client: client.clone(),
+                },
+                cx,
+            );
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowPullRequests);
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+        view.update(cx, |view, cx| view.select(4, cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.can_attach()));
+        let composer = view
+            .read_with(cx, |view, _| view.composer().cloned())
+            .expect("the comment box is shown");
+        composer.update_in(cx, |input, window, cx| {
+            input.set_value("Look: ", window, cx);
+            input.set_selected_range(6..6, cx);
+        });
+        let shot = root.join("shot.png");
+        std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+        view.update_in(cx, |view, window, cx| {
+            view.attach_files(vec![shot.clone()], window, cx);
+        });
+        // The placeholder holds the file's place while it uploads.
+        assert_eq!(
+            composer.read_with(cx, |input, _| input.value().to_string()),
+            "Look: [Uploading shot.png…]()"
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.attaching(4)), 1);
+        cx.run_until_parked();
+        assert_eq!(
+            composer.read_with(cx, |input, _| input.value().to_string()),
+            "Look: ![shot](/uploads/66db/shot.png)"
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.attaching(4)), 0);
+        let upload = client
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.url.ends_with("/uploads"))
+            .cloned()
+            .expect("the file is uploaded");
+        assert_eq!(
+            upload.url,
+            "https://gitlab.com/api/v4/projects/ada%2Fengine/uploads"
+        );
+
+        // A refused upload takes its placeholder out and says why.
+        client
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        view.update_in(cx, |view, window, cx| {
+            view.attach_files(vec![shot.clone()], window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            composer.read_with(cx, |input, _| input.value().to_string()),
+            "Look: ![shot](/uploads/66db/shot.png)"
+        );
+        let error = view.read_with(cx, |view, _| view.action_error(4).map(str::to_owned));
+        assert!(
+            error.is_some_and(|e| e.contains("Couldn't attach shot.png")),
+            "the failure is named"
+        );
+
+        // A file over GitLab's limit isn't sent.
+        let big = root.join("big.mov");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(101 * 1024 * 1024)
+            .unwrap();
+        let uploads = client.sent.lock().unwrap().len();
+        view.update_in(cx, |view, window, cx| {
+            view.attach_files(vec![big], window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(client.sent.lock().unwrap().len(), uploads);
+        let error = view.read_with(cx, |view, _| view.action_error(4).map(str::to_owned));
+        assert!(error.is_some_and(|e| e.contains("big.mov is")));
+
+        // New Issue takes files before the issue exists.
+        client
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        cx.dispatch_action(commands::NewIssue);
+        cx.run_until_parked();
+        let sheet = workspace
+            .read_with(cx, |w, _| w.new_issue_sheet().cloned())
+            .expect("the sheet opens");
+        assert!(sheet.read_with(cx, |sheet, _| sheet.can_attach()));
+        sheet.update_in(cx, |sheet, window, cx| {
+            sheet.attach_files(vec![shot.clone()], window, cx);
+        });
+        assert_eq!(sheet.read_with(cx, |sheet, _| sheet.uploading()), 1);
+        cx.run_until_parked();
+        sheet.read_with(cx, |sheet, cx| {
+            assert_eq!(sheet.body(cx), "![shot](/uploads/66db/shot.png)");
+            assert_eq!(sheet.uploading(), 0);
+        });
     }
 
     #[gpui_kit::test]
