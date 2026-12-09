@@ -59,7 +59,7 @@ mod worktrees;
 
 pub use absorb::{AbsorbPlan, AbsorbTarget};
 pub use archive::{archive_format, archive_name};
-pub use bisect::{BisectCommit, BisectState, BisectVerdict};
+pub use bisect::{BisectCommit, BisectGoal, BisectState, BisectVerdict};
 pub use blame::{
     Blame, BlameCommit, BlameLine, IGNORE_REVS_FILE, count_ignored_revs, parse_porcelain,
 };

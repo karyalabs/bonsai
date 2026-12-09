@@ -5,7 +5,9 @@ use std::ffi::OsString;
 
 use crate::{Error, InProgress, Oid, Repository, Result};
 
-/// How the commit being tested behaved.
+/// How the commit being tested behaved. `Good` is the old state and `Bad`
+/// the new one: when looking for a fix, `Good` means still broken and
+/// `Bad` means fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BisectVerdict {
     Good,
@@ -14,11 +16,32 @@ pub enum BisectVerdict {
     Skip,
 }
 
-impl BisectVerdict {
-    fn command(self) -> &'static str {
+/// What a bisect looks for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BisectGoal {
+    /// The first commit that has a problem (Git's good and bad).
+    #[default]
+    Bug,
+    /// The first commit that fixed something (old "broken", new "fixed").
+    Fix,
+}
+
+impl BisectGoal {
+    /// Git's terms for the old and the new state.
+    fn terms(self) -> (&'static str, &'static str) {
         match self {
-            Self::Good => "good",
-            Self::Bad => "bad",
+            Self::Bug => ("good", "bad"),
+            Self::Fix => ("broken", "fixed"),
+        }
+    }
+}
+
+impl BisectVerdict {
+    fn command(self, goal: BisectGoal) -> &'static str {
+        let (old, new) = goal.terms();
+        match self {
+            Self::Good => old,
+            Self::Bad => new,
             Self::Skip => "skip",
         }
     }
@@ -43,8 +66,10 @@ pub struct BisectState {
     pub current: Option<BisectCommit>,
     /// Commits that could still be the first bad one, counting `bad`.
     pub candidates: usize,
-    /// The first bad commit, once found.
+    /// The first bad commit (or, looking for a fix, the first fixed one),
+    /// once found.
     pub found: Option<BisectCommit>,
+    pub goal: BisectGoal,
 }
 
 impl BisectState {
@@ -93,10 +118,33 @@ impl Repository {
         Ok(())
     }
 
-    fn bisect_start_empty(&self) -> Result<()> {
+    fn bisect_start_empty(&self, goal: BisectGoal) -> Result<()> {
         self.refuse_if_busy()?;
-        self.bisect_git(["bisect", "start"])?;
+        match goal {
+            BisectGoal::Bug => self.bisect_git(["bisect", "start"])?,
+            BisectGoal::Fix => {
+                let (old, new) = goal.terms();
+                self.bisect_git([
+                    "bisect".to_owned(),
+                    "start".to_owned(),
+                    format!("--term-old={old}"),
+                    format!("--term-new={new}"),
+                ])?
+            }
+        };
         Ok(())
+    }
+
+    /// What the bisect in progress looks for, from its terms.
+    fn bisect_goal(&self) -> BisectGoal {
+        let new = self
+            .bisect_git(["bisect", "terms", "--term-new"])
+            .unwrap_or_default();
+        if new.trim() == BisectGoal::Fix.terms().1 {
+            BisectGoal::Fix
+        } else {
+            BisectGoal::Bug
+        }
     }
 
     /// Starts a bisect between a bad commit and one or more good ones, and
@@ -117,25 +165,51 @@ impl Repository {
 
     /// Marks the commit being tested, and checks out the next one.
     pub fn bisect_mark(&self, verdict: BisectVerdict) -> Result<BisectState> {
-        self.bisect_git(["bisect", verdict.command()])?;
+        self.bisect_git(["bisect", verdict.command(self.bisect_goal())])?;
         self.require_bisect()
     }
 
     /// Marks a given commit, such as one picked in History, starting a
-    /// bisect first when none is in progress.
-    pub fn bisect_mark_commit(&self, oid: &str, verdict: BisectVerdict) -> Result<BisectState> {
-        if self.in_progress() != Some(InProgress::Bisect) {
-            self.bisect_start_empty()?;
+    /// bisect for `goal` first when none is in progress.
+    pub fn bisect_mark_commit(
+        &self,
+        oid: &str,
+        verdict: BisectVerdict,
+        goal: BisectGoal,
+    ) -> Result<BisectState> {
+        if self.in_progress() == Some(InProgress::Bisect) {
+            let running = self.bisect_goal();
+            if running != goal {
+                return Err(Error::Refused(format!(
+                    "You're already looking for {}. Stop that bisect first.",
+                    match running {
+                        BisectGoal::Bug => "the first bad commit",
+                        BisectGoal::Fix => "the commit that fixed it",
+                    }
+                )));
+            }
+        } else {
+            self.bisect_start_empty(goal)?;
         }
-        self.bisect_git(["bisect", verdict.command(), oid])?;
+        self.bisect_git(["bisect", verdict.command(goal), oid])?;
         self.require_bisect()
     }
 
     /// Runs `command` through `sh -c` at each step: exit 0 means good, 125
     /// skip, and any other code up to 127 bad. Returns once Git finds the
     /// first bad commit or gives up.
+    ///
+    /// Looking for a fix, the command passes on fixed commits instead: exit
+    /// 0 means fixed, and other codes up to 127 still broken.
     pub fn bisect_run(&self, command: &str) -> Result<BisectState> {
-        self.bisect_git(["bisect", "run", "sh", "-c", command])?;
+        let command = match self.bisect_goal() {
+            BisectGoal::Bug => command.to_owned(),
+            // Git takes exit 0 as the old state, so swap 0 with failure.
+            BisectGoal::Fix => format!(
+                "( {command}\n); status=$?; if [ $status -eq 0 ]; then exit 1; elif [ $status -eq 125 ] || [ $status -ge 128 ]; then exit $status; else exit 0; fi"
+            ),
+        };
+        self.bisect_git(["bisect", "run", "sh", "-c", &command])?;
         self.require_bisect()
     }
 
@@ -155,15 +229,24 @@ impl Repository {
             "--format=%(objectname) %(refname)",
             "refs/bisect/",
         ])?;
-        let mut state = BisectState::default();
+        let goal = self.bisect_goal();
+        let (old, new) = goal.terms();
+        let mut state = BisectState {
+            goal,
+            ..BisectState::default()
+        };
         for line in refs.lines() {
             let Some((oid, name)) = line.split_once(' ') else {
                 continue;
             };
             let oid = Oid::new(oid);
-            if name == "refs/bisect/bad" {
+            if name.strip_prefix("refs/bisect/") == Some(new) {
                 state.bad = Some(oid);
-            } else if name.starts_with("refs/bisect/good-") {
+            } else if name
+                .strip_prefix("refs/bisect/")
+                .and_then(|rest| rest.strip_prefix(old))
+                .is_some_and(|rest| rest.starts_with('-'))
+            {
                 state.good.push(oid);
             } else if name.starts_with("refs/bisect/skip-") {
                 state.skipped.push(oid);
@@ -172,7 +255,7 @@ impl Repository {
         let log = self.bisect_git(["bisect", "log"])?;
         if let Some(found) = log
             .lines()
-            .find_map(|line| line.strip_prefix("# first bad commit: ["))
+            .find_map(|line| line.strip_prefix(&format!("# first {new} commit: [")))
             && let Some((oid, summary)) = found.split_once("] ")
         {
             state.found = Some(BisectCommit {
