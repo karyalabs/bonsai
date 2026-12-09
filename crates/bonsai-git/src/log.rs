@@ -23,6 +23,11 @@ pub struct LogFilter {
     pub message: Option<String>,
     /// Part of the author's name or email, ignoring case.
     pub author: Option<String>,
+    /// Commits committed by someone whose name or email contains this,
+    /// such as whoever rebased or applied them.
+    pub committer: Option<String>,
+    /// Leaves out merge commits.
+    pub no_merges: bool,
     /// Commits that touched this path (a file or folder).
     pub path: Option<std::path::PathBuf>,
     /// Commits that add or remove this exact text in a file (Git's
@@ -60,6 +65,8 @@ impl LogFilter {
     pub fn is_empty(&self) -> bool {
         self.message.is_none()
             && self.author.is_none()
+            && self.committer.is_none()
+            && !self.no_merges
             && self.path.is_none()
             && self.code.is_none()
             && self.changed.is_none()
@@ -271,7 +278,7 @@ impl Repository {
         if let Some((skip, limit)) = page {
             args.extend([format!("--skip={skip}"), format!("--max-count={limit}")]);
         }
-        if filter.message.is_some() || filter.author.is_some() {
+        if filter.message.is_some() || filter.author.is_some() || filter.committer.is_some() {
             args.extend(
                 ["--regexp-ignore-case", "--fixed-strings", "--all-match"].map(str::to_owned),
             );
@@ -283,6 +290,15 @@ impl Repository {
             // Match the names the mailmap gives, which the list shows.
             args.push("--use-mailmap".to_owned());
             args.push(format!("--author={author}"));
+        }
+        if let Some(committer) = &filter.committer {
+            if filter.author.is_none() {
+                args.push("--use-mailmap".to_owned());
+            }
+            args.push(format!("--committer={committer}"));
+        }
+        if filter.no_merges {
+            args.push("--no-merges".to_owned());
         }
         if let Some(code) = &filter.code {
             args.push(format!("-S{code}"));

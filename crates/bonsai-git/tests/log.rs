@@ -581,3 +581,71 @@ fn hidden_branches_and_tags_leave_the_graph_of_every_branch() {
     repository.show_all_hidden().unwrap();
     assert_eq!(repository.snapshot().unwrap().hidden, Vec::<String>::new());
 }
+
+#[test]
+fn filters_by_committer_and_leaves_out_merges() {
+    let dir = tempfile::tempdir().unwrap();
+    let repository = Repository::init(&git(), dir.path(), Some("main")).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+    run(dir.path(), &["add", "."]);
+    run(dir.path(), &["commit", "-qm", "Start"]);
+    run(dir.path(), &["switch", "-qc", "topic"]);
+    std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+    run(dir.path(), &["add", "."]);
+    // Written by Ada, committed by Lin, as after Lin rebased it.
+    let g = git();
+    g.run(
+        &g.command([
+            "-c",
+            "user.name=Ada",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Topic work",
+        ])
+        .env("GIT_COMMITTER_NAME", "Lin")
+        .env("GIT_COMMITTER_EMAIL", "lin@example.com")
+        .cwd(dir.path()),
+    )
+    .unwrap();
+    run(dir.path(), &["switch", "-q", "main"]);
+    std::fs::write(dir.path().join("c.txt"), "c").unwrap();
+    run(dir.path(), &["add", "."]);
+    run(dir.path(), &["commit", "-qm", "Main work"]);
+    run(
+        dir.path(),
+        &[
+            "merge",
+            "-q",
+            "--no-edit",
+            "--no-ff",
+            "topic",
+            "-m",
+            "Merge topic",
+        ],
+    );
+    let summaries = |filter: LogFilter| -> Vec<String> {
+        repository
+            .log_filtered(&LogScope::All, &filter, 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.summary)
+            .collect()
+    };
+    assert_eq!(
+        summaries(LogFilter {
+            committer: Some("LIN".into()),
+            ..LogFilter::default()
+        }),
+        ["Topic work"]
+    );
+    let no_merges = summaries(LogFilter {
+        no_merges: true,
+        ..LogFilter::default()
+    });
+    assert_eq!(no_merges.len(), 3, "{no_merges:?}");
+    assert!(!no_merges.iter().any(|s| s == "Merge topic"));
+}
