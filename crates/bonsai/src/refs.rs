@@ -1547,6 +1547,10 @@ impl RefsPanel {
                     "The stash conflicts with your changes. Resolve the conflicts in Changes; the stash was kept."
                         .to_owned(),
                 )),
+                Integration::Conflicts if keep_staged => Err(bonsai_git::Error::Refused(
+                    "The stash conflicts with your changes, so what was staged wasn't staged again. Resolve the conflicts in Changes."
+                        .to_owned(),
+                )),
                 Integration::Conflicts => Err(bonsai_git::Error::Refused(
                     "The stash conflicts with your changes. Resolve the conflicts in Changes."
                         .to_owned(),
@@ -6430,7 +6434,7 @@ mod tests {
         let again = stashes(cx)[0].clone();
         panel.update(cx, |panel, cx| {
             let items = panel.stash_menu(&again, cx);
-            assert_eq!(items.len(), 7);
+            assert_eq!(items.len(), 8);
             panel.show(
                 RefDialog::DropStash {
                     index: again.index,

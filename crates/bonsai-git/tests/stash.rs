@@ -419,4 +419,13 @@ fn applies_a_stash_with_what_was_staged_staged_again() {
     assert!(error.to_string().contains("no longer applies"), "{error}");
     assert_eq!(status(root), "");
     assert_eq!(repository.snapshot().unwrap().stashes.len(), 1);
+
+    // Something staged now would be reset, so that's refused up front.
+    std::fs::write(root.join("c.txt"), "new\n").unwrap();
+    repository.stage(&[PathBuf::from("c.txt")]).unwrap();
+    let error = repository
+        .stash_apply_with(0, &stash.oid, false, true)
+        .unwrap_err();
+    assert!(error.to_string().contains("staged already"), "{error}");
+    assert_eq!(status(root), "A  c.txt\n");
 }

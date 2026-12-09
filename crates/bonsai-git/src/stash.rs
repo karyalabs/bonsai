@@ -300,7 +300,14 @@ impl Repository {
                 .map(|output| output.stdout_lossy().trim().to_owned())
         };
         let before = options.only_staged.then(top).flatten();
-        match self.git().run(&self.git().command(args).cwd(self.root())) {
+        // Git's messages in English, to recognise them.
+        let command = self
+            .git()
+            .command(args)
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "C")
+            .cwd(self.root());
+        match self.git().run(&command) {
             Ok(_) => Ok(()),
             Err(crate::Error::Failed { record }) if options.only_staged => {
                 // Git saves the stash before taking the staged changes out
@@ -344,13 +351,44 @@ impl Repository {
         keep_staged: bool,
     ) -> Result<Integration> {
         let name = self.stash_ref(index, oid)?;
+        let git = self.git();
+        let unmerged = git.run(
+            &git.command(["diff", "--name-only", "--diff-filter=U", "-z"])
+                .cwd(self.root()),
+        )?;
+        if !unmerged.stdout.is_empty() {
+            return Err(Error::Refused(
+                "Some files still have conflicts. Resolve them, or abort what caused them, before applying a stash.".into(),
+            ));
+        }
+        if keep_staged
+            && !git
+                .run_unchecked(
+                    &git.command(["diff", "--cached", "--quiet"])
+                        .cwd(self.root()),
+                )?
+                .status
+                .success()
+        {
+            // Git resets the index to restage the stash's part, and a
+            // failure after that would leave what's staged now unstaged.
+            return Err(Error::Refused(
+                "Something is staged already. Commit it or unstage it first, or use Apply, which leaves the staging alone.".into(),
+            ));
+        }
         let verb = if pop { "pop" } else { "apply" };
         let mut args = vec!["stash", verb];
         if keep_staged {
             args.push("--index");
         }
         args.push(&name);
-        match self.git().run(&self.git().command(args).cwd(self.root())) {
+        // Git's messages in English, to recognise them.
+        let command = git
+            .command(args)
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "C")
+            .cwd(self.root());
+        match git.run(&command) {
             Ok(_) => Ok(Integration::Completed),
             Err(Error::Failed { record })
                 if keep_staged
@@ -360,7 +398,7 @@ impl Repository {
                         .contains("conflicts in index") =>
             {
                 Err(Error::Refused(
-                    "What was staged in this stash no longer applies on its own, so nothing changed. Apply it without keeping the staging instead.".into(),
+                    "The staged part of this stash no longer applies, so nothing changed. Use Apply instead.".into(),
                 ))
             }
             Err(error @ Error::Failed { .. }) => {
