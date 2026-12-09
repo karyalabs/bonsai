@@ -681,12 +681,14 @@ fn comments_on_lines_on_each_provider() {
         old_path: None,
         old_line: None,
         new_line: Some(12),
+        start: None,
     };
     let removed = LineTarget {
         path: "src/a.rs".into(),
         old_path: None,
         old_line: Some(4),
         new_line: None,
+        start: None,
     };
     let github_client = Recorded::new(vec![(
         Method::Post,

@@ -1669,7 +1669,13 @@ mod tests {
                 ..Pickers::default()
             }
         );
-        assert!(!pickers(ProviderKind::AzureDevOps, "dev.azure.com/acme").any());
+        assert_eq!(
+            pickers(ProviderKind::AzureDevOps, "dev.azure.com/acme"),
+            Pickers {
+                reviewers: true,
+                ..Pickers::default()
+            }
+        );
     }
 
     fn person(username: &str) -> Person {

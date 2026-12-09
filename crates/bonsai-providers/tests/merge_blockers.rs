@@ -501,7 +501,7 @@ fn azure_devops_reads_policy_evaluations() {
             "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/git/repositories/app/pullRequests/22?api-version=7.1",
             json(
                 200,
-                r#"{"repository":{"id":"3411ebc1","name":"app","project":{"id":"a7573007","name":"Fiber Cloud"}},"pullRequestId":22,"status":"active","isDraft":false,"mergeStatus":"conflicts","sourceRefName":"refs/heads/fast","targetRefName":"refs/heads/main","reviewers":[{"vote":10,"displayName":"Normal Paulk","uniqueName":"paulk@fabrikam.com"},{"vote":0,"displayName":"Johnnie McLeod","uniqueName":"mcleod@fabrikam.com"},{"vote":0,"displayName":"[Fiber Cloud]\\Reviewers","isContainer":true}]}"#,
+                r#"{"repository":{"id":"3411ebc1","name":"app","project":{"id":"a7573007","name":"Fiber Cloud"}},"pullRequestId":22,"status":"active","isDraft":false,"mergeStatus":"conflicts","sourceRefName":"refs/heads/fast","targetRefName":"refs/heads/main","reviewers":[{"vote":10,"displayName":"Normal Paulk","uniqueName":"paulk@fabrikam.com"},{"vote":0,"displayName":"Johnnie McLeod","uniqueName":"mcleod@fabrikam.com"},{"vote":-5,"displayName":"Grace Hopper","uniqueName":"grace@fabrikam.com","isRequired":true},{"vote":10,"displayName":"Alan Turing","uniqueName":"alan@fabrikam.com","isRequired":true},{"vote":0,"displayName":"[Fiber Cloud]\\Reviewers","isContainer":true}]}"#,
             ),
         ),
         (
@@ -509,8 +509,10 @@ fn azure_devops_reads_policy_evaluations() {
             "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/policy/evaluations?artifactId=vstfs%3A%2F%2F%2FCodeReview%2FCodeReviewId%2Fa7573007%2F22&api-version=7.1-preview.1",
             json(
                 200,
-                r#"{"count":4,"value":[
-                  {"evaluationId":"1","status":"rejected","configuration":{"id":18,"isEnabled":true,"isBlocking":true,"settings":{"minimumApproverCount":2,"creatorVoteCounts":false},"type":{"id":"fa4e907d-c16b-4a4c-9dfa-4906e5d171dd","displayName":"Minimum number of reviewers"}}},
+                r#"{"count":5,"value":[
+                  {"evaluationId":"1","status":"rejected","configuration":{"id":18,"isEnabled":true,"isBlocking":true,"settings":{"minimumApproverCount":3,"creatorVoteCounts":false},"type":{"id":"fa4e907d-c16b-4a4c-9dfa-4906e5d171dd","displayName":"Minimum number of reviewers"}}},
+                  {"evaluationId":"5","status":"rejected","configuration":{"id":22,"isEnabled":true,"isBlocking":true,"settings":{"requiredReviewerIds":["g"]},"type":{"id":"fd2167ab-b0be-447a-8ec8-39368250530e","displayName":"Required reviewers"}}},
+                  {"evaluationId":"6","status":"rejected","configuration":{"id":23,"isEnabled":true,"isBlocking":true,"settings":{"requiredReviewerIds":["g"],"filenamePatterns":["/docs/*"]},"type":{"id":"fd2167ab-b0be-447a-8ec8-39368250530e","displayName":"Required reviewers"}}},
                   {"evaluationId":"2","status":"rejected","configuration":{"id":19,"isEnabled":true,"isBlocking":true,"settings":{"buildDefinitionId":5,"displayName":"CI build"},"type":{"id":"0609b952-1397-4640-95ec-e00a01b2c241","displayName":"Build"}}},
                   {"evaluationId":"3","status":"queued","configuration":{"id":20,"isEnabled":true,"isBlocking":true,"settings":{},"type":{"id":"40e92b44-2fe1-4dd6-b3d8-74a9c21d0c6e","displayName":"Work item linking"}}},
                   {"evaluationId":"4","status":"rejected","configuration":{"id":21,"isEnabled":true,"isBlocking":false,"settings":{},"type":{"id":"0609b952-1397-4640-95ec-e00a01b2c241","displayName":"Build"}}}
@@ -531,11 +533,13 @@ fn azure_devops_reads_policy_evaluations() {
         readiness.blockers,
         vec![
             MergeBlocker::Conflicts,
+            MergeBlocker::ChangesRequested(vec!["Grace Hopper".into()]),
             MergeBlocker::Approvals {
-                approved: 1,
-                required: Some(2),
+                approved: 2,
+                required: Some(3),
                 requested: vec!["Johnnie McLeod".into()],
             },
+            MergeBlocker::Other("Waiting for required reviewers: Grace Hopper.".into()),
             MergeBlocker::Other("The Work item linking policy isn't met yet.".into()),
             MergeBlocker::ChecksFailing(vec!["CI build".into()]),
         ]

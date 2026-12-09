@@ -21,8 +21,9 @@ use bonsai_providers::{
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Task, Window, div, prelude::FluentBuilder as _, px, rgb,
+    IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
+    rgb,
 };
 
 use crate::{
@@ -849,6 +850,13 @@ pub struct HostedView {
     /// The editor for a new line comment, and the line it is for.
     line_composer: Option<Entity<TextareaState>>,
     line_target: Option<(u64, LineTarget)>,
+    /// The lines of a diff picked with the pointer, which the line
+    /// composer's target covers.
+    line_selection: Option<LineSelection>,
+    /// Whether the pointer is down on a diff, picking lines as it moves.
+    picking_lines: bool,
+    /// Comments on the lines picked, from a right click on them.
+    line_menu: Entity<MenuState>,
     /// The line comment thread being replied to.
     reply_thread: Option<(u64, String)>,
     /// Resolved threads shown in full.
@@ -1177,6 +1185,164 @@ fn line_numbers_iter(patch: &str) -> impl Iterator<Item = (Option<u32>, Option<u
 /// Lines of one file's diff shown before pointing to the browser.
 const PATCH_LINES: usize = 400;
 
+/// Lines of a file's diff picked with the pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LineSelection {
+    number: u64,
+    path: String,
+    /// The row the picking started on.
+    anchor: usize,
+    /// The first and last rows picked.
+    rows: (usize, usize),
+}
+
+/// The comment target for rows `anchor` to `head` of a file's diff, in
+/// either order, and the first and last rows it covers. The rows stay in
+/// the anchor's hunk, and lines that aren't in the file (`@@` headers)
+/// are left off the ends. `None` when no row there is a line.
+#[must_use]
+pub fn range_target(
+    file: &ChangedFile,
+    anchor: usize,
+    head: usize,
+) -> Option<((usize, usize), LineTarget)> {
+    let patch = file.patch.as_deref()?;
+    let lines: Vec<&str> = patch.lines().take(PATCH_LINES).collect();
+    let numbers: Vec<_> = line_numbers_iter(patch).take(lines.len()).collect();
+    let positions = diff_positions(patch);
+    let hunk = |row: usize| lines[..=row].iter().filter(|l| l.starts_with("@@")).count();
+    let anchor = anchor.min(lines.len().checked_sub(1)?);
+    let head = head.min(lines.len() - 1);
+    // Up to the edge of the anchor's hunk.
+    let head = if head >= anchor {
+        (anchor..=head)
+            .take_while(|r| *r == anchor || hunk(*r) == hunk(anchor))
+            .last()?
+    } else {
+        (head..=anchor)
+            .rev()
+            .take_while(|r| *r == anchor || hunk(*r) == hunk(anchor))
+            .last()?
+    };
+    let (low, high) = (anchor.min(head), anchor.max(head));
+    let is_line = |r: &usize| numbers[*r] != (None, None);
+    let first = (low..=high).find(is_line)?;
+    let last = (low..=high).rev().find(is_line)?;
+    let (old_line, new_line) = numbers[last];
+    let start = (first != last).then(|| {
+        let (old, new) = numbers[first];
+        bonsai_providers::RangeStart {
+            old_line: old,
+            new_line: new,
+            start_position: positions[first],
+            end_position: positions[last],
+        }
+    });
+    Some((
+        (first, last),
+        LineTarget {
+            path: file.path.clone(),
+            old_path: file.old_path.clone(),
+            old_line,
+            new_line,
+            start,
+        },
+    ))
+}
+
+/// Where each row of a diff sits on both sides, as `(old, new)`: an added
+/// line counts as the old line after it, and a removed line as the new
+/// line after it (`RangeStart::start_position`).
+fn diff_positions(patch: &str) -> Vec<(u32, u32)> {
+    let (mut old, mut new) = (0u32, 0u32);
+    patch
+        .lines()
+        .take(PATCH_LINES)
+        .map(|line| {
+            let at = (old, new);
+            if let Some(header) = line.strip_prefix("@@ ") {
+                let mut parts = header.split_whitespace();
+                let start = |part: Option<&str>, sign: char| {
+                    part.and_then(|p| p.strip_prefix(sign))
+                        .and_then(|p| p.split(',').next())
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .unwrap_or(1)
+                };
+                old = start(parts.next(), '-');
+                new = start(parts.next(), '+');
+                return (0, 0);
+            }
+            if line.starts_with('+') {
+                new += 1;
+            } else if line.starts_with('-') {
+                old += 1;
+            } else if !line.starts_with('\\') {
+                old += 1;
+                new += 1;
+            }
+            at
+        })
+        .collect()
+}
+
+/// One line as words: `line 12`, or `old line 4` for a removed one.
+fn line_label(old: Option<u32>, new: Option<u32>) -> Option<String> {
+    match (new, old) {
+        (Some(n), _) => Some(format!("line {n}")),
+        (None, Some(n)) => Some(format!("old line {n}")),
+        (None, None) => None,
+    }
+}
+
+/// The lines a comment covers, from `start` (when it has several) to
+/// `end`, each as `(old, new)`: `line 12`, `lines 12–18`, `old lines 3–5`,
+/// or `old line 11 to line 12` across sides.
+fn lines_text(
+    start: Option<(Option<u32>, Option<u32>)>,
+    (old, new): (Option<u32>, Option<u32>),
+) -> String {
+    let Some(end) = line_label(old, new) else {
+        return "outdated".to_owned();
+    };
+    let Some((start_old, start_new)) = start.filter(|s| *s != (old, new)) else {
+        return end;
+    };
+    match ((start_new, start_old), (new, old)) {
+        ((Some(a), _), (Some(b), _)) => format!("lines {a}–{b}"),
+        ((None, Some(a)), (None, Some(b))) => format!("old lines {a}–{b}"),
+        _ => match line_label(start_old, start_new) {
+            Some(first) => format!("{first} to {end}"),
+            None => end,
+        },
+    }
+}
+
+/// The lines a new comment is on, as [`lines_text`] puts them.
+fn target_lines_text(target: &LineTarget) -> String {
+    lines_text(
+        target.start.map(|s| (s.old_line, s.new_line)),
+        (target.old_line, target.new_line),
+    )
+}
+
+/// The lines a line comment is on, as [`lines_text`] puts them.
+fn comment_lines_text(comment: &LineComment) -> String {
+    let start = match (comment.start_line, comment.old_start_line) {
+        (Some(n), _) => Some((None, Some(n))),
+        (None, Some(n)) => Some((Some(n), None)),
+        (None, None) => None,
+    };
+    lines_text(start, (comment.old_line, comment.line))
+}
+
+/// `text` with its first letter in capitals, for the start of a label.
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 /// What the Files tab needs of a changed file that would otherwise be
 /// worked out again on every frame, from its whole diff: worked out once
 /// when the files load.
@@ -1320,6 +1486,7 @@ impl HostedView {
         let replies_menu = cx.new(|cx| {
             MenuState::new(reply_items(&saved_replies.replies, &weak), cx).width(px(300.))
         });
+        let line_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(220.)));
         Self {
             open_after,
             _model_events: model_events,
@@ -1356,6 +1523,9 @@ impl HostedView {
             line_comments: std::collections::HashMap::new(),
             line_composer: None,
             line_target: None,
+            line_selection: None,
+            picking_lines: false,
+            line_menu,
             reply_thread: None,
             expanded_threads: std::collections::HashSet::new(),
             resolving: None,
@@ -3025,9 +3195,10 @@ impl HostedView {
         }
         if self.line_composer.is_none() {
             let composer = cx.new(|cx| {
+                // Grows to show a suggested change on several lines.
                 TextareaState::new(window, cx)
-                    .rows(2)
-                    .placeholder("Comment on this line (Markdown)")
+                    .auto_grow(2, 12)
+                    .placeholder("Leave a comment (Markdown)")
             });
             cx.observe(&composer, |_, _, cx| cx.notify()).detach();
             self.line_composer = Some(composer);
@@ -3174,15 +3345,127 @@ impl HostedView {
     /// or closes it with `None`.
     pub fn set_line_target(&mut self, target: Option<LineTarget>, cx: &mut Context<Self>) {
         self.line_target = self.selected.zip(target);
+        self.line_selection = None;
         self.reply_thread = None;
         self.action_error = None;
         cx.notify();
+    }
+
+    /// Whether a line comment can cover several lines on this host.
+    #[must_use]
+    pub fn can_comment_on_line_ranges(&self) -> bool {
+        match &self.availability {
+            Availability::Ready(target) => {
+                account_provider(&target.connected.account, self.env.client.clone())
+                    .can_comment_on_line_ranges()
+            }
+            _ => false,
+        }
+    }
+
+    /// Picks lines `anchor` to `head` (rows of the diff of the selected
+    /// pull request's file at `path`, counted from its first `@@`) and
+    /// opens the comment box under the last. The lines stay in the
+    /// anchor's hunk, and on a host without ranges only `head` is picked.
+    pub fn select_lines(&mut self, path: &str, anchor: usize, head: usize, cx: &mut Context<Self>) {
+        let Some(number) = self.selected else {
+            return;
+        };
+        let Some(Files::Loaded(files)) = self.files(number) else {
+            return;
+        };
+        let Some(file) = files.iter().find(|f| f.path == path) else {
+            return;
+        };
+        let anchor = if self.can_comment_on_line_ranges() {
+            anchor
+        } else {
+            head
+        };
+        let Some((rows, target)) = range_target(file, anchor, head) else {
+            return;
+        };
+        let selection = LineSelection {
+            number,
+            path: path.to_owned(),
+            anchor,
+            rows,
+        };
+        if self.line_selection.as_ref() == Some(&selection)
+            && self.line_target.as_ref().is_some_and(|(_, t)| *t == target)
+        {
+            return;
+        }
+        self.line_target = Some((number, target));
+        self.line_selection = Some(selection);
+        self.reply_thread = None;
+        self.action_error = None;
+        self.update_line_menu(cx);
+        cx.notify();
+    }
+
+    /// Picks lines from the pointer: a press starts at `row`, Shift
+    /// extends the lines already picked to it, and so does moving while
+    /// pressed.
+    fn pick_line(&mut self, path: &str, row: usize, extend: bool, cx: &mut Context<Self>) {
+        let anchor = self
+            .line_selection
+            .as_ref()
+            .filter(|s| extend && Some(s.number) == self.selected && s.path == path)
+            .map_or(row, |s| s.anchor);
+        self.select_lines(path, anchor, row, cx);
+    }
+
+    /// The rows of a file's diff the picked lines cover, first and last.
+    #[must_use]
+    pub fn selected_rows(&self, number: u64, path: &str) -> Option<(usize, usize)> {
+        self.line_selection
+            .as_ref()
+            .filter(|s| s.number == number && s.path == path)
+            .map(|s| s.rows)
+    }
+
+    fn update_line_menu(&mut self, cx: &mut Context<Self>) {
+        let Some((_, target)) = &self.line_target else {
+            return;
+        };
+        let label = target_lines_text(target);
+        let comment = cx.entity().downgrade();
+        let mut items = vec![
+            MenuItem::new(
+                "hosted.line-menu.comment",
+                format!("Comment on {}", capitalize(&label)),
+            )
+            .icon(LucideIcon::MessageSquarePlus)
+            .on_click(move |_, window, cx| {
+                let _ = comment.update(cx, |this, cx| this.focus_line_composer(window, cx));
+            }),
+        ];
+        if self.can_suggest() && self.target_lines_text().is_some() {
+            let suggest = cx.entity().downgrade();
+            items.push(
+                MenuItem::new("hosted.line-menu.suggest", "Suggest a Change")
+                    .icon(LucideIcon::FilePenLine)
+                    .on_click(move |_, window, cx| {
+                        let _ = suggest.update(cx, |this, cx| this.insert_suggestion(window, cx));
+                    }),
+            );
+        }
+        self.line_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    fn focus_line_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(composer) = &self.line_composer {
+            composer.update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 
     /// Opens a reply box under a line comment thread, or closes it.
     pub fn set_reply_thread(&mut self, thread: Option<String>, cx: &mut Context<Self>) {
         self.reply_thread = self.selected.zip(thread);
         self.line_target = None;
+        self.line_selection = None;
         self.action_error = None;
         cx.notify();
     }
@@ -3340,6 +3623,7 @@ impl HostedView {
                     Ok(comment) => {
                         this.line_comments.entry(number).or_default().push(comment);
                         this.line_target = None;
+                        this.line_selection = None;
                         composer.update(cx, |input, cx| input.set_value("", window, cx));
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
@@ -3429,12 +3713,17 @@ impl HostedView {
         self.drafts.get(&number).map_or(&[], Vec::as_slice)
     }
 
-    /// The text of the line the line composer is open on, when it is on
-    /// the new side of the diff: what a suggested change starts from.
+    /// The text of the lines the line composer is open on, when they start
+    /// and end on the new side of the diff: what a suggested change starts
+    /// from. Removed lines in between are left out.
     #[must_use]
-    pub fn target_line_text(&self) -> Option<String> {
+    pub fn target_lines_text(&self) -> Option<String> {
         let (number, target) = self.line_target.as_ref()?;
-        let new_line = target.new_line?;
+        let last = target.new_line?;
+        let first = match target.start {
+            Some(start) => start.new_line?,
+            None => last,
+        };
         let Some(Files::Loaded(files)) = self.files(*number) else {
             return None;
         };
@@ -3443,11 +3732,15 @@ impl HostedView {
             .find(|f| f.path == target.path)?
             .patch
             .as_ref()?;
-        patch
+        let lines: Vec<&str> = patch
             .lines()
-            .zip(line_numbers(patch))
-            .find(|(line, (_, new))| *new == Some(new_line) && !line.starts_with('-'))
-            .map(|(line, _)| line_text(line).to_owned())
+            .zip(line_numbers_iter(patch))
+            .filter(|(line, (_, new))| {
+                new.is_some_and(|n| (first..=last).contains(&n)) && !line.starts_with('-')
+            })
+            .map(|(line, _)| line_text(line))
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// Whether the host turns a ```` ```suggestion ```` block into a change
@@ -3459,15 +3752,27 @@ impl HostedView {
         )
     }
 
-    /// Puts a suggested change for the line into the line composer, starting
-    /// from the line as it is, after anything already written.
+    /// Puts a suggested change for the lines into the line composer,
+    /// starting from the lines as they are, after anything already written.
     pub fn insert_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(line), Some(composer)) = (self.target_line_text(), self.line_composer.clone())
+        let (Some(lines), Some(composer)) = (self.target_lines_text(), self.line_composer.clone())
         else {
             return;
         };
+        // GitHub replaces the comment's lines; GitLab counts the lines
+        // above the comment's last line that the change replaces too.
+        let above = self
+            .line_target
+            .as_ref()
+            .and_then(|(_, t)| Some(t.new_line? - t.start?.new_line?))
+            .unwrap_or(0);
+        let fence = if above > 0 && self.provider_kind() == Some(ProviderKind::GitLab) {
+            format!("```suggestion:-{above}+0")
+        } else {
+            "```suggestion".to_owned()
+        };
         let current = composer.read(cx).value().to_string();
-        let block = format!("```suggestion\n{line}\n```");
+        let block = format!("{fence}\n{lines}\n```");
         let next = if current.trim().is_empty() {
             block
         } else {
@@ -3496,6 +3801,7 @@ impl HostedView {
             .or_default()
             .push(DraftComment { target, body });
         self.line_target = None;
+        self.line_selection = None;
         composer.update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
@@ -7096,10 +7402,38 @@ impl HostedView {
                 .or_default()
                 .push(comment);
         }
+        let release = view.clone();
+        let release_out = view.clone();
         let mut list = div()
+            .id("hosted.files")
             .flex()
             .flex_col()
             .gap(px(10.))
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                release.update(cx, |this, cx| {
+                    if this.picking_lines {
+                        this.picking_lines = false;
+                        cx.notify();
+                    }
+                });
+            })
+            // A drag let go of outside the files ends the picking too, or
+            // the comment box would stay hidden.
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                release_out.update(cx, |this, cx| {
+                    if this.picking_lines {
+                        this.picking_lines = false;
+                        cx.notify();
+                    }
+                });
+            })
+            // Where the menu a right click on diff lines opens is drawn.
+            .child(
+                div()
+                    .absolute()
+                    .size_0()
+                    .child(Menu::new(&this.line_menu, "Line actions").context_area(div())),
+            )
             .children(Self::render_review_bar(view, number, &theme, cx));
         let viewed_count = files
             .iter()
@@ -7245,13 +7579,13 @@ impl HostedView {
                         .text_xs();
                     let total = facts.lines;
                     let numbers = facts.numbers.iter().copied();
-                    for (n, (line, (old, new))) in
-                        patch.lines().zip(numbers).take(PATCH_LINES).enumerate()
-                    {
+                    let picked = this.selected_rows(number, &file.path);
+                    let rows = patch.lines().zip(numbers).take(PATCH_LINES).enumerate();
+                    for (row, (line, (old, new))) in rows {
                         // Hunk headers read as noise: like History's diff,
                         // a hairline between hunks stands in for them.
                         if line.starts_with("@@") {
-                            if n > 0 {
+                            if row > 0 {
                                 lines =
                                     lines.child(div().my(px(4.)).h(px(1.)).w_full().bg(c.border));
                             }
@@ -7269,19 +7603,14 @@ impl HostedView {
                                 here.push(*comment);
                             }
                         }
-                        let target = LineTarget {
-                            path: file.path.clone(),
-                            old_path: file.old_path.clone(),
-                            old_line: old,
-                            new_line: new,
-                        };
                         let commentable = old.is_some() || new.is_some();
-                        let open_here = this
-                            .line_target
-                            .as_ref()
-                            .is_some_and(|(n, t)| *n == number && *t == target);
-                        let on_click = view.clone();
-                        let row = div()
+                        let open_here = this.line_target.as_ref().is_some_and(|(n, t)| {
+                            *n == number
+                                && t.path == file.path
+                                && (t.old_line, t.new_line) == (old, new)
+                        });
+                        let is_picked = picked.is_some_and(|(a, b)| (a..=b).contains(&row));
+                        let row_element = div()
                             .id(SharedString::from(format!(
                                 "hosted.line.{i}.{}.{}",
                                 old.unwrap_or(0),
@@ -7289,30 +7618,26 @@ impl HostedView {
                             )))
                             .px(px(10.))
                             .whitespace_nowrap()
-                            .when(commentable, |row| {
-                                row.cursor_pointer()
-                                    .hover(|row| {
-                                        row.bg(gpui_kit::Hsla::from(c.primary).opacity(0.08))
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        let target = target.clone();
-                                        on_click.update(cx, |this, cx| {
-                                            this.set_line_target(Some(target), cx);
-                                        });
-                                    })
+                            .when(commentable, |element| {
+                                Self::pickable_line(element, view, &file.path, row, picked, &theme)
                             });
-                        let (bar, row) = if line.starts_with('+') {
+                        let (bar, row) = if is_picked {
+                            (
+                                None,
+                                row_element.bg(gpui_kit::Hsla::from(c.primary).opacity(0.24)),
+                            )
+                        } else if line.starts_with('+') {
                             (
                                 Some(c.success),
-                                row.bg(gpui_kit::Hsla::from(c.success).opacity(0.12)),
+                                row_element.bg(gpui_kit::Hsla::from(c.success).opacity(0.12)),
                             )
                         } else if line.starts_with('-') {
                             (
                                 Some(c.destructive),
-                                row.bg(gpui_kit::Hsla::from(c.destructive).opacity(0.12)),
+                                row_element.bg(gpui_kit::Hsla::from(c.destructive).opacity(0.12)),
                             )
                         } else {
-                            (None, row)
+                            (None, row_element)
                         };
                         // The leading +, - or space is the bar's job now.
                         let text = line_text(line);
@@ -7354,7 +7679,9 @@ impl HostedView {
                                 cx,
                             ));
                         }
-                        if open_here {
+                        // While lines are being picked the box waits, so
+                        // the lines under the pointer stay put.
+                        if open_here && !this.picking_lines {
                             lines = lines.children(Self::render_line_composer(view, &theme, cx));
                         }
                     }
@@ -7423,6 +7750,69 @@ impl HostedView {
 }
 
 impl HostedView {
+    /// Lets the pointer pick a diff line to comment on: a press picks it,
+    /// Shift or dragging picks the lines from the first one to it, and a
+    /// right click offers to comment on them.
+    fn pickable_line(
+        element: gpui_kit::Stateful<gpui_kit::Div>,
+        view: &Entity<Self>,
+        path: &str,
+        row: usize,
+        picked: Option<(usize, usize)>,
+        theme: &UiTheme,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let c = &theme.colors;
+        let (press, drag, release, menu) = (view.clone(), view.clone(), view.clone(), view.clone());
+        let (press_path, drag_path, menu_path) =
+            (path.to_owned(), path.to_owned(), path.to_owned());
+        let is_picked = picked.is_some_and(|(a, b)| (a..=b).contains(&row));
+        element
+            .cursor_pointer()
+            .when(!is_picked, |element| {
+                element.hover(|element| element.bg(gpui_kit::Hsla::from(c.primary).opacity(0.08)))
+            })
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                let extend = event.modifiers.shift;
+                press.update(cx, |this, cx| {
+                    this.picking_lines = true;
+                    this.pick_line(&press_path, row, extend, cx);
+                });
+            })
+            .on_mouse_move(move |event, _, cx| {
+                // A drag stays in the file it started in.
+                let picking = event.pressed_button == Some(MouseButton::Left) && {
+                    let this = drag.read(cx);
+                    this.picking_lines
+                        && this
+                            .line_selection
+                            .as_ref()
+                            .is_some_and(|s| s.path == drag_path)
+                };
+                if picking {
+                    drag.update(cx, |this, cx| this.pick_line(&drag_path, row, true, cx));
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                release.update(cx, |this, cx| {
+                    this.picking_lines = false;
+                    cx.notify();
+                });
+            })
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                let position = event.position;
+                menu.update(cx, |this, cx| {
+                    // A right click outside the picked lines picks its own.
+                    if !is_picked {
+                        this.pick_line(&menu_path, row, false, cx);
+                    }
+                    this.update_line_menu(cx);
+                    this.line_menu
+                        .update(cx, |menu, cx| menu.open_at(Some(position), window, cx));
+                });
+                cx.stop_propagation();
+            })
+    }
+
     /// Line comments grouped by thread, each with Reply, or the reply box
     /// when it is open.
     fn render_threads(
@@ -7637,12 +8027,15 @@ impl HostedView {
                                             .text_color(c.warning)
                                             .child("Pending"),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_color(c.muted_foreground)
-                                            .child("Sent with your review"),
-                                    )
+                                    .child(div().flex_1().text_color(c.muted_foreground).child(
+                                        match draft.target.start {
+                                            Some(_) => format!(
+                                                "{} · Sent with your review",
+                                                capitalize(&target_lines_text(&draft.target))
+                                            ),
+                                            None => "Sent with your review".to_owned(),
+                                        },
+                                    ))
                                     .child(
                                         Button::new(("hosted.draft.remove", index))
                                             .variant(ButtonVariant::Ghost)
@@ -7754,7 +8147,13 @@ impl HostedView {
         let send = view.clone();
         let hold = view.clone();
         let suggest = view.clone();
-        let can_suggest = !replying && this.can_suggest() && this.target_line_text().is_some();
+        let can_suggest = !replying && this.can_suggest() && this.target_lines_text().is_some();
+        // Which lines a comment on several is for.
+        let range = this
+            .line_target
+            .as_ref()
+            .filter(|(_, t)| !replying && t.start.is_some())
+            .map(|(_, t)| format!("Comment on {}", target_lines_text(t)));
         Some(
             div()
                 .px(px(10.))
@@ -7771,6 +8170,22 @@ impl HostedView {
                         .border_1()
                         .border_color(c.border)
                         .bg(c.background)
+                        .when_some(range, |this, range| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child(
+                                        lucide(LucideIcon::Rows3)
+                                            .size(px(13.))
+                                            .text_color(c.muted_foreground),
+                                    )
+                                    .child(range),
+                            )
+                        })
                         .child(Textarea::new(&composer).aria_label("Line comment"))
                         .when_some(error, |this, error| {
                             this.child(div().text_xs().text_color(c.destructive).child(error))
@@ -7871,11 +8286,7 @@ fn line_comment_card(
         confirm,
     } = extras;
     let confirming = confirm.is_some();
-    let line = match (comment.line, comment.old_line) {
-        (Some(n), _) => format!("line {n}"),
-        (None, Some(n)) => format!("old line {n}"),
-        (None, None) => "outdated".to_owned(),
-    };
+    let line = comment_lines_text(comment);
     div().px(px(10.)).py(px(6.)).child(
         div()
             .flex()
@@ -8024,13 +8435,21 @@ fn suggested_change(comment: &LineComment) -> Option<SuggestedChange> {
     let mut lines = comment.comment.body.lines();
     let fence = lines.find(|l| l.trim_start().starts_with("```suggestion"))?;
     let spec = fence.trim().trim_start_matches("```suggestion");
-    let (above, below) = match spec.strip_prefix(':') {
+    // GitLab's offsets count from the comment's last line, whatever lines
+    // the comment covers; GitHub's block replaces the comment's lines.
+    let (start, below) = match spec.strip_prefix(':') {
         Some(range) => {
             let range = range.trim().strip_prefix('-')?;
             let (above, below) = range.split_once('+')?;
-            (above.parse::<u32>().ok()?, below.parse::<u32>().ok()?)
+            (
+                line.checked_sub(above.parse::<u32>().ok()?)?,
+                below.parse::<u32>().ok()?,
+            )
         }
-        None if spec.trim().is_empty() => (0, 0),
+        // A range that starts on a removed line has no lines of the new
+        // file to replace from: GitHub offers no change to apply there.
+        None if spec.trim().is_empty() && comment.old_start_line.is_some() => return None,
+        None if spec.trim().is_empty() => (comment.start_line.unwrap_or(line).min(line), 0),
         None => return None,
     };
     let mut text = Vec::new();
@@ -8045,11 +8464,6 @@ fn suggested_change(comment: &LineComment) -> Option<SuggestedChange> {
     if !closed {
         return None;
     }
-    let start = comment
-        .start_line
-        .unwrap_or(line)
-        .min(line)
-        .checked_sub(above)?;
     if start == 0 {
         return None;
     }
@@ -8831,6 +9245,7 @@ mod tests {
             line: Some(line),
             old_line: None,
             start_line,
+            old_start_line: None,
             comment: Comment {
                 id: String::new(),
                 author: Person::default(),
@@ -8902,6 +9317,87 @@ mod tests {
 
     /// `ReviewProgress::mark` as it was first written: saved marks must keep
     /// matching.
+    #[test]
+    fn reads_a_suggestion_on_a_range_of_lines() {
+        // GitHub: the block replaces the comment's lines.
+        let github = line_comment("```suggestion\na\nb\n```", 12, Some(10));
+        let change = suggested_change(&github).unwrap();
+        assert_eq!((change.start, change.end), (10, 12));
+        // GitLab: the offsets count from the last line, whatever the range.
+        let gitlab = line_comment("```suggestion:-2+0\na\n```", 12, Some(10));
+        let change = suggested_change(&gitlab).unwrap();
+        assert_eq!((change.start, change.end), (10, 12));
+        // A range from a removed line has no first new line to replace from.
+        let mut across = line_comment("```suggestion\na\n```", 12, None);
+        across.old_start_line = Some(11);
+        assert_eq!(suggested_change(&across), None);
+    }
+
+    fn range_file() -> ChangedFile {
+        // Rows: 0 @@, 1 keep (10/10), 2 -gone (11/-), 3 +first (-/11),
+        // 4 +second (-/12), 5 keep (12/13), 6 @@, 7 +late (-/40).
+        changed_file(
+            "src/sync.rs",
+            Some(
+                "@@ -10,3 +10,4 @@\n keep\n-gone\n+first\n+second\n keep\n@@ -30,0 +40,1 @@\n+late"
+                    .into(),
+            ),
+        )
+    }
+
+    #[test]
+    fn picks_a_range_of_diff_lines_in_one_hunk() {
+        let file = range_file();
+        let ((first, last), target) = range_target(&file, 4, 2).unwrap();
+        assert_eq!((first, last), (2, 4));
+        assert_eq!((target.old_line, target.new_line), (None, Some(12)));
+        let start = target.start.unwrap();
+        assert_eq!((start.old_line, start.new_line), (Some(11), None));
+        // GitLab's positions: the removed line sits before new 11, the
+        // added one after old 11.
+        assert_eq!(start.start_position, (11, 11));
+        assert_eq!(start.end_position, (12, 12));
+        assert_eq!(target_lines_text(&target), "old line 11 to line 12");
+
+        // A drag past the hunk stops at its edge, and the header is left off.
+        let ((first, last), target) = range_target(&file, 3, 7).unwrap();
+        assert_eq!((first, last), (3, 5));
+        assert_eq!(target_lines_text(&target), "lines 11–13");
+        let ((first, _), _) = range_target(&file, 3, 0).unwrap();
+        assert_eq!(first, 1);
+
+        // One row is a comment on one line.
+        let (_, target) = range_target(&file, 7, 7).unwrap();
+        assert_eq!(target.start, None);
+        assert_eq!(target.new_line, Some(40));
+        assert!(range_target(&file, 0, 0).is_none(), "a header is no line");
+    }
+
+    #[test]
+    fn names_the_lines_a_comment_covers() {
+        assert_eq!(lines_text(None, (None, Some(7))), "line 7");
+        assert_eq!(lines_text(None, (Some(4), None)), "old line 4");
+        assert_eq!(lines_text(None, (None, None)), "outdated");
+        assert_eq!(
+            lines_text(Some((None, Some(12))), (None, Some(18))),
+            "lines 12–18"
+        );
+        assert_eq!(
+            lines_text(Some((Some(3), None)), (Some(5), None)),
+            "old lines 3–5"
+        );
+        assert_eq!(
+            lines_text(Some((None, Some(7))), (None, Some(7))),
+            "line 7",
+            "a range of one line"
+        );
+        let mut comment = line_comment("Hm", 18, Some(12));
+        assert_eq!(capitalize(&comment_lines_text(&comment)), "Lines 12–18");
+        comment.start_line = None;
+        comment.old_start_line = Some(11);
+        assert_eq!(comment_lines_text(&comment), "old line 11 to line 18");
+    }
+
     fn first_mark(file: &ChangedFile) -> String {
         let text = file.patch.as_deref().map_or_else(
             || format!("{}+{}-{}", file.path, file.additions, file.deletions),

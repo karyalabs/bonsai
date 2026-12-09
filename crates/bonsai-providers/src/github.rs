@@ -1207,20 +1207,10 @@ impl<C: HttpClient> Provider for GitHub<C> {
             let comments = comments
                 .iter()
                 .map(|comment| {
-                    let target = &comment.target;
-                    let (line, side) = match (target.new_line, target.old_line) {
-                        (Some(line), _) => (line, "RIGHT"),
-                        (None, Some(line)) => (line, "LEFT"),
-                        (None, None) => {
-                            return Err(Error::Rejected("Pick a line to comment on.".into()));
-                        }
-                    };
-                    Ok(json!({
-                        "path": target.path,
-                        "line": line,
-                        "side": side,
-                        "body": comment.body,
-                    }))
+                    let mut fields = line_fields(&comment.target)?;
+                    fields["path"] = json!(comment.target.path);
+                    fields["body"] = json!(comment.body);
+                    Ok(fields)
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.send(
@@ -1271,24 +1261,8 @@ impl<C: HttpClient> Provider for GitHub<C> {
             Ok(comments
                 .into_iter()
                 .map(|c| {
-                    let left = c.side.as_deref() == Some("LEFT");
                     let thread = c.in_reply_to_id.unwrap_or(c.id);
-                    LineComment {
-                        path: c.path,
-                        line: if left { None } else { c.line },
-                        old_line: if left { c.line } else { None },
-                        start_line: if left { None } else { c.start_line },
-                        thread: thread.to_string(),
-                        resolved: resolved.contains(&thread),
-                        comment: CommentBody {
-                            id: c.id,
-                            user: c.user,
-                            body: c.body,
-                            created_at: c.created_at,
-                            reactions: None,
-                        }
-                        .into_comment(),
-                    }
+                    c.into_line_comment(resolved.contains(&thread))
                 })
                 .collect())
         })
@@ -1304,46 +1278,22 @@ impl<C: HttpClient> Provider for GitHub<C> {
         body: &'a str,
     ) -> BoxFuture<'a, Result<LineComment>> {
         Box::pin(async move {
-            let (line, side) = match (target.new_line, target.old_line) {
-                (Some(line), _) => (line, "RIGHT"),
-                (None, Some(line)) => (line, "LEFT"),
-                (None, None) => return Err(Error::Rejected("Pick a line to comment on.".into())),
-            };
+            let mut fields = line_fields(target)?;
+            fields["body"] = json!(body);
+            fields["commit_id"] = json!(head_sha);
+            fields["path"] = json!(target.path);
             let response = self
                 .send(
                     Request::post(
                         format!("{}/pulls/{number}/comments", self.repo_url(full_name)?),
-                        json!({
-                            "body": body,
-                            "commit_id": head_sha,
-                            "path": target.path,
-                            "line": line,
-                            "side": side,
-                        })
-                        .to_string(),
+                        fields.to_string(),
                     )
                     .header("Content-Type", "application/json"),
                     Some(token),
                 )
                 .await?;
             let c: ReviewComment = self.parse(&response.body)?;
-            let left = c.side.as_deref() == Some("LEFT");
-            Ok(LineComment {
-                path: c.path,
-                line: if left { None } else { c.line },
-                old_line: if left { c.line } else { None },
-                start_line: None,
-                thread: c.in_reply_to_id.unwrap_or(c.id).to_string(),
-                resolved: false,
-                comment: CommentBody {
-                    id: c.id,
-                    user: c.user,
-                    body: c.body,
-                    created_at: c.created_at,
-                    reactions: None,
-                }
-                .into_comment(),
-            })
+            Ok(c.into_line_comment(false))
         })
     }
 
@@ -1514,6 +1464,10 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 })
                 .collect())
         })
+    }
+
+    fn can_comment_on_line_ranges(&self) -> bool {
+        true
     }
 
     fn can_rerun_checks(&self) -> bool {
@@ -2888,10 +2842,73 @@ struct ReviewComment {
     /// The first line of a comment on several lines.
     #[serde(default)]
     start_line: Option<u32>,
+    /// The side `start_line` is on.
+    #[serde(default)]
+    start_side: Option<String>,
     side: Option<String>,
     user: Option<CommentUser>,
     body: Option<String>,
     created_at: String,
+}
+
+impl ReviewComment {
+    fn into_line_comment(self, resolved: bool) -> LineComment {
+        let left = self.side.as_deref() == Some("LEFT");
+        // A range's start takes its end's side when GitHub leaves it out.
+        let start_left = match self.start_side.as_deref() {
+            Some(side) => side == "LEFT",
+            None => left,
+        };
+        let start = self.start_line.filter(|start| {
+            // The same line twice is a comment on one line.
+            !(start_left == left && Some(*start) == self.line)
+        });
+        LineComment {
+            path: self.path,
+            line: if left { None } else { self.line },
+            old_line: if left { self.line } else { None },
+            start_line: start.filter(|_| !start_left),
+            old_start_line: start.filter(|_| start_left),
+            thread: self.in_reply_to_id.unwrap_or(self.id).to_string(),
+            resolved,
+            comment: CommentBody {
+                id: self.id,
+                user: self.user,
+                body: self.body,
+                created_at: self.created_at,
+                reactions: None,
+            }
+            .into_comment(),
+        }
+    }
+}
+
+/// Where a review comment goes: its last line and side, and for a
+/// comment on several lines its first line and side too.
+fn line_fields(target: &LineTarget) -> Result<serde_json::Value> {
+    let side = |new: Option<u32>, old: Option<u32>| match (new, old) {
+        (Some(line), _) => Some((line, "RIGHT")),
+        (None, Some(line)) => Some((line, "LEFT")),
+        (None, None) => None,
+    };
+    let Some((line, end_side)) = side(target.new_line, target.old_line) else {
+        return Err(Error::Rejected("Pick a line to comment on.".into()));
+    };
+    let mut fields = json!({ "line": line, "side": end_side });
+    if let Some((start, start_side)) = target
+        .start
+        .and_then(|start| match (end_side, start.old_line) {
+            // An unchanged first line is on both sides: it takes the last
+            // line's, so the range stays on one side where it can.
+            ("LEFT", Some(old)) => Some((old, "LEFT")),
+            _ => side(start.new_line, start.old_line),
+        })
+        .filter(|start| *start != (line, end_side))
+    {
+        fields["start_line"] = json!(start);
+        fields["start_side"] = json!(start_side);
+    }
+    Ok(fields)
 }
 
 #[derive(Deserialize)]

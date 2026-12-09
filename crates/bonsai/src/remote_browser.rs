@@ -395,9 +395,28 @@ impl RemoteBrowser {
     /// Where a pull request's repository is cloned on this Mac, if it is.
     #[must_use]
     pub fn pull_path(&self, pull: &InvolvedPull) -> Option<&PathBuf> {
-        let host = &self.account()?.account.host;
+        let account = &self.account()?.account;
+        if account.kind == bonsai_providers::ProviderKind::AzureDevOps {
+            // Azure DevOps remotes come in many shapes for one repository:
+            // `dev.azure.com/{org}/{project}/_git/{repo}`, the older
+            // `{org}.visualstudio.com`, `v3/` paths over SSH, a server's
+            // collection with or without its base path, and none of them
+            // minds case. Read each clone's remote the way the rest of
+            // Bonsai does and compare names.
+            let instance = bonsai_providers::azure::Instance::parse(&account.api_url)?;
+            return self.local.iter().find_map(|(key, path)| {
+                let url = format!("https://{key}");
+                let name = if instance.is_server() {
+                    instance.repository(&url)?
+                } else {
+                    let (host, name) = bonsai_providers::hosted_repository(&url)?;
+                    (host == bonsai_providers::azure::HOST).then_some(name)?
+                };
+                (name.to_lowercase() == pull.repository.to_lowercase()).then_some(path)
+            });
+        }
         self.local
-            .get(&format!("{host}/{}", pull.repository).to_ascii_lowercase())
+            .get(&format!("{}/{}", account.host, pull.repository).to_ascii_lowercase())
     }
 
     fn reload_after(&mut self, delay: Duration, cx: &mut Context<Self>) {
@@ -1346,6 +1365,115 @@ mod browse_tests {
                 .iter()
                 .any(|url| url.contains("author%3A%40me"))
         );
+    }
+
+    /// Azure DevOps answers for one project with one pull request asking
+    /// Ada for her vote.
+    struct AzureAnswers;
+
+    impl HttpClient for AzureAnswers {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            let body = if request.url.contains("/connectionData") {
+                r#"{"authenticatedUser":{"id":"ada-id","providerDisplayName":"Ada","properties":{"Account":{"$value":"ada@fabrikam.com"}}}}"#
+            } else if request.url.contains("/_apis/projects?") {
+                r#"{"value":[{"id":"p1","name":"Fiber Cloud"}]}"#
+            } else if request.url.contains("/_apis/git/pullrequests?") {
+                r#"{"value":[{"repository":{"name":"app","project":{"name":"Fiber Cloud"}},"pullRequestId":22,"status":"active","createdBy":{"displayName":"Grace","uniqueName":"grace@fabrikam.com"},"creationDate":"2026-12-01T10:00:00Z","title":"Tabs","sourceRefName":"refs/heads/tabs","targetRefName":"refs/heads/main","reviewers":[{"id":"ada-id","vote":0}]}]}"#
+            } else {
+                "{}"
+            };
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.as_bytes().to_vec(),
+                })
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn opens_azure_devops_pull_requests_in_their_clone(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("app");
+        std::fs::create_dir(&local).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://fabrikam@dev.azure.com/fabrikam/Fiber%20Cloud/_git/app",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&local)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        let mut accounts = Accounts::load(accounts_path(dir.path()), store);
+        accounts
+            .add(
+                Connected {
+                    account: Account {
+                        kind: ProviderKind::AzureDevOps,
+                        host: "dev.azure.com".into(),
+                        api_url: "https://dev.azure.com/fabrikam".into(),
+                        username: "ada@fabrikam.com".into(),
+                        display_name: None,
+                        avatar_url: None,
+                    },
+                    method: SignInMethod::Token,
+                },
+                &Secret::new("t"),
+            )
+            .unwrap();
+        let shared: Arc<dyn HttpClient> = Arc::new(AzureAnswers);
+        let (browser, cx) = cx.add_window_view(|window, cx| {
+            RemoteBrowser::new(accounts, shared, vec![local.clone()], window, cx)
+        });
+        cx.run_until_parked();
+        browser.update(cx, |browser, cx| browser.show(Showing::ReviewRequests, cx));
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.showing(), Showing::ReviewRequests);
+            let rows: Vec<(&str, u64)> = browser
+                .pulls()
+                .iter()
+                .map(|p| (p.repository.as_str(), p.pull.number))
+                .collect();
+            assert_eq!(rows, [("fabrikam/Fiber Cloud/app", 22)]);
+            assert_eq!(browser.pull_path(&browser.pulls()[0]), Some(&local));
+        });
+        // The same repository, by the other addresses Azure DevOps gives it.
+        for url in [
+            "git@ssh.dev.azure.com:v3/fabrikam/Fiber%20Cloud/app",
+            "https://fabrikam.visualstudio.com/Fiber%20Cloud/_git/app",
+            "https://fabrikam.visualstudio.com/DefaultCollection/Fiber%20Cloud/_git/app",
+            "fabrikam@vs-ssh.visualstudio.com:v3/fabrikam/Fiber%20Cloud/app",
+            "https://dev.azure.com/Fabrikam/fiber%20cloud/_git/App",
+        ] {
+            browser.update(cx, |browser, _| {
+                browser.local = HashMap::from([(repository_key(url).unwrap(), local.clone())]);
+                assert_eq!(
+                    browser.pull_path(&browser.pulls()[0]),
+                    Some(&local),
+                    "{url}"
+                );
+            });
+        }
+        // Another project's repository of the same name is not it.
+        browser.update(cx, |browser, _| {
+            let other = "https://dev.azure.com/fabrikam/Other/_git/app";
+            browser.local = HashMap::from([(repository_key(other).unwrap(), local.clone())]);
+            assert_eq!(browser.pull_path(&browser.pulls()[0]), None);
+        });
     }
 
     struct Scopes(Mutex<Vec<String>>);
