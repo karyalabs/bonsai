@@ -246,6 +246,9 @@ struct Inputs {
     _subscriptions: Vec<Subscription>,
 }
 
+/// A merge to try again: the revisions and how to merge them.
+type RefusedMerge = (Vec<String>, MergeMode);
+
 pub struct RefsPanel {
     model: Entity<RepositoryModel>,
     menu: Entity<MenuState>,
@@ -264,9 +267,10 @@ pub struct RefsPanel {
     integrate_mode: IntegrateMode,
     /// The branches ticked in Merge Branches, in the order ticked.
     merge_chosen: Vec<String>,
-    /// The last merge started, for Merge Anyway when Git refused to join
-    /// unrelated histories.
-    last_merge: Option<(Vec<String>, MergeMode)>,
+    /// A merge Git refused because the histories share no commit, for
+    /// Merge Anyway. Set by the merge itself, so it is only ever the one
+    /// whose refusal the notice shows.
+    unrelated: Arc<Mutex<Option<RefusedMerge>>>,
     /// For a rebase in the Integrate dialog: the branch's merges, for the
     /// revision they were counted against, and whether to keep them.
     branch_merges: Option<(String, bonsai_git::BranchMerges)>,
@@ -412,7 +416,7 @@ impl RefsPanel {
             checkout_new: true,
             integrate_mode: IntegrateMode::Merge,
             merge_chosen: Vec::new(),
-            last_merge: None,
+            unrelated: Arc::default(),
             branch_merges: None,
             tag_sync: None,
             tag_sync_load: 0,
@@ -1001,15 +1005,22 @@ impl RefsPanel {
             (_, [one]) => format!("Merge {one}"),
             (_, many) => format!("Merge {}", list_names(many)),
         };
-        // Kept for Merge Anyway, which has nothing left to offer once it ran.
-        self.last_merge = (!unrelated).then(|| (revisions.clone(), mode));
+        if let Ok(mut slot) = self.unrelated.lock() {
+            *slot = None;
+        }
+        let refused = self.unrelated.clone();
         self.run(
             name,
             move |repository| {
-                let revisions: Vec<&str> = revisions.iter().map(String::as_str).collect();
-                repository
-                    .merge_all(&revisions, mode, unrelated)
-                    .map(|_| ())
+                let names: Vec<&str> = revisions.iter().map(String::as_str).collect();
+                let result = repository.merge_all(&names, mode, unrelated).map(|_| ());
+                if let Err(bonsai_git::Error::Refused(message)) = &result
+                    && message == bonsai_git::UNRELATED_HISTORIES
+                    && let Ok(mut slot) = refused.lock()
+                {
+                    *slot = Some((revisions, mode));
+                }
+                result
             },
             cx,
         );
@@ -1019,12 +1030,13 @@ impl RefsPanel {
     /// histories.
     #[must_use]
     pub fn can_merge_anyway(&self) -> bool {
-        self.last_merge.is_some()
+        self.unrelated.lock().is_ok_and(|slot| slot.is_some())
     }
 
     /// Tries the last merge again, joining histories that share no commit.
     pub fn merge_anyway(&mut self, cx: &mut Context<Self>) {
-        if let Some((revisions, mode)) = self.last_merge.take() {
+        let retry = self.unrelated.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((revisions, mode)) = retry {
             self.merge_revisions(revisions, mode, true, cx);
         }
     }
@@ -2515,7 +2527,7 @@ impl RefsPanel {
             ),
             RefDialog::MergeSeveral { .. } => (
                 format!("Merge Branches into {current}"),
-                "Every branch you choose comes in through one merge commit, with each as a parent. If two of them conflict, nothing changes, and you can merge them one at a time instead."
+                "Every branch you choose comes in through one merge commit, with each as a parent. If they conflict, nothing changes, and you can merge them one at a time instead."
                     .to_owned(),
                 match self.merge_chosen.len() {
                     0 | 1 => "Merge",
