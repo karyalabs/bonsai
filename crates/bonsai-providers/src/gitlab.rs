@@ -21,7 +21,6 @@ use crate::{
     path_on_host, percent_encode,
     token::{Expiry, TokenInfo, TokenKind},
     types::{image_bytes, image_request},
-    url_on_host,
 };
 
 mod readiness;

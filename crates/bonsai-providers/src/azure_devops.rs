@@ -27,7 +27,6 @@ use crate::{
     RepositoryQuery, Request, Response, Result, RunInputs, StateFilter, Verdict, Workflow,
     attachment_markdown, commit_title, path_on_host, percent_encode, remote_url,
     types::{image_bytes, image_request},
-    url_on_host,
 };
 
 /// What uploading an attachment answers: where it is.
