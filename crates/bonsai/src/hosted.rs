@@ -805,6 +805,9 @@ pub struct HostedView {
     code_owners: Option<CodeOwners>,
     /// The pull request `code_owners` was last read for.
     code_owners_for: Option<u64>,
+    /// Counts clicks on a pull request's commits, so only the newest one
+    /// opens, and only while its pull request's commits are still shown.
+    opening_commit: u64,
     /// Each pull request's CI checks, by number, loaded with its comments.
     checks: std::collections::HashMap<u64, Checks>,
     /// Reads the selected pull request's checks again while some run.
@@ -1302,6 +1305,7 @@ impl HostedView {
             events: std::collections::HashMap::new(),
             code_owners: None,
             code_owners_for: None,
+            opening_commit: 0,
             checks: std::collections::HashMap::new(),
             checks_poll: None,
             rerunning: None,
@@ -1674,11 +1678,31 @@ impl HostedView {
     /// it, or on the host when it doesn't.
     pub fn open_commit(&mut self, commit: &PullCommit, cx: &mut Context<Self>) {
         let repository = self.model.read(cx).repository().clone();
-        if repository.has_commit(&commit.sha) {
-            cx.emit(HostedEvent::ShowCommit(commit.sha.clone()));
-        } else if let Some(url) = &commit.web_url {
-            cx.open_url(url);
-        }
+        let commit = commit.clone();
+        self.opening_commit += 1;
+        let opening = self.opening_commit;
+        let selected = self.selected;
+        // Asking Git runs a process, so not on the main thread.
+        let has = cx.background_spawn({
+            let sha = commit.sha.clone();
+            async move { repository.has_commit(&sha) }
+        });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let has = has.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.opening_commit != opening
+                    || this.selected != selected
+                    || this.section != DetailSection::Commits
+                {
+                    return;
+                }
+                if has {
+                    cx.emit(HostedEvent::ShowCommit(commit.sha));
+                } else if let Some(url) = &commit.web_url {
+                    cx.open_url(url);
+                }
+            });
+        }));
     }
 
     fn load_files(&mut self, cx: &mut Context<Self>) {
@@ -1690,8 +1714,21 @@ impl HostedView {
             return;
         }
         if self.code_owners_for != Some(number) {
+            // Read off the main thread; the files load again once it's in,
+            // in case the rules ask for them.
             self.code_owners_for = Some(number);
-            self.code_owners = self.model.read(cx).repository().code_owners();
+            let repository = self.model.read(cx).repository().clone();
+            let read = cx.background_spawn(async move { repository.code_owners() });
+            self.tasks.push(cx.spawn(async move |this, cx| {
+                let owners = read.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.code_owners_for == Some(number) {
+                        this.code_owners = owners;
+                        this.load_files(cx);
+                        cx.notify();
+                    }
+                });
+            }));
         }
         // With code owners, the files also say who should review.
         let owned = self.code_owners.as_ref().is_some_and(|o| !o.is_empty());
@@ -6311,6 +6348,12 @@ impl HostedView {
         if pull.reviewers.is_empty() && !can_ask {
             return None;
         }
+        // Some hosts leave reviewers out of their lists of pull requests.
+        let unlisted = this
+            .session()
+            .ok()
+            .filter(|(_, _, provider)| !provider.lists_reviewers())
+            .map(|(_, _, provider)| provider.kind().name());
         let requesting = this.requesting_review == Some(item.number);
         let mut row = div()
             .flex()
@@ -6320,12 +6363,12 @@ impl HostedView {
             .text_xs()
             .child(div().text_color(c.muted_foreground).child("Reviewers"));
         if pull.reviewers.is_empty() {
-            row = row.child(
-                div()
-                    .italic()
-                    .text_color(c.muted_foreground)
-                    .child("No one asked yet"),
-            );
+            row = row.child(div().italic().text_color(c.muted_foreground).child(
+                unlisted.map_or_else(
+                    || "No one asked yet".to_owned(),
+                    |host| format!("See them on {host}"),
+                ),
+            ));
         }
         for (i, name) in pull.reviewers.iter().enumerate() {
             row = row.child(Tag::new(("hosted.reviewer", i), name.clone()));
@@ -7712,16 +7755,22 @@ impl Render for HostedView {
                 HostedKind::Issues => "Opened by Me".to_owned(),
             },
         ));
+        // Without reviewers in the list there is nothing to filter by.
+        let lists_reviewers = !self
+            .session()
+            .is_ok_and(|(_, _, provider)| !provider.lists_reviewers());
         if self.kind == HostedKind::PullRequests {
-            let waiting = self.list.to_review;
-            involves_options.push((
-                Involves::ReviewRequested,
-                if waiting > 0 {
-                    format!("To Review · {waiting}")
-                } else {
-                    "To Review".to_owned()
-                },
-            ));
+            if lists_reviewers {
+                let waiting = self.list.to_review;
+                involves_options.push((
+                    Involves::ReviewRequested,
+                    if waiting > 0 {
+                        format!("To Review · {waiting}")
+                    } else {
+                        "To Review".to_owned()
+                    },
+                ));
+            }
         } else {
             let assigned = self.list.assigned;
             involves_options.push((

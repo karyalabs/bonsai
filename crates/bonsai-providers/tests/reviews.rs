@@ -4,8 +4,8 @@
 mod recorded;
 
 use bonsai_providers::{
-    Bitbucket, GitHub, GitLab, Gitea, ItemKind, ItemQuery, ItemState, Method, Milestone,
-    NewPullRequest, Provider, StateFilter,
+    Bitbucket, Error, GitHub, GitLab, Gitea, ItemKind, ItemQuery, ItemState, Method, Milestone,
+    NewIssue, NewPullRequest, Provider, StateFilter,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json, with_header};
@@ -181,39 +181,19 @@ fn gitlab_reads_merge_requests_with_closed_and_merged_together() {
 }
 
 #[test]
-fn bitbucket_reads_pull_requests_and_issue_states() {
-    let client = Recorded::new(vec![
-        (
-            Method::Get,
-            "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests?pagelen=50&sort=-updated_on&state=MERGED&state=DECLINED&state=SUPERSEDED",
-            json(
-                200,
-                r#"{"values":[{"id":12,"title":"Old idea","description":"","author":{"display_name":"Ada Lovelace","nickname":"ada",
+fn bitbucket_reads_pull_requests_and_has_no_issues() {
+    let client = Recorded::new(vec![(
+        Method::Get,
+        "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests?pagelen=50&sort=-updated_on&state=MERGED&state=DECLINED&state=SUPERSEDED",
+        json(
+            200,
+            r#"{"values":[{"id":12,"title":"Old idea","description":"","author":{"display_name":"Ada Lovelace","nickname":"ada",
    "links":{"avatar":{"href":"https://avatar.example/ada.png"}}},"state":"DECLINED","source":{"branch":{"name":"idea"},
    "repository":{"full_name":"analytical/engine"}},"destination":{"branch":{"name":"main"}},"comment_count":1,
    "created_on":"2026-11-01T09:00:00.000000+00:00","updated_on":"2026-11-02T09:00:00.000000+00:00",
    "links":{"html":{"href":"https://bitbucket.org/analytical/engine/pull-requests/12"}}}],"next":null}"#,
-            ),
         ),
-        (
-            Method::Get,
-            "https://api.bitbucket.org/2.0/repositories/analytical/engine/issues?pagelen=50&sort=-updated_on&q=state%20%3D%20%22new%22%20OR%20state%20%3D%20%22open%22%20OR%20state%20%3D%20%22on%20hold%22",
-            json(
-                200,
-                r#"{"values":[{"id":2,"title":"Docs","content":{"raw":"Write them"},"reporter":{"display_name":"Grace Hopper"},
-   "state":"on hold","created_on":"2026-11-01T09:00:00Z","updated_on":"2026-11-01T09:00:00Z",
-   "links":{"html":{"href":"https://bitbucket.org/analytical/engine/issues/2"}}}]}"#,
-            ),
-        ),
-        (
-            Method::Get,
-            "https://api.bitbucket.org/2.0/repositories/analytical/quiet/issues?pagelen=50&sort=-updated_on",
-            json(
-                404,
-                r#"{"type":"error","error":{"message":"Repository has no issue tracker."}}"#,
-            ),
-        ),
-    ]);
+    )]);
     let bitbucket = Bitbucket::new(&client);
     let closed = block_on(bitbucket.pull_requests(
         "t",
@@ -230,21 +210,26 @@ fn bitbucket_reads_pull_requests_and_issue_states() {
     assert_eq!(pull.comments, Some(1));
     assert_eq!(pull.head_fork, None);
 
-    let issues =
-        block_on(bitbucket.issues("t", "analytical/engine", &ItemQuery::default())).unwrap();
-    assert_eq!(issues.items[0].state, ItemState::Open);
-    assert_eq!(issues.items[0].author.name(), "Grace Hopper");
-    assert_eq!(issues.items[0].body, "Write them");
-
-    let none = block_on(bitbucket.issues(
-        "t",
-        "analytical/quiet",
-        &ItemQuery {
-            state: StateFilter::All,
-            cursor: None,
-        },
+    // Bitbucket Cloud has no issue tracker any more (CHANGE-3071): every
+    // repository answers as one without, and nothing is asked.
+    let none = block_on(bitbucket.issues("t", "analytical/engine", &ItemQuery::default()));
+    assert_eq!(none.unwrap_err(), Error::NotFound);
+    let new = NewIssue {
+        title: "Docs".into(),
+        body: "Write them".into(),
+    };
+    assert!(matches!(
+        block_on(bitbucket.create_issue("t", "analytical/engine", &new)),
+        Err(Error::Rejected(text)) if text.contains("issue tracker")
     ));
-    assert_eq!(none.unwrap_err(), bonsai_providers::Error::NotFound);
+    assert!(matches!(
+        block_on(bitbucket.comments("t", "analytical/engine", ItemKind::Issue, 2)),
+        Err(Error::Rejected(_))
+    ));
+    assert!(matches!(
+        block_on(bitbucket.set_open("t", "analytical/engine", ItemKind::Issue, 2, false)),
+        Err(Error::Rejected(_))
+    ));
     assert_eq!(bitbucket.pull_request_ref(12), None);
     assert!(client.finished());
 }
@@ -350,7 +335,6 @@ fn conversations_merges_and_new_issues_on_each_provider() {
 
 #[test]
 fn comments_closes_and_reopens_on_each_provider() {
-    use bonsai_providers::{Error, ItemKind};
     let github_client = Recorded::new(vec![
         (
             Method::Post,
@@ -564,7 +548,7 @@ fn lists_changed_files_on_each_provider() {
 
 #[test]
 fn approves_and_requests_changes_on_each_provider() {
-    use bonsai_providers::{Error, Verdict};
+    use bonsai_providers::Verdict;
     let github_client = Recorded::new(vec![(
         Method::Post,
         "https://api.github.com/repos/ada/engine/pulls/7/reviews",
@@ -932,7 +916,7 @@ fn resolves_threads_on_each_provider() {
 
 #[test]
 fn edits_titles_and_labels_on_each_provider() {
-    use bonsai_providers::{Error, ItemEdit, ItemKind};
+    use bonsai_providers::ItemEdit;
     let github_client = Recorded::new(vec![
         (
             Method::Get,
@@ -996,11 +980,18 @@ fn edits_titles_and_labels_on_each_provider() {
     assert!(sent.get("title").is_none());
     assert!(gitlab_client.finished());
 
-    let bitbucket_client = Recorded::new(vec![(
-        Method::Put,
-        "https://api.bitbucket.org/2.0/repositories/analytical/engine/issues/2",
-        json(200, r#"{"id":2}"#),
-    )]);
+    let bitbucket_client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/2",
+            json(200, r#"{"id":2,"title":"Crash","description":""}"#),
+        ),
+        (
+            Method::Put,
+            "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/2",
+            json(200, r#"{"id":2}"#),
+        ),
+    ]);
     let bitbucket = Bitbucket::new(&bitbucket_client);
     assert!(!bitbucket.capabilities().labels);
     let none = block_on(bitbucket.repo_labels("t", "analytical/engine")).unwrap();
@@ -1010,17 +1001,23 @@ fn edits_titles_and_labels_on_each_provider() {
         body: None,
         labels: None,
     };
-    block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::Issue, 2, &edit)).unwrap();
+    block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::PullRequest, 2, &edit))
+        .unwrap();
     let sent: serde_json::Value =
-        serde_json::from_slice(&bitbucket_client.requests()[0].body).unwrap();
+        serde_json::from_slice(&bitbucket_client.requests()[1].body).unwrap();
     assert_eq!(sent["title"], "Crash on start");
     let labelled = ItemEdit {
         title: None,
         body: None,
         labels: Some(vec!["bug".to_owned()]),
     };
-    let refused =
-        block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::Issue, 2, &labelled));
+    let refused = block_on(bitbucket.edit_item(
+        "t",
+        "analytical/engine",
+        ItemKind::PullRequest,
+        2,
+        &labelled,
+    ));
     assert!(matches!(refused, Err(Error::Rejected(_))));
     assert!(bitbucket_client.finished());
 }
@@ -1168,9 +1165,6 @@ fn asks_for_reviewers_on_github_gitea_and_gitlab() {
         r#"{"reviewer_ids":[11,12]}"#
     );
     assert!(gitlab_client.finished());
-
-    let bitbucket_client = Recorded::new(Vec::new());
-    assert!(!Bitbucket::new(&bitbucket_client).can_request_reviewers());
 }
 
 #[test]
@@ -1346,7 +1340,7 @@ fn edits_and_deletes_comments() {
         ),
         (
             Method::Delete,
-            "https://api.bitbucket.org/2.0/repositories/analytical/engine/issues/2/comments/89",
+            "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/7/comments/89",
             json(204, ""),
         ),
     ]);
@@ -1360,7 +1354,13 @@ fn edits_and_deletes_comments() {
         "Fixed",
     ))
     .unwrap();
-    block_on(bitbucket.delete_comment("t", "analytical/engine", ItemKind::Issue, 2, "89")).unwrap();
+    block_on(bitbucket.delete_comment("t", "analytical/engine", ItemKind::PullRequest, 7, "89"))
+        .unwrap();
+    // Bitbucket has no issues to comment on.
+    assert!(matches!(
+        block_on(bitbucket.delete_comment("t", "analytical/engine", ItemKind::Issue, 2, "89")),
+        Err(Error::Rejected(_))
+    ));
     assert_eq!(
         String::from_utf8_lossy(&bitbucket_client.requests()[0].body),
         r#"{"content":{"raw":"Fixed"}}"#
@@ -1636,9 +1636,6 @@ fn makes_pull_requests_drafts_and_ready() {
         block_on(Gitea::new(&gitea_client, "codeberg.org").set_draft("t", "ada/engine", 7, false))
             .unwrap();
     assert_eq!(title.as_deref(), Some("Add sync"));
-
-    let bitbucket_client = Recorded::new(Vec::new());
-    assert!(!Bitbucket::new(&bitbucket_client).can_set_draft());
 }
 
 #[test]
@@ -1690,23 +1687,32 @@ fn edits_descriptions_on_each_provider() {
 
     let client = Recorded::new(vec![
         (
-            Method::Put,
+            Method::Get,
             "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/5",
-            json(200, "{}"),
+            json(
+                200,
+                r#"{"id":5,"title":"Sync","description":"","reviewers":[{"uuid":"{l-3}"}]}"#,
+            ),
         ),
         (
             Method::Put,
-            "https://api.bitbucket.org/2.0/repositories/analytical/engine/issues/2",
+            "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/5",
             json(200, "{}"),
         ),
     ]);
     let bitbucket = Bitbucket::new(&client);
     block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::PullRequest, 5, &edit))
         .unwrap();
-    block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::Issue, 2, &edit)).unwrap();
-    let issue: serde_json::Value = serde_json::from_slice(&client.requests()[1].body).unwrap();
-    assert_eq!(sent(&client)["description"], "Fixes the **sync** bar.");
-    assert_eq!(issue["content"]["raw"], "Fixes the **sync** bar.");
+    assert!(matches!(
+        block_on(bitbucket.edit_item("t", "analytical/engine", ItemKind::Issue, 2, &edit)),
+        Err(Error::Rejected(_))
+    ));
+    assert!(client.finished());
+    let pull: serde_json::Value = serde_json::from_slice(&client.requests()[1].body).unwrap();
+    assert_eq!(pull["description"], "Fixes the **sync** bar.");
+    // Bitbucket drops the reviewers an edit leaves out.
+    assert_eq!(pull["title"], "Sync");
+    assert_eq!(pull["reviewers"][0]["uuid"], "{l-3}");
 }
 
 #[test]

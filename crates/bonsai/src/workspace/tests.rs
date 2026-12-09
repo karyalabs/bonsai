@@ -2687,7 +2687,17 @@ mod hosted {
             assert_eq!(commits[0].author, "ada");
             commits[0].clone()
         });
-        view.update(cx, |view, cx| view.open_commit(&commit, cx));
+        // Leaving the commits before Git answers drops the click.
+        view.update(cx, |view, cx| {
+            view.open_commit(&commit, cx);
+            view.show_section(crate::hosted::DetailSection::Conversation, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| assert_ne!(w.section(), Section::History));
+        view.update(cx, |view, cx| {
+            view.show_section(crate::hosted::DetailSection::Commits, cx);
+            view.open_commit(&commit, cx);
+        });
         cx.run_until_parked();
         workspace.read_with(cx, |w, _| assert_eq!(w.section(), Section::History));
         let history = workspace.read_with(cx, |w, _| w.history_view().unwrap());

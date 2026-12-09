@@ -3531,7 +3531,7 @@ impl Workspace {
         icon: LucideIcon,
         section: Section,
         badge: Option<String>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> SidebarItem {
         let theme = UiTheme::read(cx);
         let selected = if section == Section::Tools {
@@ -3557,7 +3557,7 @@ impl Workspace {
     fn render_sidebar(
         &self,
         snapshot: Option<&Snapshot>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
@@ -3841,7 +3841,7 @@ impl Workspace {
         &self,
         snapshot: Option<&Snapshot>,
         error: Option<SharedString>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = UiTheme::read(cx);
         let c = &theme.colors;
@@ -4669,25 +4669,28 @@ impl Render for Workspace {
             None => self.render_welcome(cx).into_any_element(),
             Some(model) => {
                 let model = model.read(cx);
-                let snapshot = model.snapshot().cloned();
+                let snapshot = model.snapshot();
                 let error = model.snapshot_error().cloned();
                 // Changes with nothing to show needs no diff pane: its clean
                 // state fills the window instead.
                 let clean = self.section == Section::Changes
-                    && snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.changes.is_empty() && s.operation.is_none());
-                let needed = self.account_needed(snapshot.as_ref());
+                    && snapshot.is_some_and(|s| s.changes.is_empty() && s.operation.is_none());
+                let needed = self.account_needed(snapshot);
                 let signed_out = needed.is_some();
+                let loaded = snapshot.is_some();
                 let activity = (matches!(self.section, Section::Activity | Section::Tools)
-                    && snapshot.is_some())
+                    && loaded)
                     || clean
                     || signed_out;
+                // Built while the snapshot is borrowed from the model, which
+                // ends before the views below that need the context mutably.
+                let sidebar = self
+                    .session
+                    .sidebar_open
+                    .then(|| self.render_sidebar(snapshot, cx));
                 let list = match &needed {
                     Some(host) => self.render_connect(host, cx).into_any_element(),
-                    None => self
-                        .render_list(snapshot.as_ref(), error, cx)
-                        .into_any_element(),
+                    None => self.render_list(snapshot, error, cx).into_any_element(),
                 };
                 let detail = self.render_detail(cx);
                 // The activity log lays out its own list and detail.
@@ -4711,7 +4714,7 @@ impl Render for Workspace {
                     .into_any_element()
                 };
                 let panes = match self.section.tool_title() {
-                    Some(title) if snapshot.is_some() => div()
+                    Some(title) if loaded => div()
                         .size_full()
                         .flex()
                         .flex_col()
@@ -4720,13 +4723,13 @@ impl Render for Workspace {
                         .into_any_element(),
                     _ => panes,
                 };
-                if self.session.sidebar_open {
+                if let Some(sidebar) = sidebar {
                     Resizable::new(
                         "workspace.sidebar-split",
                         "Resize sidebar",
                         px(self.session.sidebar_width),
                     )
-                    .first(self.render_sidebar(snapshot.as_ref(), cx))
+                    .first(sidebar)
                     .second(panes)
                     .first_limits(PaneLimits::new(px(180.), px(480.)))
                     .second_limits(PaneLimits::new(px(600.), px(4000.)))

@@ -61,6 +61,8 @@ pub struct RepoSettingsSheet {
     /// The folders picked to check out, applied with Apply.
     sparse_chosen: Vec<String>,
     error: Option<SharedString>,
+    /// Until the repository has been read, Save would write empty fields.
+    loading: bool,
 }
 
 impl EventEmitter<RepoSettingsEvent> for RepoSettingsSheet {}
@@ -71,51 +73,18 @@ fn inherited(value: Option<&str>, otherwise: &str) -> String {
     value.map_or_else(|| otherwise.to_owned(), |v| format!("{v} (global)"))
 }
 
-impl RepoSettingsSheet {
-    pub fn new(
-        model: Entity<RepositoryModel>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let read = model.read(cx).repository().repo_settings();
-        let (settings, error) = match read {
-            Ok(settings) => (settings, None),
-            Err(error) => (RepoSettings::default(), Some(error.to_string().into())),
-        };
-        let field = |value: Option<&str>,
-                     placeholder: String,
-                     window: &mut Window,
-                     cx: &mut Context<Self>| {
-            cx.new(|cx| {
-                let mut input = InputState::new(window, cx).placeholder(placeholder);
-                if let Some(value) = value {
-                    input.set_value(value.to_owned(), window, cx);
-                }
-                input
-            })
-        };
-        let name = field(
-            settings.name.local.as_deref(),
-            inherited(settings.name.inherited.as_deref(), "No name set"),
-            window,
-            cx,
-        );
-        let email = field(
-            settings.email.local.as_deref(),
-            inherited(settings.email.inherited.as_deref(), "No email set"),
-            window,
-            cx,
-        );
-        let key = field(
-            settings.key.local.as_deref(),
-            inherited(settings.key.inherited.as_deref(), "Not set"),
-            window,
-            cx,
-        );
-        let signing = settings.signing();
-        let repository = model.read(cx).repository();
-        let lfs_version = repository.lfs_version();
-        let lfs_patterns = repository.lfs_tracked().unwrap_or_default();
+/// What the sheet reads from the repository when it opens: several Git
+/// processes, so they run in the background.
+struct Loaded {
+    settings: Result<RepoSettings, String>,
+    lfs_version: Option<String>,
+    lfs_patterns: Vec<String>,
+    sparse: SparseCheckout,
+    sparse_choices: Vec<String>,
+}
+
+impl Loaded {
+    fn read(repository: &bonsai_git::Repository) -> Self {
         let sparse = repository.sparse_checkout().unwrap_or_default();
         let mut sparse_choices = repository.top_level_folders().unwrap_or_default();
         for folder in &sparse.folders {
@@ -123,39 +92,122 @@ impl RepoSettingsSheet {
                 sparse_choices.push(folder.clone());
             }
         }
-        // Off, every folder is there; on, only the chosen ones.
-        let sparse_chosen = if sparse.enabled {
-            sparse.folders.clone()
-        } else {
-            sparse_choices.clone()
-        };
-        let is_true =
-            |v: &str| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
-        let prune = settings.prune.local.as_deref().map(is_true);
-        let rerere = settings.rerere.local.as_deref().map(is_true);
-        let update_refs = settings.update_refs.local.as_deref().map(is_true);
-        let fsmonitor = settings.fsmonitor.local.as_deref().map(is_true);
-        let mut this = Self {
+        Self {
+            settings: repository.repo_settings().map_err(|e| e.to_string()),
+            lfs_version: repository.lfs_version(),
+            lfs_patterns: repository.lfs_tracked().unwrap_or_default(),
+            sparse,
+            sparse_choices,
+        }
+    }
+}
+
+impl RepoSettingsSheet {
+    /// Opens at once; the fields fill in when the repository has been read.
+    pub fn new(
+        model: Entity<RepositoryModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut field = |cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx));
+        let (name, email, key) = (field(cx), field(cx), field(cx));
+        let repository = model.read(cx).repository().clone();
+        let read = cx.background_spawn(async move { Loaded::read(&repository) });
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = read.await;
+            let _ = this.update_in(cx, |this, window, cx| this.fill(loaded, window, cx));
+        })
+        .detach();
+        Self {
             model,
-            settings,
+            settings: RepoSettings::default(),
             name,
             email,
             key,
-            signing,
-            prune,
-            rerere,
-            update_refs,
-            fsmonitor,
-            lfs_version,
-            lfs_patterns,
-            sparse,
-            sparse_choices,
-            sparse_chosen,
-            error,
+            signing: SigningChoice::Inherit,
+            prune: None,
+            rerere: None,
+            update_refs: None,
+            fsmonitor: None,
+            lfs_version: None,
+            lfs_patterns: Vec::new(),
+            sparse: SparseCheckout::default(),
+            sparse_choices: Vec::new(),
+            sparse_chosen: Vec::new(),
+            error: None,
             lfs_locks: LfsLocks::Unused,
+            loading: true,
+        }
+    }
+
+    /// Shows what was read from the repository.
+    fn fill(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        let (settings, error) = match loaded.settings {
+            Ok(settings) => (settings, None),
+            Err(error) => (RepoSettings::default(), Some(error.into())),
         };
-        this.load_locks(cx);
-        this
+        let fill = |input: &Entity<InputState>,
+                    value: Option<&str>,
+                    placeholder: String,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+                if let Some(value) = value {
+                    input.set_value(value.to_owned(), window, cx);
+                }
+            });
+        };
+        fill(
+            &self.name,
+            settings.name.local.as_deref(),
+            inherited(settings.name.inherited.as_deref(), "No name set"),
+            window,
+            cx,
+        );
+        fill(
+            &self.email,
+            settings.email.local.as_deref(),
+            inherited(settings.email.inherited.as_deref(), "No email set"),
+            window,
+            cx,
+        );
+        fill(
+            &self.key,
+            settings.key.local.as_deref(),
+            inherited(settings.key.inherited.as_deref(), "Not set"),
+            window,
+            cx,
+        );
+        let is_true =
+            |v: &str| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
+        self.signing = settings.signing();
+        self.prune = settings.prune.local.as_deref().map(is_true);
+        self.rerere = settings.rerere.local.as_deref().map(is_true);
+        self.update_refs = settings.update_refs.local.as_deref().map(is_true);
+        self.fsmonitor = settings.fsmonitor.local.as_deref().map(is_true);
+        self.settings = settings;
+        self.error = error;
+        self.lfs_version = loaded.lfs_version;
+        self.lfs_patterns = loaded.lfs_patterns;
+        // Off, every folder is there; on, only the chosen ones.
+        self.sparse_chosen = if loaded.sparse.enabled {
+            loaded.sparse.folders.clone()
+        } else {
+            loaded.sparse_choices.clone()
+        };
+        self.sparse = loaded.sparse;
+        self.sparse_choices = loaded.sparse_choices;
+        self.loading = false;
+        self.load_locks(cx);
+        cx.notify();
+    }
+
+    /// Whether the repository is still being read; the sheet shows no
+    /// settings and can't save until it has been.
+    #[must_use]
+    pub fn is_loading(&self) -> bool {
+        self.loading
     }
 
     /// Reads the LFS server's locks in the background.
@@ -398,6 +450,9 @@ impl RepoSettingsSheet {
 
     /// Writes the fields to the repository's config and closes.
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
         let edit = self.edit(cx);
         self.model.update(cx, |model, cx| {
             model.run(
@@ -630,6 +685,24 @@ impl Render for RepoSettingsSheet {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
+        if self.loading {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(dialog_title("repo-settings.title", cx).child("Repository Settings"))
+                .child(
+                    // As tall as the sections, so the sheet doesn't jump
+                    // when they arrive a few frames later.
+                    div()
+                        .h(px(520.))
+                        .text_sm()
+                        .text_color(c.muted_foreground)
+                        .child("Reading this repository's settings…"),
+                )
+                .child(self.footer(&theme, cx))
+                .into_any_element();
+        }
         let signing = choice(
             "repo-settings.signing",
             "Sign commits",
@@ -924,28 +997,32 @@ impl Render for RepoSettingsSheet {
             .when_some(self.error.clone(), |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
             })
+            .child(self.footer(&theme, cx))
+            .into_any_element()
+    }
+}
+
+impl RepoSettingsSheet {
+    fn footer(&self, theme: &UiTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        dialog_footer(cx)
             .child(
-                dialog_footer(cx)
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(c.muted_foreground)
-                            .child("Saved to this repository's .git/config."),
-                    )
-                    .child(
-                        Button::new("repo-settings.cancel")
-                            .label("Cancel")
-                            .variant(ButtonVariant::Outline)
-                            .on_click(
-                                cx.listener(|_, _, _, cx| cx.emit(RepoSettingsEvent::Dismissed)),
-                            ),
-                    )
-                    .child(
-                        Button::new("repo-settings.save")
-                            .label("Save")
-                            .on_click(cx.listener(|sheet, _, _, cx| sheet.save(cx))),
-                    ),
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(theme.colors.muted_foreground)
+                    .child("Saved to this repository's .git/config."),
+            )
+            .child(
+                Button::new("repo-settings.cancel")
+                    .label("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(RepoSettingsEvent::Dismissed))),
+            )
+            .child(
+                Button::new("repo-settings.save")
+                    .label("Save")
+                    .disabled(self.loading)
+                    .on_click(cx.listener(|sheet, _, _, cx| sheet.save(cx))),
             )
     }
 }
@@ -974,10 +1051,34 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        repository
+            .set_local_config("user.name", Some("Grace Hopper"))
+            .unwrap();
         let model = cx.new(|cx| RepositoryModel::new(repository.clone(), false, cx));
-        let (sheet, cx) =
-            cx.add_window_view(|window, cx| RepoSettingsSheet::new(model.clone(), window, cx));
+        let dismissed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (sheet, cx) = cx.add_window_view(|window, cx| {
+            // The sheet opens before Git has been read, and can't save empty
+            // fields over the repository's settings meanwhile.
+            let mut sheet = RepoSettingsSheet::new(model.clone(), window, cx);
+            let flag = dismissed.clone();
+            cx.subscribe_self(move |_, event: &RepoSettingsEvent, _| {
+                if matches!(event, RepoSettingsEvent::Dismissed) {
+                    flag.set(true);
+                }
+            })
+            .detach();
+            assert!(sheet.is_loading());
+            sheet.save(cx);
+            sheet
+        });
+        cx.run_until_parked();
+        assert!(!dismissed.get(), "a save while loading does nothing");
+        assert_eq!(
+            repository.repo_settings().unwrap().name.local.as_deref(),
+            Some("Grace Hopper")
+        );
         sheet.read_with(cx, |sheet, _| {
+            assert!(!sheet.is_loading());
             assert_eq!(sheet.settings().hooks.len(), 1);
             assert!(sheet.settings().hooks[0].enabled);
         });
@@ -1037,6 +1138,7 @@ mod tests {
         let model = cx.new(|cx| RepositoryModel::new(repository.clone(), false, cx));
         let (sheet, cx) =
             cx.add_window_view(|window, cx| RepoSettingsSheet::new(model.clone(), window, cx));
+        cx.run_until_parked();
         sheet.read_with(cx, |sheet, _| {
             assert!(!sheet.sparse().enabled);
             assert_eq!(sheet.sparse_chosen(), ["app", "docs"]);

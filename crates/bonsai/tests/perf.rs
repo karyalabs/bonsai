@@ -23,7 +23,9 @@ use bonsai::{
     refs::RefsPanel,
     repository::RepositoryModel,
 };
-use bonsai_git::{DiffOptions, DiffTarget, Git, LogFilter, LogScope, Repository};
+use bonsai_git::{
+    DiffOptions, DiffOutput, DiffTarget, Git, LogFilter, LogScope, PatchHunks, Repository,
+};
 use bonsai_graph::{Commit, Layout};
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -373,6 +375,35 @@ fn large_repository(cx: &mut TestAppContext) {
             )
             .unwrap()
     });
+    let all_changes = report.time("diff of every edited file", None, || {
+        let options = DiffOptions {
+            max_bytes: None,
+            ..DiffOptions::default()
+        };
+        match repository
+            .diff(&DiffTarget::Unstaged(Vec::new()), options)
+            .unwrap()
+        {
+            DiffOutput::Patch(patch) => patch,
+            DiffOutput::TooLarge { .. } => unreachable!("no size limit"),
+        }
+    });
+    let paths: Vec<String> = all_changes
+        .lines()
+        .filter_map(|line| line.strip_prefix("+++ b/"))
+        .map(str::to_owned)
+        .collect();
+    report.time(
+        &format!("hunks of every file of that diff ({})", paths.len()),
+        None,
+        || {
+            let hunks = PatchHunks::new(&all_changes);
+            paths
+                .iter()
+                .map(|path| hunks.file(path).len())
+                .sum::<usize>()
+        },
+    );
 
     let misses: Vec<_> = report
         .0
