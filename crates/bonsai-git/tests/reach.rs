@@ -76,3 +76,102 @@ fn finds_the_first_release_and_branches_with_a_commit() {
     assert_eq!(reach.branches, ["feature"]);
     assert_eq!(reach.remote_branches, [] as [String; 0]);
 }
+
+#[test]
+fn names_the_merge_that_brought_a_commit_into_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    let base = commit(root, "Base");
+    run(root, &["switch", "-q", "-c", "topic"]);
+    let topic_one = commit(root, "Topic one");
+    commit(root, "Topic two");
+    run(root, &["switch", "-q", "main"]);
+    std::fs::write(root.join("other"), "x").unwrap();
+    run(root, &["add", "other"]);
+    run(root, &["commit", "-q", "-m", "On main"]);
+    let on_main = Oid::new(run(root, &["rev-parse", "HEAD"]));
+    run(
+        root,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-X",
+            "theirs",
+            "-m",
+            "Merge topic",
+            "topic",
+        ],
+    );
+    let merge = Oid::new(run(root, &["rev-parse", "HEAD"]));
+    commit(root, "After");
+
+    let merged = repository
+        .commit_reach(&topic_one)
+        .unwrap()
+        .merged_in
+        .unwrap();
+    assert_eq!(merged.merge, merge);
+    assert_eq!(merged.summary, "Merge topic");
+    assert_eq!(merged.branch, "main");
+
+    // Committed on main itself, before or after a merge.
+    assert_eq!(repository.commit_reach(&base).unwrap().merged_in, None);
+    assert_eq!(repository.commit_reach(&on_main).unwrap().merged_in, None);
+    // Not on main at all yet.
+    run(root, &["switch", "-q", "topic"]);
+    let unmerged = commit(root, "Topic three");
+    run(root, &["switch", "-q", "main"]);
+    assert_eq!(repository.commit_reach(&unmerged).unwrap().merged_in, None);
+}
+
+#[test]
+fn a_nested_merge_names_the_one_on_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    commit(root, "Base");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "Feature");
+    run(root, &["switch", "-q", "-c", "sub"]);
+    let deep = commit(root, "Deep");
+    run(root, &["switch", "-q", "feature"]);
+    std::fs::write(root.join("f2"), "x").unwrap();
+    run(root, &["add", "f2"]);
+    run(root, &["commit", "-q", "-m", "Feature two"]);
+    run(
+        root,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-X",
+            "theirs",
+            "-m",
+            "Merge sub into feature",
+            "sub",
+        ],
+    );
+    run(root, &["switch", "-q", "main"]);
+    std::fs::write(root.join("m2"), "x").unwrap();
+    run(root, &["add", "m2"]);
+    run(root, &["commit", "-q", "-m", "Main two"]);
+    run(
+        root,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-X",
+            "theirs",
+            "-m",
+            "Merge feature",
+            "feature",
+        ],
+    );
+    let outer = Oid::new(run(root, &["rev-parse", "HEAD"]));
+
+    let merged = repository.commit_reach(&deep).unwrap().merged_in.unwrap();
+    assert_eq!(merged.merge, outer);
+}

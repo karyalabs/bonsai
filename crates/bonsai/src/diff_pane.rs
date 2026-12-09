@@ -943,6 +943,22 @@ impl DiffPane {
                             }),
                     )
                 })
+                .when_some(reach.merged_in.clone(), |this, merged| {
+                    let text = format!("Merged into {} by {}", merged.branch, merged.merge.short());
+                    let tooltip = format!("{}\nShow the merge in History", merged.summary);
+                    this.child(
+                        div()
+                            .id("diff.commit.merged-in")
+                            .flex_none()
+                            .cursor_pointer()
+                            .hover(gpui_kit::Styled::underline)
+                            .tooltip(move |_, cx| text_tooltip(tooltip.clone().into(), cx))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(DiffPaneEvent::ShowInHistory(merged.merge.clone()));
+                            }))
+                            .child(item(LucideIcon::GitMerge, text, c.foreground)),
+                    )
+                })
                 .child(
                     div()
                         .id("diff.commit.reach")

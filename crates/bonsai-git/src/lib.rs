@@ -112,7 +112,7 @@ pub use purge::{
     ScanReason, SplitReport, credentials_in, format_bytes, sensitive_name,
 };
 pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
-pub use reach::CommitReach;
+pub use reach::{CommitReach, MergedIn};
 pub use rebase::{
     RebaseAction, RebaseStep, autosquash, is_commit_date, rebase_todo, rebase_todo_running,
 };
