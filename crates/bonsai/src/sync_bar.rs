@@ -393,25 +393,36 @@ impl SyncBar {
         let Some(first) = requests.first() else {
             return;
         };
-        let name = format!("Push {} to {} remotes", first.branch, requests.len());
+        let name = match requests.as_slice() {
+            [one] => format!("Push {} to {}", one.branch, one.remote),
+            _ => format!("Push {} to {} remotes", first.branch, requests.len()),
+        };
         self.last_force = None;
         self.model.update(cx, |model, cx| {
             model.run_network(
                 name,
                 move |repository, progress, cancel| {
                     let mut failed = Vec::new();
+                    let mut pushed = 0;
                     for request in &requests {
-                        if cancel.is_cancelled() {
-                            break;
-                        }
-                        if let Err(error) =
+                        let result = if cancel.is_cancelled() {
+                            Err(bonsai_git::Error::Cancelled)
+                        } else {
                             repository.push(request, Some(progress.clone()), Some(cancel.clone()))
-                        {
-                            let reason = error.sync_failure().map_or_else(
-                                || error.to_string(),
-                                |failure| failure.message().to_owned(),
-                            );
-                            failed.push(format!("{}: {reason}", request.remote));
+                        };
+                        match result {
+                            Ok(()) => pushed += 1,
+                            Err(bonsai_git::Error::Cancelled) if pushed == 0 => {
+                                return Err(bonsai_git::Error::Cancelled);
+                            }
+                            Err(bonsai_git::Error::Cancelled) => {
+                                return Err(bonsai_git::Error::Refused(format!(
+                                    "Stopped after pushing to {pushed} of {} remotes.",
+                                    requests.len()
+                                )));
+                            }
+                            // The full explanation, with what the server said.
+                            Err(error) => failed.push(format!("{}: {error}", request.remote)),
                         }
                     }
                     match failed.as_slice() {
@@ -532,7 +543,9 @@ impl SyncBar {
                         )
                         .icon(LucideIcon::Upload)
                         .on_click(with(&this, move |bar, _, cx| {
-                            bar.run_push(mirror.clone(), cx);
+                            // Not run_push: a refusal here names the remote,
+                            // and Pull and Push would only fix the upstream.
+                            bar.push_everywhere(vec![mirror.clone()], cx);
                         })),
                     );
                 }
@@ -549,7 +562,11 @@ impl SyncBar {
                             format!("Push to All {} Remotes", requests.len()),
                         )
                         .description(
-                            "One after another; a remote that refuses doesn't stop the rest",
+                            requests
+                                .iter()
+                                .map(|r| r.remote.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", "),
                         )
                         .icon(LucideIcon::Network)
                         .on_click(with(&this, move |bar, _, cx| {
