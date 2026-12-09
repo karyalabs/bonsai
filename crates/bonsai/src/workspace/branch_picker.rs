@@ -14,6 +14,7 @@ use crate::{
     ui::{
         command::{CommandEvent, CommandItem, CommandState, command_dialog_popup},
         dialog::dialog_with,
+        toast::Notice,
     },
 };
 
@@ -26,19 +27,55 @@ pub enum BranchChoice {
     NewBranch,
 }
 
-/// The rows for `snapshot`: New Branch, local branches (current first), then
-/// remote branches that have no local branch of the same name.
+/// How many recently used branches lead the list.
+const RECENT: usize = 5;
+
+/// The local branches in `recent` (newest first, as
+/// `Repository::recent_branches` gives them) that still exist, leaving out
+/// the current one and any checked out in another worktree.
 #[must_use]
-pub fn branch_items(snapshot: &Snapshot) -> Vec<CommandItem> {
+pub fn recent_local<'a>(snapshot: &'a Snapshot, recent: &[String]) -> Vec<&'a str> {
+    recent
+        .iter()
+        .filter_map(|name| {
+            snapshot
+                .branches
+                .iter()
+                .find(|b| &b.name == name && !b.is_head)
+                .filter(|b| {
+                    !snapshot
+                        .worktrees
+                        .iter()
+                        .any(|w| !w.main && w.branch.as_deref() == Some(b.name.as_str()))
+                })
+                .map(|b| b.name.as_str())
+        })
+        .collect()
+}
+
+/// The rows for `snapshot`: New Branch, the branches used most recently,
+/// the other local branches (current first), then remote branches that
+/// have no local branch of the same name.
+#[must_use]
+pub fn branch_items(snapshot: &Snapshot, recent: &[String]) -> Vec<CommandItem> {
     let mut items = vec![
         CommandItem::new(NEW_BRANCH, "New Branch…")
             .icon(LucideIcon::GitBranchPlus)
             .group("Actions")
             .shortcut("secondary-shift-b"),
     ];
+    let recent: Vec<&str> = recent_local(snapshot, recent)
+        .into_iter()
+        .take(RECENT)
+        .collect();
     let mut local: Vec<_> = snapshot.branches.iter().collect();
-    local.sort_by_key(|b| (!b.is_head, b.name.clone()));
+    // Recent ones first, in the order they were used, then the rest.
+    local.sort_by_key(|b| {
+        let used = recent.iter().position(|name| *name == b.name);
+        (used.is_none(), used, !b.is_head, b.name.clone())
+    });
     for branch in local {
+        let used = recent.iter().position(|name| *name == branch.name);
         let mut description = Vec::new();
         if branch.is_head {
             description.push("current".to_owned());
@@ -64,17 +101,19 @@ pub fn branch_items(snapshot: &Snapshot) -> Vec<CommandItem> {
                 description.push(sync);
             }
         }
-        items.push(
-            CommandItem::new(format!("local:{}", branch.name), branch.name.clone())
-                .icon(if branch.is_head {
-                    LucideIcon::Check
-                } else {
-                    LucideIcon::GitBranch
-                })
-                .group("Branches")
-                .description(description.join(" · "))
-                .disabled(branch.is_head),
-        );
+        let mut item = CommandItem::new(format!("local:{}", branch.name), branch.name.clone())
+            .icon(if branch.is_head {
+                LucideIcon::Check
+            } else {
+                LucideIcon::GitBranch
+            })
+            .group(if used.is_some() { "Recent" } else { "Branches" })
+            .description(description.join(" · "))
+            .disabled(branch.is_head);
+        if used == Some(0) {
+            item = item.shortcut("secondary-alt-b");
+        }
+        items.push(item);
     }
     for remote in &snapshot.remote_branches {
         if remote.name == "HEAD" || snapshot.branches.iter().any(|b| b.name == remote.name) {
@@ -120,13 +159,35 @@ impl Workspace {
         let Some(snapshot) = tab.model.read(cx).snapshot() else {
             return;
         };
-        let items = branch_items(snapshot);
+        let items = branch_items(snapshot, &[]);
         let refs = tab.refs.clone();
+        let model = tab.model.clone();
         let state = cx.new(|cx| {
             let mut state = CommandState::new(items, window, cx);
             state.set_placeholder("Switch to a branch…", window, cx);
             state
         });
+        // The reflog is read off the main thread, and the recent branches
+        // join the list when it's in.
+        let repository = model.read(cx).repository().clone();
+        let recent = cx.background_spawn(async move { repository.recent_branches() });
+        cx.spawn({
+            let state = state.downgrade();
+            async move |_, cx| {
+                let Ok(recent) = recent.await else { return };
+                cx.update(|cx| {
+                    let Some(snapshot) = model.read(cx).snapshot().cloned() else {
+                        return;
+                    };
+                    if let Some(state) = state.upgrade() {
+                        state.update(cx, |state, cx| {
+                            state.set_items(branch_items(&snapshot, &recent), cx);
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
         let handle = self.branch_handle.clone();
         let subscription = cx.subscribe_in(
             &state,
@@ -169,6 +230,50 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.show_branch_picker(window, cx);
+    }
+
+    /// Switches to the most recently used other local branch that still
+    /// exists, much like `git switch -` but skipping detached visits,
+    /// deleted branches and ones checked out in another worktree.
+    pub(super) fn on_switch_to_previous_branch(
+        &mut self,
+        _: &commands::SwitchToPreviousBranch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.branch_picker.take().is_some() {
+            self.branch_handle.close(window, cx);
+        }
+        let Some(tab) = self.tabs.get(self.active).filter(|_| !self.welcome) else {
+            return;
+        };
+        let refs = tab.refs.clone();
+        let model = tab.model.clone();
+        let repository = model.read(cx).repository().clone();
+        let recent = cx.background_spawn(async move { repository.recent_branches() });
+        cx.spawn(async move |this, cx| {
+            let recent = recent.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                let previous = model.read(cx).snapshot().and_then(|snapshot| {
+                    recent_local(snapshot, &recent)
+                        .first()
+                        .map(|n| (*n).to_owned())
+                });
+                match previous {
+                    Some(name) => {
+                        refs.update(cx, |refs, cx| refs.checkout(Checkout::Branch(name), cx));
+                    }
+                    None => this.toasts.update(cx, |toasts, cx| {
+                        toasts.push(
+                            "workspace.no-previous-branch",
+                            Notice::new("No previous branch to switch to"),
+                            cx,
+                        );
+                    }),
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn on_new_branch(
@@ -271,7 +376,16 @@ mod tests {
             hidden: Vec::new(),
             skipped: Vec::new(),
         };
-        let items = branch_items(&snapshot);
+        let recent = ["main", "feature", "deleted"].map(String::from);
+        let items = branch_items(&snapshot, &recent);
+        let values: Vec<&str> = items.iter().map(|i| i.value.as_ref()).collect();
+        assert_eq!(values[1], "local:feature");
+        assert_eq!(items[1].group.as_deref(), Some("Recent"));
+        assert_eq!(values[2], "local:main");
+        assert!(items[2].disabled, "the current branch can't be picked");
+        assert_eq!(recent_local(&snapshot, &recent), ["feature"]);
+
+        let items = branch_items(&snapshot, &[]);
         let values: Vec<&str> = items.iter().map(|i| i.value.as_ref()).collect();
         assert_eq!(
             values,

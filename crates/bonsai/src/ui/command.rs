@@ -187,8 +187,22 @@ impl CommandState {
         items: impl IntoIterator<Item = CommandItem>,
         cx: &mut Context<Self>,
     ) {
+        // Keep a highlight the person moved to, so a late result can't
+        // swap what Enter picks.
+        let default = self.enabled_items().next();
+        let moved = self
+            .highlighted
+            .filter(|index| Some(*index) != default)
+            .map(|index| self.items[index].value.clone());
         self.items = items.into_iter().collect();
         self.refilter(cx);
+        if let Some(value) = moved
+            && let Some(index) = self.items.iter().position(|item| item.value == value)
+            && self.rows.contains(&Row::Item(index))
+            && !self.items[index].disabled
+        {
+            self.highlight(index, cx);
+        }
     }
 
     /// Turns local filtering on or off. Turn it off when the application filters

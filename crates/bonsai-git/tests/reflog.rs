@@ -177,3 +177,29 @@ fn finds_a_pull_finished_by_hand_and_a_merge_pull() {
     let pull = repository.last_pull().unwrap().unwrap();
     assert_eq!(pull.after.as_str(), run(&upstream, &["rev-parse", "HEAD"]));
 }
+
+#[test]
+fn lists_recently_used_branches_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    assert!(
+        repository.recent_branches().unwrap().is_empty(),
+        "no moves yet"
+    );
+    for args in [
+        &["config", "user.name", "Ada Lovelace"][..],
+        &["config", "user.email", "ada@example.com"],
+        &["commit", "-q", "--allow-empty", "-m", "One"],
+        &["switch", "-q", "-c", "alpha"],
+        &["switch", "-q", "-c", "beta"],
+        &["switch", "-q", "main"],
+        &["switch", "-q", "alpha"],
+    ] {
+        run(root, args);
+    }
+    assert_eq!(
+        repository.recent_branches().unwrap(),
+        ["alpha", "main", "beta"]
+    );
+}

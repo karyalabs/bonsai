@@ -503,6 +503,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.fork",
         "repository.stash",
         "repository.switch-branch",
+        "repository.switch-previous-branch",
         "repository.new-branch",
         "app.about",
         "app.check-updates",
