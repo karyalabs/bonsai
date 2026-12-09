@@ -19,8 +19,8 @@ they can't merge yet. Clone works with any Git server URL, a folder can be
 split into its own repository, and a repository can be saved as one
 bundle file and cloned from it. Big repositories stop stalling:
 selecting 10,000 changes went from 953 ms to 3.4 ms, and a 10,000-file
-diff from 16 s to 7 ms. A polish pass over the redesign shows the next
-step on every screen.
+diff from 16 s to 7 ms. Two polish passes over the redesign show the
+next step on every screen and bring today's new screens in line.
 
 ### History
 
@@ -279,6 +279,31 @@ step on every screen.
 
 ### Look and feel
 
+- **A tidier History menu.** The commit menu fits the window again: Copy,
+  Export, Cherry-pick and Rewrite are submenus, and every rewrite says
+  what it does. (#282)
+- **Notices say what happened.** "Moved 2 commits from feature onto main
+  · Undo with ⌘Z" instead of the command's name. (#282)
+- **Merge only when you can.** While "Before this can merge" lists
+  anything, Merge is inactive and says what's left. Merge When Checks
+  Pass comes first when only checks or reviews are outstanding, admins
+  can still Merge as Admin, and the merge box has one layout everywhere.
+  (#284)
+- **Pull request diffs match the rest of Bonsai,** with line numbers and
+  no raw `@@` lines. Since Your Review opens Compare with a way back to
+  the pull request and plain labels. (#284)
+- **Editing a conflict by hand** uses the code font, and its buttons are
+  Edit Text and Choose Again. (#282)
+- **Clone explains itself.** The Branch row is always there, Clone stays
+  inactive until the URL is found, and a bundle clones the branch it
+  shows as its default. (#282)
+- **One inactive look.** Buttons you can't use yet are all grey with a
+  reason on hover, including destructive confirms. "Reveal in Finder" is
+  now "Show in Finder" everywhere. (#282)
+- **Hosted pages line up.** Headings show their count the same way, CI
+  wording is consistent ("Re-run Failed Jobs", "Run Workflow…"), Azure
+  DevOps work items show their type and state as text, and the remote
+  browser's Everywhere tab explains each state. (#284)
 - **Settings stays in view.** The title and Done stay put while the
   sections scroll, so the sheet fits short windows, and it's placed like
   Accounts. Settings › Git says which Git Bonsai uses and where it was
