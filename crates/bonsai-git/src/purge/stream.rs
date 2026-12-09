@@ -128,6 +128,9 @@ struct Filter<'t> {
     rule: PathRule<'t>,
     /// What each pruned commit's mark now resolves to.
     remap: HashMap<String, Option<String>>,
+    /// Each written commit's generation (one more than its highest parent's)
+    /// and parents, to tell when one parent already contains another.
+    graph: HashMap<String, (u32, Vec<String>)>,
     /// Whether each ref last pointed at something.
     refs: BTreeMap<String, bool>,
     result: Filtered,
@@ -192,6 +195,31 @@ impl Filter<'_> {
             // Copies and renames only appear with -C/-M, which Bonsai never passes.
             Err(format!("unsupported change {}", lossy(line)))
         }
+    }
+
+    /// Whether `ancestor` is reachable from `descendant` through written
+    /// commits. Generations keep the walk to commits no older than
+    /// `ancestor`.
+    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
+        let Some(&(floor, _)) = self.graph.get(ancestor) else {
+            return false;
+        };
+        let mut stack = vec![descendant];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(commit) = stack.pop() {
+            if commit == ancestor {
+                return true;
+            }
+            if !seen.insert(commit) {
+                continue;
+            }
+            if let Some((generation, parents)) = self.graph.get(commit)
+                && *generation > floor
+            {
+                stack.extend(parents.iter().map(String::as_str));
+            }
+        }
+        false
     }
 
     fn reset(&mut self, lines: &mut Lines<'_>, line: &[u8]) {
@@ -293,8 +321,27 @@ impl Filter<'_> {
             }
         }
 
-        let prune =
-            changes.is_empty() && parents.len() <= 1 && (had_changes || original_parents > 1);
+        let splitting = matches!(self.rule, PathRule::Subdirectory(_));
+        if splitting && parents.len() > 1 {
+            // A merge of a branch that never touched the folder now merges a
+            // commit the first parent already has; keep only parents that
+            // bring something.
+            let first = parents[0].clone();
+            let kept: Vec<String> = parents
+                .iter()
+                .enumerate()
+                .filter(|(n, parent)| *n == 0 || !self.is_ancestor(parent, &first))
+                .map(|(_, parent)| parent.clone())
+                .collect();
+            parents = kept;
+        }
+        // With its first parent gone, a commit's changes are against an empty
+        // tree, so it can't stand in for its other parent: keep it.
+        let empties_tree = first_parent_vanished && !parents.is_empty();
+        let prune = changes.is_empty()
+            && parents.len() <= 1
+            && !empties_tree
+            && (had_changes || original_parents > 1 || splitting);
         if prune {
             self.result.pruned += 1;
             let target = parents.first().cloned();
@@ -310,6 +357,15 @@ impl Filter<'_> {
 
         if let Some(original) = original {
             self.result.originals.push((original, mark.clone()));
+        }
+        if let Some(mark) = &mark {
+            let generation = parents
+                .iter()
+                .filter_map(|parent| self.graph.get(parent).map(|(g, _)| *g))
+                .max()
+                .map_or(1, |g| g + 1);
+            self.graph
+                .insert(mark.clone(), (generation, parents.clone()));
         }
         let out = &mut self.result.output;
         if parents.is_empty() && original_parents > 0 {
@@ -389,6 +445,7 @@ pub(crate) fn filter_paths(stream: &[u8], rule: PathRule<'_>) -> Result<Filtered
     let mut filter = Filter {
         rule,
         remap: HashMap::new(),
+        graph: HashMap::new(),
         refs: BTreeMap::new(),
         result: Filtered::default(),
     };

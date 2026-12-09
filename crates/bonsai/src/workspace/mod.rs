@@ -255,8 +255,9 @@ pub struct Workspace {
     recent_summaries_at: Option<Instant>,
     /// A path to open Purge from History for on the next render.
     purge_requested: Option<PathBuf>,
-    /// A repository to open once the operation of this name succeeds.
-    open_after: Option<(SharedString, PathBuf)>,
+    /// Repositories to open once the named operation in the given tab's
+    /// repository succeeds.
+    open_after: Vec<(gpui_kit::EntityId, SharedString, PathBuf)>,
     /// A tag a release was asked for, opened on the next render.
     release_requested: Option<String>,
     /// A release the Releases view asked to edit.
@@ -370,7 +371,7 @@ impl Workspace {
             recent_summaries_task: None,
             recent_summaries_at: None,
             purge_requested: None,
-            open_after: None,
+            open_after: Vec::new(),
             release_requested: None,
             release_edit_requested: None,
             release_handle: DialogHandle::new(false),
@@ -480,10 +481,14 @@ impl Workspace {
             let events = cx.subscribe(&model, |this, model, event: &RepositoryEvent, cx| {
                 match event {
                     RepositoryEvent::OperationFinished {
+                        name,
                         error: Some(error),
                         quiet: false,
                         ..
                     } => {
+                        let id = model.entity_id();
+                        this.open_after
+                            .retain(|(waiting, operation, _)| *waiting != id || operation != name);
                         this.message = Some(error.clone());
                         this.message_details = Some(error.clone());
                     }
@@ -497,10 +502,16 @@ impl Workspace {
                         if this.message.is_some() && this.message == this.message_details {
                             this.message = None;
                         }
-                        if let Some((_, path)) =
-                            this.open_after.take_if(|(waiting, _)| waiting == name)
+                        let id = model.entity_id();
+                        if let Some(index) = this
+                            .open_after
+                            .iter()
+                            .position(|(waiting, operation, _)| *waiting == id && operation == name)
                         {
-                            let _ = this.open_path(&path, true, cx);
+                            let (_, _, path) = this.open_after.remove(index);
+                            if let Err(error) = this.open_path(&path, true, cx) {
+                                this.message = Some(error);
+                            }
                         }
                         if let Some(notice) = finished_notice(name, undo, &model, cx) {
                             this.toasts.update(cx, |toasts, cx| {
@@ -1932,9 +1943,10 @@ impl Workspace {
             )
             .into();
             let _ = this.update(cx, |this, cx| {
-                this.open_after = Some((name.clone(), destination.clone()));
+                this.open_after
+                    .push((model.entity_id(), name.clone(), destination.clone()));
                 model.update(cx, |model, cx| {
-                    model.run(
+                    model.run_read_only(
                         name,
                         move |repository| {
                             repository.split_folder(&folder, &destination).map(|_| ())
