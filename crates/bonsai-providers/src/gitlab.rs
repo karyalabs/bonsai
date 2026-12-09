@@ -2066,6 +2066,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         size: file.size,
                         expired: false,
                         expires_at: job.artifacts_expire_at,
+                        download_url: None,
                     })
                 })
                 .collect())

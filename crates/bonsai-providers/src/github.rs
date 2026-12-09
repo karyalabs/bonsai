@@ -2173,6 +2173,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     size: artifact.size_in_bytes,
                     expired: artifact.expired,
                     expires_at: artifact.expires_at,
+                    download_url: None,
                 })
                 .collect();
             // The ones that can still be downloaded first.
