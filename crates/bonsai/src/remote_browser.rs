@@ -579,6 +579,7 @@ impl Render for RemoteBrowser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
+        let connected = !self.accounts.list().is_empty();
         let header = div()
             .flex()
             .items_center()
@@ -590,16 +591,20 @@ impl Render for RemoteBrowser {
                     .text_color(c.muted_foreground)
                     .child("Your repositories"),
             )
-            .child(
-                Button::new("remote.accounts")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Sm)
-                    .label("Accounts…")
-                    .on_click(
-                        cx.listener(|_, _, _, cx| cx.emit(RemoteBrowserEvent::ManageAccounts)),
-                    ),
-            );
-        if self.accounts.list().is_empty() {
+            // With no account yet, Connect sits under the sentence that
+            // explains it instead.
+            .when(connected, |this| {
+                this.child(
+                    Button::new("remote.accounts")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .label("Accounts…")
+                        .on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(RemoteBrowserEvent::ManageAccounts)),
+                        ),
+                )
+            });
+        if !connected {
             return div()
                 .flex()
                 .flex_col()
@@ -610,6 +615,17 @@ impl Render for RemoteBrowser {
                         .text_sm()
                         .text_color(c.muted_foreground)
                         .child("Connect GitHub, GitLab, Bitbucket or Gitea to see your repositories here and clone them in one click."),
+                )
+                .child(
+                    div().flex().child(
+                        Button::new("remote.connect")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label("Connect an Account…")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(RemoteBrowserEvent::ManageAccounts);
+                            })),
+                    ),
                 )
                 .into_any_element();
         }

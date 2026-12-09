@@ -23,6 +23,7 @@ use crate::{
         menu::{MenuItem, MenuState},
         switch::Switch,
         theme::UiTheme,
+        tooltip::text_tooltip,
     },
 };
 
@@ -541,7 +542,7 @@ impl Render for ReflogView {
                         div()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Reflog"),
+                            .child("Everywhere HEAD has been"),
                     )
                     .when(lost_count > 0, |this| {
                         this.child(div().text_xs().text_color(c.muted_foreground).child(
@@ -555,16 +556,20 @@ impl Render for ReflogView {
             )
             .child(
                 div()
+                    .id("reflog.only-lost.row")
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .text_xs()
                     .text_color(c.muted_foreground)
-                    .child("Only Lost")
+                    .tooltip(|_, cx| {
+                        text_tooltip("Commits no branch or tag points to any more".into(), cx)
+                    })
+                    .child("Only lost commits")
                     .child(
                         Switch::new("reflog.only-lost")
                             .checked(self.only_lost)
-                            .aria_label("Show only lost commits")
+                            .aria_label("Only lost commits")
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.set_only_lost(*checked, cx);
                             })),

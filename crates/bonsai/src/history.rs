@@ -216,6 +216,35 @@ pub fn parse_search(text: &str) -> Search {
     search
 }
 
+/// The filters the search field understands, with what each narrows to,
+/// as the search filters popover lists them.
+pub const SEARCH_FILTERS: [(&str, &str); 4] = [
+    ("author:", "Who wrote it"),
+    ("path:", "A file or folder it touched"),
+    ("since:", "Newer than, such as 2 weeks"),
+    ("code:", "Text it added or removed"),
+];
+
+/// The search field's `text` with the filter `prefix` added at its end,
+/// after a space when needed. `code:` only works at the start and takes
+/// the rest of the field, so it goes in front instead.
+#[must_use]
+pub fn add_search_filter(text: &str, prefix: &str) -> String {
+    if prefix == "code:" {
+        let rest = text.trim();
+        return if rest.starts_with("code:") {
+            rest.to_owned()
+        } else {
+            format!("code:{rest}")
+        };
+    }
+    if text.is_empty() || text.ends_with(' ') {
+        format!("{text}{prefix}")
+    } else {
+        format!("{text} {prefix}")
+    }
+}
+
 /// The `path:` search for `path`, quoted when it has spaces.
 #[must_use]
 pub fn path_search(path: &std::path::Path) -> String {
@@ -1197,6 +1226,115 @@ impl HistoryView {
         self.set_search(text, cx);
     }
 
+    /// Adds a filter from the search filters popover to the search field,
+    /// with the cursor after it ready for its value.
+    pub fn insert_search_filter(
+        &mut self,
+        prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.ensure_search(window, cx);
+        let text = add_search_filter(&input.read(cx).value(), prefix);
+        input.update(cx, |input, cx| {
+            input.set_value(text.clone(), window, cx);
+            input.focus(window, cx);
+        });
+        self.set_search(&text, cx);
+        cx.notify();
+    }
+
+    /// The button beside the search field that lists its filters.
+    fn render_search_filters(&self, theme: &UiTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
+
+        let view = cx.entity().downgrade();
+        let trigger_theme = theme.clone();
+        crate::ui::popover::popover("history.search-filters")
+            .anchor(gpui_kit::Anchor::TopRight)
+            .offset(px(4.))
+            .trigger(
+                crate::ui::button::style_button(
+                    gpui_kit::base::Button::new("history.search-filters.trigger"),
+                    false,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    &trigger_theme,
+                )
+                .accessibility_label("Search filters")
+                .debug_selector(|| "history.search-filters".into())
+                .tooltip(|_, cx| crate::ui::tooltip::text_tooltip("Search filters".into(), cx))
+                .child(
+                    lucide(LucideIcon::ListFilter)
+                        .size(px(15.))
+                        .text_color(theme.colors.foreground),
+                ),
+            )
+            .content(move |_, _, cx| {
+                let theme = UiTheme::read(cx).clone();
+                let c = theme.colors;
+                let popover = cx.entity();
+                crate::ui::popover::popover_popup(
+                    "history.search-filters.popup",
+                    "Search filters",
+                    cx,
+                )
+                .w(px(280.))
+                .gap(px(2.))
+                .p(px(6.))
+                .child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child("Narrow the search"),
+                )
+                .children(SEARCH_FILTERS.iter().map(|&(prefix, hint)| {
+                    let view = view.clone();
+                    let popover = popover.clone();
+                    div()
+                        .id(SharedString::from(format!(
+                            "history.search-filter.{prefix}"
+                        )))
+                        .debug_selector(move || format!("history.search-filter.{prefix}"))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_sm()
+                        .hover(move |style| style.bg(c.accent))
+                        .child(
+                            div()
+                                .font_family(theme.fonts.mono.clone())
+                                .text_color(c.foreground)
+                                .child(prefix),
+                        )
+                        .child(div().text_color(c.muted_foreground).child(hint))
+                        .on_click(move |_, window, cx| {
+                            popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                            let _ = view.update(cx, |view, cx| {
+                                view.insert_search_filter(prefix, window, cx);
+                            });
+                        })
+                }))
+                .child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child("Or paste a commit hash."),
+                )
+            })
+    }
+
     /// Applies the search field's text.
     pub fn set_search(&mut self, text: &str, cx: &mut Context<Self>) {
         let search = parse_search(text);
@@ -1954,10 +2092,7 @@ impl HistoryView {
         if let Some(input) = &self.search_input {
             return input.clone();
         }
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search messages, author:, path:, since:, code: or a hash")
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search commits"));
         self.subscriptions
             .push(cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -2246,6 +2381,7 @@ impl Render for HistoryView {
                             .flex_1()
                             .child(Input::new(&search).aria_label("Search history")),
                     )
+                    .child(self.render_search_filters(&theme, cx))
                     .child(
                         crate::workspace::title_bar::bar_button(
                             "history.head",
@@ -2692,6 +2828,59 @@ mod tests {
             ];
             full.extend_from_slice(args);
             git.run(&git.command(full).cwd(dir)).unwrap().stdout_lossy()
+        }
+
+        #[test]
+        fn search_filters_go_where_the_parser_reads_them() {
+            assert_eq!(add_search_filter("", "author:"), "author:");
+            assert_eq!(add_search_filter("crash", "author:"), "crash author:");
+            assert_eq!(add_search_filter("crash ", "path:"), "crash path:");
+            assert_eq!(add_search_filter("crash", "code:"), "code:crash");
+            assert_eq!(add_search_filter("code:retry", "code:"), "code:retry");
+            // Every filter offered is one the search reads.
+            for (prefix, _) in SEARCH_FILTERS {
+                let search = parse_search(&format!("{prefix}x"));
+                assert_ne!(search.filter, LogFilter::default(), "{prefix}");
+                assert!(search.filter.message.is_none(), "{prefix}");
+            }
+        }
+
+        #[gpui_kit::test]
+        fn the_search_filters_popover_inserts_a_filter(cx: &mut TestAppContext) {
+            use gpui_kit::Focusable as _;
+
+            cx.update(crate::ui::theme::init);
+            let dir = tempfile::tempdir().unwrap();
+            let git = Git::locate(None).unwrap();
+            let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+            std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+            run(dir.path(), &["add", "."]);
+            run(dir.path(), &["commit", "-qm", "base"]);
+            let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+            let refs = cx.new(|cx| RefsPanel::new(model.clone(), cx));
+            let (history, cx) =
+                cx.add_window_view(|_, cx| HistoryView::new(model.clone(), refs, cx));
+            cx.run_until_parked();
+            history.update(cx, |view, cx| view.search_for("crash", cx));
+            cx.run_until_parked();
+            let click = |selector: &'static str, cx: &mut gpui_kit::VisualTestContext| {
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                let bounds = cx.debug_bounds(selector).expect(selector);
+                cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+                cx.run_until_parked();
+            };
+            click("history.search-filters", cx);
+            click("history.search-filter.author:", cx);
+            history.update_in(cx, |view, window, cx| {
+                let input = view.search_input.clone().unwrap();
+                assert_eq!(input.read(cx).value().to_string(), "crash author:");
+                assert!(input.read(cx).focus_handle(cx).is_focused(window));
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(
+                cx.debug_bounds("history.search-filter.path:").is_none(),
+                "the popover closed"
+            );
         }
 
         #[gpui_kit::test]

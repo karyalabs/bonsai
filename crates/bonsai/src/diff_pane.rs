@@ -277,7 +277,59 @@ pub struct DiffPane {
     web: Option<WebRepository>,
     /// A passing note under the toolbar, such as "Link copied".
     notice: Option<SharedString>,
+    /// When the shown stash was saved, in seconds since the epoch.
+    stash_time: Option<i64>,
+    /// What the pane says with nothing to show, when the view it serves
+    /// words it differently from the default.
+    nothing: Option<Nothing>,
     _events: Subscription,
+}
+
+/// The title and hint the pane shows with nothing selected.
+pub type Nothing = (&'static str, &'static str);
+
+/// Recover Lost Commits' wording for an empty pane.
+pub const NOTHING_IN_REFLOG: Nothing = (
+    "No entry selected",
+    "Choose an entry to see what it changed.",
+);
+
+/// The stash `target` shows, if it is one of `stashes`.
+fn shown_stash<'a>(
+    target: Option<&DiffTarget>,
+    stashes: &'a [bonsai_git::Stash],
+) -> Option<&'a bonsai_git::Stash> {
+    let Some(DiffTarget::Range { from, to }) = target else {
+        return None;
+    };
+    stashes
+        .iter()
+        .find(|stash| stash.oid == *to && from.as_str() == format!("{to}^1"))
+}
+
+/// Where and when a stash was saved: "Stashed on main · 2 days ago". Git
+/// records the branch in the stash's message; one renamed by hand has none.
+#[must_use]
+pub fn stash_origin(message: &str, ago: Option<&str>) -> String {
+    let detached = ["WIP on (no branch): ", "On (no branch): "]
+        .iter()
+        .any(|lead| message.starts_with(lead));
+    let prefix = bonsai_git::stash_prefix(message);
+    let mut origin = if detached {
+        "Stashed on a detached HEAD".to_owned()
+    } else if let Some(branch) = prefix
+        .strip_prefix("On ")
+        .and_then(|rest| rest.strip_suffix(": "))
+    {
+        format!("Stashed on {branch}")
+    } else {
+        "Stashed".to_owned()
+    };
+    if let Some(ago) = ago {
+        origin.push_str(" · ");
+        origin.push_str(ago);
+    }
+    origin
 }
 
 fn any_running(checks: &[bonsai_providers::Check]) -> bool {
@@ -357,6 +409,8 @@ impl DiffPane {
             note_editor: None,
             web: None,
             notice: None,
+            stash_time: None,
+            nothing: None,
             _events: events,
         }
     }
@@ -510,6 +564,22 @@ impl DiffPane {
         title: SharedString,
         cx: &mut Context<Self>,
     ) {
+        self.show_with(target, title, None, cx);
+    }
+
+    /// Like [`Self::show`], with `nothing` as what the pane says when
+    /// `target` is `None`.
+    pub fn show_with(
+        &mut self,
+        target: Option<DiffTarget>,
+        title: SharedString,
+        nothing: Option<Nothing>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.nothing != nothing {
+            self.nothing = nothing;
+            cx.notify();
+        }
         if self.target == target {
             return;
         }
@@ -552,8 +622,16 @@ impl DiffPane {
         let details_repository = repository.clone();
         let details = cx.background_spawn(async move {
             match details_target {
-                DiffTarget::Commit(oid) => details_repository.commit_details(&oid).ok(),
-                _ => None,
+                DiffTarget::Commit(oid) => (details_repository.commit_details(&oid).ok(), None),
+                // A stash: when it was saved, for the strip above its diff.
+                DiffTarget::Range { from, to } if from.as_str() == format!("{to}^1") => (
+                    None,
+                    details_repository
+                        .commit_details(&to)
+                        .ok()
+                        .map(|details| details.committer_time),
+                ),
+                _ => (None, None),
             }
         });
         let preview_repository = repository.clone();
@@ -580,12 +658,13 @@ impl DiffPane {
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let details = details.await;
+            let (details, stash_time) = details.await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
                 this.details = details;
+                this.stash_time = stash_time;
                 this.patch = None;
                 this.hunks.clear();
                 this.preview = None;
@@ -2466,6 +2545,11 @@ impl DiffPane {
 pub enum DiffPaneEvent {
     /// Blame asked to show this commit in History.
     ShowInHistory(Oid),
+    /// Apply the shown stash, and drop it too when `drop` is set.
+    ApplyStash {
+        stash: bonsai_git::Stash,
+        drop: bool,
+    },
     /// Search History for this text, such as `code:` and the selected
     /// line, or `lines:` and a run of blamed lines.
     SearchHistory(String),
@@ -2473,17 +2557,101 @@ pub enum DiffPaneEvent {
 
 impl EventEmitter<DiffPaneEvent> for DiffPane {}
 
+impl DiffPane {
+    /// The stash on screen, if the pane shows one.
+    fn stash(&self, cx: &gpui_kit::App) -> Option<bonsai_git::Stash> {
+        let snapshot = self.model.read(cx).snapshot()?;
+        shown_stash(self.target.as_ref(), &snapshot.stashes).cloned()
+    }
+
+    /// Where the shown stash came from, and Apply and Apply and Drop, so
+    /// a stash being looked at can be brought back from right here.
+    fn render_stash_strip(&self, theme: &UiTheme, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let stash = self.stash(cx)?;
+        let c = &theme.colors;
+        let ago = self
+            .stash_time
+            .and_then(|time| u64::try_from(time).ok())
+            .map(|s| crate::activity_panel::ago(std::time::UNIX_EPOCH + Duration::from_secs(s)));
+        let button = |id: &'static str, drop: bool| {
+            let stash = stash.clone();
+            Button::new(id)
+                .size(ButtonSize::Sm)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(DiffPaneEvent::ApplyStash {
+                        stash: stash.clone(),
+                        drop,
+                    });
+                }))
+        };
+        let tip = |id: &'static str, text: &'static str, button: Button| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .child(button)
+                .tooltip(move |_, cx| text_tooltip(text.into(), cx))
+        };
+        Some(
+            div()
+                .h(px(40.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .border_b_1()
+                .border_color(c.border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(stash_origin(&stash.message, ago.as_deref())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(tip(
+                            "diff.stash.apply",
+                            "Bring these changes back and keep the stash",
+                            button("diff.stash.apply.button", false)
+                                .variant(ButtonVariant::Outline)
+                                .child(
+                                    lucide(LucideIcon::ArchiveRestore)
+                                        .size(px(14.))
+                                        .text_color(c.foreground),
+                                )
+                                .label("Apply"),
+                        ))
+                        .child(tip(
+                            "diff.stash.pop",
+                            "Bring these changes back and delete the stash",
+                            button("diff.stash.pop.button", true)
+                                .variant(ButtonVariant::Ghost)
+                                .label("Apply and Drop"),
+                        )),
+                ),
+        )
+    }
+}
+
 impl Render for DiffPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let body = match &self.status {
-            PaneStatus::Nothing => Self::render_message(
-                LucideIcon::FileDiff,
-                "Nothing selected",
-                Some("Select a change or a commit to see its diff.".into()),
-                &theme,
-            )
+            PaneStatus::Nothing => {
+                let (title, hint) = self.nothing.unwrap_or((
+                    "Nothing selected",
+                    "Select a change or a commit to see its diff.",
+                ));
+                Self::render_message(LucideIcon::FileDiff, title, Some(hint.into()), &theme)
+                    .into_any_element()
+            }
             .into_any_element(),
             PaneStatus::Loading => div()
                 .p(px(16.))
@@ -2572,6 +2740,9 @@ impl Render for DiffPane {
             .flex()
             .flex_col()
             .when(self.target.is_some(), |this| this.child(toolbar))
+            .when_some(self.render_stash_strip(&theme, cx), |this, strip| {
+                this.child(strip)
+            })
             .when_some(
                 self.details
                     .as_ref()
@@ -3099,6 +3270,102 @@ mod tests {
             1,
             "the stash stays"
         );
+    }
+
+    #[test]
+    fn says_where_a_stash_came_from() {
+        assert_eq!(
+            stash_origin("On main: tidy up", Some("2 days ago")),
+            "Stashed on main · 2 days ago"
+        );
+        assert_eq!(
+            stash_origin("WIP on fix/age: 1a2b3c Fix", None),
+            "Stashed on fix/age"
+        );
+        assert_eq!(
+            stash_origin("WIP on (no branch): 1a2b3c Fix", Some("just now")),
+            "Stashed on a detached HEAD · just now"
+        );
+        assert_eq!(
+            stash_origin("renamed by hand", Some("yesterday")),
+            "Stashed · yesterday"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_stash_offers_apply_and_apply_and_drop(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            git.run(&git.command(args.iter().copied()).cwd(dir.path()))
+                .unwrap()
+                .stdout_lossy()
+        };
+        run(&["config", "user.name", "Ada"]);
+        run(&["config", "user.email", "ada@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("f.txt"), "a\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        std::fs::write(dir.path().join("f.txt"), "b\n").unwrap();
+        run(&["stash", "push", "-q", "-m", "ideas"]);
+        let stash = Oid::new(run(&["rev-parse", "stash@{0}"]).trim());
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (pane, cx) = cx.add_window_view(|_, cx| DiffPane::new(model.clone(), cx));
+        cx.run_until_parked();
+        let applied = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _events = cx.update({
+            let applied = applied.clone();
+            |_, cx| {
+                cx.subscribe(&pane, move |_, event: &DiffPaneEvent, _| {
+                    if let DiffPaneEvent::ApplyStash { stash, drop } = event {
+                        applied.borrow_mut().push((stash.oid.clone(), *drop));
+                    }
+                })
+            }
+        });
+
+        // A commit's diff has no strip.
+        let head = Oid::new(run(&["rev-parse", "HEAD"]).trim());
+        pane.update(cx, |pane, cx| {
+            pane.show(Some(DiffTarget::Commit(head)), "base".into(), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("diff.stash.apply").is_none());
+
+        pane.update(cx, |pane, cx| {
+            pane.show(Some(bonsai_git::stash_diff(&stash)), "ideas".into(), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        for (selector, drop) in [("diff.stash.apply", false), ("diff.stash.pop", true)] {
+            let bounds = cx.debug_bounds(selector).expect("the stash strip is drawn");
+            cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(applied.borrow().last(), Some(&(stash.clone(), drop)));
+        }
+        assert_eq!(applied.borrow().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn the_reflog_words_an_empty_pane_its_own_way(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let repository =
+            Repository::init(&Git::locate(None).unwrap(), dir.path(), Some("main")).unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (pane, cx) = cx.add_window_view(|_, cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show_with(None, SharedString::default(), Some(NOTHING_IN_REFLOG), cx);
+            assert_eq!(pane.nothing, Some(NOTHING_IN_REFLOG));
+            // Another view showing nothing brings the usual words back.
+            pane.show(None, SharedString::default(), cx);
+            assert_eq!(pane.nothing, None);
+        });
     }
 
     #[gpui_kit::test]

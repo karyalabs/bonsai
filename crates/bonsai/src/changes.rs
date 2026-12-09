@@ -1342,7 +1342,14 @@ impl ChangesView {
                         )
                         .tooltip(move |_, cx| text_tooltip(tip.into(), cx))
                     })
-                    .child(lucide(icon).size(px(14.)).text_color(c.foreground))
+                    .child(lucide(icon).size(px(14.)).map(|icon| {
+                        if selected {
+                            icon.text_color(c.foreground)
+                        } else {
+                            icon.text_color(c.muted_foreground)
+                                .group_hover("change-row", |s| s.text_color(c.foreground))
+                        }
+                    }))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         let action = action.clone();
@@ -1446,16 +1453,7 @@ impl ChangesView {
         let deleted = status == 'D';
         let key = row.id.clone();
         let paths = vec![change.path.clone()];
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            // The selected row keeps its buttons in view; the rest show
-            // theirs on hover.
-            .when(!selected, |this| {
-                this.opacity(0.)
-                    .group_hover("change-row", |s| s.opacity(1.))
-            });
+        let mut actions = div().flex().items_center().gap(px(2.));
         match row.group {
             Group::Staged => {
                 actions = actions.child(action_button(
@@ -1467,12 +1465,22 @@ impl ChangesView {
             }
             Group::Unstaged | Group::Untracked | Group::Conflicted => {
                 if row.group != Group::Conflicted {
-                    actions = actions.child(action_button(
-                        format!("changes.discard.{key}").into(),
-                        LucideIcon::Undo2,
-                        "Discard…",
-                        RowAction::Discard(Targets::from_rows([row])),
-                    ));
+                    // Discard destroys work, so only the selected row
+                    // and the hovered one show it. It keeps its space
+                    // either way, so Stage doesn't move.
+                    actions = actions.child(
+                        div()
+                            .when(!selected, |this| {
+                                this.opacity(0.)
+                                    .group_hover("change-row", |s| s.opacity(1.))
+                            })
+                            .child(action_button(
+                                format!("changes.discard.{key}").into(),
+                                LucideIcon::Undo2,
+                                "Discard changes…",
+                                RowAction::Discard(Targets::from_rows([row])),
+                            )),
+                    );
                 }
                 actions = actions.child(action_button(
                     format!("changes.stage.{key}").into(),
