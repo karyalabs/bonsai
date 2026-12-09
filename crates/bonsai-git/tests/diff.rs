@@ -373,7 +373,8 @@ fn shows_how_a_merge_settled_its_conflicts() {
     let merge = Oid::new(run(&root, &["rev-parse", "HEAD"]).trim());
 
     let first_parent = patch(&repository, &DiffTarget::Commit(merge.clone()));
-    assert!(first_parent.contains("+T") || first_parent.contains("+M+T"));
+    assert!(first_parent.contains("+M+T"), "{first_parent}");
+    assert!(!first_parent.contains("<<<<<<<"), "{first_parent}");
 
     if git().version() < bonsai_git::REMERGE_DIFF_SINCE {
         return;
@@ -393,4 +394,14 @@ fn shows_how_a_merge_settled_its_conflicts() {
     assert!(!resolved.contains("remerge CONFLICT"), "{resolved}");
     // g.txt merged cleanly, so it isn't in the resolution.
     assert!(!resolved.contains("g.txt"), "{resolved}");
+
+    // A commit that isn't a merge shows its own changes, as ever.
+    let parent = Oid::new(run(&root, &["rev-parse", "HEAD^1"]).trim());
+    let DiffOutput::Patch(plain) = repository
+        .diff(&DiffTarget::Commit(parent), options)
+        .unwrap()
+    else {
+        panic!("too large");
+    };
+    assert!(plain.contains("+M"), "{plain}");
 }

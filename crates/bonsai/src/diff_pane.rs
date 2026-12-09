@@ -246,6 +246,8 @@ pub struct DiffPane {
     /// For a merge commit: show how its conflicts were resolved (what
     /// changed against Git's own merge) instead of what it brought in.
     remerge: bool,
+    /// Whether the patch on screen was asked for as resolutions.
+    loaded_remerge: bool,
     state: Entity<DiffState>,
     target: Option<DiffTarget>,
     title: SharedString,
@@ -413,6 +415,7 @@ impl DiffPane {
             algorithm: crate::settings::get(cx).diff_algorithm,
             function_context: crate::settings::get(cx).diff_function_context,
             remerge: false,
+            loaded_remerge: false,
             model,
             state,
             target: None,
@@ -769,6 +772,7 @@ impl DiffPane {
         });
         let preview_repository = repository.clone();
         let preview_target = target.clone();
+        let loaded_remerge = options.remerge;
         let mark_moved = crate::settings::get(cx).diff_mark_moved;
         let ignore_indent = self.whitespace != Whitespace::Show;
         self.moved_generation += 1;
@@ -807,6 +811,7 @@ impl DiffPane {
                 }
                 this.details = details;
                 this.stash_time = stash_time;
+                this.loaded_remerge = loaded_remerge;
                 this.patch = None;
                 this.hunks = DiffHunks::default();
                 this.moved = Arc::default();
@@ -1245,7 +1250,11 @@ impl DiffPane {
                 DiffAction::new("history", "Find Where This Changed").icon(LucideIcon::Clock),
             );
         }
-        if self.web.is_some() && matches!(self.target, Some(DiffTarget::Commit(_))) {
+        // Resolutions' removed lines number Git's own merge, not a commit.
+        if self.web.is_some()
+            && matches!(self.target, Some(DiffTarget::Commit(_)))
+            && !self.maybe_resolutions()
+        {
             actions.push(DiffAction::new("link", "Copy Link to Lines").icon(LucideIcon::Link));
         }
         actions
@@ -1486,7 +1495,7 @@ impl DiffPane {
     /// Whether the pane shows a merge commit's conflict resolutions.
     #[must_use]
     pub fn showing_resolutions(&self) -> bool {
-        self.remerge && self.details.as_ref().is_some_and(|d| d.parents.len() > 1)
+        self.remerge && self.details.as_ref().is_some_and(|d| d.parents.len() == 2)
     }
 
     /// Whether the patch may be a merge's resolutions, which apply to no
@@ -1495,11 +1504,12 @@ impl DiffPane {
         let Some(DiffTarget::Commit(oid)) = &self.target else {
             return false;
         };
-        self.remerge
+        // Either the patch on screen or the one on its way.
+        (self.remerge || self.loaded_remerge)
             && !self
                 .details
                 .as_ref()
-                .is_some_and(|d| d.oid == *oid && d.parents.len() < 2)
+                .is_some_and(|d| d.oid == *oid && d.parents.len() != 2)
     }
 
     /// Shows a merge commit's conflict resolutions, or what it brought in.
@@ -1518,7 +1528,8 @@ impl DiffPane {
         theme: &UiTheme,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
-        if details.parents.len() < 2
+        // Git skips octopus merges.
+        if details.parents.len() != 2
             || self.model.read(cx).repository().git().version() < bonsai_git::REMERGE_DIFF_SINCE
         {
             return None;
@@ -2995,7 +3006,7 @@ impl Render for DiffPane {
                 .text_color(c.muted_foreground)
                 .child("Loading the diff…")
                 .into_any_element(),
-            PaneStatus::Empty if self.showing_resolutions() => Self::render_message(
+            PaneStatus::Empty if self.showing_resolutions() && self.whitespace == Whitespace::Show => Self::render_message(
                 LucideIcon::GitMerge,
                 "Merged cleanly",
                 Some(

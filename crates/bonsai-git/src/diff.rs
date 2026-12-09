@@ -278,7 +278,16 @@ impl Repository {
 
     /// Builds the patch for `target`. With `function_context`, a patch
     /// too large to show falls back to the usual few lines of context.
-    pub fn diff(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
+    pub fn diff(&self, target: &DiffTarget, mut options: DiffOptions) -> Result<DiffOutput> {
+        // Only a merge of two parents has resolutions to show: Git skips
+        // octopus merges, and needs a temporary object folder even for
+        // other commits, which a read-only repository can't make.
+        if options.remerge {
+            options.remerge = match target {
+                DiffTarget::Commit(oid) => self.parent_count(oid) == Some(2),
+                _ => false,
+            };
+        }
         let output = self.diff_once(target, options)?;
         if options.function_context && matches!(output, DiffOutput::TooLarge { .. }) {
             return self.diff_once(
@@ -290,6 +299,33 @@ impl Repository {
             );
         }
         Ok(output)
+    }
+
+    /// How many parents `oid` has, if Git can tell.
+    fn parent_count(&self, oid: &Oid) -> Option<usize> {
+        let output = self
+            .git()
+            .run(
+                &self
+                    .git()
+                    .command([
+                        "rev-list",
+                        "--parents",
+                        "-n",
+                        "1",
+                        "--end-of-options",
+                        oid.as_str(),
+                    ])
+                    .cwd(self.root()),
+            )
+            .ok()?;
+        Some(
+            output
+                .stdout_lossy()
+                .split_whitespace()
+                .count()
+                .saturating_sub(1),
+        )
     }
 
     fn diff_once(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
