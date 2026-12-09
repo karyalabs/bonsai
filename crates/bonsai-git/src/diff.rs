@@ -88,7 +88,7 @@ impl DiffAlgorithm {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffOptions {
     pub whitespace: Whitespace,
     /// How Git lines the two sides up.
@@ -103,8 +103,25 @@ pub struct DiffOptions {
     /// were settled and anything else changed by hand. Clean merges show
     /// nothing. Other targets ignore it.
     pub remerge: bool,
+    /// Leaves out changes that only add or remove blank lines
+    /// (`--ignore-blank-lines`).
+    pub ignore_blank_lines: bool,
+    /// Leaves out changes whose every line matches this extended regular
+    /// expression (`-I`), such as version bumps or import lines.
+    pub ignore_matching: Option<String>,
     /// Patches larger than this are not returned; `None` loads any size.
     pub max_bytes: Option<usize>,
+}
+
+impl DiffOptions {
+    /// Whether some changes are left out, so the patch can't be applied
+    /// back to the files line by line.
+    #[must_use]
+    pub fn hides_changes(&self) -> bool {
+        self.whitespace != Whitespace::Show
+            || self.ignore_blank_lines
+            || self.ignore_matching.is_some()
+    }
 }
 
 impl Default for DiffOptions {
@@ -115,6 +132,8 @@ impl Default for DiffOptions {
             context: 3,
             function_context: false,
             remerge: false,
+            ignore_blank_lines: false,
+            ignore_matching: None,
             max_bytes: Some(4 * 1024 * 1024),
         }
     }
@@ -288,17 +307,63 @@ impl Repository {
                 _ => false,
             };
         }
-        let output = self.diff_once(target, options)?;
+        let mut output = self.diff_once(target, &options)?;
         if options.function_context && matches!(output, DiffOutput::TooLarge { .. }) {
-            return self.diff_once(
+            output = self.diff_once(
                 target,
-                DiffOptions {
+                &DiffOptions {
                     function_context: false,
-                    ..options
+                    ..options.clone()
                 },
-            );
+            )?;
+        }
+        // Git still names a new, deleted or re-moded file whose every
+        // change it left out; with nothing else to show, leave it out too.
+        if (options.ignore_blank_lines || options.ignore_matching.is_some())
+            && let DiffOutput::Patch(patch) = &mut output
+        {
+            *patch = without_empty_sections(patch);
         }
         Ok(output)
+    }
+
+    /// Checks `pattern` is a regular expression Git's `-I` takes (POSIX
+    /// extended), so a mistake can be shown where it was typed.
+    ///
+    /// # Errors
+    /// When Git refuses the pattern, with its message.
+    pub fn check_ignore_pattern(&self, pattern: &str) -> Result<()> {
+        let output = self.git().run_unchecked(
+            &self
+                .git()
+                .command([
+                    "diff",
+                    "--no-index",
+                    "--quiet",
+                    &format!("--ignore-matching-lines={pattern}"),
+                    "--",
+                    "/dev/null",
+                    "/dev/null",
+                ])
+                .cwd(self.root()),
+        )?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let message = String::from_utf8_lossy(&output.stderr);
+        if message.contains("invalid regex") {
+            return Err(crate::Error::Refused(
+                "Git can't read this pattern. Check its brackets and parentheses: it's a POSIX extended regular expression, so \\d and (?i) don't work.".into(),
+            ));
+        }
+        let message = message
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("Git can't read this pattern.")
+            .trim_start_matches("error: ")
+            .trim()
+            .to_owned();
+        Err(crate::Error::Refused(message))
     }
 
     /// How many parents `oid` has, if Git can tell.
@@ -328,7 +393,7 @@ impl Repository {
         )
     }
 
-    fn diff_once(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
+    fn diff_once(&self, target: &DiffTarget, options: &DiffOptions) -> Result<DiffOutput> {
         let mut args: Vec<OsString> = Vec::new();
         if options.function_context
             && let Some(attributes) = self.function_attributes()
@@ -369,6 +434,12 @@ impl Repository {
                 Whitespace::Show => {}
                 Whitespace::IgnoreChanges => push(args, &["--ignore-space-change"]),
                 Whitespace::IgnoreAll => push(args, &["--ignore-all-space"]),
+            }
+            if options.ignore_blank_lines {
+                push(args, &["--ignore-blank-lines"]);
+            }
+            if let Some(pattern) = &options.ignore_matching {
+                args.push(format!("--ignore-matching-lines={pattern}").into());
             }
         };
         let paths = |args: &mut Vec<OsString>, paths: &[PathBuf]| {
@@ -546,6 +617,32 @@ fn bytes_to_path(bytes: Vec<u8>) -> std::path::PathBuf {
 #[cfg(not(unix))]
 fn bytes_to_path(bytes: Vec<u8>) -> std::path::PathBuf {
     std::path::PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// `patch` without the sections for files that have no hunks, no binary
+/// change and no rename or copy: what's left when every change was ignored.
+fn without_empty_sections(patch: &str) -> String {
+    let mut out = String::with_capacity(patch.len());
+    let mut start = 0;
+    let keep = |section: &str, out: &mut String| {
+        let shows_something = section.lines().any(|line| {
+            line.starts_with("@@")
+                || line.starts_with("Binary files")
+                || line.starts_with("GIT binary patch")
+                || line.starts_with("rename from")
+                || line.starts_with("copy from")
+                || line.starts_with("Submodule ")
+        });
+        if shows_something {
+            out.push_str(section);
+        }
+    };
+    for (index, _) in patch.match_indices("\ndiff --git ") {
+        keep(&patch[start..=index], &mut out);
+        start = index + 1;
+    }
+    keep(&patch[start..], &mut out);
+    out
 }
 
 #[cfg(test)]

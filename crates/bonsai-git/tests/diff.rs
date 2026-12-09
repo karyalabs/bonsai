@@ -384,7 +384,7 @@ fn shows_how_a_merge_settled_its_conflicts() {
         ..DiffOptions::default()
     };
     let DiffOutput::Patch(resolved) = repository
-        .diff(&DiffTarget::Commit(merge), options)
+        .diff(&DiffTarget::Commit(merge), options.clone())
         .unwrap()
     else {
         panic!("too large");
@@ -404,4 +404,66 @@ fn shows_how_a_merge_settled_its_conflicts() {
         panic!("too large");
     };
     assert!(plain.contains("+M"), "{plain}");
+}
+
+#[test]
+fn hides_blank_line_changes_and_lines_matching_a_pattern() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(root.join("keep.txt"), "one\n\ntwo\nthree\n").unwrap();
+    let hidden = |options: DiffOptions| match repository
+        .diff(&DiffTarget::Unstaged(Vec::new()), options)
+        .unwrap()
+    {
+        DiffOutput::Patch(patch) => patch,
+        DiffOutput::TooLarge { .. } => unreachable!(),
+    };
+    let blank = DiffOptions {
+        ignore_blank_lines: true,
+        ..DiffOptions::default()
+    };
+    assert!(blank.hides_changes());
+    assert_eq!(hidden(blank), "");
+
+    std::fs::write(root.join("keep.txt"), "one\ntwo\nthree\n").unwrap();
+    // Git leaves out a change only when every line of it matches, so the
+    // other change sits far enough away to be its own.
+    let lines = (1..=20)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(root.join("long.txt"), format!("version = 1\n{lines}")).unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "long"]);
+    std::fs::write(root.join("long.txt"), format!("version = 2\n{lines}four\n")).unwrap();
+    let patch = hidden(DiffOptions {
+        ignore_matching: Some("^version = [0-9]+$".into()),
+        ..DiffOptions::default()
+    });
+    assert!(!patch.contains("version"), "{patch}");
+    assert!(patch.contains("+four"), "{patch}");
+}
+
+#[test]
+fn leaves_out_new_files_whose_every_change_is_hidden() {
+    let (_dir, root, repository) = fixture();
+    std::fs::write(root.join("blank.txt"), "\n\n").unwrap();
+    run(&root, &["add", "-N", "blank.txt"]);
+    let output = repository
+        .diff(
+            &DiffTarget::Unstaged(Vec::new()),
+            DiffOptions {
+                ignore_blank_lines: true,
+                ..DiffOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(output, DiffOutput::Patch(String::new()));
+
+    assert!(repository.check_ignore_pattern("^version").is_ok());
+    let error = repository.check_ignore_pattern("foo(").unwrap_err();
+    assert!(
+        error.to_string().starts_with("Git can't read this pattern"),
+        "{error}"
+    );
 }
