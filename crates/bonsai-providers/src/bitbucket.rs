@@ -666,8 +666,16 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                     });
                 };
                 if !q.is_empty() {
+                    // The states go in the query too: a `q` stands in
+                    // for the default state, so it can't be left to
+                    // the `state` parameters alone.
+                    let states = states
+                        .iter()
+                        .map(|state| format!("state = \"{state}\""))
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
                     first.push_str("&q=");
-                    first.push_str(&percent_encode(&q));
+                    first.push_str(&percent_encode(&format!("({states}) AND {q}")));
                 }
             }
             let url = page_url(first, query.cursor.as_ref())?;

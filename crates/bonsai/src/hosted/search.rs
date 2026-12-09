@@ -45,6 +45,8 @@ pub(super) struct HostSearch {
     /// in a description perhaps, so they show whatever the local filter
     /// says, and go when the filter changes.
     found: HashSet<u64>,
+    /// How many of them there were, over every page read so far.
+    count: usize,
     /// The search's next page.
     next: Option<String>,
     /// Ignores answers to a search that has since been replaced.
@@ -79,8 +81,11 @@ impl HostedView {
         search.generation += 1;
         search.task = None;
         search.next = None;
+        search.count = 0;
         // The selected one stays while it is shown.
         let keep = self.selected.filter(|n| search.found.contains(n));
+        // One found again comes without its branches again.
+        search.completing.retain(|n| Some(*n) == keep);
         let dropped: Vec<u64> = search
             .found
             .iter()
@@ -167,20 +172,15 @@ impl HostedView {
     /// Adds what the host found that the list doesn't hold.
     fn add_found(&mut self, items: Vec<Item>, next: Option<String>) {
         let held: HashSet<u64> = self.items.iter().map(|item| item.number).collect();
-        let before = match self.host_search.status {
-            SearchStatus::Found(count) => count,
-            _ => 0,
-        };
-        let mut added = 0;
         for item in items {
             if !held.contains(&item.number) {
                 self.host_search.found.insert(item.number);
                 self.items.push(item);
-                added += 1;
+                self.host_search.count += 1;
             }
         }
         self.host_search.next = next;
-        self.host_search.status = SearchStatus::Found(before + added);
+        self.host_search.status = SearchStatus::Found(self.host_search.count);
         self.relist();
         if self.selected.is_none() {
             self.selected = self.list.shown.first().map(|&i| self.items[i].number);
@@ -251,6 +251,7 @@ impl HostedView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                this.host_search.completing.remove(&number);
                 if let Some(item) = this.item_mut(number) {
                     *item = Item::from(pull);
                 }

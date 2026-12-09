@@ -9,7 +9,7 @@ use serde::Deserialize;
 use super::{GitHub, IssueBody, PER_PAGE, Pull, next_link};
 use crate::search::github_query;
 use crate::{
-    HttpClient, Issue, ItemQuery, ItemSearch, ItemState, Page, PullRequest, Request, Result,
+    Error, HttpClient, Issue, ItemQuery, ItemSearch, ItemState, Page, PullRequest, Request, Result,
     percent_encode,
 };
 
@@ -31,7 +31,16 @@ impl<C: HttpClient> GitHub<C> {
             percent_encode(&q)
         );
         let url = self.page_url(first, query.cursor.as_ref())?;
-        let response = self.send(Request::get(url), Some(token)).await?;
+        let response = match self.send(Request::get(url), Some(token)).await {
+            // GitHub refuses (422) an `author:` it has no user for, such
+            // as a name half typed: nothing is theirs.
+            Err(Error::Rejected(message))
+                if search.author.is_some() && message.contains("cannot be searched") =>
+            {
+                return Ok((Vec::new(), None));
+            }
+            response => response?,
+        };
         let found: Results = self.parse(&response.body)?;
         // Only this repository's, should the query ever reach further.
         let repository = format!("{}/repos/{}", self.api, full_name).to_ascii_lowercase();

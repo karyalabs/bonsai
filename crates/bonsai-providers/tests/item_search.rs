@@ -255,7 +255,7 @@ fn gitea_searches_through_the_issue_list() {
 
 #[test]
 fn bitbucket_searches_with_escaped_bbql() {
-    let q = r#"(title ~ "\"hi\\" OR description ~ "\"hi\\") AND (author.nickname ~ "ada" OR author.display_name ~ "ada")"#;
+    let q = r#"(state = "OPEN" OR state = "MERGED" OR state = "DECLINED" OR state = "SUPERSEDED") AND (title ~ "\"hi\\" OR description ~ "\"hi\\") AND (author.nickname ~ "ada" OR author.display_name ~ "ada")"#;
     let client = Recorded::new(vec![(
         Method::Get,
         &format!(
@@ -336,5 +336,68 @@ fn azure_devops_searches_work_items_with_wiql_but_not_pull_requests() {
         &query(StateFilter::All, "milestone:1.0"),
     ));
     assert_eq!(none.unwrap().items.len(), 0);
+    assert!(client.finished());
+}
+
+/// A name half typed after `author:` is no user yet: GitHub refuses the
+/// search and Gitea can't find the user, and neither is a failure.
+#[test]
+fn an_unknown_author_finds_nothing() {
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &format!(
+                "https://api.github.com/search/issues?q={}&sort=updated&order=desc&per_page=50",
+                percent_encode(r#"repo:ada/engine is:pr is:open in:title,body author:"gra""#)
+            ),
+            json(
+                422,
+                r#"{"message":"Validation Failed","errors":[{"message":"The listed users cannot be searched either because the users do not exist or you do not have permission to view the users.","resource":"Search","field":"q","code":"invalid"}],"status":"422"}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            "https://codeberg.org/api/v1/repos/ada/engine/issues?state=open&type=issues&limit=50&created_by=gra",
+            json(
+                404,
+                r#"{"message":"user does not exist [uid: 0, name: gra]","url":""}"#,
+            ),
+        ),
+    ]);
+    let github = GitHub::new(&client);
+    let page =
+        block_on(github.pull_requests("t", "ada/engine", &query(StateFilter::Open, "author:gra")))
+            .unwrap();
+    assert_eq!((page.items.len(), page.next), (0, None));
+    let gitea = Gitea::new(&client, "codeberg.org");
+    let page =
+        block_on(gitea.issues("t", "ada/engine", &query(StateFilter::Open, "author:gra"))).unwrap();
+    assert_eq!((page.items.len(), page.next), (0, None));
+    assert!(client.finished());
+}
+
+/// Gitea drops a milestone it doesn't know from the query and answers
+/// with every issue, so the results are checked against it.
+#[test]
+fn gitea_keeps_only_the_milestone_asked_for() {
+    let client = Recorded::new(vec![(
+        Method::Get,
+        "https://codeberg.org/api/v1/repos/ada/engine/issues?state=open&type=issues&limit=50&milestones=v2",
+        json(
+            200,
+            r#"[
+ {"id":1,"number":1,"title":"One","body":"","user":{"id":2,"login":"grace"},"state":"open","labels":[],
+  "milestone":{"id":1,"title":"v1.0","due_on":null},"comments":0,"created_at":"2023-01-01T09:00:00Z",
+  "updated_at":"2023-01-02T09:00:00Z","html_url":"https://codeberg.org/ada/engine/issues/1"},
+ {"id":2,"number":2,"title":"Two","body":"","user":{"id":2,"login":"grace"},"state":"open","labels":[],
+  "comments":0,"created_at":"2023-01-01T09:00:00Z","updated_at":"2023-01-02T09:00:00Z",
+  "html_url":"https://codeberg.org/ada/engine/issues/2"}
+]"#,
+        ),
+    )]);
+    let gitea = Gitea::new(&client, "codeberg.org");
+    let page = block_on(gitea.issues("t", "ada/engine", &query(StateFilter::Open, "milestone:v2")))
+        .unwrap();
+    assert_eq!(page.items.len(), 0);
     assert!(client.finished());
 }

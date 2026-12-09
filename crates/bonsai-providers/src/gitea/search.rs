@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::{Gitea, IssueBody, PER_PAGE, Pull, next_link, state_param};
 use crate::{
-    HttpClient, Issue, ItemQuery, ItemSearch, ItemState, Page, PullRequest, Request, Result,
+    Error, HttpClient, Issue, ItemQuery, ItemSearch, ItemState, Page, PullRequest, Request, Result,
     percent_encode,
 };
 
@@ -47,13 +47,26 @@ impl<C: HttpClient> Gitea<C> {
             let _ = write!(first, "&created_by={}", percent_encode(author));
         }
         let url = self.page_url(first, query.cursor.as_ref())?;
-        let response = self.send(Request::get(url), Some(token)).await?;
+        let response = match self.send(Request::get(url), Some(token)).await {
+            // Gitea answers 404 for a `created_by` it has no user for,
+            // such as a name half typed: nothing is theirs.
+            Err(Error::NotFound) if search.author.is_some() => return Ok((Vec::new(), None)),
+            response => response?,
+        };
         let found: Vec<IssueBody> = self.parse(&response.body)?;
-        // Gitea keeps an item with any of the labels; the filter asks for
-        // every one.
+        // Gitea leaves out a label or a milestone it doesn't know rather
+        // than finding nothing, so each result is checked: every label,
+        // and the milestone.
         let items = found
             .into_iter()
             .filter(|item| item.pull_request.is_some() == pulls)
+            .filter(|item| {
+                search.milestone.as_ref().is_none_or(|wanted| {
+                    item.milestone
+                        .as_ref()
+                        .is_some_and(|m| m.title.eq_ignore_ascii_case(wanted))
+                })
+            })
             .filter(|item| {
                 search.labels.iter().all(|wanted| {
                     item.labels
