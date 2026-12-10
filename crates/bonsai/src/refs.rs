@@ -153,6 +153,10 @@ pub enum RefDialog {
         dirty: bool,
     },
     /// Clone a repository into a folder of this one.
+    /// Which of a remote's branches Fetch brings in.
+    FetchBranches {
+        remote: String,
+    },
     AddSubmodule,
     RemoveSubmodule {
         path: PathBuf,
@@ -787,6 +791,11 @@ pub struct RefsPanel {
     copy_remote_only: bool,
     copy_tags: bool,
     copy_plan: Option<Result<bonsai_git::CopyPlan, String>>,
+    /// Branches to Fetch: what is set up now, and the choice being made.
+    fetch_scope: Option<Result<bonsai_git::FetchScope, String>>,
+    fetch_all: bool,
+    fetch_chosen: Vec<String>,
+    fetch_remove_others: bool,
     copy_plan_load: u64,
     /// What Join Histories would change, once worked out.
     join_plan: Option<Result<bonsai_git::JoinPlan, String>>,
@@ -977,6 +986,10 @@ impl RefsPanel {
             copy_remote_only: true,
             copy_tags: true,
             copy_plan: None,
+            fetch_scope: None,
+            fetch_all: true,
+            fetch_chosen: Vec::new(),
+            fetch_remove_others: true,
             copy_plan_load: 0,
             remote_tag: None,
             unrelated: Arc::default(),
@@ -1044,6 +1057,7 @@ impl RefsPanel {
         self.load_tag_check(cx);
         self.load_join_plan(cx);
         self.load_copy_plan(cx);
+        self.load_fetch_scope(cx);
         self.load_remote_tag(cx);
         cx.notify();
     }
@@ -1076,6 +1090,64 @@ impl RefsPanel {
             });
         })
         .detach();
+    }
+
+    /// Reads which branches an open Branches to Fetch dialog's remote
+    /// fetches, and asks the remote which it has.
+    fn load_fetch_scope(&mut self, cx: &mut Context<Self>) {
+        let Some(RefDialog::FetchBranches { remote }) = self.dialog.clone() else {
+            return;
+        };
+        self.fetch_scope = None;
+        let repository = self.model.read(cx).repository().clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn({
+                    let remote = remote.clone();
+                    async move {
+                        repository
+                            .fetch_scope(&remote)
+                            .map_err(|error| error.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(&this.dialog, Some(RefDialog::FetchBranches { remote: r }) if *r == remote)
+                {
+                    if let Ok(scope) = &found {
+                        this.fetch_all = scope.all;
+                        this.fetch_chosen.clone_from(&scope.chosen);
+                    }
+                    this.fetch_scope = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ticks or unticks a branch in Branches to Fetch.
+    pub fn choose_to_fetch(&mut self, branch: &str, chosen: bool, cx: &mut Context<Self>) {
+        self.fetch_chosen.retain(|other| other != branch);
+        if chosen {
+            self.fetch_chosen.push(branch.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// Whether Branches to Fetch would change anything.
+    fn fetch_choice_changed(&self) -> bool {
+        let Some(Ok(scope)) = &self.fetch_scope else {
+            return false;
+        };
+        if self.fetch_all {
+            return !scope.all;
+        }
+        let mut chosen = self.fetch_chosen.clone();
+        let mut now = scope.chosen.clone();
+        chosen.sort();
+        now.sort();
+        !chosen.is_empty() && (scope.all || chosen != now)
     }
 
     /// Lists what an open Copy Everything would push.
@@ -2532,6 +2604,7 @@ impl RefsPanel {
             }
             Some(RefDialog::AddWorktree { .. }) => self.worktree_problem(cx).is_none(),
             Some(RefDialog::MergeSeveral { .. }) => !self.merge_chosen.is_empty(),
+            Some(RefDialog::FetchBranches { .. }) => self.fetch_choice_changed(),
             Some(RefDialog::Subtrees) => {
                 matches!(self.subtrees, Some(Ok(_))) && self.subtree_problem(cx).is_none()
             }
@@ -2989,6 +3062,35 @@ impl RefsPanel {
                                 Some(progress),
                                 Some(cancel),
                             )
+                        },
+                        cx,
+                    );
+                });
+            }
+            RefDialog::FetchBranches { remote } => {
+                let Some(Ok(scope)) = &self.fetch_scope else {
+                    return;
+                };
+                // In the remote's order.
+                let branches: Option<Vec<String>> = (!self.fetch_all).then(|| {
+                    scope
+                        .available
+                        .iter()
+                        .filter(|branch| self.fetch_chosen.contains(branch))
+                        .cloned()
+                        .collect()
+                });
+                let remove_others = self.fetch_remove_others;
+                self.model.update(cx, |model, cx| {
+                    model.run_network(
+                        format!("Change the branches fetched from {remote}"),
+                        move |repository, progress, cancel| {
+                            repository.set_fetch_branches(
+                                &remote,
+                                branches.as_deref(),
+                                remove_others,
+                            )?;
+                            repository.fetch(Some(&remote), true, Some(progress), Some(cancel))
                         },
                         cx,
                     );
@@ -3838,6 +3940,15 @@ impl RefsPanel {
                         });
                     }
                 })),
+            MenuItem::new("refs.remote.fetch-branches", "Choose Branches to Fetch…")
+                .icon(LucideIcon::ListFilter)
+                .description("Fetch only some branches, or all again")
+                .on_click(show(
+                    &this,
+                    RefDialog::FetchBranches {
+                        remote: name.clone(),
+                    },
+                )),
             MenuItem::new(
                 "refs.remote.copy-all",
                 format!("Copy Everything to {name}…"),
@@ -5001,6 +5112,33 @@ impl RefsPanel {
                 "Remove",
                 true,
             ),
+            RefDialog::FetchBranches { remote } => (
+                format!("Branches to Fetch from {remote}"),
+                match &self.fetch_scope {
+                    None => format!("Asking {remote} for its branches…"),
+                    Some(Err(error)) => error.clone(),
+                    Some(Ok(scope)) => {
+                        let mut text = format!(
+                            "Fetch brings in {}. Leaving branches out keeps a big repository fast; they stay on {remote}.",
+                            match scope.summary().as_str() {
+                                "All branches" => "every branch".to_owned(),
+                                _ if scope.chosen.len() == 1 => scope.chosen[0].clone(),
+                                _ => format!("{} of its branches", scope.chosen.len()),
+                            }
+                        );
+                        if !scope.listed_by_remote {
+                            text.push(' ');
+                            text.push_str(remote);
+                            text.push_str(
+                                " couldn't be reached, so only the branches you have copies of are listed.",
+                            );
+                        }
+                        text
+                    }
+                },
+                "Fetch These",
+                false,
+            ),
             RefDialog::CopyToRemote { target, from } => (
                 format!("Copy Everything to {target}"),
                 match &self.copy_plan {
@@ -5495,6 +5633,93 @@ impl RefsPanel {
                     .and_then(|c| c.as_ref().ok())
                     .filter(|_| matches!(open, RefDialog::CheckTag { .. })),
                 |this, check| this.child(render_tag_check(check, &theme)),
+            )
+            .when_some(
+                match (&open, &self.fetch_scope) {
+                    (RefDialog::FetchBranches { .. }, Some(Ok(scope))) => {
+                        Some(scope.available.clone())
+                    }
+                    _ => None,
+                },
+                |this, available| {
+                    let all = self.fetch_all;
+                    let rows = available.into_iter().enumerate().map(|(i, branch)| {
+                        let checked = all || self.fetch_chosen.contains(&branch);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .text_sm()
+                            .child(
+                                Checkbox::new(SharedString::from(format!("refs.dialog.fetch.{i}")))
+                                    .checked(checked)
+                                    .disabled(all)
+                                    .aria_label(branch.clone())
+                                    .on_change(cx.listener({
+                                        let branch = branch.clone();
+                                        move |this, checked: &bool, _, cx| {
+                                            this.choose_to_fetch(&branch, *checked, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme.fonts.mono.clone())
+                                    .child(branch),
+                            )
+                    });
+                    this.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_sm()
+                            .child(
+                                Checkbox::new("refs.dialog.fetch.all")
+                                    .checked(all)
+                                    .aria_label("All branches")
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.fetch_all = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child("All branches, new ones too"),
+                    )
+                    .child(
+                        div()
+                            .id("refs.dialog.fetch.list")
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(c.border)
+                            .py(px(4.))
+                            .children(rows),
+                    )
+                    .when(!all, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .text_sm()
+                                .child(
+                                    Checkbox::new("refs.dialog.fetch.remove")
+                                        .checked(self.fetch_remove_others)
+                                        .aria_label("Remove the others")
+                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.fetch_remove_others = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child("Remove your copies of the others"),
+                        )
+                    })
+                },
             )
             .when_some(
                 match &open {
