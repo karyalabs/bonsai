@@ -324,6 +324,20 @@ impl HostedView {
         self.detail_list.shows(at)
     }
 
+    /// What the height of each row of the detail pane follows from, for
+    /// the selected item's section that shows: a row whose number
+    /// changes is measured again.
+    #[cfg(test)]
+    pub(crate) fn detail_row_stamps(&self, window: &Window, cx: &App) -> Vec<u64> {
+        let Some(number) = self.selected else {
+            return Vec::new();
+        };
+        self.detail_rows(number, self.section, window, cx)
+            .iter()
+            .map(Row::stamp)
+            .collect()
+    }
+
     /// Scrolls the detail pane to `offset` into its row `row`.
     #[cfg(test)]
     pub(crate) fn scroll_detail_to(&self, row: usize, offset: f32) {

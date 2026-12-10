@@ -330,13 +330,16 @@ impl HostedView {
     /// Puts the selected pull request's review summary in its box over
     /// the files, keeping the one it held for the pull request it was
     /// written for, while this view lives.
-    fn swap_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.summary_for == self.selected {
+    pub(super) fn swap_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Another repository's or account's is emptied even when no
+        // pull request is selected yet, or one of the same number is.
+        if self.summary_for == self.selected && !self.summary_dropped {
             return;
         }
         let Some(summary) = self.review_summary.clone() else {
             return;
         };
+        self.summary_dropped = false;
         let text = summary.read(cx).value().to_string();
         if let Some(previous) = self.summary_for {
             if text.trim().is_empty() {

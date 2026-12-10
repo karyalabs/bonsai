@@ -521,6 +521,18 @@ fn two_files(long: &str) -> String {
 
 /// A fake GitHub whose pull request 1 changes two files.
 fn pushed_host() -> std::sync::Arc<Host> {
+    pushed_host_with(LONG)
+}
+
+/// A fake GitHub whose pull request 1 changes two files, the second
+/// with `long` as its diff.
+fn pushed_host_with(long: &str) -> std::sync::Arc<Host> {
+    let host = pushed_host_of();
+    host.set("/pulls/1/files", two_files(long));
+    host
+}
+
+fn pushed_host_of() -> std::sync::Arc<Host> {
     Host::new(vec![
         (
             "/repos/ada/engine/pulls?",
@@ -543,12 +555,65 @@ fn pushed_host() -> std::sync::Arc<Host> {
 /// Someone pushes to pull request 1: its head moves to `abc9`, and
 /// `src/long.rs` changes with it.
 fn push(host: &Host) {
+    push_with(host, LONG_PUSHED);
+}
+
+/// [`push`], with `long` as what `src/long.rs`'s diff is after it.
+fn push_with(host: &Host, long: &str) {
     let moved = pull(1, "feature", "ada/engine", false)
         .replace("abc1", "abc9")
         .replace("2026-11-12T09:00:00Z", "2026-11-12T12:00:00Z");
     host.set("/repos/ada/engine/pulls?", format!("[{moved}]"));
     host.set("/pulls/1", moved);
-    host.set("/pulls/1/files", two_files(LONG_PUSHED));
+    host.set("/pulls/1/files", two_files(long));
+}
+
+/// Opens pull request 1 of `host`'s Files.
+fn open_pushed<'a>(
+    cx: &'a mut TestAppContext,
+    host: &std::sync::Arc<Host>,
+) -> (
+    gpui_kit::Entity<HostedView>,
+    &'a mut VisualTestContext,
+    tempfile::TempDir,
+) {
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, host);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
+    settle(cx);
+    (view, cx, dir)
+}
+
+/// The line comments held back on pull request 1: what each says, its
+/// new line, and whether it stays behind as written on an older commit.
+fn held_lines(
+    view: &gpui_kit::Entity<HostedView>,
+    cx: &mut VisualTestContext,
+) -> Vec<(String, Option<u32>, bool)> {
+    view.read_with(cx, |view, _| {
+        view.drafts(1)
+            .iter()
+            .map(|held| {
+                (
+                    held.draft.body.clone(),
+                    held.draft.target.new_line,
+                    view.is_stale_draft(1, held),
+                )
+            })
+            .collect()
+    })
+}
+
+/// What a review of pull request 1 would send of them.
+fn sendable(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |view, _| {
+        view.current_drafts(1)
+            .into_iter()
+            .map(|draft| draft.body)
+            .collect()
+    })
 }
 
 /// Holds `words` back for a review, on row `row` of `path`'s diff.
@@ -628,11 +693,30 @@ fn a_push_keeps_pending_comments_whose_lines_it_left_alone(cx: &mut TestAppConte
             ("Spell it out".to_owned(), Some(2), true),
         ]
     );
+    // The line above `three` was rewritten, so its comment waits to be
+    // checked where it went: only the one on the untouched file is
+    // sent as it is.
+    assert_eq!(sendable(&view, cx), ["Why b?"]);
+    assert_eq!(
+        view.read_with(cx, |view, _| {
+            view.drafts(1)
+                .iter()
+                .map(|held| view.awaits_check(1, held))
+                .collect::<Vec<_>>()
+        }),
+        [false, true, false]
+    );
     // The one left behind is moved by hand, to the line that says `2`
     // now, and all three are sent on the new head.
     view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
     settle(cx);
     assert!(cx.debug_bounds("hosted.review.stale").is_some());
+    assert!(cx.debug_bounds("hosted.review.check").is_some());
+    // Kept where it went: it is sent with the rest.
+    view.update(cx, |view, cx| view.confirm_draft(1, 1, cx));
+    settle(cx);
+    assert!(cx.debug_bounds("hosted.review.check").is_none());
+    assert_eq!(sendable(&view, cx), ["Why b?", "Keep three"]);
     view.update(cx, |view, cx| view.move_draft(Some(2), cx));
     settle(cx);
     assert!(cx.debug_bounds("hosted.review.moving").is_some());
@@ -660,4 +744,404 @@ fn a_push_keeps_pending_comments_whose_lines_it_left_alone(cx: &mut TestAppConte
         None
     );
     assert_eq!(lines(cx), []);
+}
+
+/// A closing brace reads the same after every function. A comment on
+/// one of several such lines doesn't follow the only one a push left:
+/// that is another function's. Before, it was put there and sent, as
+/// the line's text was looked for in the new diff alone.
+#[gpui_kit::test]
+fn a_pending_comment_doesnt_follow_a_line_that_read_the_same_elsewhere(cx: &mut TestAppContext) {
+    let was = "@@ -1,5 +1,6 @@\n fn a() {\n }\n+fn b() {\n }\n fn c() {\n }";
+    let now = "@@ -1,3 +1,4 @@\n+use x;\n fn c() {\n }\n mod more;";
+    let host = pushed_host_with(was);
+    let (view, cx, _dir) = open_pushed(cx, &host);
+    // On the brace that closes `a`.
+    hold(&view, cx, "src/long.rs", 2, "Why empty?");
+    assert_eq!(
+        held_lines(&view, cx),
+        [("Why empty?".to_owned(), Some(2), false)]
+    );
+    push_with(&host, now);
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    // Not on line 3, which closes `c`.
+    assert_eq!(
+        held_lines(&view, cx),
+        [("Why empty?".to_owned(), Some(2), true)]
+    );
+    assert_eq!(sendable(&view, cx), Vec::<String>::new());
+}
+
+/// A push takes out the added line a comment waits on, and adds one
+/// that reads the same somewhere else: the comment stays behind.
+/// Before, it followed the twin, among lines it was never written
+/// about.
+#[gpui_kit::test]
+fn a_pending_comment_doesnt_follow_a_twin_added_elsewhere(cx: &mut TestAppContext) {
+    let was = "@@ -1,4 +1,5 @@\n one\n+let x = 1;\n three\n four\n five";
+    let now = "@@ -7,3 +7,4 @@\n seven\n eight\n+let x = 1;\n nine";
+    let host = pushed_host_with(was);
+    let (view, cx, _dir) = open_pushed(cx, &host);
+    hold(&view, cx, "src/long.rs", 2, "Why 1?");
+    push_with(&host, now);
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_eq!(
+        held_lines(&view, cx),
+        [("Why 1?".to_owned(), Some(2), true)]
+    );
+    assert_eq!(sendable(&view, cx), Vec::<String>::new());
+}
+
+/// A comment whose line a push moved, with a line beside it rewritten,
+/// goes with its line but isn't sent before its place is confirmed.
+/// One whose line moved with everything around it as it was is sent as
+/// it is.
+#[gpui_kit::test]
+fn a_pending_comment_that_moved_among_changed_lines_waits_to_be_checked(cx: &mut TestAppContext) {
+    let host = pushed_host();
+    let (view, cx, _dir) = open_pushed(cx, &host);
+    // `three` has `+two` above it, which the push rewrites; `five` has
+    // `three` and `four` above it, which it leaves alone.
+    hold(&view, cx, "src/long.rs", 3, "Keep three");
+    hold(&view, cx, "src/long.rs", 5, "And five");
+    push(&host);
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_eq!(
+        held_lines(&view, cx),
+        [
+            ("Keep three".to_owned(), Some(4), false),
+            ("And five".to_owned(), Some(6), false),
+        ]
+    );
+    assert_eq!(sendable(&view, cx), ["And five"]);
+    // It says so under its line, and in the bar over the files.
+    let moved = view.read_with(cx, |view, _| view.drafts(1)[0].clone());
+    assert!(view.read_with(cx, |view, _| view.awaits_check(1, &moved)));
+    assert!(cx.debug_bounds("hosted.review.check").is_some());
+    // A review now goes without it, and it stays.
+    host.take();
+    view.update_in(cx, |view, window, cx| {
+        view.review_from_files(None, window, cx);
+    });
+    settle(cx);
+    let sent = host.take();
+    assert!(
+        sent.iter().any(|sent| sent.sent("And five"))
+            && !sent.iter().any(|sent| sent.sent("Keep three")),
+        "{sent:?}"
+    );
+    assert_eq!(
+        held_lines(&view, cx),
+        [("Keep three".to_owned(), Some(4), false)]
+    );
+    // With nothing else to send, the review says why it sends nothing.
+    view.update_in(cx, |view, window, cx| {
+        view.review_from_files(None, window, cx);
+    });
+    settle(cx);
+    let why = view.read_with(cx, |view, _| view.action_error(1).map(str::to_owned));
+    assert!(
+        why.as_deref()
+            .is_some_and(|why| why.contains("wait to be checked")),
+        "{why:?}"
+    );
+    // Kept here, it is sent.
+    view.update(cx, |view, cx| view.confirm_draft(1, 0, cx));
+    assert_eq!(sendable(&view, cx), ["Keep three"]);
+    view.update_in(cx, |view, window, cx| {
+        view.review_from_files(None, window, cx);
+    });
+    settle(cx);
+    let sent = host.take();
+    assert!(sent.iter().any(|sent| sent.sent("Keep three")), "{sent:?}");
+    assert_eq!(held_lines(&view, cx), []);
+}
+
+/// The head moves while a review is being sent: the comments it sent
+/// leave the review all the same. Before, a comment was looked for as
+/// it was when the review started, and one a push had since tied to the
+/// new head was not found: it stayed, to be posted a second time.
+#[gpui_kit::test]
+fn a_push_during_a_review_doesnt_keep_what_it_sent(cx: &mut TestAppContext) {
+    let host = pushed_host();
+    let (view, cx, _dir) = open_pushed(cx, &host);
+    hold(&view, cx, "src/short.rs", 2, "Why b?");
+    host.take();
+    // The review is on its way, and slow.
+    let answer = host.hold_once("/pulls/1/reviews");
+    view.update_in(cx, |view, window, cx| {
+        view.review_from_files(None, window, cx);
+    });
+    settle(cx);
+    assert_eq!(held_lines(&view, cx).len(), 1, "still being sent");
+    push(&host);
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    answer.send(()).unwrap();
+    settle(cx);
+    let sent = host.take();
+    assert_eq!(
+        sent.iter()
+            .filter(|sent| sent.url().ends_with("/pulls/1/reviews") && sent.sent("Why b?"))
+            .count(),
+        1,
+        "{sent:?}"
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.action_error(1).map(str::to_owned)),
+        None
+    );
+    assert_eq!(held_lines(&view, cx), [], "sent, so out of the review");
+}
+
+/// Move to… moves the comment it was pressed on, also once a review
+/// sent meanwhile has taken another out of the list above it. Before,
+/// the comment to move was kept by its place in the list, and the next
+/// line picked took the one after it.
+#[gpui_kit::test]
+fn move_to_moves_the_comment_it_was_pressed_on(cx: &mut TestAppContext) {
+    let host = pushed_host();
+    let (view, cx, _dir) = open_pushed(cx, &host);
+    hold(&view, cx, "src/short.rs", 2, "Why b?");
+    hold(&view, cx, "src/long.rs", 2, "Spell it out");
+    // On two lines: one on several never follows them.
+    view.update(cx, |view, cx| view.select_lines("src/long.rs", 4, 5, cx));
+    let composer = view.read_with(cx, |view, _| view.line_composer().cloned().unwrap());
+    cx.update(|window, cx| {
+        composer.update(cx, |input, cx| input.set_value("These two", window, cx));
+    });
+    view.update_in(cx, HostedView::add_to_review);
+    settle(cx);
+    push(&host);
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    let stale: Vec<bool> = held_lines(&view, cx).iter().map(|held| held.2).collect();
+    assert_eq!(stale, [false, true, true]);
+    // "Spell it out" is to be moved; the review sends "Why b?" first.
+    view.update(cx, |view, cx| view.move_draft(Some(1), cx));
+    view.update_in(cx, |view, window, cx| {
+        view.review_from_files(None, window, cx);
+    });
+    settle(cx);
+    assert_eq!(held_lines(&view, cx).len(), 2);
+    view.update(cx, |view, cx| view.select_lines("src/long.rs", 3, 3, cx));
+    settle(cx);
+    assert_eq!(
+        held_lines(&view, cx),
+        [
+            ("Spell it out".to_owned(), Some(3), false),
+            ("These two".to_owned(), Some(5), true),
+        ]
+    );
+}
+
+/// A pull request listed without its head commit is asked for it as a
+/// review is sent. A line comment written on another commit than the
+/// one answered stays behind. Before, every one was sent against the
+/// commit just read, whatever its lines held by then.
+#[gpui_kit::test]
+fn a_review_without_a_listed_head_leaves_older_comments_behind(cx: &mut TestAppContext) {
+    let kind = ProviderKind::Bitbucket;
+    let fake = Fake::new(kind);
+    let (view, cx, _dir) = open_files(cx, kind, &fake);
+    write_on_row(&view, cx, kind, ADDED_ROW, "Why 2?");
+    view.update_in(cx, HostedView::add_to_review);
+    settle(cx);
+    assert_eq!(view.read_with(cx, |view, _| view.drafts(1).len()), 1);
+    // Listed without its head from now on, which has moved.
+    let listed =
+        super::hosts::pull(kind, "open").replace(r#""commit":{"hash":"abc1"}"#, r#""commit":null"#);
+    assert!(listed.contains(r#""commit":null"#));
+    fake.host.set(
+        "/pullrequests?",
+        super::hosts::list(kind, std::slice::from_ref(&listed)),
+    );
+    fake.host.set(
+        "/pullrequests/1",
+        super::hosts::pull(kind, "open").replace(r#""hash":"abc1""#, r#""hash":"abc9""#),
+    );
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected().and_then(|item| item
+            .pull
+            .as_ref()?
+            .head_sha
+            .clone())),
+        None
+    );
+    fake.host.take();
+    view.update_in(cx, |view, window, cx| {
+        view.review_from_files(Some(Verdict::Approve), window, cx);
+    });
+    let sent = seen(cx, kind, &fake.host);
+    assert_eq!(fake.world().threads.len(), 0, "{sent:?}");
+    assert_eq!(view.read_with(cx, |view, _| view.drafts(1).len()), 1);
+    let why = view.read_with(cx, |view, _| view.action_error(1).map(str::to_owned));
+    assert!(
+        why.as_deref()
+            .is_some_and(|why| why.contains("older commit")),
+        "{why:?}: {sent:?}"
+    );
+}
+
+/// When the head commit can't be read as a review is sent, the reason
+/// given is the host's. Before, any failure read as "head commit isn't
+/// known".
+#[gpui_kit::test]
+fn a_review_says_why_the_head_commit_couldnt_be_read(cx: &mut TestAppContext) {
+    let kind = ProviderKind::Bitbucket;
+    let fake = Fake::new(kind);
+    let headless =
+        super::hosts::pull(kind, "open").replace(r#""commit":{"hash":"abc1"}"#, r#""commit":null"#);
+    fake.host.set(
+        "/pullrequests?",
+        super::hosts::list(kind, std::slice::from_ref(&headless)),
+    );
+    fake.host.set("/pullrequests/1", headless);
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    settle(cx);
+    fake.host.take();
+    fake.host.fail("/pullrequests/1", 1000, 503, &[]);
+    view.update_in(cx, |view, window, cx| {
+        view.review(Verdict::Approve, window, cx);
+    });
+    let sent = seen(cx, kind, &fake.host);
+    assert!(!fake.world().approved, "{sent:?}");
+    let why = view.read_with(cx, |view, _| view.action_error(1).map(str::to_owned));
+    assert!(
+        why.as_deref().is_some_and(|why| why.contains("503")),
+        "{why:?}: {sent:?}"
+    );
+}
+
+/// A line comment kept before comments were tied to their lines can't
+/// follow anything, so a new head has no files read for it while they
+/// don't show. Before, every changed file was read all the same.
+#[gpui_kit::test]
+fn files_arent_read_for_a_pending_comment_that_cant_follow_its_line(cx: &mut TestAppContext) {
+    let host = pushed_host();
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    let root = dir.path().canonicalize().unwrap();
+    let file = crate::pending_comments::path(&crate::accounts::accounts_path(&root));
+    std::fs::write(
+        &file,
+        r#"{"github.com/ada ada/engine pull#1":{"drafts":[{"target":{"path":"src/long.rs","old_path":null,"old_line":null,"new_line":3,"start":null},"body":"Keep three","head":"abc0"}],"saved":1}}"#,
+    )
+    .unwrap();
+    host.take();
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    assert_eq!(
+        held_lines(&view, cx),
+        [("Keep three".to_owned(), Some(3), true)]
+    );
+    let sent = host.take();
+    assert!(
+        !sent
+            .iter()
+            .any(|sent| sent.url().contains("/pulls/1/files")),
+        "{sent:?}"
+    );
+}
+
+/// A pending comment moved to another line has the rows of the files
+/// measured again: the one it left is shorter, the one it went to
+/// taller. Before, a file's row was measured again only when the number
+/// of pending comments changed, so a move left both at their old
+/// heights.
+#[gpui_kit::test]
+fn moving_a_pending_comment_measures_the_files_rows_again(cx: &mut TestAppContext) {
+    let host = pushed_host();
+    let (view, cx, _dir) = open_pushed(cx, &host);
+    hold(&view, cx, "src/long.rs", 2, "Spell it out");
+    push(&host);
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_eq!(
+        held_lines(&view, cx),
+        [("Spell it out".to_owned(), Some(2), true)]
+    );
+    view.update(cx, |view, cx| view.move_draft(Some(0), cx));
+    settle(cx);
+    let stamps = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| view.read(cx).detail_row_stamps(window, cx))
+    };
+    let before = stamps(cx);
+    // To the other file.
+    view.update(cx, |view, cx| view.select_lines("src/short.rs", 2, 2, cx));
+    settle(cx);
+    assert_eq!(held_lines(&view, cx).len(), 1, "moved, not added");
+    let after = stamps(cx);
+    assert_eq!(before.len(), after.len());
+    // The head of the files, then a row for each of the two.
+    assert_ne!(before[2..], after[2..]);
+    assert!(
+        before[2..]
+            .iter()
+            .zip(&after[2..])
+            .all(|(was, now)| was != now)
+    );
+}
+
+/// A review summary half-written on a pull request isn't offered on
+/// another repository's pull request of the same number. Before, the
+/// box over the files kept its text, and the number it was written for,
+/// as the repository changed under it.
+#[gpui_kit::test]
+fn a_review_summary_isnt_carried_to_another_repository(cx: &mut TestAppContext) {
+    let host = pushed_host();
+    host.set(
+        "/repos/ada/other/pulls?",
+        format!("[{}]", pull(1, "feature", "ada/other", false)),
+    );
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
+    settle(cx);
+    let summary = view.read_with(cx, |view, _| view.review_summary().cloned().unwrap());
+    cx.update(|window, cx| {
+        summary.update(cx, |input, cx| {
+            input.set_value("Looks right", window, cx);
+        });
+    });
+    settle(cx);
+    // The remote now names another repository, with its own pull
+    // request 1.
+    let local = dir.path().canonicalize().unwrap().join("engine");
+    super::git(
+        &local,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/ada/other.git",
+        ],
+    );
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.update(cx, crate::repository::RepositoryModel::refresh);
+    settle(cx);
+    let sent = host.take();
+    assert!(
+        sent.iter()
+            .any(|sent| sent.url().contains("/repos/ada/other/pulls?")),
+        "the other repository is listed: {sent:?}"
+    );
+    view.update(cx, |view, cx| view.select(1, cx));
+    settle(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected_number()),
+        Some(1)
+    );
+    assert!(cx.debug_bounds("hosted.review.bar").is_some());
+    assert_eq!(
+        summary.read_with(cx, |input, _| input.value().to_string()),
+        ""
+    );
 }

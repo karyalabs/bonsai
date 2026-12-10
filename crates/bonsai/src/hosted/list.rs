@@ -906,6 +906,7 @@ impl Render for HostedView {
         self.ensure_composer(window, cx);
         self.watch_keys(window, cx);
         self.swap_unsent(window, cx);
+        self.swap_summary(window, cx);
         let search = self.ensure_search(window, cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;

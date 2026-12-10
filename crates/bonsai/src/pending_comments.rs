@@ -11,7 +11,9 @@
 
 use std::{
     collections::BTreeMap,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -47,9 +49,75 @@ pub struct HeldComment {
     /// line to where it is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
+    /// What was around that line when it was written, to tell it from
+    /// another line that reads the same once the diff has changed. One
+    /// kept before this was has none, and follows no line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<LineContext>,
+    /// Whether it was put on its line by following the line through a
+    /// push, with what is around the line no longer all as it was: it
+    /// isn't sent until its line is confirmed, or it is moved by hand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
+    /// What tells it from every other held comment, whatever becomes of
+    /// its line, its commit or its words: the one sent is the one taken
+    /// out of the review, and the one picked is the one moved. One kept
+    /// before comments had one is given one as it is read.
+    #[serde(default = "new_id")]
+    pub id: u64,
+}
+
+/// What is around a line of a diff: the lines of its hunk just above and
+/// below it, as the diff has them (each with its `+`, `-` or space).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineContext {
+    /// The lines above, nearest first: at most [`CONTEXT_LINES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub above: Vec<String>,
+    /// The lines below, nearest first: at most [`CONTEXT_LINES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub below: Vec<String>,
+    /// Whether no other line of the file's diff read the same then.
+    #[serde(default)]
+    pub unique: bool,
+}
+
+/// How many lines above and below a held comment's line are kept with it.
+pub const CONTEXT_LINES: usize = 2;
+
+/// A number no other held comment has: from the time, this process and
+/// how many were made in it.
+#[must_use]
+pub fn new_id() -> u64 {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = DefaultHasher::new();
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos())
+        .hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    MADE.fetch_add(1, Ordering::Relaxed).hash(&mut hasher);
+    // Kept in a JSON file other tools may read: within what a double
+    // holds exactly.
+    hasher.finish() >> 11
 }
 
 impl HeldComment {
+    /// `draft`, written on head commit `head`, tied to no line's text
+    /// yet.
+    #[must_use]
+    pub fn new(draft: DraftComment, head: Option<String>) -> Self {
+        Self {
+            draft,
+            head,
+            mark: None,
+            line: None,
+            context: None,
+            moved: false,
+            id: new_id(),
+        }
+    }
+
     /// Whether it was written on another commit than `head`, the pull
     /// request's head now. One whose commit isn't known is taken as
     /// current.
@@ -205,8 +273,8 @@ mod tests {
     use bonsai_providers::{DraftComment, LineTarget};
 
     use super::{
-        HeldComment, LARGEST_FILE, LONGEST_TEXT, MOST_ITEMS, Unsent, load, path, save, save_at,
-        scope,
+        HeldComment, LARGEST_FILE, LONGEST_TEXT, LineContext, MOST_ITEMS, Unsent, load, path, save,
+        save_at, scope,
     };
 
     /// One kept before a comment's file mark and line were kept with it
@@ -224,6 +292,12 @@ mod tests {
         let anchored = HeldComment {
             mark: Some("src/sync.rs\u{0}00ff".into()),
             line: Some("+let x = 1;".into()),
+            context: Some(LineContext {
+                above: vec![" fn a() {".into()],
+                below: Vec::new(),
+                unique: true,
+            }),
+            moved: true,
             ..held
         };
         let written = serde_json::to_string(&anchored).unwrap();
@@ -233,9 +307,25 @@ mod tests {
         );
     }
 
+    /// One kept before held comments had an id is given one as it is
+    /// read, its own; one kept with an id keeps it.
+    #[test]
+    fn a_held_comment_kept_without_an_id_is_given_one() {
+        let old = r#"{"target":{"path":"src/sync.rs","old_path":null,"old_line":null,"new_line":3,"start":null},"body":"Name this","head":"abc7"}"#;
+        let (a, b): (HeldComment, HeldComment) = (
+            serde_json::from_str(old).unwrap(),
+            serde_json::from_str(old).unwrap(),
+        );
+        assert_ne!(a.id, b.id);
+        assert!(!a.moved && a.context.is_none());
+        let written = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<HeldComment>(&written).unwrap(), a);
+        assert!(a.id < 1 << 53);
+    }
+
     fn draft(body: &str, head: Option<&str>) -> HeldComment {
-        HeldComment {
-            draft: DraftComment {
+        HeldComment::new(
+            DraftComment {
                 target: LineTarget {
                     path: "src/sync.rs".into(),
                     old_path: None,
@@ -245,10 +335,8 @@ mod tests {
                 },
                 body: body.into(),
             },
-            head: head.map(Into::into),
-            mark: None,
-            line: None,
-        }
+            head.map(Into::into),
+        )
     }
 
     #[test]

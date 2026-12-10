@@ -116,10 +116,10 @@ impl HostedView {
             return;
         };
         // A held-back comment being moved takes the line picked.
-        if let Some((moving, index)) = self.moving_draft
+        if let Some((moving, id)) = self.moving_draft
             && moving == number
         {
-            self.place_draft(number, index, target, cx);
+            self.place_draft(number, id, target, cx);
             return;
         }
         let selection = LineSelection {

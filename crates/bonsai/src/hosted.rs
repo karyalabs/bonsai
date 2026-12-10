@@ -565,9 +565,13 @@ pub struct HostedView {
     review_summary: Option<Entity<TextareaState>>,
     summary_for: Option<u64>,
     summaries: std::collections::HashMap<u64, String>,
+    /// Whether what the summary's box holds was written for another
+    /// repository or account, and goes as the box is next filled.
+    summary_dropped: bool,
     /// The held-back line comment that the next line picked takes: its
-    /// pull request and its place among the held ones.
-    moving_draft: Option<(u64, usize)>,
+    /// pull request and its id ([`HeldComment::id`]), which stays its
+    /// own as others are sent or removed around it.
+    moving_draft: Option<(u64, u64)>,
     /// The conversations that couldn't be read, and when each is read
     /// again.
     conversation_retries: fresh::Retries,
@@ -986,6 +990,7 @@ impl HostedView {
             review_summary: None,
             summary_for: None,
             summaries: std::collections::HashMap::new(),
+            summary_dropped: false,
             moving_draft: None,
             conversation_retries: fresh::Retries::default(),
             reviewer_retries: fresh::Retries::default(),
@@ -1223,6 +1228,13 @@ impl HostedView {
             self.thread_focus = None;
             self.thread_jump.take();
             self.summaries.clear();
+            // The summary in the box was written for the old
+            // repository's pull request: with no pull request to be
+            // for, it is dropped as the box is next filled (see
+            // `swap_summary`), and the box doesn't show until then.
+            // Before, it stayed for the same number here.
+            self.summary_for = None;
+            self.summary_dropped = true;
             self.moving_draft = None;
             self.events.clear();
             self.files.clear();

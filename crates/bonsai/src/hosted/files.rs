@@ -654,7 +654,7 @@ impl HostedView {
             self.comment_edit.as_ref().map(|(_, id, _)| id),
             self.confirm_delete_comment.as_ref(),
             self.expanded_threads.len(),
-            self.drafts(number).len(),
+            self.drafts_stamp(number),
             self.picking_lines,
             self.thread_focus.as_ref().filter(|(n, _)| *n == number),
         ));
@@ -681,6 +681,29 @@ impl HostedView {
             }
         }
         rows
+    }
+
+    /// What the held-back line comments of pull request `number` add to
+    /// its files' rows: where each is, and how it stands. Before, only
+    /// how many there were: one moved to another line left both rows at
+    /// the heights they had.
+    fn drafts_stamp(&self, number: u64) -> u64 {
+        hash_of(
+            self.drafts(number)
+                .iter()
+                .map(|held| {
+                    let target = &held.draft.target;
+                    (
+                        target.path.as_str(),
+                        target.old_line,
+                        target.new_line,
+                        self.is_stale_draft(number, held),
+                        held.moved,
+                        held.draft.body.len(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// The inputs open under the lines of pull request `number`'s files,
