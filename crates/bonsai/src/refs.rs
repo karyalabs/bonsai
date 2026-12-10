@@ -2695,7 +2695,9 @@ impl RefsPanel {
                 || url.starts_with("../")
                 || submodule.local_url.as_deref() != Some(url)
         });
-        if initialized && moved {
+        // Set up (`submodule init`) is enough, cloned or not: a clone
+        // would use the old URL.
+        if submodule.local_url.is_some() && moved {
             items.push(
                 MenuItem::new("refs.submodule.sync", "Use URL from .gitmodules")
                     .icon(LucideIcon::RefreshCcw)

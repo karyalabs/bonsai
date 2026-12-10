@@ -172,6 +172,7 @@ fn changes_a_submodules_url_and_branch_and_syncs_a_pulled_url() {
     assert_eq!(submodule.url.as_deref(), Some(new_url.as_str()));
     assert_eq!(submodule.branch.as_deref(), Some("main"));
     assert_eq!(submodule_remote(), new_url);
+    assert_eq!(submodule.local_url.as_deref(), Some(new_url.as_str()));
     repository
         .set_submodule_branch(Path::new("lib"), None)
         .unwrap();
@@ -216,7 +217,7 @@ fn edits_a_submodule_named_apart_from_its_path() {
             "add",
             "-q",
             "--name",
-            "parser",
+            "my parser.v2",
             library.to_str().unwrap(),
             "vendor/lib",
         ],
@@ -226,7 +227,11 @@ fn edits_a_submodule_named_apart_from_its_path() {
     repository.set_submodule_url(path, "../elsewhere").unwrap();
     repository.set_submodule_branch(path, Some("dev")).unwrap();
     let submodule = &repository.submodules().unwrap()[0];
-    assert_eq!(submodule.name, "parser");
+    assert_eq!(submodule.name, "my parser.v2");
+    assert_eq!(
+        submodule.local_url.as_deref(),
+        Some(dir.path().join("elsewhere").to_str().unwrap())
+    );
     assert_eq!(submodule.url.as_deref(), Some("../elsewhere"));
     assert_eq!(submodule.branch.as_deref(), Some("dev"));
     repository.set_submodule_branch(path, None).unwrap();

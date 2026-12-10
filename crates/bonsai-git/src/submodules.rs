@@ -171,11 +171,11 @@ impl Repository {
             )?
             .stdout_lossy();
         let local_url = |name: &str| {
-            local.lines().find_map(|line| {
-                let (key, value) = line.split_once(' ')?;
-                (key.strip_prefix("submodule.")?.strip_suffix(".url")? == name)
-                    .then(|| value.to_owned())
-            })
+            // A name may hold spaces, so match the whole key.
+            let key = format!("submodule.{name}.url ");
+            local
+                .lines()
+                .find_map(|line| line.strip_prefix(key.as_str()).map(str::to_owned))
         };
         let field = |name: &str, key: &str| {
             config
@@ -301,10 +301,20 @@ impl Repository {
 
     /// The name `.gitmodules` gives the submodule at `path`.
     fn submodule_name(&self, path: &Path) -> Result<String> {
-        self.submodules()?
+        let listed = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["config", "-f", ".gitmodules", "--list"])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy();
+        let text = path.to_string_lossy();
+        parse_gitmodules(&listed)
             .into_iter()
-            .find(|submodule| submodule.path == path)
-            .map(|submodule| submodule.name)
+            .find(|(_, key, value)| key == "path" && *value == text)
+            .map(|(name, _, _)| name)
             .ok_or_else(|| crate::Error::Refused(format!("{} is not a submodule.", path.display())))
     }
 
@@ -316,7 +326,14 @@ impl Repository {
         let key = format!("submodule.{name}.{key}");
         let git = self.git();
         let command = match value {
-            Some(value) => git.command(["config", "-f", ".gitmodules", key.as_str(), value]),
+            Some(value) => git.command([
+                "config",
+                "-f",
+                ".gitmodules",
+                "--replace-all",
+                key.as_str(),
+                value,
+            ]),
             None => git.command(["config", "-f", ".gitmodules", "--unset-all", key.as_str()]),
         };
         let output = git.run_unchecked(&command.cwd(self.root()))?;
@@ -333,6 +350,9 @@ impl Repository {
     /// Changes where the submodule at `path` is cloned from, in
     /// `.gitmodules` (a change to commit, so others get it too) and, once
     /// it is cloned, in this clone's settings and its own remote.
+    ///
+    /// If the sync fails, `.gitmodules` keeps the new URL and Use URL from
+    /// .gitmodules finishes the job.
     pub fn set_submodule_url(&self, path: &Path, url: &str) -> Result<()> {
         self.set_gitmodules(path, "url", Some(url))?;
         self.sync_submodule_urls(&[path.to_path_buf()])
