@@ -7800,4 +7800,14 @@ fn reviews_a_conflict_resolution_against_gits_merge(cx: &mut TestAppContext) {
             Some(bonsai_git::DiffTarget::WorkTreeSince { paths, .. }) if paths.is_empty()
         ));
     });
+
+    // Done: the review goes.
+    git(&["add", "app.rs"]);
+    assert!(git(&["commit", "-q", "--no-edit"]).status.success());
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.update(cx, crate::repository::RepositoryModel::refresh);
+    cx.run_until_parked();
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.tabs[w.active].diff.read(cx).target(), None);
+    });
 }

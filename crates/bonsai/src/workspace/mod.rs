@@ -2395,16 +2395,7 @@ impl Workspace {
                     conflict.hide();
                     cx.notify();
                 });
-                let _ = diff.update(cx, |diff, cx| {
-                    diff.show(
-                        Some(bonsai_git::DiffTarget::WorkTreeSince {
-                            from: tree,
-                            paths: Vec::new(),
-                        }),
-                        "Your changes to Git's merge".into(),
-                        cx,
-                    );
-                });
+                let _ = diff.update(cx, |diff, cx| diff.show_resolution(tree, cx));
                 cx.notify();
             });
         })

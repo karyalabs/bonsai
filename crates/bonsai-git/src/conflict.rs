@@ -315,20 +315,32 @@ impl crate::Repository {
             InProgress::Merge => dir.join("MERGE_HEAD"),
             InProgress::CherryPick => dir.join("CHERRY_PICK_HEAD"),
             InProgress::Revert => dir.join("REVERT_HEAD"),
-            // `rebase --apply` merges another way; an `edit` or `exec`
+            // `rebase --apply` merges another way; an `exec` or `break`
             // stop has no REBASE_HEAD.
             InProgress::Rebase if dir.join("rebase-merge").is_dir() => dir.join("REBASE_HEAD"),
             _ => return None,
         };
         let modified = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified());
-        let (Ok(auto), Ok(paused)) = (modified(&dir.join("AUTO_MERGE")), modified(&paused)) else {
-            return None;
-        };
-        // Written by the same command, moments apart.
-        if auto + std::time::Duration::from_secs(5) < paused {
-            return None;
-        }
         let git = self.git();
+        match (modified(&dir.join("AUTO_MERGE")), modified(&paused)) {
+            // Written by the same command, moments apart.
+            (Ok(auto), Ok(paused)) => {
+                if auto + std::time::Duration::from_secs(5) < paused {
+                    return None;
+                }
+            }
+            // Refs in a reftable, not files (Git 2.45 and later): only
+            // while conflicts are still waiting.
+            (Err(_), _) => {
+                let unmerged = git
+                    .run(&git.command(["ls-files", "-u"]).cwd(self.root()))
+                    .ok()?;
+                if unmerged.stdout_lossy().trim().is_empty() {
+                    return None;
+                }
+            }
+            (Ok(_), Err(_)) => return None,
+        }
         let output = git
             .run_unchecked(
                 &git.command(["rev-parse", "-q", "--verify", "AUTO_MERGE^{tree}"])
