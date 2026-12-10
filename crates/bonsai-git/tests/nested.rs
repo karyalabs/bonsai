@@ -147,6 +147,7 @@ fn tells_real_submodules_and_unusable_ones_apart() {
     git(&root, &["init", "-q", local.to_str().unwrap()]);
     git(&local, &["commit", "-q", "--allow-empty", "-m", "L"]);
     git(&local, &["remote", "add", "origin", "../lib.git"]);
+    git(&local, &["tag", "v1"]);
 
     let snapshot = repository.snapshot().unwrap();
     let nested = repository.nested_repositories(&snapshot.changes);
@@ -163,6 +164,7 @@ fn tells_real_submodules_and_unusable_ones_apart() {
         Some("https://example.com/s.git")
     );
     assert_eq!(by_path("local").url, None);
+    assert!(!by_path("local").unpushed, "a tag others can fetch");
 
     // A staged one whose repository is gone offers nothing but unstaging.
     std::fs::remove_dir_all(root.join("vendor/lib/.git")).unwrap();

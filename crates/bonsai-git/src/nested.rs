@@ -43,16 +43,22 @@ fn trimmed(path: &Path) -> PathBuf {
     crate::path::path_from_bytes(&bytes[..end])
 }
 
-/// `url` without a user name or password.
+/// `url` without a password, and for HTTP without a user name either: an
+/// SSH URL keeps its user, such as `git@`, which the server needs.
 fn without_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
     let host_end = rest.find('/').unwrap_or(rest.len());
-    match rest[..host_end].rfind('@') {
-        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
-        None => url.to_owned(),
+    let Some(at) = rest[..host_end].rfind('@') else {
+        return url.to_owned();
+    };
+    let (user, host) = (&rest[..at], &rest[at + 1..]);
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        return format!("{scheme}://{host}");
     }
+    let user = user.split_once(':').map_or(user, |(name, _)| name);
+    format!("{scheme}://{user}@{host}")
 }
 
 /// A pathspec matching exactly `path`, with `magic` such as `exclude`.
@@ -75,9 +81,12 @@ impl Repository {
         let folder = self.work_dir()?.join(path);
         let ceiling = folder.parent()?.to_path_buf();
         let git = self.git().without_log();
+        // Its own .git only, never a repository around it.
+        let mut full = vec!["--git-dir=.git"];
+        full.extend_from_slice(args);
         let output = git
             .run(
-                &git.command(args)
+                &git.command(full)
                     .cwd(&folder)
                     .env("GIT_CEILING_DIRECTORIES", ceiling.as_os_str())
                     .env("GIT_NO_LAZY_FETCH", "1"),
@@ -106,13 +115,36 @@ impl Repository {
             })
             .filter(|url| !is_local_url(url))
             .map(|url| without_userinfo(&url));
-        let unborn = self
+        let head = self
             .nested_git(&path, &["rev-parse", "-q", "--verify", "HEAD"])
-            .is_none_or(|head| head.is_empty());
+            .filter(|head| !head.is_empty());
+        // No commit, as opposed to a repository Git can't read.
+        let unborn = head.is_none()
+            && self
+                .nested_git(&path, &["symbolic-ref", "-q", "HEAD"])
+                .is_some();
+        if head.is_none() && !unborn {
+            return NestedRepository {
+                path,
+                staged,
+                ..NestedRepository::default()
+            };
+        }
+        // A remote branch or a tag others can fetch it by.
         let unpushed = !unborn
             && self
-                .nested_git(&path, &["branch", "-r", "--contains", "HEAD"])
-                .is_some_and(|remotes| remotes.is_empty());
+                .nested_git(
+                    &path,
+                    &[
+                        "for-each-ref",
+                        "--count=1",
+                        "--contains=HEAD",
+                        "--format=x",
+                        "refs/remotes",
+                        "refs/tags",
+                    ],
+                )
+                .is_some_and(|found| found.is_empty());
         NestedRepository {
             path,
             url,
@@ -132,15 +164,23 @@ impl Repository {
             return HashSet::new();
         }
         let git = self.git().without_log();
+        // Names can have spaces, so records are split on NULs.
         git.run_unchecked(
-            &git.command(["config", "-f", ".gitmodules", "--get-regexp", r"\.path$"])
-                .cwd(root),
+            &git.command([
+                "config",
+                "-z",
+                "-f",
+                ".gitmodules",
+                "--get-regexp",
+                r"\.path$",
+            ])
+            .cwd(root),
         )
         .map_or_default(|output| {
             output
                 .stdout_lossy()
-                .lines()
-                .filter_map(|line| line.split_once(' ').map(|(_, path)| PathBuf::from(path)))
+                .split('\0')
+                .filter_map(|record| record.split_once('\n').map(|(_, path)| PathBuf::from(path)))
                 .collect()
         })
     }
@@ -300,6 +340,14 @@ mod tests {
         assert_eq!(
             without_userinfo("https://ada:tok3n@example.com/lib.git"),
             "https://example.com/lib.git"
+        );
+        assert_eq!(
+            without_userinfo("ssh://git@example.com/lib.git"),
+            "ssh://git@example.com/lib.git"
+        );
+        assert_eq!(
+            without_userinfo("ssh://git:pw@example.com:7999/lib.git"),
+            "ssh://git@example.com:7999/lib.git"
         );
         assert_eq!(
             without_userinfo("git@example.com:team/lib.git"),
