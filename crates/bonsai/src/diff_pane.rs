@@ -29,7 +29,8 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task, Window,
     component::diff::{
-        DiffDecoration, DiffFile, DiffFileStatus, DiffLineRange, DiffMode, DiffSide, DiffState,
+        DiffDecoration, DiffEvent, DiffFile, DiffFileStatus, DiffLineRange, DiffMode, DiffSide,
+        DiffState,
     },
     div, img,
     prelude::FluentBuilder as _,
@@ -63,6 +64,13 @@ use crate::{
 /// The start of the operation that sets a commit's note, so the pane reads
 /// the commit again when it finishes.
 pub const NOTE_OPERATION: &str = "Note on ";
+
+/// The fewest files a commit needs for its change map.
+const MAP_MIN_FILES: usize = 4;
+
+/// A change map share, by its folder (`None` for the rest).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MapShare(Option<String>);
 
 /// Names of the operations that turn readable diffs on or off, which
 /// change how every diff shows.
@@ -420,6 +428,11 @@ pub struct DiffPane {
     readable_error: Option<SharedString>,
     /// Takes the keyboard from a button that goes away when clicked.
     focus: gpui_kit::FocusHandle,
+    /// The change map's share (by its folder, `None` for the rest) the
+    /// commit's files narrow to; all files when `None`.
+    map_folder: Option<MapShare>,
+    /// The files the change map collapsed in the diff, to open again.
+    map_collapsed: Vec<SharedString>,
     /// A diff driver failed, so the diff shows files as stored.
     converter_failed: bool,
     /// Shows the words that changed, in flowing lines, instead of the
@@ -501,6 +514,7 @@ pub struct DiffPane {
     /// words it differently from the default.
     nothing: Option<Nothing>,
     _events: Subscription,
+    _state_events: Subscription,
 }
 
 /// The title and hint the pane shows with nothing selected.
@@ -548,6 +562,14 @@ pub fn stash_origin(message: &str, ago: Option<&str>) -> String {
         origin.push_str(ago);
     }
     origin
+}
+
+/// A commit's files as the change map reads them: path and lines changed.
+fn map_input(files: &[DiffFile]) -> Vec<(String, usize)> {
+    files
+        .iter()
+        .map(|file| (file.path().to_string(), file.additions() + file.deletions()))
+        .collect()
 }
 
 fn any_running(checks: &[bonsai_providers::Check]) -> bool {
@@ -610,6 +632,12 @@ impl DiffPane {
                 this.load_checks(&oid, cx);
             }
         });
+        // A file the user opens or closes is theirs again, not the map's.
+        let state_events = cx.subscribe(&state, |this, _, event: &DiffEvent, _| {
+            if let DiffEvent::FileExpanded(path) | DiffEvent::FileCollapsed(path) = event {
+                this.map_collapsed.retain(|collapsed| collapsed != path);
+            }
+        });
         Self {
             resolution: false,
             algorithm: crate::settings::get(cx).diff_algorithm,
@@ -646,6 +674,8 @@ impl DiffPane {
             readable: None,
             readable_error: None,
             focus: cx.focus_handle(),
+            map_folder: None,
+            map_collapsed: Vec::new(),
             converter_failed: false,
             show_words: false,
             words: None,
@@ -681,6 +711,7 @@ impl DiffPane {
             stash_time: None,
             nothing: None,
             _events: events,
+            _state_events: state_events,
         }
     }
 
@@ -1182,6 +1213,7 @@ impl DiffPane {
         if self.target == target {
             return;
         }
+        self.clear_map_filter(cx);
         self.blame = None;
         self.notice = None;
         self.pattern_editor = None;
@@ -1426,6 +1458,7 @@ impl DiffPane {
                 this.converter_failed = converter_failed.load(std::sync::atomic::Ordering::Relaxed);
                 this.status = match result {
                     Ok(Ok((files, _, _))) if files.is_empty() => {
+                        this.clear_map_filter(cx);
                         this.state
                             .update(cx, |state, cx| state.set_files(Vec::new(), cx));
                         PaneStatus::Empty
@@ -1472,6 +1505,8 @@ impl DiffPane {
                         };
                         this.state
                             .update(cx, |state, cx| state.set_files(files, cx));
+                        // Keep reading the same folder after a fetch or a toggle.
+                        this.apply_map_filter(cx);
                         PaneStatus::Ready
                     }
                     Ok(Err(bytes)) => PaneStatus::TooLarge { bytes },
@@ -3019,124 +3054,148 @@ impl DiffPane {
         let note = self.render_note(details, theme, cx);
         let files = self.state.read(cx).files().to_vec();
         let merge_view = self.render_merge_view(details, theme, cx);
-        let file_rows = files.iter().enumerate().map(|(ix, file)| {
-            let path = file.path().clone();
-            let (folder, name) = path
-                .rsplit_once('/')
-                .map_or((None, path.to_string()), |(f, n)| {
-                    (Some(f.to_owned()), n.to_owned())
-                });
-            let (letter, color) = match file.status() {
-                gpui_kit::component::diff::DiffFileStatus::Added => ('A', c.success),
-                gpui_kit::component::diff::DiffFileStatus::Deleted => ('D', c.destructive),
-                gpui_kit::component::diff::DiffFileStatus::Renamed => ('R', c.info),
-                gpui_kit::component::diff::DiffFileStatus::Copied => ('C', c.info),
-                _ => ('M', c.warning),
-            };
-            let target = path.clone();
-            let blame_path = PathBuf::from(path.as_ref());
-            let blame_rev = match &self.target {
-                Some(DiffTarget::Commit(oid)) => Some(oid.clone()),
-                _ => None,
-            };
-            let deleted = matches!(
-                file.status(),
-                gpui_kit::component::diff::DiffFileStatus::Deleted
-            );
-            div()
-                .id(("diff.commit.file", ix))
-                .group("commit-file")
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(8.))
-                .h(px(26.))
-                .rounded(px(4.))
-                .cursor_pointer()
-                .hover(|this| this.bg(c.muted))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state
-                        .update(cx, |state, cx| state.scroll_to_file(&target, cx));
-                }))
-                .child(
-                    lucide(file_icon(std::path::Path::new(path.as_ref())))
-                        .size(px(14.))
-                        .flex_shrink_0()
-                        .text_color(c.muted_foreground),
-                )
-                .child(div().flex_shrink_0().text_sm().child(name))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(c.muted_foreground)
-                        .when_some(folder, gpui_kit::ParentElement::child),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(4.))
-                        .text_xs()
-                        .font_family(theme.fonts.mono.clone())
-                        .when(file.additions() > 0, |this| {
-                            this.child(
-                                div()
-                                    .text_color(c.success)
-                                    .child(format!("+{}", file.additions())),
-                            )
-                        })
-                        .when(file.deletions() > 0, |this| {
-                            this.child(
-                                div()
-                                    .text_color(c.destructive)
-                                    .child(format!("−{}", file.deletions())),
-                            )
-                        }),
-                )
-                .when(!deleted, |this| {
-                    this.child(
-                        div()
-                            .id(("diff.commit.file.blame", ix))
+        let map = crate::change_map::change_map(&map_input(&files), MAP_MIN_FILES);
+        let selected = self
+            .map_folder
+            .as_ref()
+            .and_then(|key| map.iter().position(|share| share.folder == key.0));
+        let mut shown = vec![selected.is_none(); files.len()];
+        if let Some(share) = selected.map(|ix| &map[ix]) {
+            for &ix in &share.files {
+                shown[ix] = true;
+            }
+        }
+        let change_map =
+            (!map.is_empty()).then(|| self.render_change_map(&map, selected, theme, cx));
+        let (shown_count, shown_added, shown_removed) = files
+            .iter()
+            .zip(&shown)
+            .filter(|(_, shown)| **shown)
+            .fold((0, 0, 0), |(n, a, r), (f, _)| {
+                (n + 1, a + f.additions(), r + f.deletions())
+            });
+        let file_rows = files
+            .iter()
+            .enumerate()
+            .filter(|(ix, _)| shown[*ix])
+            .map(|(ix, file)| {
+                let path = file.path().clone();
+                let (folder, name) = path
+                    .rsplit_once('/')
+                    .map_or((None, path.to_string()), |(f, n)| {
+                        (Some(f.to_owned()), n.to_owned())
+                    });
+                let (letter, color) = match file.status() {
+                    gpui_kit::component::diff::DiffFileStatus::Added => ('A', c.success),
+                    gpui_kit::component::diff::DiffFileStatus::Deleted => ('D', c.destructive),
+                    gpui_kit::component::diff::DiffFileStatus::Renamed => ('R', c.info),
+                    gpui_kit::component::diff::DiffFileStatus::Copied => ('C', c.info),
+                    _ => ('M', c.warning),
+                };
+                let target = path.clone();
+                let blame_path = PathBuf::from(path.as_ref());
+                let blame_rev = match &self.target {
+                    Some(DiffTarget::Commit(oid)) => Some(oid.clone()),
+                    _ => None,
+                };
+                let deleted = matches!(
+                    file.status(),
+                    gpui_kit::component::diff::DiffFileStatus::Deleted
+                );
+                div()
+                    .id(("diff.commit.file", ix))
+                    .group("commit-file")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .h(px(26.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(c.muted))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.scroll_to_file(&target, cx));
+                    }))
+                    .child(
+                        lucide(file_icon(std::path::Path::new(path.as_ref())))
+                            .size(px(14.))
                             .flex_shrink_0()
-                            .size(px(18.))
+                            .text_color(c.muted_foreground),
+                    )
+                    .child(div().flex_shrink_0().text_sm().child(name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .when_some(folder, gpui_kit::ParentElement::child),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.))
+                            .text_xs()
+                            .font_family(theme.fonts.mono.clone())
+                            .when(file.additions() > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_color(c.success)
+                                        .child(format!("+{}", file.additions())),
+                                )
+                            })
+                            .when(file.deletions() > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_color(c.destructive)
+                                        .child(format!("−{}", file.deletions())),
+                                )
+                            }),
+                    )
+                    .when(!deleted, |this| {
+                        this.child(
+                            div()
+                                .id(("diff.commit.file.blame", ix))
+                                .flex_shrink_0()
+                                .size(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .invisible()
+                                .group_hover("commit-file", gpui_kit::Styled::visible)
+                                .hover(|this| this.bg(c.accent))
+                                .tooltip(|_, cx| text_tooltip("Blame at This Commit".into(), cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_blame(blame_path.clone(), blame_rev.clone(), cx);
+                                }))
+                                .child(
+                                    lucide(LucideIcon::ScrollText)
+                                        .size(px(12.))
+                                        .text_color(c.muted_foreground),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(18.))
+                            .h(px(18.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded(px(4.))
-                            .invisible()
-                            .group_hover("commit-file", gpui_kit::Styled::visible)
-                            .hover(|this| this.bg(c.accent))
-                            .tooltip(|_, cx| text_tooltip("Blame at This Commit".into(), cx))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.open_blame(blame_path.clone(), blame_rev.clone(), cx);
-                            }))
-                            .child(
-                                lucide(LucideIcon::ScrollText)
-                                    .size(px(12.))
-                                    .text_color(c.muted_foreground),
-                            ),
+                            .bg(color.opacity(0.15))
+                            .text_color(color)
+                            .font_family(theme.fonts.mono.clone())
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .child(letter.to_string()),
                     )
-                })
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(18.))
-                        .h(px(18.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .bg(color.opacity(0.15))
-                        .text_color(color)
-                        .font_family(theme.fonts.mono.clone())
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::BOLD)
-                        .child(letter.to_string()),
-                )
-        });
+            });
         let (added, removed) = files
             .iter()
             .fold((0, 0), |(a, r), f| (a + f.additions(), r + f.deletions()));
@@ -3328,12 +3387,29 @@ impl DiffPane {
                                 .text_xs()
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(c.muted_foreground)
-                                .child(format!("{} FILES CHANGED", files.len()))
-                                .child(div().text_color(c.success).child(format!("+{added}")))
-                                .child(
-                                    div().text_color(c.destructive).child(format!("−{removed}")),
-                                ),
+                                .child(if selected.is_some() {
+                                    format!("{shown_count} OF {} FILES CHANGED", files.len())
+                                } else {
+                                    format!("{} FILES CHANGED", files.len())
+                                })
+                                .child(div().text_color(c.success).child(format!(
+                                    "+{}",
+                                    if selected.is_some() {
+                                        shown_added
+                                    } else {
+                                        added
+                                    }
+                                )))
+                                .child(div().text_color(c.destructive).child(format!(
+                                    "−{}",
+                                    if selected.is_some() {
+                                        shown_removed
+                                    } else {
+                                        removed
+                                    }
+                                ))),
                         )
+                        .children(change_map)
                         .child(
                             div()
                                 .id("diff.commit.files")
@@ -3343,6 +3419,218 @@ impl DiffPane {
                         ),
                 )
             })
+    }
+
+    /// Narrows the file list and the diff to the change map's share for
+    /// `folder` (collapsing the other files), or opens it all again.
+    fn set_map_filter(&mut self, folder: Option<MapShare>, cx: &mut Context<Self>) {
+        self.map_folder = folder;
+        if let Some(first) = self.apply_map_filter(cx) {
+            self.state
+                .update(cx, |state, cx| state.scroll_to_file(&first, cx));
+        }
+        cx.notify();
+    }
+
+    /// Collapses the files outside the selected share and opens the ones
+    /// the map collapsed before that are now inside it (or all of them
+    /// with no share, or when the share is gone). The share's first file.
+    fn apply_map_filter(&mut self, cx: &mut Context<Self>) -> Option<SharedString> {
+        let state = self.state.read(cx);
+        let files = state.files();
+        let map = crate::change_map::change_map(&map_input(files), MAP_MIN_FILES);
+        let share = self
+            .map_folder
+            .as_ref()
+            .and_then(|key| map.iter().find(|share| share.folder == key.0));
+        let inside: HashSet<&SharedString> =
+            share.map_or_default(|share| share.files.iter().map(|&ix| files[ix].path()).collect());
+        let first = share
+            .and_then(|share| share.files.first())
+            .map(|&ix| files[ix].path().clone());
+        let was: HashSet<SharedString> = self.map_collapsed.iter().cloned().collect();
+        // Outside the share, and not a file the user collapsed themselves.
+        let target: Vec<SharedString> = if share.is_some() {
+            files
+                .iter()
+                .map(DiffFile::path)
+                .filter(|path| {
+                    !inside.contains(path)
+                        && (was.contains(*path) || !state.is_file_collapsed(path))
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let found = share.is_some();
+        let target_set: HashSet<&SharedString> = target.iter().collect();
+        let open: Vec<SharedString> = self
+            .map_collapsed
+            .iter()
+            .filter(|path| !target_set.contains(path))
+            .cloned()
+            .collect();
+        let close: Vec<SharedString> = target
+            .iter()
+            .filter(|path| !was.contains(*path))
+            .cloned()
+            .collect();
+        if !found {
+            self.map_folder = None;
+        }
+        self.map_collapsed = target;
+        if !open.is_empty() || !close.is_empty() {
+            self.state.update(cx, |state, cx| {
+                if !open.is_empty() {
+                    state.set_files_collapsed(open, false, cx);
+                }
+                if !close.is_empty() {
+                    state.set_files_collapsed(close, true, cx);
+                }
+            });
+        }
+        first
+    }
+
+    /// Ends the change map's narrowing: opens the files it collapsed.
+    fn clear_map_filter(&mut self, cx: &mut Context<Self>) {
+        self.map_folder = None;
+        self.apply_map_filter(cx);
+    }
+
+    /// Where the commit's lines changed, by folder: a bar, and a chip per
+    /// folder that narrows the files and the diff to it.
+    fn render_change_map(
+        &self,
+        map: &[crate::change_map::FolderShare],
+        selected: Option<usize>,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let c = &theme.colors;
+        let total: usize = map.iter().map(|share| share.weight).sum::<usize>().max(1);
+        // One color, fading with each smaller share.
+        let shades = [1.0, 0.68, 0.48, 0.34, 0.24, 0.17, 0.12];
+        let color = |ix: usize| c.primary.opacity(shades[ix.min(shades.len() - 1)]);
+        let percents = crate::change_map::percentages(
+            &map.iter().map(|share| share.weight).collect::<Vec<_>>(),
+        );
+        let label = |share: &crate::change_map::FolderShare| match share.folder.as_deref() {
+            None => "Other Folders".to_owned(),
+            Some("") => "Top Level".to_owned(),
+            // Beside one of its own subfolders: the files right in it.
+            Some(folder)
+                if map.iter().any(|other| {
+                    other.folder.as_deref().is_some_and(|other| {
+                        other
+                            .strip_prefix(folder)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                }) =>
+            {
+                format!("{folder}/ (files here)")
+            }
+            Some(folder) => format!("{folder}/"),
+        };
+        let toggle = |ix: usize| {
+            let folder = (selected != Some(ix)).then(|| MapShare(map[ix].folder.clone()));
+            cx.listener(move |this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
+                this.set_map_filter(folder.clone(), cx);
+            })
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let fraction = |weight: usize| weight as f32 / total as f32;
+        let files_text = |count: usize| {
+            if count == 1 {
+                "1 file".to_owned()
+            } else {
+                format!("{count} files")
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pb(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(1.))
+                    .h(px(6.))
+                    .w_full()
+                    .rounded(px(3.))
+                    .overflow_hidden()
+                    .children(map.iter().enumerate().map(|(ix, share)| {
+                        let tip: SharedString = format!(
+                            "{} · {}% of lines changed · {}",
+                            label(share),
+                            percents[ix],
+                            files_text(share.files.len())
+                        )
+                        .into();
+                        div()
+                            .id(("diff.change-map.bar", ix))
+                            .h_full()
+                            .flex_basis(gpui_kit::relative(fraction(share.weight)))
+                            .min_w(px(2.))
+                            .flex_shrink(1.)
+                            .cursor_pointer()
+                            .bg(color(ix))
+                            .when(selected.is_some_and(|selected| selected != ix), |this| {
+                                this.opacity(0.3)
+                            })
+                            .tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
+                            .on_click(toggle(ix))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(map.iter().enumerate().map(|(ix, share)| {
+                        let percent = if percents[ix] == 0 {
+                            "<1%".to_owned()
+                        } else {
+                            format!("{}%", percents[ix])
+                        };
+                        let name = label(share);
+                        let tip: SharedString = format!(
+                            "{name} · {percent} of lines changed. Click to show only these files."
+                        )
+                        .into();
+                        div()
+                            .id(("diff.change-map", ix))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .max_w(px(320.))
+                            .rounded(px(4.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(selected == Some(ix), |this| this.bg(c.accent))
+                            .hover(|this| this.bg(c.muted))
+                            .tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
+                            .on_click(toggle(ix))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(8.))
+                                    .rounded(px(2.))
+                                    .bg(color(ix)),
+                            )
+                            .child(div().min_w_0().truncate().child(name))
+                            .child(
+                                div().flex_shrink_0().text_color(c.muted_foreground).child(
+                                    format!("{percent} · {}", files_text(share.files.len())),
+                                ),
+                            )
+                    })),
+            )
+            .into_any_element()
     }
 
     /// The commit's note, the editor for it, or nothing.
@@ -5505,6 +5793,84 @@ index 0000000..2222222
         pane.update(cx, |pane, cx| pane.set_show_words(false, cx));
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| assert!(pane.words.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn change_map_narrows_the_diff_and_keeps_it_on_reload(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec![
+                "-c",
+                "user.name=Ada",
+                "-c",
+                "user.email=ada@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap()
+        };
+        for folder in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+            for name in ["1", "2"] {
+                std::fs::write(dir.path().join(folder).join(name), "x\n").unwrap();
+            }
+        }
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        let commit = Oid::new(run(&["rev-parse", "HEAD"]).record.stdout.trim());
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(Some(DiffTarget::Commit(commit.clone())), "Start".into(), cx);
+        });
+        cx.run_until_parked();
+        let collapsed = |pane: &DiffPane, cx: &gpui_kit::App| -> Vec<String> {
+            let state = pane.state.read(cx);
+            state
+                .files()
+                .iter()
+                .filter(|file| state.is_file_collapsed(file.path()))
+                .map(|file| file.path().to_string())
+                .collect()
+        };
+        let a = Some(MapShare(Some("a".into())));
+        let b = Some(MapShare(Some("b".into())));
+        pane.update(cx, |pane, cx| {
+            pane.set_map_filter(a.clone(), cx);
+            assert_eq!(collapsed(pane, cx), vec!["b/1", "b/2"]);
+            assert_eq!(pane.map_folder, a);
+            // Another folder swaps which files are closed.
+            pane.set_map_filter(b.clone(), cx);
+            assert_eq!(collapsed(pane, cx), vec!["a/1", "a/2"]);
+            // Clicking it again shows everything.
+            pane.set_map_filter(None, cx);
+            assert_eq!(collapsed(pane, cx).len(), 0);
+            // A file the user closed stays closed.
+            pane.state
+                .update(cx, |state, cx| state.set_file_collapsed("b/1", true, cx));
+            pane.set_map_filter(a.clone(), cx);
+            pane.set_map_filter(None, cx);
+            assert_eq!(collapsed(pane, cx), vec!["b/1"]);
+            pane.state
+                .update(cx, |state, cx| state.set_file_collapsed("b/1", false, cx));
+            pane.set_map_filter(b.clone(), cx);
+            pane.load(false, cx);
+        });
+        cx.run_until_parked();
+        // A reload of the same commit keeps the narrowing.
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.map_folder, b);
+            assert_eq!(collapsed(pane, cx), vec!["a/1", "a/2"]);
+        });
+        // Another commit lets go of it.
+        pane.update(cx, |pane, cx| {
+            pane.show(None, "".into(), cx);
+            assert_eq!(pane.map_folder, None);
+        });
     }
 
     #[gpui_kit::test]
