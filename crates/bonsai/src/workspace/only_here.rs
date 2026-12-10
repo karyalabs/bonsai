@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use bonsai_git::{CancelToken, Git, OnlyHere, Repository};
+use bonsai_git::{CancelToken, Git, OnlyHere, Repository, Upstream};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, EventEmitter, InteractiveElement as _, IntoElement,
@@ -43,19 +43,31 @@ pub enum RepositoryCheck {
     Failed(String),
 }
 
-/// Reads each repository at `paths`, [`AT_ONCE`] at a time. Folders that
-/// are gone, and ones sharing a Git folder with an earlier path, are left
-/// out. Results are in the order given.
+/// What [`check_repositories`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Checked {
+    /// Each repository read, in the order given.
+    pub results: Vec<(PathBuf, RepositoryCheck)>,
+    /// Folders that are gone, such as on a drive not connected.
+    pub missing: Vec<PathBuf>,
+}
+
+/// Reads each repository at `paths`, [`AT_ONCE`] at a time. Ones sharing a
+/// Git folder with an earlier path are left out, since every worktree is
+/// read with its repository.
 #[must_use]
-pub fn check_repositories(
-    git: &Git,
-    paths: &[PathBuf],
-    cancel: &CancelToken,
-) -> Vec<(PathBuf, RepositoryCheck)> {
+pub fn check_repositories(git: &Git, paths: &[PathBuf], cancel: &CancelToken) -> Checked {
     let mut seen = HashSet::new();
+    let mut missing = Vec::new();
     let mut claimed: Vec<(PathBuf, Result<Repository, String>)> = Vec::new();
     for path in paths {
+        if cancel.is_cancelled() {
+            break;
+        }
         if !path.exists() {
+            if !missing.contains(path) {
+                missing.push(path.clone());
+            }
             continue;
         }
         match Repository::open(git, path) {
@@ -96,68 +108,96 @@ pub fn check_repositories(
             });
         }
     });
-    claimed
+    let results = claimed
         .into_iter()
         .zip(results)
         .filter_map(|((path, _), slot)| Some((path, slot.into_inner().ok().flatten()?)))
-        .collect()
+        .collect();
+    Checked { results, missing }
 }
 
-/// The lines saying what's only in one repository.
+/// The lines saying what's only in one repository. `root` is the path it
+/// was opened at, which needs no name of its own among its worktrees.
 #[must_use]
-pub fn describe(found: &OnlyHere) -> Vec<String> {
+pub fn describe(found: &OnlyHere, root: &Path) -> Vec<String> {
+    let commits = |n: usize| match n {
+        1 => "1 commit".to_owned(),
+        n => format!("{n} commits"),
+    };
     let mut lines = Vec::new();
     if found.has_remote {
         for branch in &found.branches {
-            let commits = match branch.commits {
-                1 => "1 commit".to_owned(),
-                n => format!("{n} commits"),
-            };
-            lines.push(if branch.no_upstream {
-                format!("{}: {commits}, never pushed", branch.name)
-            } else {
-                format!("{}: {commits} not pushed", branch.name)
+            let n = commits(branch.commits);
+            lines.push(match branch.upstream {
+                Upstream::Tracking => format!("{}: {n} not pushed", branch.name),
+                Upstream::None => format!("{}: {n}, no remote branch", branch.name),
+                Upstream::Gone => format!("{}: {n}, its remote branch was deleted", branch.name),
             });
         }
         if found.unchecked > 0 {
-            lines.push(format!("{} more branches not checked", found.unchecked));
+            lines.push(format!("{} older branches not checked", found.unchecked));
         }
+        if found.tagged > 0 {
+            lines.push(format!("{} only tags point to", commits(found.tagged)));
+        }
+    } else if found.local_remotes.is_empty() {
+        lines.push("No remote: all of its history is only here".to_owned());
     } else {
-        lines.push("No remote: all of its history is only here.".to_owned());
+        lines.push(format!(
+            "Its only {} on this Mac too: all of its history is only here",
+            match found.local_remotes.as_slice() {
+                [one] => format!("remote, {one}, is a folder"),
+                _ => "remotes are folders".to_owned(),
+            }
+        ));
     }
     match found.stashes {
         0 => {}
         1 => lines.push("1 stash".to_owned()),
         n => lines.push(format!("{n} stashes")),
     }
-    let changes = match (found.changed, found.untracked) {
-        (0, 0) => None,
-        (1, 0) => Some("1 changed file".to_owned()),
-        (n, 0) => Some(format!("{n} changed files")),
-        (0, 1) => Some("1 new file".to_owned()),
-        (0, u) => Some(format!("{u} new files")),
-        (n, u) => Some(format!(
-            "{n} changed {}, {u} new",
-            if n == 1 { "file" } else { "files" }
-        )),
-    };
-    lines.extend(changes.map(|changes| format!("{changes}, not committed")));
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    for work in &found.worktrees {
+        let mut parts = Vec::new();
+        if work.detached > 0 {
+            parts.push(format!("{} on no branch", commits(work.detached)));
+        }
+        match work.changed {
+            0 => {}
+            1 => parts.push("1 changed file".to_owned()),
+            n => parts.push(format!("{n} changed files")),
+        }
+        match work.untracked {
+            0 => {}
+            1 => parts.push("1 new file or folder".to_owned()),
+            n => parts.push(format!("{n} new files or folders")),
+        }
+        let mut line = parts.join(", ");
+        if work.detached == 0 {
+            line.push_str(", not committed");
+        }
+        let path = std::fs::canonicalize(&work.path).unwrap_or_else(|_| work.path.clone());
+        if path != root {
+            line = format!("Worktree {}: {line}", home_relative(&work.path));
+        }
+        lines.push(line);
+    }
     lines
 }
 
-fn fetched_when(found: &OnlyHere) -> Option<String> {
+fn updated_when(found: &OnlyHere) -> Option<String> {
     if !found.has_remote {
         return None;
     }
     Some(
         found
-            .last_fetch
+            .last_update
             .and_then(|secs| u64::try_from(secs).ok())
             .map_or_else(
                 || "Never fetched".to_owned(),
                 |secs| {
                     format!(
-                        "Fetched {}",
+                        "Remote branches updated {}",
                         ago(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
                     )
                 },
@@ -167,7 +207,7 @@ fn fetched_when(found: &OnlyHere) -> Option<String> {
 
 enum Status {
     Checking,
-    Ready(Vec<(PathBuf, RepositoryCheck)>),
+    Ready(Checked),
 }
 
 pub struct OnlyHereDialog {
@@ -223,7 +263,16 @@ impl OnlyHereDialog {
     #[must_use]
     pub fn results(&self) -> &[(PathBuf, RepositoryCheck)] {
         match &self.status {
-            Status::Ready(results) => results,
+            Status::Ready(checked) => &checked.results,
+            Status::Checking => &[],
+        }
+    }
+
+    /// Folders that are gone.
+    #[must_use]
+    pub fn missing(&self) -> &[PathBuf] {
+        match &self.status {
+            Status::Ready(checked) => &checked.missing,
             Status::Checking => &[],
         }
     }
@@ -273,6 +322,7 @@ impl Render for OnlyHereDialog {
         let checking = matches!(self.status, Status::Checking);
         let body = if checking {
             muted(match self.paths.len() {
+                0 => "Checking…".to_owned(),
                 1 => "Checking 1 repository…".to_owned(),
                 n => format!("Checking {n} repositories…"),
             })
@@ -280,24 +330,52 @@ impl Render for OnlyHereDialog {
             let at_risk: Vec<(PathBuf, RepositoryCheck)> =
                 self.at_risk().into_iter().cloned().collect();
             let safe = self.results().len() - at_risk.len();
-            let safe_line = match safe {
-                0 => None,
-                1 => Some("1 other repository has everything on a remote.".to_owned()),
-                n => Some(format!(
-                    "{n} other repositories have everything on a remote."
+            let mut notes: Vec<String> = Vec::new();
+            match safe {
+                0 => {}
+                1 => notes.push("1 other repository has nothing only here.".to_owned()),
+                n => notes.push(format!("{n} other repositories have nothing only here.")),
+            }
+            match self.missing() {
+                [] => {}
+                [one] => notes.push(format!("Couldn't find {}.", home_relative(one))),
+                many => notes.push(format!(
+                    "Couldn't find {} repositories, such as ones on a drive that isn't connected.",
+                    many.len()
                 )),
-            };
+            }
+            notes.push("Ignored files, local settings and hooks aren't checked.".to_owned());
             if at_risk.is_empty() {
-                muted(if self.results().is_empty() {
-                    "No repositories to check. Open, pin or clone one first.".to_owned()
-                } else {
-                    "Everything is on a remote: every branch is pushed, with no stashes or uncommitted changes.".to_owned()
+                muted(match self.results().len() {
+                    0 if self.missing().is_empty() => {
+                        "No repositories to check. Open, pin or clone one first.".to_owned()
+                    }
+                    0 => notes.join(" "),
+                    n => format!(
+                        "No unpushed commits, stashes or uncommitted changes in {}. {}",
+                        if n == 1 {
+                            "1 repository".to_owned()
+                        } else {
+                            format!("{n} repositories")
+                        },
+                        notes.join(" ")
+                    ),
                 })
             } else {
+                let headline = match at_risk.len() {
+                    1 => "1 repository has work only on this Mac.".to_owned(),
+                    n => format!("{n} repositories have work only on this Mac."),
+                };
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .child(headline),
+                    )
                     .child(
                         div()
                             .id("only-here.list")
@@ -308,7 +386,7 @@ impl Render for OnlyHereDialog {
                             .children(at_risk.into_iter().enumerate().map(|(i, (path, check))| {
                                 let (lines, fetched, failed) = match &check {
                                     RepositoryCheck::Checked(found) => {
-                                        (describe(found), fetched_when(found), false)
+                                        (describe(found, &path), updated_when(found), false)
                                     }
                                     RepositoryCheck::Failed(error) => (
                                         vec![format!(
@@ -366,16 +444,22 @@ impl Render for OnlyHereDialog {
                                             .variant(ButtonVariant::Outline)
                                             .size(ButtonSize::Sm)
                                             .label("Open")
-                                            .aria_label(SharedString::from(format!("Open {name}")))
+                                            .aria_label(SharedString::from(format!(
+                                                "Open {name} at {}",
+                                                path.display()
+                                            )))
                                             .on_click(cx.listener(move |_, _, _, cx| {
                                                 cx.emit(OnlyHereEvent::Open(path.clone()));
                                             })),
                                     )
                             })),
                     )
-                    .when_some(safe_line, |column, line| {
-                        column.child(div().text_xs().text_color(c.muted_foreground).child(line))
-                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child(notes.join(" ")),
+                    )
                     .into_any_element()
             }
         };
@@ -385,7 +469,7 @@ impl Render for OnlyHereDialog {
             .gap(px(16.))
             .child(dialog_title("only-here.title", cx).child("What's Only on This Mac"))
             .child(dialog_description("only-here.description", cx).child(
-                "Work in your open, pinned and recent repositories that no remote has: commits on no remote branch, stashes and uncommitted changes. It goes by what each repository last fetched, so fetch first for an up-to-date answer.",
+                "Work in your open, pinned and recent repositories that no remote has: commits on no remote branch, stashes and uncommitted changes in every worktree. It goes by what each repository last fetched, so fetch first for an up-to-date answer.",
             ))
             .child(body)
             .child(
@@ -409,49 +493,92 @@ impl Render for OnlyHereDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bonsai_git::UnpushedBranch;
+    use bonsai_git::{UnpushedBranch, WorktreeWork};
 
     #[test]
     fn says_what_is_only_here() {
+        let root = PathBuf::from("/nowhere/mill");
         let found = OnlyHere {
             has_remote: true,
             branches: vec![
                 UnpushedBranch {
                     name: "idea".into(),
                     commits: 1,
-                    no_upstream: true,
+                    upstream: Upstream::None,
                 },
                 UnpushedBranch {
                     name: "main".into(),
                     commits: 3,
-                    no_upstream: false,
+                    upstream: Upstream::Tracking,
+                },
+                UnpushedBranch {
+                    name: "fix".into(),
+                    commits: 2,
+                    upstream: Upstream::Gone,
                 },
             ],
+            unchecked: 4,
+            tagged: 1,
             stashes: 2,
-            changed: 1,
-            untracked: 4,
-            ..OnlyHere::default()
+            worktrees: vec![
+                WorktreeWork {
+                    path: root.clone(),
+                    detached: 0,
+                    changed: 1,
+                    untracked: 4,
+                },
+                WorktreeWork {
+                    path: PathBuf::from("/nowhere/mill-review"),
+                    detached: 2,
+                    changed: 0,
+                    untracked: 0,
+                },
+            ],
+            last_update: None,
+            local_remotes: Vec::new(),
         };
         assert_eq!(
-            describe(&found),
+            describe(&found, &root),
             [
-                "idea: 1 commit, never pushed",
+                "idea: 1 commit, no remote branch",
                 "main: 3 commits not pushed",
+                "fix: 2 commits, its remote branch was deleted",
+                "4 older branches not checked",
+                "1 commit only tags point to",
                 "2 stashes",
-                "1 changed file, 4 new, not committed",
+                "1 changed file, 4 new files or folders, not committed",
+                "Worktree /nowhere/mill-review: 2 commits on no branch",
             ]
         );
+        assert_eq!(updated_when(&found).as_deref(), Some("Never fetched"));
         let alone = OnlyHere {
-            untracked: 1,
+            local_remotes: vec!["backup".into()],
             ..OnlyHere::default()
         };
         assert_eq!(
-            describe(&alone),
+            describe(&alone, &root),
             [
-                "No remote: all of its history is only here.",
-                "1 new file, not committed"
+                "Its only remote, backup, is a folder on this Mac too: all of its history is only here"
             ]
         );
-        assert_eq!(fetched_when(&found).as_deref(), Some("Never fetched"));
+        assert_eq!(updated_when(&alone), None);
+    }
+
+    #[test]
+    fn checks_each_repository_once_and_notes_missing_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let mill = dir.path().join("mill");
+        git.run(&git.command(["init", "-q", mill.to_str().unwrap()]))
+            .unwrap();
+        let gone = dir.path().join("gone");
+        let checked = check_repositories(
+            &git,
+            &[mill.clone(), gone.clone(), mill.clone()],
+            &CancelToken::new(),
+        );
+        assert_eq!(checked.missing, [gone]);
+        assert_eq!(checked.results.len(), 1);
+        assert_eq!(checked.results[0].0, mill);
     }
 }

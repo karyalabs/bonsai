@@ -1429,14 +1429,15 @@ fn lists_what_is_only_on_this_mac_across_repositories(cx: &mut TestAppContext) {
         };
         assert_eq!(path, &root);
         assert!(!found.has_remote);
-        assert_eq!(found.untracked, 1);
+        assert_eq!(found.worktrees[0].untracked, 1);
     });
     dialog.update(cx, |_, cx| {
-        cx.emit(super::OnlyHereEvent::Open(root.clone()))
+        cx.emit(super::OnlyHereEvent::Open(root.clone()));
     });
     cx.run_until_parked();
     workspace.read_with(cx, |workspace, _| {
-        assert!(workspace.only_here_dialog().is_none());
+        assert!(workspace.only_here_dialog().is_some(), "stays open");
+        assert_eq!(workspace.tabs.len(), 1, "the open tab is reused");
     });
 }
 

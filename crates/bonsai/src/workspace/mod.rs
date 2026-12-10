@@ -256,9 +256,9 @@ pub struct Workspace {
     restore_deleted_handle: DialogHandle,
     restore_deleted: Option<(Entity<RestoreDeletedDialog>, Subscription)>,
     lost_files_handle: DialogHandle,
+    lost_files: Option<(Entity<LostFilesDialog>, Subscription)>,
     only_here_handle: DialogHandle,
     only_here: Option<(Entity<OnlyHereDialog>, Subscription)>,
-    lost_files: Option<(Entity<LostFilesDialog>, Subscription)>,
     branch_versions_handle: DialogHandle,
     branch_versions: Option<(Entity<BranchVersionsDialog>, Subscription)>,
     optimize_handle: DialogHandle,
@@ -2463,12 +2463,14 @@ impl Workspace {
             cx.notify();
             return;
         };
+        let mut seen = std::collections::HashSet::new();
         let paths: Vec<PathBuf> = self
             .tabs
             .iter()
             .map(|tab| tab.model.read(cx).repository().root().to_path_buf())
             .chain(self.session.pinned.iter().cloned())
             .chain(self.session.unpinned_recents().cloned())
+            .filter(|path| seen.insert(canonical(path)))
             .collect();
         let dialog = cx.new(|cx| OnlyHereDialog::new(git, paths, cx));
         let events = cx.subscribe_in(
@@ -2480,9 +2482,8 @@ impl Workspace {
                     this.only_here = None;
                     cx.notify();
                 }
+                // Stays open, so the rest can be opened too.
                 OnlyHereEvent::Open(path) => {
-                    this.only_here_handle.close(window, cx);
-                    this.only_here = None;
                     this.open_paths(std::slice::from_ref(path), cx);
                     cx.notify();
                 }

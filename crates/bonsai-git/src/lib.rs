@@ -156,7 +156,7 @@ pub use merge_rules::{MergeRule, MergeSetting};
 pub use mirror::CopyPlan;
 pub use moved::{MovedLines, moved_lines};
 pub use notes_share::NotesGot;
-pub use only_here::{OnlyHere, UnpushedBranch};
+pub use only_here::{OnlyHere, UnpushedBranch, Upstream, WorktreeWork, is_local_url};
 pub use partial::MissingFiles;
 pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, partial_patch};
 pub use pick_onto::{PICK_ONTO_SINCE, PickedOnto, RebasedElsewhere};
