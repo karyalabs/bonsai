@@ -8,8 +8,8 @@ use std::{
 };
 
 use bonsai_git::{
-    CancelToken, CloneOptions, CloneProgress, Error, Git, RemoteRefs, Repository, clone_name,
-    is_empty_or_missing,
+    CLONE_BUNDLE_URI_SINCE, CancelToken, CloneOptions, CloneProgress, Error, Git, RemoteRefs,
+    Repository, clone_name, is_empty_or_missing,
 };
 use futures::{StreamExt as _, channel::mpsc};
 use gpui_icons::{LucideIcon, lucide};
@@ -43,6 +43,9 @@ pub enum CloneEvent {
     ParentChanged(PathBuf),
     /// The user dismissed the dialog.
     Dismissed,
+    /// The clone was to start from a bundle Git couldn't read, so it
+    /// downloaded everything. Comes before [`Self::Cloned`].
+    BundleUnused,
 }
 
 enum Phase {
@@ -70,7 +73,8 @@ enum Check {
 
 enum Message {
     Progress(CloneProgress),
-    Done(Result<PathBuf, String>),
+    /// Where, and whether a bundle to start from went unused.
+    Done(Result<(PathBuf, bool), String>),
 }
 
 pub struct CloneDialog {
@@ -81,6 +85,8 @@ pub struct CloneDialog {
     /// Set once the user types a name, so the URL stops overwriting it.
     name_edited: bool,
     options: CloneOptions,
+    /// Why the bundle last picked to start from can't be used.
+    start_problem: Option<SharedString>,
     phase: Phase,
     check: Check,
     /// Stops the running `ls-remote` when the URL changes.
@@ -142,6 +148,7 @@ impl CloneDialog {
             parent,
             name_edited: false,
             options: CloneOptions::default(),
+            start_problem: None,
             phase: Phase::Editing,
             check: Check::Idle,
             check_cancel: None,
@@ -383,8 +390,10 @@ impl CloneDialog {
         let options = CloneOptions {
             branch: self.chosen_branch(cx),
             single_branch: self.options.single_branch && self.branch_chosen(cx),
+            start_from: self.start_from(cx),
             ..self.options.clone()
         };
+        let from_bundle = options.start_from.is_some();
         cx.background_spawn(async move {
             let progress = sender.clone();
             let result = Repository::clone_with(
@@ -397,7 +406,10 @@ impl CloneDialog {
                 },
                 Some(cancel),
             )
-            .map(|repository| repository.root().to_path_buf())
+            .map(|repository| {
+                let unused = from_bundle && !repository.forget_clone_bundle();
+                (repository.root().to_path_buf(), unused)
+            })
             .map_err(|error| error.to_string());
             let _ = sender.unbounded_send(Message::Done(result));
         })
@@ -419,8 +431,11 @@ impl CloneDialog {
                     *progress = Some(update);
                 }
             }
-            Message::Done(Ok(path)) => {
+            Message::Done(Ok((path, bundle_unused))) => {
                 self.phase = Phase::Editing;
+                if bundle_unused {
+                    cx.emit(CloneEvent::BundleUnused);
+                }
                 cx.emit(CloneEvent::Cloned(path));
             }
             Message::Done(Err(error)) => {
@@ -468,6 +483,54 @@ impl CloneDialog {
         .detach();
     }
 
+    /// Whether this Git can start a clone from a bundle, and the URL isn't
+    /// a bundle itself.
+    fn can_start_from_bundle(&self, cx: &gpui_kit::App) -> bool {
+        self.git.version() >= CLONE_BUNDLE_URI_SINCE
+            && !Path::new(self.url.read(cx).value().trim()).is_file()
+    }
+
+    /// The bundle to start from, when it applies.
+    fn start_from(&self, cx: &gpui_kit::App) -> Option<String> {
+        self.can_start_from_bundle(cx)
+            .then(|| self.options.start_from.clone())
+            .flatten()
+    }
+
+    /// Picks a `.bundle` file to read history from before downloading the
+    /// rest; cancelling leaves the option off.
+    fn choose_start_bundle(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Start from Bundle".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = match paths.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            // Git would quietly download everything from a bundle it can't
+            // start from: say why now instead.
+            let problem = match chosen.clone() {
+                Some(path) => {
+                    cx.background_spawn(async move { bonsai_git::bundle_start_problem(&path) })
+                        .await
+                }
+                None => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.start_problem = problem.map(SharedString::from);
+                this.options.start_from = chosen
+                    .filter(|_| problem.is_none())
+                    .map(|path| path.to_string_lossy().into_owned());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn choose_parent(&mut self, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -501,6 +564,8 @@ impl Render for CloneDialog {
         let validity = self.destination(cx);
         let blocker = self.check_blocker(cx);
         let branch_chosen = self.branch_chosen(cx);
+        let can_start_from_bundle = self.can_start_from_bundle(cx);
+        let start_from = self.start_from(cx);
         let has_refs = matches!(&self.check, Check::Found(refs) if !refs.branches.is_empty() || !refs.tags.is_empty());
         let field_label = |text: &'static str| {
             div()
@@ -635,8 +700,8 @@ impl Render for CloneDialog {
                     .text_sm()
                     .child(option_row(
                         Checkbox::new("clone.shallow")
-                            .checked(self.options.shallow)
-                            .disabled(running)
+                            .checked(self.options.shallow && start_from.is_none())
+                            .disabled(running || start_from.is_some())
                             .aria_label("Recent history only")
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.options.shallow = *checked;
@@ -686,7 +751,48 @@ impl Render for CloneDialog {
                         "Include submodules",
                         "Clones the repositories this one depends on, too.",
                         c.muted_foreground,
-                    )),
+                    ))
+                    .child(
+                        option_row(
+                            Checkbox::new("clone.start-from-bundle")
+                                .checked(start_from.is_some())
+                                .disabled(running || !can_start_from_bundle)
+                                .aria_label("Start from a bundle file")
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    if *checked {
+                                        this.choose_start_bundle(cx);
+                                    } else {
+                                        this.options.start_from = None;
+                                        this.start_problem = None;
+                                        cx.notify();
+                                    }
+                                })),
+                            "Start from a bundle file",
+                            match (&start_from, can_start_from_bundle) {
+                                (None, true) if self.start_problem.is_some() => {
+                                    self.start_problem.clone().unwrap_or_default().to_string()
+                                }
+                                (Some(bundle), _) => format!(
+                                    "Reads history from {} first, then downloads only what's newer.",
+                                    Path::new(bundle).file_name().map_or_else(
+                                        || bundle.clone(),
+                                        |name| name.to_string_lossy().into_owned()
+                                    )
+                                ),
+                                (None, true) => "For a big repository on a slow connection: reads history from a .bundle file first, then downloads only what's newer.".to_owned(),
+                                (None, false) if self.git.version() < CLONE_BUNDLE_URI_SINCE => format!(
+                                    "Needs Git {CLONE_BUNDLE_URI_SINCE} or later."
+                                ),
+                                (None, false) => "Cloning from a bundle file already.".to_owned(),
+                            },
+                            if can_start_from_bundle && start_from.is_none() && self.start_problem.is_some() {
+                                c.destructive
+                            } else {
+                                c.muted_foreground
+                            },
+                        )
+                        .when(!can_start_from_bundle, |row| row.text_color(c.muted_foreground)),
+                    ),
             )
             .when_some(status, gpui_kit::ParentElement::child)
             .when(!running, |this| {
@@ -886,7 +992,7 @@ fn holds_repository(path: &Path) -> bool {
 fn option_row(
     checkbox: Checkbox,
     label: &'static str,
-    detail: &'static str,
+    detail: impl Into<SharedString>,
     muted: gpui_kit::Rgba,
 ) -> gpui_kit::Div {
     div()
@@ -901,7 +1007,7 @@ fn option_row(
                 .flex()
                 .flex_col()
                 .child(label)
-                .child(div().text_xs().text_color(muted).child(detail)),
+                .child(div().text_xs().text_color(muted).child(detail.into())),
         )
 }
 

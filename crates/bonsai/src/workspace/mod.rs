@@ -3960,6 +3960,19 @@ impl Workspace {
                         this.message = Some(error);
                     }
                 }
+                CloneEvent::BundleUnused => {
+                    this.toasts.update(cx, |toasts, cx| {
+                        toasts.push(
+                            "workspace.clone-bundle-unused",
+                            Notice::new("Git couldn't use the bundle")
+                                .description(
+                                    "The clone downloaded everything from the server instead.",
+                                )
+                                .timeout(Duration::from_secs(10)),
+                            cx,
+                        );
+                    });
+                }
                 CloneEvent::ParentChanged(parent) => {
                     this.session.clone_parent = Some(parent.clone());
                     this.save_session();

@@ -387,3 +387,170 @@ fn an_ext_url_never_runs_its_command() {
     assert!(Repository::clone_from(&git, &url, &dir.path().join("clone"), |_| {}, None).is_err());
     assert!(!marker.exists());
 }
+
+#[test]
+fn starts_from_a_bundle_and_fetches_only_whats_newer() {
+    if git().version() < bonsai_git::CLONE_BUNDLE_URI_SINCE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = source(dir.path());
+    let bundle = dir.path().join("old.bundle");
+    // A bundle needs a ref: history up to five commits ago.
+    run(&source, &["branch", "old", "main~5"]);
+    run(
+        &source,
+        &["bundle", "create", bundle.to_str().unwrap(), "old"],
+    );
+    run(&source, &["branch", "-D", "old"]);
+    let url = format!("file://{}", source.display());
+    let repository = Repository::clone_with(
+        &git(),
+        &url,
+        &dir.path().join("clone"),
+        CloneOptions {
+            start_from: Some(bundle.to_string_lossy().into_owned()),
+            // Git can't make a shallow clone from a bundle: left out.
+            shallow: true,
+            ..CloneOptions::default()
+        },
+        |_| {},
+        None,
+    )
+    .unwrap();
+    assert!(!repository.is_shallow().unwrap());
+    assert!(repository.root().join("file19.txt").exists());
+    assert_eq!(bonsai_git::bundle_start_problem(&bundle), None);
+    // Git used the bundle; its refs go.
+    assert!(repository.forget_clone_bundle());
+    let refs = git()
+        .run(
+            &git()
+                .command(["for-each-ref", "refs/bundles/"])
+                .cwd(repository.root()),
+        )
+        .unwrap();
+    assert_eq!(refs.stdout_lossy(), "");
+
+    // A bundle Git can't read: the clone still works, from the server.
+    let repository = Repository::clone_with(
+        &git(),
+        &url,
+        &dir.path().join("without"),
+        CloneOptions {
+            start_from: Some(
+                dir.path()
+                    .join("missing.bundle")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..CloneOptions::default()
+        },
+        |_| {},
+        None,
+    )
+    .unwrap();
+    assert!(repository.root().join("file19.txt").exists());
+    assert!(!repository.forget_clone_bundle());
+}
+
+#[test]
+fn says_why_a_clone_cant_start_from_a_bundle() {
+    use bonsai_git::bundle_start_problem;
+    let dir = tempfile::tempdir().unwrap();
+    let source = source(dir.path());
+    let file = |name: &str| dir.path().join(name);
+    // Only HEAD: Git starts from branches.
+    run(
+        &source,
+        &[
+            "bundle",
+            "create",
+            file("head.bundle").to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    assert_eq!(
+        bundle_start_problem(&file("head.bundle")),
+        Some("This bundle has no branches to start from.")
+    );
+    // Only what's after an earlier commit.
+    run(
+        &source,
+        &[
+            "bundle",
+            "create",
+            file("recent.bundle").to_str().unwrap(),
+            "main~3..main",
+        ],
+    );
+    assert!(
+        bundle_start_problem(&file("recent.bundle"))
+            .unwrap()
+            .contains("only adds to earlier history")
+    );
+    // Without file contents.
+    let filtered = file("filtered.bundle");
+    run(
+        &source,
+        &[
+            "bundle",
+            "create",
+            filtered.to_str().unwrap(),
+            "--filter=blob:none",
+            "main",
+        ],
+    );
+    if std::fs::read(&filtered).is_ok_and(|bytes| bytes.starts_with(b"# v3")) {
+        assert!(
+            bundle_start_problem(&filtered)
+                .unwrap()
+                .contains("leaves out file contents")
+        );
+    }
+    // Many branches: a header over a megabyte.
+    let mut input = String::new();
+    for i in 0..15_000 {
+        input += "create refs/heads/topic/a-rather-long-branch-name-";
+        input += &i.to_string();
+        input += " main
+";
+    }
+    git()
+        .run(
+            &git()
+                .command(["update-ref", "--stdin"])
+                .cwd(&source)
+                .stdin(input.into_bytes()),
+        )
+        .unwrap();
+    run(
+        &source,
+        &[
+            "bundle",
+            "create",
+            file("big.bundle").to_str().unwrap(),
+            "--branches",
+        ],
+    );
+    assert_eq!(bundle_start_problem(&file("big.bundle")), None);
+    std::fs::write(file("notes.txt"), "not a bundle\n").unwrap();
+    assert_eq!(
+        bundle_start_problem(&file("notes.txt")),
+        Some("This file isn't a Git bundle.")
+    );
+    assert_eq!(
+        bundle_start_problem(&file("missing.bundle")),
+        Some("Bonsai can't read this file.")
+    );
+    run(
+        &source,
+        &[
+            "bundle",
+            "create",
+            file("all.bundle").to_str().unwrap(),
+            "--all",
+        ],
+    );
+    assert_eq!(bundle_start_problem(&file("all.bundle")), None);
+}

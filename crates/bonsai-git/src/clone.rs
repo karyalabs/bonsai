@@ -108,7 +108,80 @@ pub struct CloneOptions {
     /// Only the checked-out branch's history and remote branch
     /// (`--single-branch`).
     pub single_branch: bool,
+    /// A `.bundle` file, by its absolute path, to read history from first
+    /// (`--bundle-uri`, Git 2.38 and later): only what's newer comes from
+    /// the server. Git can't then make a shallow clone. If Git can't read
+    /// it, the clone downloads everything: see
+    /// [`Repository::forget_clone_bundle`].
+    pub start_from: Option<String>,
 }
+
+/// Why a clone can't start from the bundle file at `path`, or `None` when
+/// it can: Git uses a bundle's branches (`refs/heads/*`) to start from,
+/// and only one that holds whole history (no prerequisite commits).
+#[must_use]
+pub fn bundle_start_problem(path: &Path) -> Option<&'static str> {
+    use std::io::{BufRead as _, Read as _};
+    const NOT_A_BUNDLE: &str = "This file isn't a Git bundle.";
+    const MAX_LINE: u64 = 64 * 1024;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Some("Bonsai can't read this file.");
+    };
+    // The header is text up to a blank line, a line per ref (so long for
+    // a big repository); the pack follows.
+    let mut header = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut first = true;
+    let mut branches = 0;
+    loop {
+        line.clear();
+        match (&mut header).take(MAX_LINE).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return Some(NOT_A_BUNDLE),
+            // A line this long is no header line.
+            Ok(_) if line.last() != Some(&b'\n') => return Some(NOT_A_BUNDLE),
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end_matches('\n');
+        if std::mem::take(&mut first) {
+            if !matches!(text, "# v2 git bundle" | "# v3 git bundle") {
+                return Some(NOT_A_BUNDLE);
+            }
+            continue;
+        }
+        if text.is_empty() {
+            break;
+        }
+        // Version 3 capabilities: a bundle without file contents needs a
+        // partial clone, and Git refuses any it doesn't know.
+        if let Some(capability) = text.strip_prefix('@') {
+            if capability.starts_with("filter=") {
+                return Some(
+                    "This bundle leaves out file contents, so a clone can't start from it.",
+                );
+            }
+            if !capability.starts_with("object-format=") {
+                return Some(NOT_A_BUNDLE);
+            }
+            continue;
+        }
+        if text.starts_with('-') {
+            return Some(
+                "This bundle only adds to earlier history, so a clone can't start from it.",
+            );
+        }
+        if text
+            .split_once(' ')
+            .is_some_and(|(_, name)| name.starts_with("refs/heads/"))
+        {
+            branches += 1;
+        }
+    }
+    (branches == 0).then_some("This bundle has no branches to start from.")
+}
+
+/// The first Git with `clone --bundle-uri`.
+pub const CLONE_BUNDLE_URI_SINCE: crate::GitVersion = crate::GitVersion::new(2, 38, 0);
 
 impl CloneOptions {
     fn args(&self) -> Vec<String> {
@@ -119,7 +192,11 @@ impl CloneOptions {
         if self.single_branch {
             args.push("--single-branch".to_owned());
         }
-        if self.shallow {
+        if let Some(bundle) = &self.start_from {
+            args.push(format!("--bundle-uri={bundle}"));
+        }
+        // Git refuses a shallow clone from a bundle.
+        if self.shallow && self.start_from.is_none() {
             args.push("--depth=1".to_owned());
             if !self.single_branch {
                 // Shallow clones fetch one branch unless told otherwise, and
@@ -132,7 +209,7 @@ impl CloneOptions {
         }
         if self.submodules {
             args.push("--recurse-submodules".to_owned());
-            if self.shallow {
+            if self.shallow && self.start_from.is_none() {
                 args.push("--shallow-submodules".to_owned());
             }
         }
@@ -292,6 +369,7 @@ impl Repository {
             CloneOptions {
                 shallow: false,
                 files_on_demand: false,
+                start_from: None,
                 ..options
             }
         } else {
@@ -344,6 +422,37 @@ impl Repository {
                 Err(error)
             }
         }
+    }
+
+    /// After a clone that started from a bundle: deletes the refs Git
+    /// keeps for the bundle's branches (`refs/bundles/*`), which nothing
+    /// else uses, and says whether there were any, that is, whether Git
+    /// could use the bundle.
+    #[must_use]
+    pub fn forget_clone_bundle(&self) -> bool {
+        let git = self.git();
+        let Ok(output) = git.run(
+            &git.command(["for-each-ref", "--format=%(refname)", "refs/bundles/"])
+                .cwd(self.root()),
+        ) else {
+            return false;
+        };
+        let refs = output.stdout_lossy();
+        let mut input = String::new();
+        for name in refs.lines().filter(|line| !line.is_empty()) {
+            input.push_str("delete ");
+            input.push_str(name);
+            input.push('\n');
+        }
+        if input.is_empty() {
+            return false;
+        }
+        let _ = git.run(
+            &git.command(["update-ref", "--stdin"])
+                .cwd(self.root())
+                .stdin(input.into_bytes()),
+        );
+        true
     }
 
     /// Whether this is a partial clone that downloads file contents as
