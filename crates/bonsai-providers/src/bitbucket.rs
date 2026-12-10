@@ -542,17 +542,123 @@ impl<C: HttpClient> Bitbucket<C> {
     /// The pipeline with this build number, from the latest 100: steps and
     /// stopping take its UUID.
     async fn pipeline(&self, token: &str, full_name: &str, number: u64) -> Result<Pipeline> {
+        self.latest_pipelines(token, full_name)
+            .await?
+            .into_iter()
+            .find(|p| p.build_number == number)
+            .ok_or(Error::NotFound)
+    }
+
+    /// The latest 100 pipelines, newest first.
+    async fn latest_pipelines(&self, token: &str, full_name: &str) -> Result<Vec<Pipeline>> {
         let url = format!(
             "{}/pipelines/?sort=-created_on&pagelen=100",
             repo_url(full_name)?
         );
         let response = self.send(Request::get(url), Some(token)).await?;
         let page: Values<Pipeline> = parse(&response.body)?;
-        page.values
-            .into_iter()
-            .find(|p| p.build_number == number)
-            .ok_or(Error::NotFound)
+        Ok(page.values)
     }
+
+    /// Starts `pipeline` again: the same pipeline on the same commit,
+    /// since Bitbucket can't run only some steps again from the API.
+    async fn start_again(&self, token: &str, full_name: &str, pipeline: &Pipeline) -> Result<()> {
+        self.send(
+            Request::post(
+                format!("{}/pipelines/", repo_url(full_name)?),
+                json!({ "target": pipeline.target }).to_string(),
+            )
+            .header("Content-Type", "application/json"),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Starts the failed pipelines among commit `sha`'s checks again,
+    /// those that are `whose`: each is looked up first, and only one
+    /// that ran on that very commit, for `whose`, and that nobody
+    /// started by hand is started. A status only says a number; this
+    /// makes sure of what that number is before running it.
+    async fn rerun_failed_pipelines(
+        &self,
+        token: &str,
+        full_name: &str,
+        sha: &str,
+        number: Option<u64>,
+    ) -> Result<usize> {
+        let checks = self.checks(token, full_name, sha).await?;
+        let failed = crate::types::failed_runs(&checks);
+        let whose = if number.is_some() {
+            " of this pull request"
+        } else {
+            ""
+        };
+        if failed.is_empty() {
+            return Err(crate::types::no_failed_runs(self, whose));
+        }
+        let source = match number {
+            Some(number) => {
+                let url = format!("{}/pullrequests/{number}", repo_url(full_name)?);
+                let response = self.send(Request::get(url), Some(token)).await?;
+                let pull: PullSource = parse(&response.body)?;
+                pull.source.branch.map_or_default(|branch| branch.name)
+            }
+            None => String::new(),
+        };
+        let of = match number {
+            Some(number) => PipelinesOf::Pull {
+                number,
+                source: &source,
+            },
+            None => PipelinesOf::Commit,
+        };
+        let pipelines = self.latest_pipelines(token, full_name).await?;
+        let again: Vec<&Pipeline> = failed
+            .iter()
+            .filter_map(|number| pipelines.iter().find(|p| p.build_number == *number))
+            .filter(|p| p.is_of_commit(sha) && p.is_for(&of) && !p.by_hand())
+            .collect();
+        if again.is_empty() {
+            return Err(crate::types::no_failed_runs(self, whose));
+        }
+        let mut results = Vec::with_capacity(again.len());
+        for pipeline in again {
+            results.push(self.start_again(token, full_name, pipeline).await);
+        }
+        crate::types::started_of(results)
+    }
+}
+
+/// The build number of the pipeline a build status links to, when it is
+/// one of Bitbucket Pipelines' in repository `full_name`:
+/// `…/{full_name}/addon/pipelines/home#!/results/42`, or
+/// `…/{full_name}/pipelines/results/42`. Another service's status has
+/// none, and neither has a link to another repository's pipeline, whose
+/// number would name some other pipeline here.
+fn pipeline_number(url: &str, full_name: &str) -> Option<u64> {
+    let rest = url
+        .strip_prefix("https://")?
+        .strip_prefix(HOST)?
+        .strip_prefix('/')?;
+    // Workspaces and repositories are named the same in any case.
+    let repository = rest.get(..full_name.len())?;
+    if !repository.eq_ignore_ascii_case(full_name) {
+        return None;
+    }
+    let rest = rest[full_name.len()..].strip_prefix('/')?;
+    let number = rest
+        .strip_prefix("pipelines/results/")
+        .or_else(|| rest.strip_prefix("addon/pipelines/home#!/results/"))?;
+    number.split(['/', '?', '#']).next()?.parse().ok()
+}
+
+/// Whose failed pipelines are started again.
+enum PipelinesOf<'a> {
+    /// A commit's.
+    Commit,
+    /// A pull request's: the ones made for it, or for its source branch.
+    Pull { number: u64, source: &'a str },
 }
 
 /// A pipeline's or step's state: `PENDING`, `IN_PROGRESS`, or `COMPLETED`
@@ -601,6 +707,26 @@ struct Pipeline {
 
 #[derive(Deserialize)]
 struct PipelineTrigger {
+    #[serde(default)]
+    name: String,
+    /// `pipeline_trigger_push`, `pipeline_trigger_manual`, …
+    #[serde(rename = "type", default)]
+    kind: String,
+}
+
+/// The branch a pull request comes from.
+#[derive(Deserialize)]
+struct PullSource {
+    source: PullSourceEnd,
+}
+
+#[derive(Deserialize)]
+struct PullSourceEnd {
+    branch: Option<BranchName>,
+}
+
+#[derive(Deserialize)]
+struct BranchName {
     name: String,
 }
 
@@ -611,6 +737,54 @@ struct PipelineCreator {
 }
 
 impl Pipeline {
+    fn target_text(&self, pointer: &str) -> &str {
+        self.target
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    /// Whether somebody started it by hand, or it is a custom pipeline,
+    /// which only runs when asked for: starting one again would do
+    /// again whatever that person meant to do once (a deployment, say),
+    /// without the variables they gave it.
+    fn by_hand(&self) -> bool {
+        self.target_text("/selector/type") == "custom"
+            || self.trigger.as_ref().is_some_and(|trigger| {
+                trigger.kind == "pipeline_trigger_manual"
+                    || trigger.name.eq_ignore_ascii_case("manual")
+            })
+    }
+
+    /// Whether it ran on commit `sha`, which may be cut short.
+    fn is_of_commit(&self, sha: &str) -> bool {
+        let hash = self.target_text("/commit/hash");
+        !hash.is_empty() && !sha.is_empty() && (hash.starts_with(sha) || sha.starts_with(hash))
+    }
+
+    /// Whether it was made for `whose`: any pipeline is a commit's; a
+    /// pull request's are the ones for that pull request, and the ones
+    /// for the branch it comes from.
+    fn is_for(&self, whose: &PipelinesOf<'_>) -> bool {
+        match whose {
+            PipelinesOf::Commit => true,
+            PipelinesOf::Pull { number, source } => match self.target_text("/type") {
+                "pipeline_pullrequest_target" => {
+                    self.target
+                        .pointer("/pullrequest/id")
+                        .and_then(Value::as_u64)
+                        == Some(*number)
+                }
+                "pipeline_ref_target" => {
+                    self.target_text("/ref_type") == "branch"
+                        && !source.is_empty()
+                        && self.target_text("/ref_name") == *source
+                }
+                _ => false,
+            },
+        }
+    }
+
     fn into_run(self, full_name: &str) -> CiRun {
         let text = |pointer: &str| {
             self.target
@@ -1393,6 +1567,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 .values
                 .into_iter()
                 .map(|step| Check {
+                    run: None,
                     state: pipeline_state(&step.state),
                     url: Some(format!(
                         "https://{HOST}/{full_name}/pipelines/results/{id}/steps/{}",
@@ -1436,16 +1611,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let pipeline = self.pipeline(token, full_name, id).await?;
-            self.send(
-                Request::post(
-                    format!("{}/pipelines/", repo_url(full_name)?),
-                    json!({ "target": pipeline.target }).to_string(),
-                )
-                .header("Content-Type", "application/json"),
-                Some(token),
-            )
-            .await?;
-            Ok(())
+            self.start_again(token, full_name, &pipeline).await
         })
     }
 
@@ -1625,6 +1791,10 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 .values
                 .into_iter()
                 .map(|status| Check {
+                    run: status
+                        .url
+                        .as_deref()
+                        .and_then(|url| pipeline_number(url, full_name)),
                     job: None,
                     state: match status.state.as_str() {
                         "SUCCESSFUL" => CheckState::Success,
@@ -1637,6 +1807,41 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 })
                 .collect())
         })
+    }
+
+    fn can_rerun_checks(&self) -> bool {
+        true
+    }
+
+    /// Bitbucket starts a pipeline again whole, the steps that passed
+    /// too.
+    fn rerun_checks_label(&self) -> &'static str {
+        "Run Failed Pipelines Again"
+    }
+
+    /// The commit's failed pipelines, started again: Bitbucket has no
+    /// call for a commit's failed checks. Not a custom pipeline, nor one
+    /// somebody started by hand.
+    fn rerun_failed_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(self.rerun_failed_pipelines(token, full_name, sha, None))
+    }
+
+    /// The failed pipelines made for the pull request or for the branch
+    /// it comes from, on its head commit: another branch's pipeline on
+    /// the same commit isn't the pull request's to start.
+    fn rerun_failed_pull_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(self.rerun_failed_pipelines(token, full_name, sha, Some(number)))
     }
 
     fn can_request_reviewers(&self) -> bool {

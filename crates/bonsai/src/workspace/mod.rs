@@ -14,7 +14,7 @@ mod clone;
 mod conflict_forecast;
 mod duplicates;
 mod export_rules;
-mod fetch_all;
+pub(crate) mod fetch_all;
 mod file_picker;
 mod git_flow;
 pub mod learn_resolutions;
@@ -5379,10 +5379,24 @@ impl Workspace {
                 this.set_section(Section::Compare, cx);
                 cx.notify();
             }
-            HostedEvent::ShowCommit(sha) => {
+            HostedEvent::ShowCiRun { run, job, url } => {
+                this.set_section(Section::Runs, cx);
+                if let Some(runs) = this.runs_view() {
+                    runs.update(cx, |runs, cx| {
+                        runs.open_run(*run, job.clone(), url.clone(), cx);
+                    });
+                } else if let Some(url) = url {
+                    cx.open_url(url);
+                }
+                cx.notify();
+            }
+            HostedEvent::ShowCommit { sha, from } => {
                 if let Some(history) = this.tabs.get(this.active).map(|tab| tab.history.clone()) {
                     let oid = Oid::new(sha.clone());
-                    history.update(cx, |history, cx| history.reveal(&oid, cx));
+                    history.update(cx, |history, cx| match from {
+                        Some(from) => history.reveal_from(&oid, from.clone(), cx),
+                        None => history.reveal(&oid, cx),
+                    });
                     this.set_section(Section::History, cx);
                 }
             }

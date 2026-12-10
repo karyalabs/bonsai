@@ -44,6 +44,7 @@ mod line_comments;
 mod lines;
 mod links;
 mod list;
+mod local_head;
 mod menus;
 mod merge;
 mod merge_blockers;
@@ -58,7 +59,7 @@ mod unsent;
 pub(crate) mod watch;
 
 pub use actions::LeftoverBranch;
-pub use checks::Checks;
+pub use checks::{CheckTarget, Checks};
 pub(crate) use checks::{RERUN_AGAIN, check_color, check_icon, checks_summary};
 pub use commits::Commits;
 #[cfg(test)]
@@ -73,6 +74,7 @@ pub use files::{Files, FilesShort};
 pub use lines::{SuggestedChange, line_numbers, line_text, range_target};
 pub use links::{closing_issues, link_references, link_work_items, reference_in};
 pub use list::{Involves, matches_query};
+pub use local_head::{FetchPullHeads, LocalHead, PullFetchStall};
 pub use menus::{Candidates, Milestones};
 pub use merge::MergeKey;
 pub use merge_options::{MergeMessage, MergedHere};
@@ -122,8 +124,21 @@ pub enum HostedEvent {
     /// Open this folder (a worktree a pull request was checked out in) in
     /// a tab.
     OpenRepository(PathBuf),
-    /// Select this commit, which is in the local repository, in History.
-    ShowCommit(String),
+    /// Select this commit, which is in the local repository, in History:
+    /// `from` is a revision History walks from too, for a commit no
+    /// branch reaches (a pull request's head, kept at a hidden ref).
+    ShowCommit {
+        sha: String,
+        from: Option<String>,
+    },
+    /// Show this CI run in CI Runs, with the log of the job a check
+    /// names; `url` is the check's page on the host, for a run CI Runs
+    /// doesn't list.
+    ShowCiRun {
+        run: u64,
+        job: crate::runs_view::JobPick,
+        url: Option<String>,
+    },
     /// Show this issue of the same repository in Issues.
     ShowIssue(u64),
     /// Show `#number` from a comment: in whichever list holds it, or on
@@ -545,6 +560,9 @@ pub struct HostedView {
     /// Counts clicks on a pull request's commits, so only the newest one
     /// opens, and only while its pull request's commits are still shown.
     opening_commit: u64,
+    /// The pull requests' heads in the local repository, and what was
+    /// made from them.
+    local: local_head::LocalHeads,
     /// Each pull request's CI checks, by number, loaded with its comments.
     checks: std::collections::HashMap<u64, Checks>,
     /// Why the checks shown for a pull request couldn't be read again,
@@ -997,6 +1015,7 @@ impl HostedView {
             code_owners_for: None,
             owners_wanted: None,
             opening_commit: 0,
+            local: local_head::LocalHeads::default(),
             checks: std::collections::HashMap::new(),
             checks_stale: std::collections::HashMap::new(),
             thread_retries: fresh::Retries::default(),
@@ -1266,6 +1285,9 @@ impl HostedView {
             self.line_comments.clear();
             self.thread_index.get_mut().clear();
             self.file_facts.clear();
+            // The heads fetched, and the diffs made from them, are the
+            // old repository's pull requests'.
+            self.forget_local_heads();
             // Another repository has its own, and another account may
             // see others; a read still out for the old one is dropped.
             self.forget_code_owners();

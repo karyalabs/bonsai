@@ -607,6 +607,44 @@ impl<C: HttpClient> GitHub<C> {
         ))
     }
 
+    /// The repository's page on the web, which the pages of its Actions
+    /// runs are under.
+    fn repo_home(&self, full_name: &str) -> String {
+        format!("{}/{full_name}", self.web())
+    }
+
+    /// Every check run on a commit, `first` being the first page read:
+    /// a matrix build can have more than a page holds, so the rest are
+    /// read too, as long as pages bring more. `sha` is percent-encoded.
+    async fn all_check_runs(
+        &self,
+        token: &str,
+        repo: &str,
+        sha: &str,
+        first: CheckRuns,
+    ) -> Result<Vec<CheckRun>> {
+        let total = first.total_count;
+        let mut runs = first.check_runs;
+        let mut page = 1;
+        while runs.len() < total && runs.len() == page * 100 && page < MAX_PAGES {
+            page += 1;
+            let response = self
+                .send(
+                    Request::get(format!(
+                        "{repo}/commits/{sha}/check-runs?per_page=100&page={page}"
+                    )),
+                    Some(token),
+                )
+                .await?;
+            let more: CheckRuns = self.parse(&response.body)?;
+            if more.check_runs.is_empty() {
+                break;
+            }
+            runs.extend(more.check_runs);
+        }
+        Ok(runs)
+    }
+
     fn repo_url(&self, full_name: &str) -> Result<String> {
         let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
         Ok(format!(
@@ -1945,15 +1983,20 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     Some(token),
                 ),
             );
-            let runs: CheckRuns = self.parse(&runs?.body)?;
+            let first: CheckRuns = self.parse(&runs?.body)?;
+            let runs = self.all_check_runs(token, &repo, &sha, first).await?;
+            let home = self.repo_home(full_name);
             let mut checks: Vec<Check> = runs
-                .check_runs
                 .into_iter()
-                .map(|run| Check {
-                    job: None,
-                    state: run_state(&run.status, run.conclusion.as_deref()),
-                    name: run.name,
-                    url: run.html_url,
+                .map(|run| {
+                    let (actions_run, job) = actions_run_and_job(&run, &home).unzip();
+                    Check {
+                        run: actions_run,
+                        job: job.flatten(),
+                        state: run_state(&run.status, run.conclusion.as_deref()),
+                        name: run.name,
+                        url: run.html_url,
+                    }
                 })
                 .collect();
             let statuses = match statuses {
@@ -1969,6 +2012,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                         continue;
                     }
                     checks.push(Check {
+                        run: None,
                         job: None,
                         state: status_state(&status.state),
                         name: status.context,
@@ -2001,12 +2045,17 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 percent_encode(sha)
             );
             let response = self.send(Request::get(url), Some(token)).await?;
-            let runs: CheckRuns = self.parse(&response.body)?;
+            let first: CheckRuns = self.parse(&response.body)?;
+            // Every page: a failed job of a large matrix may be past the
+            // first hundred.
+            let runs = self
+                .all_check_runs(token, &repo, &percent_encode(sha), first)
+                .await?;
+            let home = self.repo_home(full_name);
             let mut ids: Vec<u64> = runs
-                .check_runs
                 .iter()
                 .filter(|run| failed(run))
-                .filter_map(actions_run_id)
+                .filter_map(|run| actions_run_id(run, &home))
                 .collect();
             ids.sort_unstable();
             ids.dedup();
@@ -2015,14 +2064,19 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     "None of the failed checks are GitHub Actions runs.".into(),
                 ));
             }
+            // Each is tried, whatever came of the one before.
+            let mut results = Vec::with_capacity(ids.len());
             for id in &ids {
-                self.send(
-                    Request::post(format!("{repo}/actions/runs/{id}/rerun-failed-jobs"), ""),
-                    Some(token),
-                )
-                .await?;
+                results.push(
+                    self.send(
+                        Request::post(format!("{repo}/actions/runs/{id}/rerun-failed-jobs"), ""),
+                        Some(token),
+                    )
+                    .await
+                    .map(|_| ()),
+                );
             }
-            Ok(ids.len())
+            crate::types::started_of(results)
         })
     }
 
@@ -2158,6 +2212,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 .jobs
                 .into_iter()
                 .map(|job| Check {
+                    run: None,
                     state: run_state(&job.status, job.conclusion.as_deref()),
                     name: job.name,
                     url: job.html_url,
@@ -4042,6 +4097,9 @@ fn status_state(state: &str) -> CheckState {
 
 #[derive(Deserialize)]
 struct CheckRuns {
+    /// How many there are, on every page.
+    #[serde(default)]
+    total_count: usize,
     check_runs: Vec<CheckRun>,
 }
 
@@ -4056,14 +4114,39 @@ struct CheckRun {
 }
 
 /// The GitHub Actions workflow run a check run belongs to, from its link:
-/// `…/actions/runs/{id}/job/{job}`. Checks from other apps have none.
-fn actions_run_id(run: &CheckRun) -> Option<u64> {
+/// `{home}/actions/runs/{id}/job/{job}`, `home` being the repository's
+/// page on the web. Checks from other apps have none.
+fn actions_run_id(run: &CheckRun, home: &str) -> Option<u64> {
+    actions_run_and_job(run, home).map(|(id, _)| id)
+}
+
+/// What follows `home`, the repository's page, in `url`: `None` for a
+/// link to anywhere else, another repository's page included. The
+/// host's and the repository's names are the same in any case.
+fn under_home<'a>(url: &'a str, home: &str) -> Option<&'a str> {
+    let start = url.get(..home.len())?;
+    start.eq_ignore_ascii_case(home).then(|| &url[home.len()..])
+}
+
+/// [`actions_run_id`], and the run's job the check run is, which the
+/// link names too: its log is read by that id.
+fn actions_run_and_job(run: &CheckRun, home: &str) -> Option<(u64, Option<String>)> {
     [run.details_url.as_deref(), run.html_url.as_deref()]
         .into_iter()
         .flatten()
         .find_map(|url| {
-            let (_, rest) = url.split_once("/actions/runs/")?;
-            rest.split(['/', '?', '#']).next()?.parse().ok()
+            // Only this repository's own pages: another service's link,
+            // or another repository's, may read alike, and its number
+            // would name some other run here.
+            let rest = under_home(url, home)?.strip_prefix("/actions/runs/")?;
+            let mut parts = rest.split(['/', '?', '#']);
+            let id = parts.next()?.parse().ok()?;
+            let job = (parts.next() == Some("job"))
+                .then(|| parts.next())
+                .flatten()
+                .filter(|job| !job.is_empty() && job.bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_owned);
+            Some((id, job))
         })
 }
 

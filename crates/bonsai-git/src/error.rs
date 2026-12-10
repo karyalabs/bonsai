@@ -23,6 +23,11 @@ pub enum Error {
     Cancelled,
     #[error("Git stopped after {} seconds without finishing.", .0.as_secs())]
     TimedOut(std::time::Duration),
+    /// A command told to stop past so much output
+    /// ([`crate::GitCommand::stdout_limit`]) wrote more than that many
+    /// bytes.
+    #[error("Git wrote more than {0} bytes, which is more than Bonsai reads here.")]
+    TooMuchOutput(usize),
     #[error("{} is not a Git repository.", .0.display())]
     NotARepository(PathBuf),
     /// Git refuses to work in a repository another account owns.

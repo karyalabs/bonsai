@@ -21,7 +21,7 @@ use super::{
     Availability, DetailSection, HostedEvent, HostedView,
     detail::DetailRow,
     fresh, line_text,
-    lines::{FILE_CHUNK, FileFacts, PATCH_LINES, comment_rows, part_of},
+    lines::{FILE_CHUNK, FileFacts, part_of},
     parse_time,
     rows::{Row, focused_of, hash_of},
 };
@@ -126,6 +126,8 @@ impl HostedView {
     /// its viewed files and your last review; and its line comments,
     /// with the conversation as well (see [`Self::load_threads`]).
     pub(super) fn load_files(&mut self, cx: &mut Context<Self>) {
+        // Its commits are brought here, quietly, whichever tab shows.
+        self.fetch_local_head(cx);
         let Some(item) = self.selected() else {
             return;
         };
@@ -247,6 +249,9 @@ impl HostedView {
                     Err(error) => Files::Failed(error.to_string().into()),
                 };
                 this.set_files(number, files);
+                // Files the host sent no diff for get one made here,
+                // when the pull request's commits are.
+                this.patch_new_files(number, cx);
                 if read {
                     this.reanchor_drafts(number, cx);
                 }
@@ -429,6 +434,22 @@ impl HostedView {
     /// Compare would show everything since the two split, not what changed
     /// since the review.
     fn load_since_review(
+        &mut self,
+        number: u64,
+        reviewed: Option<String>,
+        head: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // Kept, to look again once the pull request's commits have been
+        // fetched: before, only a pull request that had been checked out
+        // could be compared.
+        self.keep_reviewed(number, reviewed.as_ref());
+        self.find_since_review(number, reviewed, head, cx);
+    }
+
+    /// [`Self::load_since_review`], with the commits as they are here
+    /// now.
+    pub(super) fn find_since_review(
         &mut self,
         number: u64,
         reviewed: Option<String>,
@@ -723,13 +744,8 @@ impl HostedView {
         let comment_at = |found: &dyn Fn(&LineComment) -> bool| {
             let comment = self.line_comments(number).iter().find(|c| found(c))?;
             let i = file_at(&comment.path)?;
-            let on_file: Vec<&LineComment> = self
-                .line_comments(number)
-                .iter()
-                .filter(|c| c.path == comment.path)
-                .collect();
-            let at = on_file.iter().position(|c| std::ptr::eq(*c, comment))?;
-            let row = comment_rows(files[i].patch.as_deref()?, &facts[i].numbers, &on_file)[at];
+            files[i].patch.as_ref()?;
+            let row = facts[i].comment_row(comment);
             Some((i, part_of(row, parts[i])))
         };
         if let Some(composer) = &self.line_composer {
@@ -945,12 +961,14 @@ impl HostedView {
             .iter()
             .filter(|comment| comment.path == file.path)
             .collect();
-        // Where each comment shows is worked out over the whole diff, so
-        // that every part agrees and each comment shows once.
-        let placed = file.patch.as_deref().map_or_else(
-            || vec![None; comments.len()],
-            |patch| comment_rows(patch, &facts.numbers, &comments),
-        );
+        // Where each comment shows is looked up in the file's facts,
+        // worked out once over the whole diff, so that every part agrees
+        // and each comment shows once.
+        let placed = if file.patch.is_some() {
+            facts.comment_rows(&comments)
+        } else {
+            vec![None; comments.len()]
+        };
         let body = match &file.patch {
             Some(patch) => {
                 let mut lines = div()
@@ -960,18 +978,9 @@ impl HostedView {
                     .when(last, |lines| lines.pb(px(4.)))
                     .font_family(theme.fonts.mono.clone())
                     .text_xs();
-                let total = facts.lines;
-                let numbers = facts.numbers.iter().copied();
                 let picked = this.selected_rows(number, &file.path);
-                // Only this part's lines are walked.
-                let rows = patch
-                    .lines()
-                    .zip(numbers)
-                    .take(PATCH_LINES)
-                    .enumerate()
-                    .skip(drawn.start)
-                    .take_while(|(row, _)| *row < drawn.end);
-                for (row, (line, (old, new))) in rows {
+                // Only this part's lines are read, from where they start.
+                for (row, line, (old, new)) in facts.rows(patch, drawn.clone()) {
                     // Hunk headers read as noise: like History's diff,
                     // a hairline between hunks stands in for them.
                     if line.starts_with("@@") {
@@ -1065,26 +1074,16 @@ impl HostedView {
                         lines = lines.children(Self::render_line_composer(view, &theme, cx));
                     }
                 }
-                if total > PATCH_LINES && last {
-                    lines = lines.child(
-                        div()
-                            .px(px(10.))
-                            .py(px(4.))
-                            .text_color(c.muted_foreground)
-                            .child(format!(
-                                "{} more lines. Open in Browser to see them.",
-                                total - PATCH_LINES
-                            )),
-                    );
-                }
                 lines.into_any_element()
             }
             None => div()
+                .id(SharedString::from(format!("hosted.file.{i}.no-diff")))
+                .debug_selector(|| format!("hosted.file.{i}.no-diff"))
                 .px(px(10.))
                 .py(px(6.))
                 .text_xs()
                 .text_color(c.muted_foreground)
-                .child("No diff here. Open in Browser to see this file.")
+                .child(this.no_diff_note(number, &file.path))
                 .into_any_element(),
         };
         let unplaced: Vec<&LineComment> = comments

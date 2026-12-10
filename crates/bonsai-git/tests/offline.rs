@@ -3,10 +3,13 @@ use std::path::{Path, PathBuf};
 use bonsai_git::{Git, OfflineLfs, OfflinePlan, OfflineScope, Repository};
 
 /// Git that may clone from a local folder, which Git refuses for
-/// submodules by default since 2.38.
+/// submodules by default since 2.38. Not the machine's own settings:
+/// Git LFS's filters set up there for everyone, as some images do,
+/// would fill in or keep placeholders the tests count.
 fn git() -> Git {
     Git::locate(None)
         .expect("git is installed")
+        .with_env("GIT_CONFIG_NOSYSTEM", "1")
         .with_env("GIT_CONFIG_COUNT", "1")
         .with_env("GIT_CONFIG_KEY_0", "protocol.file.allow")
         .with_env("GIT_CONFIG_VALUE_0", "always")

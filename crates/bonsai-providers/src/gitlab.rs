@@ -1780,15 +1780,23 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 self.project_url(full_name),
                 percent_encode(sha)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let statuses: Vec<CommitStatus> = self.parse(&response.body)?;
+            // Every page: a pipeline of many jobs has more statuses
+            // than one holds.
+            let mut statuses: Vec<CommitStatus> = Vec::new();
+            for page in self.pages(token, url).await? {
+                statuses.extend(self.parse::<Vec<CommitStatus>>(&page.body)?);
+            }
             Ok(statuses
                 .into_iter()
-                .map(|status| Check {
-                    job: None,
-                    state: status_state(&status.status),
-                    name: status.name,
-                    url: status.target_url,
+                .map(|status| {
+                    let job = status.job();
+                    Check {
+                        run: job.as_ref().and(status.pipeline_id),
+                        job,
+                        state: status_state(&status.status),
+                        name: status.name,
+                        url: status.target_url,
+                    }
                 })
                 .collect())
         })
@@ -2051,6 +2059,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
             Ok(jobs
                 .into_iter()
                 .map(|job| Check {
+                    run: None,
                     state: status_state(&job.status),
                     name: job.name,
                     url: job.web_url,
@@ -3583,9 +3592,32 @@ fn status_state(status: &str) -> CheckState {
 
 #[derive(Deserialize)]
 struct CommitStatus {
+    #[serde(default)]
+    id: Option<u64>,
     name: String,
     status: String,
     target_url: Option<String>,
+    #[serde(default)]
+    pipeline_id: Option<u64>,
+}
+
+impl CommitStatus {
+    /// The pipeline job this status is, by id, when it is one: a job has
+    /// no link of its own, or one to its own page. A status another
+    /// service posted links elsewhere, and is no job whose log can be
+    /// read.
+    fn job(&self) -> Option<String> {
+        let id = self.id?;
+        self.pipeline_id?;
+        let own = match self.target_url.as_deref().filter(|url| !url.is_empty()) {
+            None => true,
+            Some(url) => {
+                let path = url.split(['?', '#']).next().unwrap_or(url);
+                path.ends_with(&format!("/jobs/{id}")) || path.ends_with(&format!("/builds/{id}"))
+            }
+        };
+        own.then(|| id.to_string())
+    }
 }
 
 #[derive(Deserialize)]

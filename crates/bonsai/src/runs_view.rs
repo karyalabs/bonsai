@@ -154,7 +154,81 @@ pub enum RunsEvent {
     OpenFile(PathBuf, usize),
 }
 
+/// A job of a run to open the log of, as a check on a commit names it:
+/// by its id where the host says it, else by its page or its name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobPick {
+    pub id: Option<String>,
+    /// The check's name, which may hold the job's: Gitea's and Forgejo's
+    /// read `workflow / job (event)`.
+    pub name: String,
+    /// The check's page, which a job's own page may be.
+    pub url: Option<String>,
+}
+
+impl JobPick {
+    /// The id of the job of `jobs` this names, among the ones whose log
+    /// can be read. One that names a job none of them is opens no log:
+    /// another job's log under a check's name would mislead. Only a pick
+    /// that names nothing takes the first job that failed, as a run
+    /// opens.
+    fn of(&self, jobs: &[Check]) -> Option<String> {
+        let readable = || jobs.iter().filter(|job| job.job.is_some());
+        let page = |url: &str| -> String {
+            let url = url.split(['?', '#']).next().unwrap_or(url);
+            let path = url
+                .split_once("://")
+                .map_or(url, |(_, rest)| rest.find('/').map_or("", |at| &rest[at..]));
+            path.trim_end_matches('/').to_owned()
+        };
+        let by_id = self
+            .id
+            .as_ref()
+            .and_then(|id| readable().find(|job| job.job.as_ref() == Some(id)));
+        // Only a page one job alone has: Azure DevOps's jobs all link
+        // to their build's.
+        let by_page = || {
+            let wanted = page(self.url.as_deref()?);
+            let mut found = readable().filter(|job| {
+                !wanted.is_empty() && job.url.as_deref().map(page) == Some(wanted.clone())
+            });
+            let job = found.next()?;
+            found.next().is_none().then_some(job)
+        };
+        let by_name = || {
+            readable().find(|job| job.name == self.name).or_else(|| {
+                // `CI / lint (push)`: the job is the part after the
+                // workflow, before the event.
+                let (_, rest) = self.name.split_once(" / ")?;
+                let job_name = rest.rsplit_once(" (").map_or(rest, |(name, _)| name);
+                readable().find(|job| job.name == job_name)
+            })
+        };
+        let names_nothing = self.id.is_none() && self.url.is_none() && self.name.is_empty();
+        by_id
+            .or_else(by_page)
+            .or_else(by_name)
+            .or_else(|| {
+                names_nothing
+                    .then(|| readable().find(|job| job.state == CheckState::Failure))
+                    .flatten()
+            })
+            .and_then(|job| job.job.clone())
+    }
+}
+
+/// A run asked for from elsewhere, until it shows: see
+/// [`RunsView::open_run`].
+struct Wanted {
+    run: u64,
+    job: JobPick,
+    /// Its page on the host, opened when the run isn't among the ones
+    /// listed.
+    url: Option<String>,
+}
+
 pub struct RunsView {
+    wanted: Option<Wanted>,
     model: Entity<RepositoryModel>,
     env: HostedEnv,
     kind: Option<ProviderKind>,
@@ -283,6 +357,7 @@ impl RunsView {
             selected: None,
             list_keys: ListKeys::default(),
             jobs: None,
+            wanted: None,
             only_branch: false,
             active: false,
             notice: None,
@@ -521,6 +596,7 @@ impl RunsView {
                         this.stale = None;
                         this.runs = runs;
                         this.status = Status::Ready;
+                        this.settle_wanted(cx);
                         if this.selected().is_none() {
                             this.selected = this.runs.first().map(|run| run.id);
                         }
@@ -917,6 +993,83 @@ impl RunsView {
         cx.notify();
     }
 
+    /// Shows run `id` with the log of `job`, as a check elsewhere names
+    /// it: a pull request's check opens here. The runs are read again
+    /// when they don't hold it, on every branch; one they still don't
+    /// hold (older than the ones listed) opens at `url` on the host, and
+    /// a line says so.
+    pub fn open_run(&mut self, id: u64, job: JobPick, url: Option<String>, cx: &mut Context<Self>) {
+        let listed = self.runs.iter().any(|run| run.id == id);
+        self.wanted = Some(Wanted { run: id, job, url });
+        if listed {
+            self.settle_wanted(cx);
+            if self.jobs().is_some() {
+                self.open_wanted_job(cx);
+            } else {
+                self.load_jobs(cx);
+            }
+        } else {
+            // It may be on another branch than the one shown, or newer
+            // than the runs last read.
+            self.only_branch = false;
+            self.load(cx);
+        }
+        cx.notify();
+    }
+
+    /// Selects the run asked for once the runs read hold it; one they
+    /// don't hold opens on the host instead.
+    fn settle_wanted(&mut self, cx: &mut Context<Self>) {
+        let Some(wanted) = &self.wanted else {
+            return;
+        };
+        let id = wanted.run;
+        if self.runs.iter().any(|run| run.id == id) {
+            if self.selected != Some(id) {
+                self.list_keys.settled();
+                self.selected = Some(id);
+                self.notice = None;
+                self.approval_comment = None;
+            }
+            return;
+        }
+        let url = self.wanted.take().and_then(|wanted| wanted.url);
+        self.notice = Some((
+            false,
+            if url.is_some() {
+                "That run isn't among the latest runs listed here, so it opened in the browser."
+            } else {
+                "That run isn't among the latest runs listed here."
+            }
+            .into(),
+        ));
+        if let Some(url) = url {
+            cx.open_url(&url);
+        }
+    }
+
+    /// Opens the log of the job asked for with the selected run, now
+    /// that its jobs are read.
+    fn open_wanted_job(&mut self, cx: &mut Context<Self>) {
+        let Some(wanted) = self.wanted.take() else {
+            return;
+        };
+        if self.selected != Some(wanted.run) {
+            return;
+        }
+        self.auto_log = Some(wanted.run);
+        let Some(job) = self.jobs().and_then(|jobs| wanted.job.of(jobs)) else {
+            return;
+        };
+        let open = self
+            .log
+            .as_ref()
+            .is_some_and(|(run, open, _)| *run == wanted.run && *open == job);
+        if !open {
+            self.toggle_log(job, cx);
+        }
+    }
+
     fn load_jobs(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected else {
             self.jobs = None;
@@ -947,7 +1100,11 @@ impl RunsView {
                 if first {
                     this.auto_log = Some(id);
                 }
-                if first
+                // The job a check asked for, rather than the first that
+                // failed.
+                if this.jobs().is_some() && this.wanted.as_ref().is_some_and(|w| w.run == id) {
+                    this.open_wanted_job(cx);
+                } else if first
                     && this.log.as_ref().is_none_or(|(run, ..)| *run != id)
                     && let Some(job) = this.jobs().and_then(|jobs| {
                         jobs.iter()
@@ -2658,11 +2815,65 @@ impl Render for RunsView {
 mod tests {
     use bonsai_providers::{Check, CheckState, CiRun, PendingApproval};
 
-    use super::{DetailStale, job_row, run_label, trigger};
+    use super::{DetailStale, JobPick, job_row, run_label, trigger};
+
+    /// Before, a check whose job wasn't among the run's opened the log
+    /// of the first job that failed, under the check's name.
+    #[test]
+    fn a_check_opens_its_own_jobs_log_or_none() {
+        let job = |id: &str, name: &str, state: CheckState, url: &str| Check {
+            run: None,
+            name: name.into(),
+            state,
+            url: Some(url.into()),
+            job: Some(id.into()),
+        };
+        let jobs = [
+            job(
+                "21",
+                "core",
+                CheckState::Success,
+                "https://h/r/runs/42/job/21",
+            ),
+            job(
+                "22",
+                "lint",
+                CheckState::Failure,
+                "https://h/r/runs/42/job/22",
+            ),
+        ];
+        let pick = |id: Option<&str>, name: &str, url: Option<&str>| JobPick {
+            id: id.map(str::to_owned),
+            name: name.into(),
+            url: url.map(str::to_owned),
+        };
+        // By its id, then its page, then its name.
+        assert_eq!(pick(Some("21"), "x", None).of(&jobs).as_deref(), Some("21"));
+        assert_eq!(
+            pick(None, "x", Some("https://h/r/runs/42/job/21?pr=1"))
+                .of(&jobs)
+                .as_deref(),
+            Some("21")
+        );
+        assert_eq!(
+            pick(None, "CI / core (push)", None).of(&jobs).as_deref(),
+            Some("21")
+        );
+        // A job that isn't there: no log, not the failed job's.
+        assert_eq!(pick(Some("99"), "docs", None).of(&jobs), None);
+        assert_eq!(pick(None, "docs", None).of(&jobs), None);
+        assert_eq!(
+            pick(None, "", Some("https://h/r/runs/42/job/99")).of(&jobs),
+            None
+        );
+        // Nothing named: the first that failed, as a run opens.
+        assert_eq!(JobPick::default().of(&jobs).as_deref(), Some("22"));
+    }
 
     #[test]
     fn a_job_row_is_the_job_wherever_it_is() {
         let job = |id: Option<&str>, name: &str| Check {
+            run: None,
             name: name.into(),
             state: CheckState::Success,
             url: None,

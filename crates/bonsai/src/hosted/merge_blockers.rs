@@ -209,6 +209,9 @@ impl HostedView {
                         this.settled_elsewhere(number, readiness, cx);
                     }
                     this.readiness.insert(number, Readiness::Loaded(result));
+                    // A head that is only in a fork is fetched now
+                    // that the host has said where the fork is.
+                    this.readiness_loaded(number, cx);
                     this.follow_queue(number, error.as_ref(), cx);
                     cx.notify();
                     this.resume_check_out(number, cx);
@@ -934,6 +937,15 @@ pub(super) fn add_fork_worktree(
 }
 
 impl HeadBranch {
+    /// Where the branch is fetched from without adding a remote, and
+    /// its name there: the remote that has the fork, or the fork's URL.
+    pub(super) fn source(&self) -> (String, String) {
+        (
+            self.add_url.clone().unwrap_or_else(|| self.remote.clone()),
+            self.branch.clone(),
+        )
+    }
+
     /// The local branch's name.
     pub(super) fn local(&self) -> &str {
         &self.local

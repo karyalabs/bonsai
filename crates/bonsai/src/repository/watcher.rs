@@ -95,12 +95,18 @@ fn is_relevant(path: &Path, git_dir: &Path) -> bool {
         let Some(first) = first.to_str() else {
             return true;
         };
-        // Bonsai's own function-context attributes and local history
-        // change no snapshot.
+        // Bonsai's own function-context attributes, local history and
+        // pull requests' hidden heads change no snapshot: a pull
+        // request fetched as it is opened mustn't read the whole
+        // repository again.
         return !matches!(first, "objects" | "logs" | "lfs")
+            && first != bonsai_git::PULL_HEADS_FILE
             && !first.starts_with("bonsai-function-context.")
             && !first.starts_with(bonsai_git::SCRATCH_PREFIX)
             && !inside.starts_with(bonsai_git::HISTORY_REFS)
+            && !inside.starts_with(bonsai_git::PULL_REFS)
+            // The folder both are in, made with the first of either.
+            && inside != Path::new("refs/bonsai")
             && !is_test_run(inside);
     }
     true
@@ -161,5 +167,29 @@ mod tests {
             Path::new("/r/.git/bonsai-history-42.index"),
             git_dir
         ));
+    }
+
+    /// Before, a pull request's head fetched as it was opened read the
+    /// whole repository again.
+    #[test]
+    fn ignores_pull_requests_hidden_heads() {
+        let git_dir = Path::new("/r/.git");
+        for path in [
+            "/r/.git/refs/bonsai/pull/7/head",
+            "/r/.git/refs/bonsai/pull/7/base",
+            "/r/.git/refs/bonsai/pull/7",
+            "/r/.git/refs/bonsai/pull",
+            "/r/.git/refs/bonsai",
+            "/r/.git/bonsai-pull-heads",
+        ] {
+            assert!(!is_relevant(Path::new(path), git_dir), "{path}");
+        }
+        // Other refs still count, a branch named alike included.
+        assert!(is_relevant(
+            Path::new("/r/.git/refs/heads/bonsai/pull/7/head"),
+            git_dir
+        ));
+        assert!(is_relevant(Path::new("/r/.git/refs/pull/7/head"), git_dir));
+        assert!(is_relevant(Path::new("/r/.git/packed-refs"), git_dir));
     }
 }

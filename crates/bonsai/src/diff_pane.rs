@@ -1094,7 +1094,12 @@ impl DiffPane {
         let shown = oid.clone();
         self.rerun_task = Some(cx.spawn(async move |this, cx| {
             let result = provider.rerun_failed_checks(&api, &full_name, &sha).await;
-            let ok = result.is_ok();
+            // Some started and some didn't: the ones that did are read
+            // as they start, under what stopped the rest.
+            let ok = match &result {
+                Ok(_) => true,
+                Err(error) => error.runs_started() > 0,
+            };
             let _ = this.update(cx, |this, cx| {
                 this.rerunning = None;
                 if let Err(error) = result {
@@ -1123,6 +1128,18 @@ impl DiffPane {
             .as_ref()
             .filter(|(sha, _)| sha == oid.as_str())
             .map(|(_, error)| error)
+    }
+
+    /// What the button that starts failed checks again says on the
+    /// hosted remote: Bitbucket starts whole pipelines.
+    #[must_use]
+    pub fn rerun_checks_label(&self, cx: &gpui_kit::App) -> &'static str {
+        self.hosted
+            .as_ref()
+            .and_then(|env| crate::hosted::read_session(self.model.read(cx).snapshot(), env))
+            .map_or("Re-run Failed Jobs", |(_, _, provider)| {
+                provider.rerun_checks_label()
+            })
     }
 
     /// Whether the hosted remote can start failed checks again.
@@ -3841,7 +3858,7 @@ impl DiffPane {
                     .label(if rerunning {
                         "Starting…"
                     } else {
-                        "Re-run Failed Jobs"
+                        self.rerun_checks_label(cx)
                     })
                     .disabled(rerunning)
                     .on_click(cx.listener(move |this, _, _, cx| {

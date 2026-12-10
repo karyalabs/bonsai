@@ -58,6 +58,7 @@ mod partial;
 mod patch;
 mod path;
 mod pick_onto;
+mod pull_head;
 mod purge;
 mod range_diff;
 mod reach;
@@ -190,6 +191,10 @@ pub use only_here::{OnlyHere, UnpushedBranch, Upstream, WorktreeWork, is_local_u
 pub use partial::{BACKFILL_SINCE, MissingFiles};
 pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, partial_patch};
 pub use pick_onto::{PICK_ONTO_SINCE, PickedOnto, RebasedElsewhere};
+pub use pull_head::{
+    MOST_PULL_FETCH, MOST_PULL_HEADS, MOST_PULL_PATCH, PULL_HEADS_FILE, PULL_REFS, PullFetch,
+    PullFetched, PullLimits, PullPatch, PullStop, pull_base_ref, pull_head_ref,
+};
 pub use purge::{
     AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, HistoryScan, Identity, LFS_DETACHED,
     LfsCandidate, LfsHistoryScan, LfsMigrateReport, LfsMigrateStep, PurgeBlocker, PurgeReport,

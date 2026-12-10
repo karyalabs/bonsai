@@ -1079,6 +1079,7 @@ fn add_builds(checks: &mut Vec<Check>, home: &str, builds: Vec<Build>, sha: Opti
             continue;
         }
         checks.push(Check {
+            run: Some(build.id),
             state: build_state(&build.status, build.result.as_deref()),
             url: Some(build.web_url(home)),
             job: None,
@@ -1810,6 +1811,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                     continue;
                 }
                 checks.push(Check {
+                    run: None,
                     state: match status.state.as_deref() {
                         Some("succeeded") => CheckState::Success,
                         Some("failed" | "error") => CheckState::Failure,
@@ -1823,6 +1825,71 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             }
             checks.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(checks)
+        })
+    }
+
+    fn can_rerun_checks(&self) -> bool {
+        true
+    }
+
+    /// The failed builds on the commit, each retried: its failed jobs
+    /// run again in the same build.
+    fn rerun_failed_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let checks = self.checks(token, full_name, sha).await?;
+            crate::types::rerun_failed_runs(self, token, full_name, &checks).await
+        })
+    }
+
+    /// A pull request's builds run on its merge with the target branch,
+    /// which the head commit's checks don't hold. Only the pull
+    /// request's own are retried: the builds of its merge made for the
+    /// head it has now (an older iteration's are of code that is gone),
+    /// and builds of the head commit that were made for a pull request,
+    /// not the branch's own CI or one somebody queued.
+    fn rerun_failed_pull_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let merge = format!("refs/pull/{number}/merge");
+            let repo = self.repo_id(token, full_name).await?;
+            let on_merge = self
+                .builds_of(token, full_name, &repo, Some(&merge), 50)
+                .await?;
+            let on_head = self.builds_of(token, full_name, &repo, None, 50).await?;
+            // The latest of each pipeline, as the checks show them: the
+            // merge's first, newest first.
+            let mut latest: Vec<&Build> = Vec::new();
+            let on_head = on_head
+                .iter()
+                .filter(|build| build.source_version.as_deref() == Some(sha));
+            for build in on_merge.iter().chain(on_head) {
+                if !latest.iter().any(|seen| seen.name() == build.name()) {
+                    latest.push(build);
+                }
+            }
+            let mut again: Vec<u64> = latest
+                .into_iter()
+                .filter(|build| {
+                    build_state(&build.status, build.result.as_deref()) == CheckState::Failure
+                        && build.is_of_pull(number, sha)
+                })
+                .map(|build| build.id)
+                .collect();
+            again.sort_unstable();
+            if again.is_empty() {
+                return Err(crate::types::no_failed_runs(self, " of this pull request"));
+            }
+            crate::types::rerun_runs(self, token, full_name, &again).await
         })
     }
 
@@ -1893,6 +1960,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             Ok(jobs
                 .into_iter()
                 .map(|record| Check {
+                    run: None,
                     state: match record.state.as_deref() {
                         Some("completed") => match record.result.as_deref() {
                             Some("succeeded" | "succeededWithIssues") => CheckState::Success,
@@ -3224,6 +3292,31 @@ struct Build {
 }
 
 impl Build {
+    /// Whether it was made for pull request `number` as it is at head
+    /// commit `sha`. A build of the pull request's merge says which
+    /// head it merged (`pr.sourceSha`); one that doesn't say is taken
+    /// to be of the head it has now, being the latest of its pipeline.
+    /// A build of the head commit itself is the pull request's only
+    /// when a pull request is why it ran.
+    fn is_of_pull(&self, number: u64, sha: &str) -> bool {
+        let merge = format!("refs/pull/{number}/merge");
+        let for_pull = self.reason.as_deref() == Some("pullRequest");
+        if let Some(of) = self.trigger_info.get("pr.number")
+            && of.parse() != Ok(number)
+        {
+            return false;
+        }
+        match self.trigger_info.get("pr.sourceSha") {
+            Some(head) => {
+                (for_pull || self.source_branch.as_deref() == Some(&merge))
+                    && !head.is_empty()
+                    && head.eq_ignore_ascii_case(sha)
+            }
+            None if self.source_branch.as_deref() == Some(&merge) => true,
+            None => for_pull && self.source_version.as_deref() == Some(sha),
+        }
+    }
+
     fn name(&self) -> String {
         self.definition
             .as_ref()

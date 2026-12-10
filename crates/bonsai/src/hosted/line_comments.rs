@@ -64,6 +64,12 @@ impl HostedView {
         self.line_composer.as_ref()
     }
 
+    /// The lines the new line comment's box is open on.
+    #[must_use]
+    pub fn line_target(&self) -> Option<&LineTarget> {
+        self.line_target.as_ref().map(|(_, target)| target)
+    }
+
     /// Whether a box is open under a line of a diff, for a new comment
     /// or a reply.
     #[must_use]
@@ -104,15 +110,32 @@ impl HostedView {
         let Some(Files::Loaded(files)) = self.files(number) else {
             return;
         };
-        let Some(file) = files.iter().find(|f| f.path == path) else {
+        let Some(at) = files.iter().position(|f| f.path == path) else {
             return;
         };
+        let file = &files[at];
         let anchor = if self.can_comment_on_line_ranges() {
             anchor
         } else {
             head
         };
-        let Some((rows, target)) = range_target(file, anchor, head) else {
+        // From the file's facts, worked out once as its diff came, when
+        // they are of these files: no walk of a long diff per pick.
+        let facts = self
+            .file_facts
+            .get(&number)
+            .filter(|facts| facts.len() == files.len())
+            .map(|facts| &facts[at])
+            .filter(|facts| {
+                file.patch
+                    .as_deref()
+                    .is_some_and(|patch| facts.is_of(patch))
+            });
+        let picked = match facts {
+            Some(facts) => facts.range_target(file, anchor, head),
+            None => range_target(file, anchor, head),
+        };
+        let Some((rows, target)) = picked else {
             return;
         };
         // A held-back comment being moved takes the line picked.

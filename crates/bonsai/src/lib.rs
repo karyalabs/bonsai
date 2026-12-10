@@ -113,6 +113,8 @@ pub fn run() {
             },
             cx,
         );
+        // Pull requests' commits are fetched as they are opened.
+        cx.set_global(hosted::FetchPullHeads);
         cx.on_action(|_: &commands::Quit, cx| quit(cx));
         cx.on_action(|_: &commands::HideApp, cx| cx.hide());
         cx.on_action(|_: &commands::HideOtherApps, cx| cx.hide_other_apps());

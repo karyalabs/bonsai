@@ -28,7 +28,7 @@ use super::{
     detail::DetailRow,
     display::when,
     fresh,
-    lines::{FILE_CHUNK, capitalize, comment_lines_text, comment_rows, part_of},
+    lines::{FILE_CHUNK, capitalize, comment_lines_text, part_of},
     parse_time,
     rows::{Row, focused_of, hash_of},
 };
@@ -366,16 +366,15 @@ impl HostedView {
                             .is_viewed_at(&key, number, &root.path, &facts.mark)
                     })
                 });
-                let on_file: Vec<&LineComment> = comments
-                    .iter()
-                    .filter(|comment| comment.path == root.path)
-                    .collect();
-                // Also in a file that is one row of the pane.
+                // Also in a file that is one row of the pane. Looked up
+                // in the file's facts, which hold every line of its
+                // diff, so a thread far down a long one is reckoned in
+                // the part that draws it. Not from facts of another
+                // diff: one made here since they were worked out.
                 let placed = match (files[i].patch.as_deref(), facts) {
-                    (Some(patch), Some(facts)) if !viewed => on_file
-                        .iter()
-                        .position(|comment| std::ptr::eq(*comment, root))
-                        .and_then(|at| comment_rows(patch, &facts.numbers, &on_file)[at]),
+                    (Some(patch), Some(facts)) if !viewed && facts.is_of(patch) => {
+                        facts.comment_row(root)
+                    }
                     _ => None,
                 };
                 let part = if parts > 1 { part_of(placed, parts) } else { 0 };

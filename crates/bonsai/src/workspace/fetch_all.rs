@@ -55,6 +55,56 @@ pub fn unattended(git: &Git) -> Git {
         .with_env(format!("GIT_CONFIG_VALUE_{count}"), "never")
 }
 
+/// [`unattended`] Git for the repository at `root`, with SSH told not to
+/// ask either: for a fetch made on Bonsai's own account, such as of a
+/// pull request that was opened. The person's own SSH command
+/// (`GIT_SSH_COMMAND`, or `core.sshCommand`) is kept, and told not to
+/// ask too when it is OpenSSH's `ssh`. Another program (`GIT_SSH`, a
+/// wrapper, `plink`) is left as it is: it may still wait for a key to
+/// be touched or an agent to be answered, which nothing can tell from
+/// here, so whoever fetches with this must stop a fetch that stalls.
+#[must_use]
+pub fn unattended_for(git: &Git, root: &Path) -> Git {
+    let git = unattended(git);
+    let own = git.env_var("GIT_SSH_COMMAND").or_else(|| {
+        // `GIT_SSH` names a program, which takes no options here, and
+        // wins over the setting.
+        if git.env_var("GIT_SSH").is_some() {
+            return None;
+        }
+        git.run_unchecked(&git.command(["config", "core.sshCommand"]).cwd(root))
+            .ok()
+            .map(|output| output.stdout_lossy().trim().to_owned())
+    });
+    match own.as_deref().map(str::trim).filter(|own| !own.is_empty()) {
+        None if git.env_var("GIT_SSH").is_some() => git,
+        None => git.with_env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+        Some(own) => match batch_mode(own) {
+            Some(quiet) => git.with_env("GIT_SSH_COMMAND", quiet),
+            None => git,
+        },
+    }
+}
+
+/// The person's SSH command `own` with OpenSSH told never to ask (a
+/// password, a passphrase, whether to trust a host): `None` when it
+/// isn't plainly OpenSSH's `ssh`, whose options another program
+/// wouldn't know. Git hands the command to the shell with the host
+/// after it, so an option at its end is still an option.
+fn batch_mode(own: &str) -> Option<String> {
+    let program = own.split_whitespace().next()?;
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if !(name == "ssh" || name.eq_ignore_ascii_case("ssh.exe")) {
+        return None;
+    }
+    // Shell that goes on after the command would take the option for
+    // something else.
+    if own.contains(['|', ';', '&', '<', '>', '`', '$', '(', '\n']) {
+        return None;
+    }
+    Some(format!("{own} -o BatchMode=yes"))
+}
+
 /// `git` for this repository, with SSH told never to ask on the terminal
 /// (a host key or passphrase) unless the person chose their own SSH
 /// command, which would win over this.
@@ -314,6 +364,56 @@ mod tests {
             Some("credential.interactive")
         );
         assert_eq!(git.env_var("GIT_CONFIG_KEY_0").as_deref(), Some("a.b"));
+    }
+
+    /// Before, somebody with an SSH command of their own had it run as
+    /// it was by a fetch nobody watches: free to ask for a passphrase.
+    #[test]
+    fn a_persons_own_ssh_command_is_told_not_to_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        // Whatever the machine running this has set.
+        let plain = Git::locate(None)
+            .unwrap()
+            .with_env("GIT_SSH_COMMAND", "")
+            .with_env("GIT_SSH", "");
+        let command = |git: &Git| unattended_for(git, dir.path()).env_var("GIT_SSH_COMMAND");
+        assert_eq!(command(&plain).as_deref(), Some("ssh -o BatchMode=yes"));
+        // Their setting, kept, with the option at its end.
+        git(
+            dir.path(),
+            &[
+                "config",
+                "core.sshCommand",
+                "ssh -i ~/.ssh/work -F /dev/null",
+            ],
+        );
+        assert_eq!(
+            command(&plain).as_deref(),
+            Some("ssh -i ~/.ssh/work -F /dev/null -o BatchMode=yes")
+        );
+        // The environment's wins over the setting, as in Git.
+        let env = plain
+            .clone()
+            .with_env("GIT_SSH_COMMAND", "/usr/bin/ssh -p 2222");
+        assert_eq!(
+            command(&env).as_deref(),
+            Some("/usr/bin/ssh -p 2222 -o BatchMode=yes")
+        );
+        // A program that isn't OpenSSH's, or more shell than a command,
+        // is left as it is: its options aren't known.
+        for own in [
+            "plink.exe -batch",
+            "my-ssh-wrapper",
+            "ssh -i key; echo done",
+            "FOO=1 ssh",
+        ] {
+            git(dir.path(), &["config", "core.sshCommand", own]);
+            assert_eq!(command(&plain), None, "{own}");
+        }
+        // `GIT_SSH` names a program and wins over the setting.
+        let program = plain.clone().with_env("GIT_SSH", "/opt/bin/ssh-wrapper");
+        assert_eq!(command(&program), None);
     }
 
     fn git(cwd: &Path, args: &[&str]) -> String {

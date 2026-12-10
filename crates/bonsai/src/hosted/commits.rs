@@ -11,7 +11,7 @@ use gpui_kit::{
 
 use crate::ui::theme::UiTheme;
 
-use super::{DetailSection, HostedEvent, HostedView, display::when, fresh};
+use super::{DetailSection, HostedView, display::when, fresh};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Commits {
@@ -100,10 +100,18 @@ impl HostedView {
         self.opening_commit += 1;
         let opening = self.opening_commit;
         let selected = self.selected;
-        // Asking Git runs a process, so not on the main thread.
+        // Asking Git runs a process, so not on the main thread. A commit
+        // no branch reaches shows in History by way of the pull
+        // request's head, when that was fetched.
         let has = cx.background_spawn({
             let sha = commit.sha.clone();
-            async move { repository.has_commit(&sha) }
+            async move {
+                repository.has_commit(&sha).then(|| {
+                    selected.and_then(|number| {
+                        super::local_head::history_start(&repository, number, &sha)
+                    })
+                })
+            }
         });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let has = has.await;
@@ -114,10 +122,16 @@ impl HostedView {
                 {
                     return;
                 }
-                if has {
-                    cx.emit(HostedEvent::ShowCommit(commit.sha));
-                } else if let Some(url) = &commit.web_url {
-                    cx.open_url(url);
+                match has {
+                    Some(from) => this.show_commit(commit.sha, from, cx),
+                    // Its pull request is being fetched: it opens once
+                    // that is over, here if it came.
+                    None if selected.is_some_and(|number| this.wait_for_head(number, &commit)) => {}
+                    None => {
+                        if let Some(url) = &commit.web_url {
+                            cx.open_url(url);
+                        }
+                    }
                 }
             });
         }));

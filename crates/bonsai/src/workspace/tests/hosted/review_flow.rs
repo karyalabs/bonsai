@@ -1256,6 +1256,42 @@ fn a_thread_shown_is_brought_to_the_top_of_the_pane(cx: &mut TestAppContext) {
     assert!((0. ..=120.).contains(&under), "{under} under the top");
 }
 
+/// A thread far down a long diff is brought to the top of the pane
+/// too: past line 400, where a file's diff used to stop, it is under
+/// its own line, in the row of the pane that draws that line, and not
+/// under the whole diff.
+#[gpui_kit::test]
+fn a_thread_far_down_a_long_diff_is_brought_to_the_top_of_the_pane(cx: &mut TestAppContext) {
+    let host = threaded_host();
+    let patch = serde_json::Value::String(plain_diff(900));
+    host.set(
+        "/pulls/1/files",
+        format!(
+            r#"[{{"filename":"src/big.rs","status":"modified","additions":0,"deletions":0,"patch":{patch}}}]"#
+        ),
+    );
+    host.set(
+        "/pulls/1/comments",
+        r#"[{"id":1,"path":"src/big.rs","line":30,"side":"RIGHT","user":{"login":"grace"},"body":"Near the top","created_at":"2026-11-13T10:01:00Z"},
+            {"id":2,"path":"src/big.rs","line":650,"side":"RIGHT","user":{"login":"grace"},"body":"Past the old end","created_at":"2026-11-13T10:02:00Z"}]"#
+        .to_owned(),
+    );
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    for words in ["Past the old end", "Near the top", "Past the old end"] {
+        let thread = thread_saying(&view, cx, words);
+        view.update(cx, |view, cx| view.show_thread(&thread, cx));
+        settle(cx);
+        let under = under_the_top(&view, cx, &thread);
+        assert!(
+            (0. ..=120.).contains(&under),
+            "{words}: {under} under the top"
+        );
+    }
+}
+
 /// A thread asked for and then left for the conversation isn't jumped
 /// to when Files is next opened. Before, the jump waited, and took the
 /// pane there whenever Files next drew.
