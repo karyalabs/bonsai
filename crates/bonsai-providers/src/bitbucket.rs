@@ -371,6 +371,25 @@ fn error(response: &Response) -> Error {
 }
 
 impl<C: HttpClient> Bitbucket<C> {
+    /// Every comment on a pull request or issue, oldest first, from
+    /// `url` and the pages after it: up to [`COMMENT_PAGES`] of them, and
+    /// only while they stay on Bitbucket's API, since the token goes
+    /// along. One list holds the conversation's comments and the diff's,
+    /// so the first page alone can miss all of either.
+    async fn every_comment(&self, token: &str, mut url: String) -> Result<Vec<CommentBody>> {
+        let mut comments = Vec::new();
+        for _ in 0..COMMENT_PAGES {
+            let response = self.send(Request::get(url), Some(token)).await?;
+            let page: Values<CommentBody> = parse(&response.body)?;
+            comments.extend(page.values);
+            match page.next {
+                Some(next) if is_api_url(&next) => url = next,
+                _ => break,
+            }
+        }
+        Ok(comments)
+    }
+
     /// The members of the repository's workspace, from at most `pages`
     /// pages of 100.
     async fn members(
@@ -869,10 +888,9 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 repo_url(full_name)?,
                 item_path(kind)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let page: Values<CommentBody> = parse(&response.body)?;
-            Ok(page
-                .values
+            Ok(self
+                .every_comment(token, url)
+                .await?
                 .into_iter()
                 // Line comments show in Files.
                 .filter(|c| !c.deleted && c.inline.is_none())
@@ -1039,8 +1057,10 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 "{}/pullrequests/{number}/comments?pagelen=100&sort=created_on",
                 repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let page: Values<CommentBody> = parse(&response.body)?;
+            let page = Values {
+                values: self.every_comment(token, url).await?,
+                next: None,
+            };
             // A reply names its parent; its thread is the first comment's.
             let parents: std::collections::HashMap<u64, Option<u64>> = page
                 .values
@@ -2241,6 +2261,9 @@ fn page_url(first: String, cursor: Option<&String>) -> Result<String> {
         None => Ok(first),
     }
 }
+
+/// How many pages of 100 comments are read for one pull request or issue.
+const COMMENT_PAGES: usize = 10;
 
 /// How many pages of 50 of a pull request's activity are read.
 const ACTIVITY_PAGES: usize = 4;

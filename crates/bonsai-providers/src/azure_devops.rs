@@ -1130,7 +1130,6 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 })
                 .collect();
             comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-            comments.truncate(100);
             Ok(comments)
         })
     }
@@ -1263,8 +1262,9 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .into_iter()
                 .flat_map(Thread::into_line_comments)
                 .collect();
+            // All of them: Azure DevOps answers with every thread at once,
+            // and cutting the list here would drop the newest.
             comments.sort_by(|a, b| a.comment.created_at.cmp(&b.comment.created_at));
-            comments.truncate(100);
             Ok(comments)
         })
     }

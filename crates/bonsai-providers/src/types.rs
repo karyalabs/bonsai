@@ -1731,6 +1731,12 @@ pub trait Provider: Send + Sync {
         })
     }
 
+    /// Whether [`Self::reply_to_thread`] works on this host: where it
+    /// can't, Reply isn't offered.
+    fn can_reply_to_threads(&self) -> bool {
+        true
+    }
+
     /// Whether [`Self::set_thread_resolved`] works on this host: where it
     /// can't, Resolve isn't offered.
     fn can_resolve_threads(&self) -> bool {

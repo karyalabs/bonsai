@@ -1025,10 +1025,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
     ) -> BoxFuture<'a, Result<Vec<LineComment>>> {
         Box::pin(async move {
             let comments = self.review_comments(token, full_name, number).await?;
-            Ok(comments
-                .into_iter()
-                .map(ReviewComment::into_line_comment)
-                .collect())
+            Ok(conversations(comments))
         })
     }
 
@@ -1100,6 +1097,12 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    /// Gitea and Forgejo take replies to a line comment on the website
+    /// only.
+    fn can_reply_to_threads(&self) -> bool {
+        false
+    }
+
     /// Gitea and Forgejo resolve conversations on the website only.
     fn can_resolve_threads(&self) -> bool {
         false
@@ -1137,13 +1140,19 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 )
                 .await?;
             // The files list has no hunks; the pull request's diff does.
-            let diff = self
+            // A diff that wasn't answered fails the read: without it the
+            // files would show with no lines, as if that were the answer.
+            let diff = match self
                 .send(
                     Request::get(format!("{}/pulls/{number}.diff", self.repo_url(full_name)?)),
                     Some(token),
                 )
                 .await
-                .map_or_default(|response| String::from_utf8_lossy(&response.body).into_owned());
+            {
+                Ok(response) => String::from_utf8_lossy(&response.body).into_owned(),
+                Err(error) if error.is_no_answer() => return Err(error),
+                Err(_) => String::new(),
+            };
             let hunks = split_diff(&diff);
             Ok(files
                 .into_iter()
@@ -2835,6 +2844,47 @@ struct ReviewComment {
     user: Option<User>,
     body: Option<String>,
     created_at: String,
+    /// The review it is in, which a reply made on the website joins.
+    #[serde(default)]
+    pull_request_review_id: Option<u64>,
+    /// Who resolved its conversation, once someone has.
+    #[serde(default)]
+    resolver: Option<serde_json::Value>,
+}
+
+/// Review comments, oldest first, as line comments in the conversations
+/// Gitea shows them in: the comments of one review on one line of one
+/// file are a conversation (a reply on the website joins the review of
+/// the comment it answers), resolved once its first comment is. The API
+/// names no thread, so each goes by its first comment's id.
+fn conversations(comments: Vec<ReviewComment>) -> Vec<LineComment> {
+    // Each conversation's place, with its first comment's id and whether
+    // that is resolved.
+    let mut seen: std::collections::HashMap<(u64, String, u32, u32), (u64, bool)> =
+        std::collections::HashMap::new();
+    comments
+        .into_iter()
+        .map(|comment| {
+            let resolved = comment.resolver.as_ref().is_some_and(|r| !r.is_null());
+            // A comment that names no review stands alone.
+            let Some(review) = comment.pull_request_review_id.filter(|id| *id > 0) else {
+                let mut alone = comment.into_line_comment();
+                alone.resolved = resolved;
+                return alone;
+            };
+            let place = (
+                review,
+                comment.path.clone(),
+                comment.position,
+                comment.original_position,
+            );
+            let (thread, resolved) = *seen.entry(place).or_insert((comment.id, resolved));
+            let mut line = comment.into_line_comment();
+            line.thread = thread.to_string();
+            line.resolved = resolved;
+            line
+        })
+        .collect()
 }
 
 impl ReviewComment {
@@ -2849,7 +2899,7 @@ impl ReviewComment {
                 .then_some(self.original_position)
                 .filter(|&n| n > 0),
             line,
-            // Gitea's API has no threads: each comment stands alone.
+            // Gitea's API names no thread: see [`conversations`].
             thread: self.id.to_string(),
             resolved: false,
             comment: CommentBody {

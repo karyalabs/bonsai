@@ -497,25 +497,40 @@ impl<C: HttpClient> GitHub<C> {
         number: u64,
     ) -> Result<Vec<ThreadInfo>> {
         let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
-        let query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100) { nodes { id isResolved comments(first: 1) { nodes { databaseId } } } } } } }";
-        let data: ThreadsData = self
-            .graphql(
-                token,
-                query,
-                json!({ "owner": owner, "name": name, "number": number }),
-            )
-            .await?;
-        Ok(data
-            .repository
-            .and_then(|r| r.pull_request)
-            .map_or_default(|p| p.review_threads.nodes)
-            .into_iter()
-            .map(|t| ThreadInfo {
+        // A hundred at a time, as far as GitHub lists them: a thread past
+        // the first page is as resolved, and as resolvable, as any.
+        let query = "query($owner: String!, $name: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved comments(first: 1) { nodes { databaseId } } } } } } }";
+        let mut threads = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let data: ThreadsData = self
+                .graphql(
+                    token,
+                    query,
+                    json!({ "owner": owner, "name": name, "number": number, "after": after }),
+                )
+                .await?;
+            let Some(page) = data
+                .repository
+                .and_then(|r| r.pull_request)
+                .map(|p| p.review_threads)
+            else {
+                break;
+            };
+            threads.extend(page.nodes.into_iter().map(|t| ThreadInfo {
                 first_comment: t.comments.nodes.first().and_then(|c| c.database_id),
                 id: t.id,
                 resolved: t.is_resolved,
-            })
-            .collect())
+            }));
+            after = page
+                .page_info
+                .filter(|info| info.has_next_page)
+                .and_then(|info| info.end_cursor);
+            if after.is_none() {
+                break;
+            }
+        }
+        Ok(threads)
     }
 
     /// Where a release's files go: its `upload_url` without the
@@ -3680,6 +3695,9 @@ struct ThreadsPull {
 #[derive(Deserialize)]
 struct Nodes<T> {
     nodes: Vec<T>,
+    /// Where the list goes on, when it was asked for.
+    #[serde(rename = "pageInfo")]
+    page_info: Option<PageInfo>,
 }
 
 #[derive(Deserialize)]

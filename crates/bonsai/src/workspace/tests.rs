@@ -1543,6 +1543,7 @@ mod hosted {
     mod parity;
     mod polls;
     mod refusals;
+    mod threads;
 
     /// Answers each request with the first body whose key the URL contains.
     struct Canned(Vec<(&'static str, String)>);

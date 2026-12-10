@@ -192,6 +192,8 @@ impl HostedView {
 
     /// Opens a reply box under a line comment thread, or closes it.
     pub fn set_reply_thread(&mut self, thread: Option<String>, cx: &mut Context<Self>) {
+        // Not where the host takes no replies.
+        let thread = thread.filter(|_| self.can_reply_to_threads());
         self.reply_thread = self.selected.zip(thread);
         self.line_target = None;
         self.line_selection = None;
@@ -209,6 +211,20 @@ impl HostedView {
             Availability::Ready(target) => {
                 account_provider(&target.connected.account, self.env.client.clone())
                     .can_resolve_threads()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a line comment thread takes replies from here, asked as
+    /// [`Self::can_resolve_threads`] is. Not on Gitea and Forgejo, whose
+    /// API has no way to: Reply was there, and every reply failed.
+    #[must_use]
+    pub fn can_reply_to_threads(&self) -> bool {
+        match &self.availability {
+            Availability::Ready(target) => {
+                account_provider(&target.connected.account, self.env.client.clone())
+                    .can_reply_to_threads()
             }
             _ => false,
         }
@@ -236,7 +252,7 @@ impl HostedView {
         else {
             return;
         };
-        if self.resolving.is_some() {
+        if self.resolving.is_some() || !self.can_resolve_threads() {
             return;
         }
         let (repo, api, provider) = match self.session() {
@@ -572,6 +588,7 @@ impl HostedView {
             }
         }
         let can_resolve = this.can_resolve_threads();
+        let can_reply = this.can_reply_to_threads();
         let mut out = Vec::new();
         for thread in threads {
             let in_thread: Vec<&&LineComment> =
@@ -647,6 +664,13 @@ impl HostedView {
                 out.push(line_comment_card(comment, theme, extras).into_any_element());
             }
             let open = this.reply_thread.as_ref().is_some_and(|(_, t)| t == thread);
+            // Nothing to offer under the thread: no reply, no resolving
+            // and no suggestion to apply.
+            let apply_here =
+                in_thread.iter().any(|c| suggested_change(c).is_some()) && this.on_pull_branch(cx);
+            if !open && !can_reply && !can_resolve && !apply_here {
+                continue;
+            }
             if open {
                 if let Some(composer) = Self::render_line_composer(view, theme, cx) {
                     out.push(composer.into_any_element());
@@ -671,18 +695,20 @@ impl HostedView {
                         .px(px(10.))
                         .pb(px(6.))
                         .font_family(theme.fonts.body.clone())
-                        .child(
-                            Button::new(SharedString::from(format!("hosted.reply.{thread}")))
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Sm)
-                                .label("Reply")
-                                .on_click(move |_, _, cx| {
-                                    let id = id.clone();
-                                    reply.update(cx, |this, cx| {
-                                        this.set_reply_thread(Some(id), cx);
-                                    });
-                                }),
-                        )
+                        .when(can_reply, |row| {
+                            row.child(
+                                Button::new(SharedString::from(format!("hosted.reply.{thread}")))
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label("Reply")
+                                    .on_click(move |_, _, cx| {
+                                        let id = id.clone();
+                                        reply.update(cx, |this, cx| {
+                                            this.set_reply_thread(Some(id), cx);
+                                        });
+                                    }),
+                            )
+                        })
                         .when(can_resolve, |row| {
                             row.child(
                                 Button::new(SharedString::from(format!("hosted.resolve.{thread}")))

@@ -6,47 +6,13 @@
 use bonsai_providers::{CheckState, ItemState, ProviderKind, ReviewState, Verdict};
 use gpui_kit::{TestAppContext, VisualTestContext};
 
-use super::hosts::{Fake, api, open_issues, open_pulls};
+use super::hosts::{Fake, api, on_each_host, open_issues, open_pulls};
 use super::open_requests::{Host, asked, settle};
 use crate::hosted::{Checks, Conversation, HostedView};
 
-/// Runs `$flow` against a fake of each host, as a test of its own.
-macro_rules! on_each_host {
-    ($flow:ident) => {
-        mod $flow {
-            use super::*;
-
-            #[gpui_kit::test]
-            fn github(cx: &mut TestAppContext) {
-                super::$flow(cx, ProviderKind::GitHub);
-            }
-
-            #[gpui_kit::test]
-            fn gitlab(cx: &mut TestAppContext) {
-                super::$flow(cx, ProviderKind::GitLab);
-            }
-
-            #[gpui_kit::test]
-            fn bitbucket(cx: &mut TestAppContext) {
-                super::$flow(cx, ProviderKind::Bitbucket);
-            }
-
-            #[gpui_kit::test]
-            fn gitea(cx: &mut TestAppContext) {
-                super::$flow(cx, ProviderKind::Gitea);
-            }
-
-            #[gpui_kit::test]
-            fn azure_devops(cx: &mut TestAppContext) {
-                super::$flow(cx, ProviderKind::AzureDevOps);
-            }
-        }
-    };
-}
-
 /// What `who` (`Ada` or `Grace`) shows as on `kind`: GitHub's API gives
 /// no name but the login.
-fn shown_as(kind: ProviderKind, who: &str) -> String {
+pub(super) fn shown_as(kind: ProviderKind, who: &str) -> String {
     if kind == ProviderKind::GitHub {
         who.to_lowercase()
     } else {
@@ -56,13 +22,13 @@ fn shown_as(kind: ProviderKind, who: &str) -> String {
 
 /// What was asked of `kind`'s host since the last look, once everything
 /// started is done.
-fn seen(cx: &mut VisualTestContext, kind: ProviderKind, host: &Host) -> Vec<String> {
+pub(super) fn seen(cx: &mut VisualTestContext, kind: ProviderKind, host: &Host) -> Vec<String> {
     settle(cx);
     asked(&host.take(), api(kind))
 }
 
 /// The conversation of pull request 1 as it shows: who said what.
-fn conversation(
+pub(super) fn conversation(
     view: &gpui_kit::Entity<HostedView>,
     cx: &mut VisualTestContext,
 ) -> Vec<(String, String)> {
@@ -85,7 +51,7 @@ fn conversation_of(
 }
 
 /// Nothing failed: neither the list, nor what was last done.
-fn assert_no_error(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext) {
+pub(super) fn assert_no_error(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext) {
     view.read_with(cx, |view, _| {
         assert_eq!(view.error(), None);
         assert_eq!(view.action_error(1), None);
