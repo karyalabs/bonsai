@@ -14,13 +14,17 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
+    path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use crate::{CancelToken, Repository, Result};
 
 /// A bitmap that takes longer than this to size everything is too stale
 /// to beat the long way.
-const STALE_BITMAP: std::time::Duration = std::time::Duration::from_secs(1);
+const STALE_BITMAP: Duration = Duration::from_secs(1);
+/// And each further size may take this long on average.
+const STALE_BITMAP_EACH: Duration = Duration::from_millis(100);
 
 /// At most this many branches are measured, in name order.
 const MAX_BRANCHES: usize = 200;
@@ -320,15 +324,24 @@ impl Repository {
         let Some(packs) = path("objects/pack") else {
             return false;
         };
-        let bitmap = std::fs::read_dir(&packs).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "bitmap")
-            })
-        });
-        bitmap
+        // Sizes of objects outside the bitmap's pack come from whichever
+        // copy Git finds first, which can differ between two runs when two
+        // other packs both hold them: so at most one other pack (such as
+        // the cruft pack Optimize leaves).
+        let Ok(entries) = std::fs::read_dir(&packs) else {
+            return false;
+        };
+        let files: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        let has =
+            |path: &PathBuf, extension: &str| path.extension().is_some_and(|e| e == extension);
+        let bitmaps = files.iter().filter(|path| has(path, "bitmap")).count();
+        let unmapped = files
+            .iter()
+            .filter(|path| has(path, "pack"))
+            .filter(|pack| !pack.with_extension("bitmap").exists())
+            .count();
+        bitmaps > 0
+            && unmapped <= 1
             && path("objects/info/alternates").is_some_and(|alternates| !alternates.exists())
             && !self.is_partial().unwrap_or(true)
             // Git ignores bitmaps in a shallow clone.
@@ -378,15 +391,25 @@ impl Repository {
                 .parse::<u64>()
                 .map_err(|_| crate::Error::Refused("Git didn't say how much room.".to_owned()))
         };
-        let started = std::time::Instant::now();
+        let started = Instant::now();
+        let mut runs: u32 = 0;
+        // Gives up for the long way once the sizes take too long: a bitmap
+        // much older than the refs makes each one a walk.
+        let mut in_time = || {
+            runs += 1;
+            if started.elapsed() > STALE_BITMAP + STALE_BITMAP_EACH * runs {
+                Err(crate::Error::Refused(
+                    "The bitmap is too old to help.".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
         let total = measure(vec!["--all".into()], true)?;
-        if started.elapsed() > STALE_BITMAP {
-            return Err(crate::Error::Refused(
-                "The bitmap is too old to help.".to_owned(),
-            ));
-        }
+        in_time()?;
         let mut usage = DiskUsage::default();
         for name in branches {
+            in_time()?;
             let bytes = match measure(
                 vec![format!("--exclude={name}").into(), "--all".into()],
                 true,
@@ -527,6 +550,25 @@ mod tests {
             fast.stashes > 30_000 && fast.reflog_only < 1_000,
             "{fast:?}"
         );
+        // Two other packs holding the same objects: the long way.
+        for (level, tip) in [("0", "late\n"), ("9", "late~1\n")] {
+            let git_bin = Git::locate(None).unwrap();
+            git_bin
+                .run(
+                    &git_bin
+                        .command([
+                            "pack-objects",
+                            "-q",
+                            "--revs",
+                            &format!("--compression={level}"),
+                            ".git/objects/pack/pack",
+                        ])
+                        .cwd(root)
+                        .stdin(tip),
+                )
+                .unwrap();
+        }
+        assert!(!repository.has_bitmap());
         let names = ["picked".to_owned()];
         assert_eq!(
             repository

@@ -139,6 +139,9 @@ fn packs_loose_objects() {
     std::fs::write(pack.with_extension("keep"), "").unwrap();
     git(&["commit", "-q", "--allow-empty", "-m", "Kept"]);
     repository.optimize(false).unwrap();
+    // Only the kept pack's own bitmap, none for the new one.
+    assert_eq!(bitmaps(), 1);
+    assert!(pack.with_extension("bitmap").exists());
     std::fs::remove_file(pack.with_extension("keep")).unwrap();
 
     // A locked graph doesn't undo the packing.
