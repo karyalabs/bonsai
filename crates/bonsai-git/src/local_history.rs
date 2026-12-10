@@ -35,7 +35,7 @@ pub const KEEP_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 /// What purges took out of history, which snapshots never keep again,
 /// one target per line (`path:` or `glob:`).
-const EXCLUDE_FILE: &str = "bonsai-history-exclude";
+const EXCLUDE_FILE: &str = "bonsai-purged-paths";
 
 /// The scratch index's name in the Git folder; the watcher ignores it.
 pub const SCRATCH_PREFIX: &str = "bonsai-history-";
@@ -151,6 +151,7 @@ impl Repository {
         let git = self.git().without_log();
         let excluded = self.history_excludes();
         let mut files: Vec<String> = Vec::new();
+        let mut folders: Vec<String> = Vec::new();
         for path in changed {
             let text = path.to_string_lossy().into_owned();
             let folder = text.ends_with('/');
@@ -160,29 +161,31 @@ impl Repository {
                 if !folder {
                     files.push(text.clone());
                 }
-                // An untracked folder: what's in it, leaving out nested
-                // repositories (shown with a trailing slash).
-                let listed = git.run(
-                    &git.command([
-                        "ls-files",
-                        "-z",
-                        "--others",
-                        "--exclude-standard",
-                        "--",
-                        &text,
-                    ])
-                    .cwd(self.root()),
-                )?;
-                files.extend(
-                    listed
-                        .stdout
-                        .split(|b| *b == 0)
-                        .filter(|p| !p.is_empty() && !p.ends_with(b"/"))
-                        .map(|p| String::from_utf8_lossy(p).into_owned()),
-                );
+                folders.push(text);
             } else {
                 files.push(text);
             }
+        }
+        if !folders.is_empty() {
+            // What's in untracked folders, leaving out nested repositories
+            // (shown with a trailing slash).
+            let mut args = vec![
+                "--literal-pathspecs",
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+                "--",
+            ];
+            args.extend(folders.iter().map(String::as_str));
+            let listed = git.run(&git.command(args).cwd(self.root()))?;
+            files.extend(
+                listed
+                    .stdout
+                    .split(|b| *b == 0)
+                    .filter(|p| !p.is_empty() && !p.ends_with(b"/"))
+                    .map(|p| String::from_utf8_lossy(p).into_owned()),
+            );
         }
         files.sort();
         files.dedup();
@@ -227,7 +230,7 @@ impl Repository {
                 source,
             })?;
         }
-        let result = self.write_snapshot(&index, &kept, &skipped, now);
+        let result = self.write_snapshot(&index, &kept, &skipped, &excluded, now);
         let _ = std::fs::remove_file(&index);
         let _ = std::fs::remove_file(index.with_extension("index.lock"));
         result
@@ -238,6 +241,7 @@ impl Repository {
         index: &Path,
         kept: &[String],
         skipped: &[String],
+        excluded: &[PurgeTarget],
         now: i64,
     ) -> Result<Option<LocalSnapshot>> {
         let git = self.git().without_log();
@@ -271,38 +275,51 @@ impl Repository {
             ])
             .stdin(input),
         )?;
-        // A skipped file mid-conflict keeps its stages, which write-tree
-        // refuses: keep our side.
-        if !skipped.is_empty() {
-            let mut args = vec!["ls-files", "-u", "-z", "--"];
-            args.extend(skipped.iter().map(String::as_str));
-            let unmerged = git.run(&with_index(&args))?;
-            let records: Vec<&[u8]> = unmerged
-                .stdout
-                .split(|b| *b == 0)
-                .filter(|r| !r.is_empty())
-                .collect();
-            let mut info = Vec::new();
-            let mut done: Vec<&[u8]> = Vec::new();
-            for stage in *b"231" {
-                for record in &records {
-                    let Some(tab) = record.iter().position(|b| *b == b'\t') else {
-                        continue;
-                    };
-                    let (head, path) = (&record[..tab], &record[tab + 1..]);
-                    if head.last() != Some(&stage) || done.contains(&path) || head.len() < 2 {
-                        continue;
-                    }
-                    // "mode oid stage" to "mode oid".
-                    info.extend_from_slice(&head[..head.len() - 2]);
-                    info.push(b'\t');
-                    info.extend_from_slice(path);
-                    info.push(0);
-                    done.push(path);
+        // Anything still mid-conflict (a skipped file, a submodule, a
+        // purged path) keeps its stages, which write-tree refuses: keep
+        // our side.
+        let unmerged = git.run(&with_index(&["ls-files", "-u", "-z"]))?;
+        let records: Vec<&[u8]> = unmerged
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|r| !r.is_empty())
+            .collect();
+        let mut info = Vec::new();
+        let mut done: Vec<&[u8]> = Vec::new();
+        for stage in *b"231" {
+            for record in &records {
+                let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+                    continue;
+                };
+                let (head, path) = (&record[..tab], &record[tab + 1..]);
+                if head.last() != Some(&stage) || done.contains(&path) || head.len() < 2 {
+                    continue;
+                }
+                // "mode oid stage" to "mode oid".
+                info.extend_from_slice(&head[..head.len() - 2]);
+                info.push(b'\t');
+                info.extend_from_slice(path);
+                info.push(0);
+                done.push(path);
+            }
+        }
+        if !info.is_empty() {
+            git.run(&with_index(&["update-index", "-z", "--index-info"]).stdin(info))?;
+        }
+        // A purged path staged again stays out too.
+        if !excluded.is_empty() {
+            let listed = git.run(&with_index(&["ls-files", "-z"]))?;
+            let mut gone = Vec::new();
+            for path in listed.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+                if excluded.iter().any(|e| e.matches(path)) {
+                    gone.extend_from_slice(path);
+                    gone.push(0);
                 }
             }
-            if !info.is_empty() {
-                git.run(&with_index(&["update-index", "-z", "--index-info"]).stdin(info))?;
+            if !gone.is_empty() {
+                git.run(
+                    &with_index(&["update-index", "-z", "--force-remove", "--stdin"]).stdin(gone),
+                )?;
             }
         }
         let tree = git
@@ -670,10 +687,11 @@ impl Repository {
             return;
         };
         for entry in entries.flatten() {
-            let stale = entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(SCRATCH_PREFIX)
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let stale = name.starts_with(SCRATCH_PREFIX)
+                && [".index", ".index.lock"]
+                    .iter()
+                    .any(|end| name.ends_with(end))
                 && entry
                     .metadata()
                     .and_then(|m| m.modified())

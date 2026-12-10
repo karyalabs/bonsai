@@ -642,8 +642,14 @@ impl RepositoryModel {
             Ok(snapshot) => {
                 self.snapshot_error = None;
                 if self.snapshot.as_ref() != Some(&snapshot) {
+                    let status_changed = !snapshot.changes.is_empty()
+                        && self
+                            .snapshot
+                            .as_ref()
+                            .is_none_or(|before| before.changes != snapshot.changes);
                     self.snapshot = Some(snapshot);
                     cx.emit(RepositoryEvent::SnapshotChanged);
+                    self.note_status_changed(status_changed, cx);
                 }
             }
             Err(error) => self.snapshot_error = Some(error.to_string().into()),

@@ -8,7 +8,7 @@ use std::{
 };
 
 use bonsai_git::{ChangeKind, Snapshot};
-use gpui_kit::{AppContext as _, Context, Task};
+use gpui_kit::{AppContext as _, Context};
 
 use super::RepositoryModel;
 
@@ -34,7 +34,8 @@ pub(super) struct HistoryState {
     last: Option<Instant>,
     /// A snapshot is being written.
     taking: bool,
-    ticker: Option<Task<()>>,
+    /// The schedule is being checked; it stops while nothing changes.
+    ticking: bool,
 }
 
 impl HistoryState {
@@ -72,37 +73,83 @@ pub fn changed_paths(snapshot: &Snapshot) -> Vec<PathBuf> {
 }
 
 impl RepositoryModel {
-    /// Notes that files may have changed, as the watcher saw: the next
-    /// snapshot is due once they settle. Starts the schedule's ticker.
-    pub(super) fn note_work_tree_touched(&mut self, cx: &mut Context<Self>) {
+    /// Notes files the watcher saw change: an edit to a file with
+    /// uncommitted changes makes a snapshot due. Build output and other
+    /// ignored files don't, and a new change shows in status instead
+    /// ([`Self::note_status_changed`]).
+    pub(super) fn note_work_tree_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if !self.history.on || paths.is_empty() {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let root = self.repository.root();
+        // Events can name the real path, such as /private/var for /var.
+        let real = std::fs::canonicalize(root).ok();
+        let changed = changed_paths(snapshot);
+        let touched = paths.iter().any(|path| {
+            path.strip_prefix(root)
+                .ok()
+                .or_else(|| {
+                    real.as_deref()
+                        .and_then(|real| path.strip_prefix(real).ok())
+                })
+                .is_some_and(|rel| changed.iter().any(|c| rel.starts_with(c)))
+        });
+        if touched {
+            self.note_work_tree_touched(cx);
+        }
+    }
+
+    /// Notes a status change between two snapshots, such as a newly
+    /// changed file.
+    pub(super) fn note_status_changed(&mut self, changed: bool, cx: &mut Context<Self>) {
+        if changed {
+            self.note_work_tree_touched(cx);
+        }
+    }
+
+    /// The next snapshot is due once changes settle. Starts checking the
+    /// schedule.
+    fn note_work_tree_touched(&mut self, cx: &mut Context<Self>) {
         if !self.history.on {
             return;
         }
         let now = Instant::now();
         self.history.first.get_or_insert(now);
         self.history.latest = Some(now);
-        if self.history.ticker.is_none() {
-            self.history.ticker = Some(cx.spawn(async move |this, cx| {
+        if !self.history.ticking {
+            self.history.ticking = true;
+            cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(TICK).await;
-                    let Ok(()) = this.update(cx, Self::tick_history) else {
+                    // Gone with the model, or idle.
+                    if !this.update(cx, Self::tick_history).unwrap_or(false) {
                         break;
-                    };
+                    }
                 }
-            }));
+            })
+            .detach();
         }
     }
 
-    fn tick_history(&mut self, cx: &mut Context<Self>) {
+    /// Takes a snapshot when one is due. Returns whether to keep
+    /// checking.
+    fn tick_history(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.history.first.is_none() && !self.history.taking {
+            self.history.ticking = false;
+            return false;
+        }
         // Not mid-operation; the next tick tries again.
         if !self.history.due(Instant::now()) || self.running.is_some() || !self.queue.is_empty() {
-            return;
+            return true;
         }
         let changed = self.snapshot.as_ref().map_or_default(changed_paths);
         self.history.first = None;
         self.history.latest = None;
         if changed.is_empty() {
-            return;
+            return true;
         }
         self.history.taking = true;
         let repository = self.repository.clone();
@@ -126,6 +173,7 @@ impl RepositoryModel {
             });
         })
         .detach();
+        true
     }
 }
 

@@ -25,7 +25,7 @@ impl Watcher {
         debounce: Duration,
         cx: &mut Context<RepositoryModel>,
     ) -> Option<Self> {
-        let (sender, mut receiver) = mpsc::unbounded::<bool>();
+        let (sender, mut receiver) = mpsc::unbounded::<Vec<PathBuf>>();
         let git_dir = repository.git_dir().to_path_buf();
         let filter_dir = git_dir.clone();
         let mut watcher =
@@ -36,11 +36,13 @@ impl Watcher {
                         .iter()
                         .any(|path| is_relevant(path, &filter_dir))
                 {
-                    // Whether a work tree file changed, for local history.
-                    let work_tree = event
+                    // Work tree files that changed, for local history.
+                    let work_tree: Vec<PathBuf> = event
                         .paths
                         .iter()
-                        .any(|path| !path.starts_with(&filter_dir));
+                        .filter(|path| !path.starts_with(&filter_dir))
+                        .cloned()
+                        .collect();
                     let _ = sender.unbounded_send(work_tree);
                 }
             })
@@ -58,12 +60,13 @@ impl Watcher {
                 cx.background_executor().timer(debounce).await;
                 let mut work_tree = first;
                 while let Ok(more) = receiver.try_recv() {
-                    work_tree |= more;
+                    // A build can write thousands; a sample is enough.
+                    if work_tree.len() < TOUCHED_SAMPLE {
+                        work_tree.extend(more);
+                    }
                 }
                 let refreshed = this.update(cx, |model, cx| {
-                    if work_tree {
-                        model.note_work_tree_touched(cx);
-                    }
+                    model.note_work_tree_paths(&work_tree, cx);
                     model.refresh(cx);
                 });
                 if refreshed.is_err() {
@@ -77,6 +80,9 @@ impl Watcher {
         })
     }
 }
+
+/// How many changed paths a batch keeps for local history.
+const TOUCHED_SAMPLE: usize = 512;
 
 /// Object writes and lock files never change what a snapshot shows by
 /// themselves; the ref or index update that follows does.

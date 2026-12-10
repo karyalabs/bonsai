@@ -397,7 +397,7 @@ impl LocalHistoryDialog {
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Sm)
                         .label(if deleting { "Delete" } else { "Restore" })
-                        .disabled(!kept)
+                        .disabled(!kept || self.restoring.is_some())
                         .aria_label(SharedString::from(if deleting {
                             format!("Delete {path}, as in this snapshot")
                         } else {
@@ -467,7 +467,7 @@ impl LocalHistoryDialog {
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Sm)
                             .label("Restore All")
-                            .disabled(all.is_empty())
+                            .disabled(all.is_empty() || self.restoring.is_some())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.restore(all.clone(), cx);
                             })),
@@ -489,7 +489,7 @@ impl LocalHistoryDialog {
                         .text_color(c.muted_foreground)
                         .truncate()
                         .child(format!(
-                            "Not kept (too big or filtered): {}",
+                            "Not kept (over 1 MB or Git LFS): {}",
                             skipped.join(", ")
                         )),
                 )

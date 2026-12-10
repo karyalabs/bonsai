@@ -133,6 +133,24 @@ fn snapshots_uncommitted_work_and_brings_it_back() {
             .unwrap(),
         None
     );
+    // Even staged again, and after a crash sweep of old scratch files.
+    let purged = root.join(".git/bonsai-purged-paths");
+    assert!(purged.exists());
+    std::process::Command::new("touch")
+        .args(["-d", "20 minutes ago"])
+        .arg(&purged)
+        .status()
+        .unwrap();
+    git(&root, &["add", "deploy.key"]);
+    std::fs::write(root.join("a.txt"), "edited again\n").unwrap();
+    let later = repository
+        .take_local_snapshot(&paths(&["a.txt", "deploy.key"]), 2_000_100)
+        .unwrap()
+        .expect("a snapshot");
+    assert!(purged.exists());
+    let tree = git(&root, &["ls-tree", "-r", "--name-only", later.oid.as_str()]);
+    assert!(!tree.contains("deploy.key"), "{tree}");
+    assert!(tree.contains("a.txt"));
 
     git(&root, &["config", "bonsai.localHistory", "false"]);
     assert!(!repository.local_history_enabled());
