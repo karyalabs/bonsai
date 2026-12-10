@@ -22,7 +22,7 @@ const MORE_THREADS: &str = "query($owner: String!, $name: String!, $number: Int!
 /// unresolved ones: past these the count isn't known.
 const MORE_THREAD_PAGES: usize = 50;
 
-const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { state isDraft viewerCanMergeAsAdmin isCrossRepository maintainerCanModify headRepository { url sshUrl owner { login } } mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position state estimatedTimeToMerge } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
+const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { state isDraft viewerCanMergeAsAdmin isCrossRepository maintainerCanModify headRepository { url sshUrl owner { login } } mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position state estimatedTimeToMerge mergeQueue { entries(first: 1) { nodes { position } } } } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
 
 impl<C: HttpClient> GitHub<C> {
     pub(super) async fn readiness(
@@ -360,7 +360,7 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
     let entry = pull.merge_queue_entry;
     let merge_queue = pull.is_merge_queue_enabled.then(|| MergeQueue {
         queued,
-        position: entry.as_ref().map(|e| e.position),
+        position: entry.as_ref().map(QueueEntry::place),
         entry: entry.as_ref().and_then(|e| match e.state.as_deref()? {
             "QUEUED" => Some(QueueEntryState::Waiting),
             "AWAITING_CHECKS" => Some(QueueEntryState::AwaitingChecks),
@@ -528,6 +528,42 @@ struct QueueEntry {
     /// Seconds until it merges, as GitHub reckons: an `Int`, which an
     /// overdue one may put below zero.
     estimated_time_to_merge: Option<i64>,
+    /// The queue it is in, for its first entry.
+    merge_queue: Option<EntryQueue>,
+}
+
+impl QueueEntry {
+    /// The entry's place in the queue, the first being 1.
+    ///
+    /// GitHub's schema says of `position` only "The position of this
+    /// entry in the queue", not whether the first is 0 or 1, so the
+    /// queue's first entry is asked for with it and tells: numbered 0
+    /// (as this one is, when it is the first), the places are counted
+    /// from 0 and one is added; otherwise they are as GitHub gives them.
+    fn place(&self) -> u32 {
+        let first = self
+            .merge_queue
+            .as_ref()
+            .and_then(|queue| queue.entries.as_ref())
+            .and_then(|entries| entries.nodes.first())
+            .and_then(|first| first.as_ref())
+            .map(|first| first.position);
+        if self.position == 0 || first == Some(0) {
+            self.position.saturating_add(1)
+        } else {
+            self.position
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct EntryQueue {
+    entries: Option<Nodes<EntryPlace>>,
+}
+
+#[derive(Deserialize)]
+struct EntryPlace {
+    position: u32,
 }
 
 #[derive(Deserialize)]

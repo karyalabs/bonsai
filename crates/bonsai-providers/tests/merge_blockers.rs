@@ -1113,9 +1113,74 @@ fn github_says_what_the_queue_is_doing_with_a_pull_request_and_when_it_merges() 
     let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
     let query = sent["query"].as_str().unwrap();
     assert!(
-        query.contains("mergeQueueEntry { position state estimatedTimeToMerge }"),
+        query.contains(
+            "mergeQueueEntry { position state estimatedTimeToMerge mergeQueue { entries(first: 1) { nodes { position } } } }"
+        ),
         "{query}"
     );
+    // GitHub's schema doesn't say whether the queue's first entry is
+    // numbered 0 or 1: the first entry, asked for with this one, tells,
+    // and the place shown counts from 1 either way.
+    let place = |entry: &str| {
+        let answer = answer.replace(
+            r#"{"position":2,"state":"AWAITING_CHECKS","estimatedTimeToMerge":540}"#,
+            entry,
+        );
+        let client = Recorded::new(vec![
+            (
+                Method::Post,
+                "https://api.github.com/graphql",
+                json(200, &answer),
+            ),
+            rules(),
+        ]);
+        block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+            .unwrap()
+            .unwrap()
+            .merge_queue
+            .unwrap()
+            .position
+    };
+    // Counted from 0: the first entry is 0, so this one is the third.
+    assert_eq!(
+        place(
+            r#"{"position":2,"state":"QUEUED","estimatedTimeToMerge":null,"mergeQueue":{"entries":{"nodes":[{"position":0}]}}}"#
+        ),
+        Some(3)
+    );
+    // The first of a queue counted from 0 is #1, not "#0 in line".
+    assert_eq!(
+        place(r#"{"position":0,"state":"QUEUED","estimatedTimeToMerge":null}"#),
+        Some(1)
+    );
+    assert_eq!(
+        place(
+            r#"{"position":0,"state":"QUEUED","estimatedTimeToMerge":null,"mergeQueue":{"entries":{"nodes":[{"position":0}]}}}"#
+        ),
+        Some(1)
+    );
+    // Counted from 1: as GitHub gives it.
+    assert_eq!(
+        place(
+            r#"{"position":2,"state":"QUEUED","estimatedTimeToMerge":null,"mergeQueue":{"entries":{"nodes":[{"position":1}]}}}"#
+        ),
+        Some(2)
+    );
+    // A queue that doesn't say what it holds: as GitHub gives it.
+    for queue in [
+        r#"null"#,
+        r#"{"entries":null}"#,
+        r#"{"entries":{"nodes":[]}}"#,
+        r#"{"entries":{"nodes":[null]}}"#,
+    ] {
+        assert_eq!(
+            place(&format!(
+                r#"{{"position":2,"state":"QUEUED","estimatedTimeToMerge":null,"mergeQueue":{queue}}}"#
+            )),
+            Some(2),
+            "{queue}"
+        );
+    }
     // Merged by the queue since: out of it, and the answer says so. A
     // state GitHub adds later, or no estimate, is no trouble.
     let merged = answer
