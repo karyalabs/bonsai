@@ -114,7 +114,7 @@ pub use codeowners::{CODEOWNERS_PATHS, CodeOwners};
 pub use commit::{CommitOptions, Signing};
 pub use commit_tests::{
     MOST_COMMITS, TEST_WORKTREE_PREFIX, TEST_WORKTREE_REASON, TestCommit, TestEvent, TestOptions,
-    TestOutcome, TestRange, TestResult, plain_text,
+    TestOutcome, TestRange, TestResult, plain_text, without_shell_noise,
 };
 pub use compare::Comparison;
 pub use config_list::{ConfigEntry, ConfigScope, NewSettingScope};

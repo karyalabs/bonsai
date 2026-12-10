@@ -3722,6 +3722,7 @@ mod tests {
             remote_heads: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
             skipped: Vec::new(),
+            aliases: std::collections::BTreeMap::new(),
         };
         let mut found: Vec<_> = unpushed(&snapshot, &commits)
             .into_iter()
@@ -3768,6 +3769,7 @@ mod tests {
             remote_heads: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
             skipped: Vec::new(),
+            aliases: std::collections::BTreeMap::new(),
         }
     }
 
@@ -3850,6 +3852,7 @@ mod tests {
             remote_heads: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
             skipped: Vec::new(),
+            aliases: std::collections::BTreeMap::new(),
         };
         let refs = |list: &[&str]| LogScope::Refs(list.iter().map(|r| (*r).to_owned()).collect());
         assert_eq!(HistoryScope::All.log_scope(Some(&snapshot)), LogScope::All);

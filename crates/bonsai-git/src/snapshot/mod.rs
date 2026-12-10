@@ -83,6 +83,8 @@ pub struct Snapshot {
     /// Tracked files whose local changes Git skips, so they never show in
     /// [`Snapshot::changes`] (CONTEXT.md: Skipped file).
     pub skipped: Vec<PathBuf>,
+    /// Git aliases (`alias.<name>` in any config Git reads), by name.
+    pub aliases: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -419,7 +421,7 @@ impl Repository {
                             "config",
                             "-z",
                             "--get-regexp",
-                            r"^(remote\..*\.(url|pushurl|bonsairenamedfrom)|remote\.pushdefault|branch\..*\.description|bonsai\.hide)$",
+                            r"^(remote\..*\.(url|pushurl|bonsairenamedfrom)|remote\.pushdefault|branch\..*\.description|bonsai\.hide|alias\..*)$",
                         ])
                         .cwd(root),
                     )
@@ -487,6 +489,7 @@ impl Repository {
             remotes: remote_list,
             descriptions: parse_descriptions(&remotes.stdout),
             push_default: parse_push_default(&remotes.stdout),
+            aliases: parse_aliases(&remotes.stdout),
             hidden: parse_hidden(&remotes.stdout),
             stashes: parse_stashes(&stashes?.stdout_lossy()),
             // Bonsai's own place for testing commits isn't the person's.
@@ -602,6 +605,24 @@ fn parse_push_default(bytes: &[u8]) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Git aliases from `git config -z --get-regexp` output, leaving out names
+/// Git itself wouldn't run (letters, digits and `-` only); a later one
+/// wins, as it does for Git.
+fn parse_aliases(bytes: &[u8]) -> BTreeMap<String, String> {
+    bytes
+        .split(|b| *b == 0)
+        .filter_map(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            let (key, value) = entry.split_once('\n')?;
+            let name = key.strip_prefix("alias.")?;
+            let valid = !name.is_empty()
+                && !name.starts_with('-')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            (valid && !value.trim().is_empty()).then(|| (name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
 /// Branch descriptions from `git config -z --get-regexp` output.
 fn parse_descriptions(bytes: &[u8]) -> BTreeMap<String, String> {
     bytes
@@ -685,6 +706,19 @@ fn parse_stashes(output: &str) -> Vec<Stash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_aliases_git_would_run() {
+        let input = b"alias.st\nstatus -sb\0alias.lg\nlog --oneline\ngraph\0alias.bad.name\nx\0alias.st\nstatus\0alias.-x\ny\0remote.o.url\nu\0";
+        let aliases = parse_aliases(input);
+        assert_eq!(
+            aliases.into_iter().collect::<Vec<_>>(),
+            [
+                ("lg".to_owned(), "log --oneline\ngraph".to_owned()),
+                ("st".to_owned(), "status".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn parses_remotes_with_push_urls() {

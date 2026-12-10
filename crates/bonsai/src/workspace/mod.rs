@@ -28,6 +28,7 @@ mod palette;
 mod readable_diffs;
 mod remove_ignored;
 mod restore_deleted;
+mod run_alias;
 mod test_commits;
 pub(crate) mod title_bar;
 mod tools_hub;
@@ -60,6 +61,7 @@ pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
 pub use readable_diffs::{ReadableDiffsDialog, ReadableDiffsEvent};
 pub use remove_ignored::{RemoveIgnoredDialog, RemoveIgnoredEvent};
 pub use restore_deleted::{RestoreDeletedDialog, RestoreDeletedEvent, matches_filter};
+pub use run_alias::{RunAliasDialog, RunAliasEvent, alias_command};
 pub use test_commits::{RowState, TestCommitsDialog, TestCommitsEvent};
 pub use title_bar::BranchSummary;
 
@@ -243,6 +245,11 @@ pub struct Workspace {
     /// Commands the palette leaves out for the active repository, such as
     /// New Issue on a host with no issue tracker.
     palette_hidden: Vec<&'static str>,
+    /// The open repository's Git aliases when the palette opened, `(name,
+    /// definition)`.
+    palette_aliases: Vec<(String, String)>,
+    run_alias_handle: DialogHandle,
+    run_alias: Option<(Entity<RunAliasDialog>, Subscription)>,
     clone_handle: DialogHandle,
     clone: Option<Entity<CloneDialog>>,
     clone_events: Option<Subscription>,
@@ -430,6 +437,9 @@ impl Workspace {
             connected: std::cell::RefCell::new(None),
             palette_suggestions: Vec::new(),
             palette_hidden: Vec::new(),
+            palette_aliases: Vec::new(),
+            run_alias_handle: DialogHandle::new(false),
+            run_alias: None,
             clone_handle: DialogHandle::new(false),
             clone: None,
             clone_events: None,
@@ -2893,6 +2903,70 @@ impl Workspace {
         })
     }
 
+    /// Opens Run Git Alias for alias `name` of the active repository.
+    pub fn show_run_alias(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let Some(definition) = model
+            .read(cx)
+            .snapshot()
+            .and_then(|snapshot| snapshot.aliases.get(name).cloned())
+        else {
+            return;
+        };
+        let name = name.to_owned();
+        let dialog = cx.new(|cx| RunAliasDialog::new(model, name, definition, window, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &RunAliasEvent, window, cx| match event {
+                RunAliasEvent::Done => {
+                    this.run_alias_handle.close(window, cx);
+                    this.run_alias = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.run_alias = Some((dialog, events));
+        self.run_alias_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn run_alias_dialog(&self) -> Option<&Entity<RunAliasDialog>> {
+        self.run_alias.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn render_run_alias(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.run-alias.popup", "Run Git Alias", cx)
+            .max_w(px(640.))
+            .when_some(
+                self.run_alias.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.run-alias",
+            &self.run_alias_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.run_alias = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
     /// Opens Find Duplicate Commits for the current branch.
     pub fn show_duplicates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
@@ -5085,6 +5159,12 @@ impl Workspace {
         });
         self.palette_suggestions = palette::suggestions(snapshot.as_ref(), hosted);
         self.palette_hidden = snapshot.as_ref().map_or_default(|s| hidden_commands(s, cx));
+        self.palette_aliases = snapshot.as_ref().map_or_default(|s| {
+            s.aliases
+                .iter()
+                .map(|(name, definition)| (name.clone(), definition.clone()))
+                .collect()
+        });
         self.palette_generation += 1;
         self.palette.open(window, cx);
         cx.notify();
@@ -7342,6 +7422,7 @@ impl Workspace {
         ));
         let suggestions = self.palette_suggestions.clone();
         let hidden = self.palette_hidden.clone();
+        let aliases = self.palette_aliases.clone();
         // Custom commands run in the open repository.
         let open = !self.welcome && self.active_model().is_some();
         dialog_with(
@@ -7354,6 +7435,7 @@ impl Workspace {
                         items.extend(palette::custom_items(
                             &crate::settings::get(cx).custom_commands,
                         ));
+                        items.extend(palette::alias_items(&aliases));
                     }
                     let state = cx.new(|cx| CommandState::new(items, window, cx));
                     let handle = handle.clone();
@@ -7364,7 +7446,14 @@ impl Workspace {
                         move |_, _, event, window, cx| match event {
                             CommandEvent::Confirm(id) => {
                                 handle.close(window, cx);
-                                if let Some(index) = id
+                                if let Some(name) = id.strip_prefix(palette::ALIAS) {
+                                    let name = name.to_owned();
+                                    if let Some(workspace) = workspace.upgrade() {
+                                        workspace.update(cx, |workspace, cx| {
+                                            workspace.show_run_alias(&name, window, cx);
+                                        });
+                                    }
+                                } else if let Some(index) = id
                                     .strip_prefix(palette::CUSTOM)
                                     .and_then(|i| i.parse::<usize>().ok())
                                 {
@@ -7974,6 +8063,7 @@ impl Render for Workspace {
             .child(self.render_offline(window, cx))
             .child(self.render_test_commits(window, cx))
             .child(self.render_duplicates(window, cx))
+            .child(self.render_run_alias(window, cx))
             .child(self.render_only_here(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))

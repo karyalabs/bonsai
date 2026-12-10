@@ -380,6 +380,7 @@ mod tests {
             remote_heads: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
             skipped: Vec::new(),
+            aliases: std::collections::BTreeMap::new(),
         };
         let recent = ["main", "feature", "deleted"].map(String::from);
         let items = branch_items(&snapshot, &recent);

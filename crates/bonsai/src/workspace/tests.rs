@@ -8747,3 +8747,69 @@ fn reviews_the_upstream_since_you_last_looked(cx: &mut TestAppContext) {
         assert_eq!(dialog.commits(), []);
     });
 }
+
+#[gpui_kit::test]
+fn runs_a_git_alias_from_the_palette_and_shows_its_output(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    let run = |args: &[&str]| {
+        let mut full = vec![
+            "-c",
+            "user.name=Ada",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        full.extend(args);
+        git.run(&git.command(full).cwd(&root)).unwrap();
+    };
+    std::fs::write(root.join("mill.txt"), "grind\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "Start the mill"]);
+    run(&["config", "alias.last", "log -1 --format=%s"]);
+    run(&["config", "alias.fail", "!echo broke >&2; exit 4"]);
+    run(&["config", "alias.bad.name", "status"]);
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::ShowCommandPalette);
+    cx.run_until_parked();
+    let names: Vec<String> = workspace.read_with(cx, |workspace, _| {
+        workspace
+            .palette_aliases
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    });
+    assert_eq!(names, ["fail", "last"]);
+
+    let finished = |cx: &mut gpui_kit::VisualTestContext, name: &str| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_run_alias(name, window, cx);
+        });
+        let dialog = workspace.read_with(cx, |workspace, _| {
+            workspace.run_alias_dialog().cloned().unwrap()
+        });
+        dialog.update(cx, super::RunAliasDialog::start);
+        for _ in 0..300 {
+            cx.run_until_parked();
+            if dialog.read_with(cx, |dialog, _| dialog.finished().is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        dialog.read_with(cx, |dialog, _| dialog.finished().cloned().unwrap())
+    };
+    let last = finished(cx, "last");
+    assert!(last.success, "{last:?}");
+    assert_eq!(last.output.trim(), "Start the mill");
+    let fail = finished(cx, "fail");
+    assert!(!fail.success);
+    assert_eq!(fail.code, Some(4));
+    assert!(fail.output.contains("broke"), "{fail:?}");
+}

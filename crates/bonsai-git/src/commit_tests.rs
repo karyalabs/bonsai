@@ -737,17 +737,23 @@ fn read_tail(path: &Path) -> String {
     let text = if start > 0 {
         text.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
-        // An interactive bash with no terminal says so first, every time.
-        let mut text: &str = &text;
-        for noise in [
-            "bash: cannot set terminal process group (-1): Inappropriate ioctl for device\n",
-            "bash: no job control in this shell\n",
-        ] {
-            text = text.strip_prefix(noise).unwrap_or(text);
-        }
-        text
+        without_shell_noise(&text)
     };
     plain_text(text)
+}
+
+/// `text` without the two lines an interactive bash with no terminal
+/// prints first, every time (the process group number varies).
+#[must_use]
+pub fn without_shell_noise(text: &str) -> &str {
+    let mut text = text;
+    if let Some((line, rest)) = text.split_once('\n')
+        && line.starts_with("bash: cannot set terminal process group (")
+    {
+        text = rest;
+    }
+    text.strip_prefix("bash: no job control in this shell\n")
+        .unwrap_or(text)
 }
 
 /// `text` without ANSI escape sequences, each line as a terminal would
@@ -848,6 +854,13 @@ fn real_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::plain_text;
+
+    #[test]
+    fn drops_what_bash_says_without_a_terminal() {
+        let text = "bash: cannot set terminal process group (4182): Inappropriate ioctl for device\nbash: no job control in this shell\nok\n";
+        assert_eq!(super::without_shell_noise(text), "ok\n");
+        assert_eq!(super::without_shell_noise("bash: x\nok"), "bash: x\nok");
+    }
 
     #[test]
     fn strips_colours_and_redrawn_lines() {

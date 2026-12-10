@@ -267,6 +267,24 @@ pub fn items(suggested: &[Suggestion], hidden: &[&str]) -> Vec<CommandItem> {
 /// the settings.
 pub const CUSTOM: &str = "custom-command:";
 
+/// The prefix of a Git alias's palette value; the alias's name follows.
+pub const ALIAS: &str = "git-alias:";
+
+/// Palette items that run the repository's Git aliases, `(name,
+/// definition)`.
+#[must_use]
+pub fn alias_items(aliases: &[(String, String)]) -> Vec<CommandItem> {
+    aliases
+        .iter()
+        .map(|(name, definition)| {
+            CommandItem::new(format!("{ALIAS}{name}"), format!("git {name}"))
+                .group("Git Aliases")
+                .keywords(["alias".to_owned(), definition.clone()])
+                .icon(LucideIcon::SquareTerminal)
+        })
+        .collect()
+}
+
 /// The Repository custom commands, under their own heading.
 #[must_use]
 pub fn custom_items(commands: &[crate::custom_commands::CustomCommand]) -> Vec<CommandItem> {
