@@ -1259,6 +1259,44 @@ fn removes_ignored_folders_and_keeps_ignored_files_unless_chosen(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn stops_tracking_files_the_ignore_rules_match(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    std::fs::write(root.join("secrets.env"), "TOKEN=1\n").unwrap();
+    std::fs::write(root.join("keep.log"), "on purpose\n").unwrap();
+    git.run(&git.command(["add", "."]).cwd(&root)).unwrap();
+    std::fs::write(root.join(".gitignore"), "*.env\n*.log\n").unwrap();
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::RemoveIgnoredFiles);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.remove_ignored_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.tracked(), ["keep.log", "secrets.env"]);
+    });
+    // Keep the one added on purpose.
+    dialog.update(cx, |dialog, cx| dialog.toggle_untrack("keep.log", cx));
+    dialog.update(
+        cx,
+        super::remove_ignored::RemoveIgnoredDialog::stop_tracking,
+    );
+    cx.run_until_parked();
+    let tracked = git
+        .run(&git.command(["ls-files"]).cwd(&root))
+        .unwrap()
+        .stdout_lossy();
+    assert_eq!(tracked, "keep.log\n");
+    assert!(root.join("secrets.env").exists(), "keeps the file");
+}
+
+#[gpui_kit::test]
 fn finds_a_deleted_file_and_restores_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let root = repository(dir.path(), "mill");

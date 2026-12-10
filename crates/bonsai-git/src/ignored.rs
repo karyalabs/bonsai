@@ -58,11 +58,19 @@ impl Repository {
             input.extend_from_slice(path.as_bytes());
             input.push(0);
         }
-        // Exits 1 when nothing is ignored; --non-matching lists every path.
+        // Exits 1 when nothing is ignored; --non-matching lists every path,
+        // and --no-index finds rules for tracked ones too.
         let output = self.git().run_unchecked(
             &self
                 .git()
-                .command(["check-ignore", "-v", "-z", "--non-matching", "--stdin"])
+                .command([
+                    "check-ignore",
+                    "-v",
+                    "-z",
+                    "--non-matching",
+                    "--no-index",
+                    "--stdin",
+                ])
                 .cwd(self.root())
                 .stdin(input),
         )?;
@@ -118,6 +126,33 @@ impl Repository {
             .collect();
         entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
         Ok(entries)
+    }
+
+    /// Tracked files that the ignore rules match: added before the rule
+    /// was, or forced in with `add -f`. Git keeps tracking them, so
+    /// ignoring them does nothing until they stop being tracked.
+    pub fn tracked_ignored(&self) -> Result<Vec<String>> {
+        let output = self.git().run(
+            &self
+                .git()
+                .command([
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--ignored",
+                    "--exclude-standard",
+                ])
+                .cwd(self.root()),
+        )?;
+        let mut paths: Vec<String> = output
+            .stdout_lossy()
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect();
+        // A conflicted file is listed once per side.
+        paths.dedup();
+        Ok(paths)
     }
 
     /// Deletes these ignored files and folders from disk. `-X` keeps Git

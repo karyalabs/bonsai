@@ -265,3 +265,39 @@ fn reads_a_file_as_a_revision_has_it() {
         Some("a: 1\n")
     );
 }
+
+#[test]
+fn finds_tracked_files_the_ignore_rules_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = Git::locate(None).unwrap();
+    let repository = Repository::init(&git, root, Some("main")).unwrap();
+    let run = |args: &[&str]| {
+        git.run(&git.command(args.iter().copied()).cwd(root))
+            .unwrap();
+    };
+    std::fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
+    std::fs::create_dir(root.join("build")).unwrap();
+    std::fs::write(root.join("build/out.o"), "o").unwrap();
+    std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+    run(&["add", "."]);
+    // Ignored after the fact, and one forced in.
+    std::fs::write(root.join(".gitignore"), ".env\nbuild/\n*.log\n").unwrap();
+    std::fs::write(root.join("keep.log"), "kept on purpose\n").unwrap();
+    run(&["add", "-f", "keep.log"]);
+    std::fs::write(root.join("other.log"), "untracked\n").unwrap();
+    assert_eq!(
+        repository.tracked_ignored().unwrap(),
+        [".env", "build/out.o", "keep.log"]
+    );
+    repository
+        .untrack(&[".env".into(), "build/out.o".into()])
+        .unwrap();
+    assert_eq!(repository.tracked_ignored().unwrap(), ["keep.log"]);
+    assert!(root.join(".env").exists(), "keeps the file");
+    // Nothing new added to the ignore rules.
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+        ".env\nbuild/\n*.log\n"
+    );
+}
