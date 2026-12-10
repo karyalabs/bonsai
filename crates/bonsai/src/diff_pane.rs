@@ -1669,10 +1669,7 @@ impl DiffPane {
         );
         // Copies only show in whole commits and ranges: a single file's
         // diff can't name where it was copied from.
-        if matches!(
-            self.target,
-            Some(DiffTarget::Commit(_) | DiffTarget::Range { .. })
-        ) {
+        if self.copies_apply() {
             let find_copies = self.find_copies;
             let pane = cx.entity().downgrade();
             items.push(
@@ -1772,6 +1769,15 @@ impl DiffPane {
             (false, Some(pattern)) => Some(format!("lines matching {pattern}")),
             (true, Some(pattern)) => Some(format!("blank lines or lines matching {pattern}")),
         }
+    }
+
+    /// Whether this target can show copies: a single file's diff can't
+    /// name where it was copied from.
+    fn copies_apply(&self) -> bool {
+        matches!(
+            self.target,
+            Some(DiffTarget::Commit(_) | DiffTarget::Range { .. })
+        )
     }
 
     /// Looks for copied files too, or stops.
@@ -3443,7 +3449,8 @@ impl DiffPane {
                     )
                 },
             )
-            .when(path.is_some() || diff_tools, |this| {
+            // While a slow copy search loads, its toggle stays reachable.
+            .when(path.is_some() || diff_tools || self.find_copies, |this| {
                 this.child(
                     Menu::new(&self.more, "More")
                         .trigger_style_with(ghost_trigger(theme, ButtonSize::IconSm))
@@ -4352,7 +4359,7 @@ impl Render for DiffPane {
                                     .flex_none()
                                     .text_color(c.muted_foreground),
                             )
-                            .child(div().flex_1().min_w_0().child(if self.find_copies {
+                            .child(div().flex_1().min_w_0().child(if self.find_copies && self.copies_apply() {
                                 "So many files that Git didn't look everywhere for renamed and copied files."
                             } else {
                                 "So many files changed that Git didn't look for renamed files: they show as deleted and added."
@@ -4361,7 +4368,7 @@ impl Render for DiffPane {
                                 Button::new("diff.renames")
                                     .variant(ButtonVariant::Ghost)
                                     .size(ButtonSize::Sm)
-                                    .label(if self.find_copies { "Find All" } else { "Find Renames" })
+                                    .label(if self.find_copies && self.copies_apply() { "Find All" } else { "Find Renames" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.find_all_renames(cx);
                                     })),

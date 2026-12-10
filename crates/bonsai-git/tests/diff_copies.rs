@@ -118,8 +118,9 @@ fn lines_of_a_copied_file_can_be_undone() {
     assert!(copies.contains("copy to d.txt"), "{copies}");
     let hunks = bonsai_git::PatchHunks::new(&copies);
     let (from, to) = hunks.file("d.txt")[0];
-    // Applying lines of a copy forward has no sensible meaning.
-    assert!(bonsai_git::partial_patch(&copies, "d.txt", from, to, ApplyMode::Apply).is_none());
+    // Applying lines of a copy forward creates the copy.
+    let apply = bonsai_git::partial_patch(&copies, "d.txt", from, to, ApplyMode::Apply).unwrap();
+    assert!(apply.contains("copy from a.txt"), "{apply}");
     let undo = bonsai_git::partial_patch(&copies, "d.txt", from, to, ApplyMode::Discard).unwrap();
     assert!(!undo.contains("copy from"), "{undo}");
     repository.apply_patch(&undo, ApplyMode::Discard).unwrap();
