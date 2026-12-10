@@ -3,7 +3,7 @@
 //!
 //! One `git log --name-only` walk, newest first, stopping once every file
 //! has been seen: a file's last change is the first commit that names it,
-//! and a folder's is the first that names anything in it. Merges list no
+//! and a folder's is the first that names anything in it. Merges list
 //! only files that differ from every parent (`--cc`), so a change made on
 //! a merged branch counts, not the merge, while a file the merge itself
 //! added or resolved counts as the merge's. Like `git log` without a path,

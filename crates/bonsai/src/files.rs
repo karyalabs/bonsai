@@ -257,6 +257,9 @@ pub struct FilesView {
     last_changes: Vec<Arc<LastChanges>>,
     /// The commit `last_changes` is for, and the walk filling them in.
     last_changes_at: Option<String>,
+    /// The commit the chunks fully describe, once a walk for it is done:
+    /// only then can a later walk just lay new commits over them.
+    last_changes_complete: Option<String>,
     last_changes_walk: Option<StopOnDrop>,
     _events: Subscription,
 }
@@ -520,6 +523,7 @@ impl FilesView {
             pending_reveal: None,
             last_changes: Vec::new(),
             last_changes_at: None,
+            last_changes_complete: None,
             last_changes_walk: None,
             _events: events,
         }
@@ -616,9 +620,11 @@ impl FilesView {
         }
         // Stops the walk for the old commit.
         self.last_changes_walk = None;
-        let previous = std::mem::replace(&mut self.last_changes_at, commit.clone());
+        self.last_changes_at.clone_from(&commit);
+        let previous = self.last_changes_complete.clone();
         let Some(commit) = commit else {
             self.last_changes.clear();
+            self.last_changes_complete = None;
             return;
         };
         let cancel = bonsai_git::CancelToken::new();
@@ -642,27 +648,45 @@ impl FilesView {
         .detach();
         cx.spawn(async move |this, cx| {
             let mut anew = false;
+            let mut overlay = true;
             while let Some(step) = futures::StreamExt::next(&mut walk).await {
                 if cancel.is_cancelled() {
                     return;
                 }
                 let _ = this.update(cx, |this, cx| {
                     match step {
-                        Walk::Anew => anew = true,
+                        Walk::Anew => {
+                            anew = true;
+                            overlay = false;
+                            // No longer what the chunks describe.
+                            this.last_changes_complete = None;
+                        }
                         Walk::Found(batch) => {
                             if std::mem::take(&mut anew) {
                                 this.last_changes.clear();
                             }
-                            this.last_changes
-                                .push(Arc::new(batch.into_iter().collect()));
+                            // Laid over older results, a merge can bring in
+                            // a change older than the one already shown.
+                            let chunk: LastChanges = batch
+                                .into_iter()
+                                .filter(|(key, change)| {
+                                    !overlay
+                                        || last_change_in(&this.last_changes, key)
+                                            .is_none_or(|shown| shown.time <= change.time)
+                                })
+                                .collect();
+                            this.last_changes.push(Arc::new(chunk));
                         }
                         Walk::Done(ok) => {
                             if anew {
                                 this.last_changes.clear();
                             }
-                            // Tried again at the next load.
-                            if !ok {
+                            if ok {
+                                this.last_changes_complete = this.last_changes_at.clone();
+                            } else {
+                                // Tried again, anew, at the next load.
                                 this.last_changes_at = None;
+                                this.last_changes_complete = None;
                             }
                             this.compact_last_changes();
                             this.last_changes_walk = None;
