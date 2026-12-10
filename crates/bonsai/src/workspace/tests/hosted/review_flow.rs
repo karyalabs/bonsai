@@ -1145,3 +1145,402 @@ fn a_review_summary_isnt_carried_to_another_repository(cx: &mut TestAppContext) 
         ""
     );
 }
+
+/// A diff of `lines` unchanged lines, `line 1` to `line N`.
+fn plain_diff(lines: usize) -> String {
+    let body: Vec<String> = (1..=lines).map(|n| format!(" line {n}")).collect();
+    format!("@@ -1,{lines} +1,{lines} @@\n{}", body.join("\n"))
+}
+
+/// A fake GitHub whose pull request 1 changes `src/first.rs`, short
+/// enough for one row of the pane, and `src/big.rs`, which takes
+/// several, with threads on both: one far down the first, five long
+/// ones at the top of the second and one under them, and one far down
+/// it.
+fn threaded_host() -> std::sync::Arc<Host> {
+    let host = pushed_host_of();
+    let file = |path: &str, lines: usize| {
+        format!(
+            r#"{{"filename":"{path}","status":"modified","additions":0,"deletions":0,"patch":{}}}"#,
+            serde_json::Value::String(plain_diff(lines))
+        )
+    };
+    host.set(
+        "/pulls/1/files",
+        format!("[{},{}]", file("src/first.rs", 39), file("src/big.rs", 200)),
+    );
+    let comment = |id: u32, path: &str, line: u32, body: &str| {
+        format!(
+            r#"{{"id":{id},"path":"{path}","line":{line},"side":"RIGHT","user":{{"login":"grace"}},"body":{},"created_at":"2026-11-13T10:{id:02}:00Z"}}"#,
+            serde_json::Value::String(body.to_owned())
+        )
+    };
+    let long = "A long thought\n\nover\n\nseveral\n\nparagraphs";
+    let mut comments = vec![comment(1, "src/first.rs", 30, "Why here?")];
+    comments.extend((2..=6).map(|n| comment(n, "src/big.rs", n, long)));
+    comments.push(comment(7, "src/big.rs", 30, "And this?"));
+    comments.push(comment(8, "src/big.rs", 100, "Far down"));
+    host.set("/pulls/1/comments", format!("[{}]", comments.join(",")));
+    host
+}
+
+/// How far under the top of the pane's rows the first comment of
+/// `thread` is drawn.
+fn under_the_top(
+    view: &gpui_kit::Entity<HostedView>,
+    cx: &mut VisualTestContext,
+    thread: &str,
+) -> f32 {
+    let id = view.read_with(cx, |view, _| {
+        view.line_comments(1)
+            .iter()
+            .find(|comment| comment.thread == thread)
+            .map(|comment| comment.comment.id.clone())
+            .unwrap()
+    });
+    let selector: &'static str =
+        Box::leak(format!("hosted.line-comment.{thread}.{id}").into_boxed_str());
+    let card = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is drawn"));
+    let pane = cx.debug_bounds("hosted.detail.rows").unwrap();
+    f32::from(card.top() - pane.top())
+}
+
+/// The thread of pull request 1 that starts with `words`.
+fn thread_saying(
+    view: &gpui_kit::Entity<HostedView>,
+    cx: &mut VisualTestContext,
+    words: &str,
+) -> String {
+    view.read_with(cx, |view, _| {
+        view.review_threads(1)
+            .into_iter()
+            .find(|thread| thread.first == words)
+            .unwrap_or_else(|| panic!("a thread says {words}"))
+            .thread
+    })
+}
+
+/// A thread picked in the conversation is brought to the top of Files,
+/// where it reads in its place: also far down a file short enough for
+/// one row of the pane, and under other threads' cards. Before, the
+/// first was left wherever its file's top put it, and the second as
+/// far down as the cards above it are tall.
+#[gpui_kit::test]
+fn a_thread_shown_is_brought_to_the_top_of_the_pane(cx: &mut TestAppContext) {
+    let host = threaded_host();
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    for words in ["Why here?", "And this?", "Far down", "Why here?"] {
+        let thread = thread_saying(&view, cx, words);
+        view.update(cx, |view, cx| {
+            view.show_section(DetailSection::Conversation, cx);
+        });
+        settle(cx);
+        view.update(cx, |view, cx| view.show_thread(&thread, cx));
+        settle(cx);
+        let under = under_the_top(&view, cx, &thread);
+        assert!(
+            (0. ..=120.).contains(&under),
+            "{words}: {under} under the top"
+        );
+    }
+    // And from one to the next within Files.
+    let thread = thread_saying(&view, cx, "And this?");
+    view.update(cx, |view, cx| view.show_thread(&thread, cx));
+    settle(cx);
+    let under = under_the_top(&view, cx, &thread);
+    assert!((0. ..=120.).contains(&under), "{under} under the top");
+}
+
+/// A thread asked for and then left for the conversation isn't jumped
+/// to when Files is next opened. Before, the jump waited, and took the
+/// pane there whenever Files next drew.
+#[gpui_kit::test]
+fn a_thread_jump_is_dropped_when_files_is_left(cx: &mut TestAppContext) {
+    let host = threaded_host();
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    let thread = thread_saying(&view, cx, "Far down");
+    // Asked for, and left before Files drew.
+    view.update(cx, |view, cx| {
+        view.show_thread(&thread, cx);
+        view.show_section(DetailSection::Conversation, cx);
+    });
+    settle(cx);
+    view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
+    settle(cx);
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.files(1).cloned()),
+        Some(Files::Loaded(_))
+    ));
+    assert_eq!(
+        view.read_with(cx, |view, _| (view.detail_scroll().0, view.detail_offset())),
+        (0, 0.)
+    );
+}
+
+/// A thread asked for while the files can't be read isn't jumped to
+/// when they are read later. Before, the jump waited for them, however
+/// long, and took the pane from wherever it was by then.
+#[gpui_kit::test]
+fn a_thread_jump_is_dropped_when_the_files_fail(cx: &mut TestAppContext) {
+    let host = threaded_host();
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    let thread = thread_saying(&view, cx, "Far down");
+    host.fail("/pulls/1/files", 1000, 500, &[]);
+    view.update(cx, |view, cx| view.show_thread(&thread, cx));
+    settle(cx);
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.files(1).cloned()),
+        Some(Files::Failed(_))
+    ));
+    host.recover();
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.files(1).cloned()),
+        Some(Files::Loaded(_))
+    ));
+    assert_eq!(
+        view.read_with(cx, |view, _| (view.detail_scroll().0, view.detail_offset())),
+        (0, 0.)
+    );
+}
+
+/// The conversation says when the threads it lists couldn't be read
+/// again, and why: they are as they were last read. Before, only Files
+/// said so, and the conversation listed old threads as if they were all
+/// there are.
+fn the_conversation_says_when_its_threads_werent_updated(
+    cx: &mut TestAppContext,
+    kind: ProviderKind,
+) {
+    let fake = Fake::new(kind);
+    fake.change(|world| {
+        world.start_thread("grace", Some(2), None, "Why 2?");
+    });
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    assert_no_error(&view, cx);
+    assert!(
+        cx.debug_bounds("hosted.conversation.threads-stale")
+            .is_none()
+    );
+    fake.host.fail(threads_path(kind), 1000, 502, &[]);
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.section()),
+        DetailSection::Conversation
+    );
+    let why = view.read_with(cx, |view, _| view.line_comments_stale(1).map(str::to_owned));
+    assert!(
+        why.as_deref().is_some_and(|why| why.contains("502")),
+        "{kind:?}: {why:?}"
+    );
+    // The thread still lists, under the line that says so. Where the
+    // conversation is read at the same place, one line says it for
+    // both.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.review_threads(1).len()),
+        1
+    );
+    // (Gitea's reviews, failing here, hold both the reviews' messages
+    // the conversation shows and the comments on the lines.)
+    let shared = matches!(
+        kind,
+        ProviderKind::Bitbucket | ProviderKind::AzureDevOps | ProviderKind::Gitea
+    );
+    assert_eq!(
+        cx.debug_bounds("hosted.conversation.threads-stale")
+            .is_some(),
+        !shared,
+        "{kind:?}"
+    );
+    assert_eq!(
+        cx.debug_bounds("hosted.conversation.stale").is_some(),
+        shared,
+        "{kind:?}"
+    );
+    // Read again, the line goes.
+    fake.host.recover();
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert!(
+        cx.debug_bounds("hosted.conversation.threads-stale")
+            .is_none()
+    );
+    assert!(cx.debug_bounds("hosted.conversation.stale").is_none());
+}
+on_each_host!(the_conversation_says_when_its_threads_werent_updated);
+
+/// Where the host lists a pull request's conversation and the comments
+/// on its diff's lines at one place, opening it and reading it again
+/// each read that place `reads` times: once for the two. Before, once
+/// for each.
+fn the_threads_come_with_the_conversation_where_they_are_one_read(
+    cx: &mut TestAppContext,
+    kind: ProviderKind,
+    reads: usize,
+) {
+    let path = threads_path(kind);
+    let fake = Fake::new(kind);
+    fake.change(|world| {
+        world.start_thread("grace", Some(2), None, "Why 2?");
+    });
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    assert_no_error(&view, cx);
+    let opening = fake.host.take();
+    let reads_of = |seen: &[super::open_requests::Seen]| {
+        asked(seen, api(kind))
+            .iter()
+            .filter(|asked| {
+                asked
+                    .strip_prefix("GET ")
+                    .map(|url| url.trim_end_matches(" 304"))
+                    .is_some_and(|url| url.ends_with(path))
+            })
+            .count()
+    };
+    assert_eq!(
+        reads_of(&opening),
+        reads,
+        "{kind:?}: {:?}",
+        asked(&opening, api(kind))
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.line_comments(1).len()), 1);
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.conversation(1).cloned()),
+        Some(crate::hosted::Conversation::Loaded(comments)) if comments.len() == 1
+    ));
+    // And again on Reload, once.
+    fake.change(|world| {
+        world.start_thread("grace", Some(3), None, "And 3?");
+    });
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    let again = fake.host.take();
+    assert_eq!(
+        reads_of(&again),
+        reads,
+        "{kind:?}: {:?}",
+        asked(&again, api(kind))
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.line_comments(1).len()), 2);
+    // Files shows them with nothing more read there.
+    view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
+    settle(cx);
+    assert_eq!(reads_of(&fake.host.take()), 0, "{kind:?}");
+}
+
+#[gpui_kit::test]
+fn bitbucket_reads_the_threads_with_the_conversation(cx: &mut TestAppContext) {
+    the_threads_come_with_the_conversation_where_they_are_one_read(cx, ProviderKind::Bitbucket, 1);
+}
+
+#[gpui_kit::test]
+fn azure_devops_reads_the_threads_with_the_conversation(cx: &mut TestAppContext) {
+    // And once more for what happened to it (votes and the like), which
+    // Azure DevOps lists among the threads too, and reads apart.
+    the_threads_come_with_the_conversation_where_they_are_one_read(
+        cx,
+        ProviderKind::AzureDevOps,
+        2,
+    );
+}
+
+/// What the conversation and Files draw of a pull request's threads is
+/// worked out once for each read of its line comments or its files,
+/// and each change made here: not on every frame. Before, each frame
+/// walked every line comment for the conversation's rows, again for
+/// each row that draws a thread, and again for the unresolved count.
+#[gpui_kit::test]
+fn the_threads_are_worked_out_once_for_each_read(cx: &mut TestAppContext) {
+    let kind = ProviderKind::GitHub;
+    let fake = Fake::new(kind);
+    let mut first = 0;
+    fake.change(|world| {
+        first = world.start_thread("grace", Some(2), None, "Why 2?");
+        let settled = world.start_thread("grace", Some(3), None, "Fine");
+        world.resolve(settled, true);
+        world.start_thread_in("src/gone.rs", "grace", Some(2), None, "Why this file?");
+    });
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    assert_no_error(&view, cx);
+    let builds =
+        |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.thread_index_builds());
+    let frames = |cx: &mut VisualTestContext| {
+        for _ in 0..5 {
+            view.update(cx, |_, cx| cx.notify());
+            settle(cx);
+        }
+    };
+    // The conversation lists the three threads, frame after frame.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.review_threads(1).len()),
+        3
+    );
+    let conversation = builds(cx);
+    frames(cx);
+    assert_eq!(builds(cx), conversation, "nothing was read");
+    // Files: once more as its files come in, which the unresolved
+    // threads are in the order of.
+    view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
+    settle(cx);
+    let files = builds(cx);
+    assert!(files > conversation);
+    assert!(cx.debug_bounds("hosted.threads.unresolved").is_some());
+    // The top, the files' head, the file, and under it the thread on
+    // a file no longer changed.
+    assert_eq!(view.read_with(cx, |view, _| view.detail_scroll().1), 4);
+    frames(cx);
+    view.update(cx, |view, cx| view.show_unresolved(true, cx));
+    frames(cx);
+    assert_eq!(builds(cx), files, "nothing was read");
+    // A file marked viewed keeps its open thread, with nothing worked
+    // out again.
+    view.update(cx, |view, cx| {
+        let Some(Files::Loaded(files)) = view.files(1) else {
+            panic!("the files are in");
+        };
+        let file = files[0].clone();
+        view.mark_viewed(1, &file, true, 1_800_000_000, cx);
+    });
+    frames(cx);
+    assert!(card_shows(&view, cx, 0));
+    assert_eq!(builds(cx), files, "nothing was read");
+    // A thread resolved here is a change to them: once more.
+    let thread = fake.world().thread_name(first);
+    view.update(cx, |view, cx| view.toggle_thread_resolved(&thread, cx));
+    settle(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.unresolved_threads(1).len()),
+        1
+    );
+    let resolved = builds(cx);
+    assert_eq!(resolved, files + 1);
+    frames(cx);
+    assert_eq!(builds(cx), resolved);
+    // And a new read: once more.
+    fake.change(|world| {
+        world.start_thread("grace", Some(3), None, "And 3?");
+    });
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.review_threads(1).len()),
+        4
+    );
+    let read = builds(cx);
+    assert!(read > resolved);
+    frames(cx);
+    assert_eq!(builds(cx), read);
+}

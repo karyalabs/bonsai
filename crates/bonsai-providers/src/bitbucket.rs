@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Account, BITBUCKET_CUSTOM, BoxFuture, Capabilities, ChangedFile, ChangedFiles, Check,
-    CheckState, CiRun, Comment, Error, EventKind, FileChange, HttpClient, InvolvedPull,
+    CheckState, CiRun, Comment, Discussion, Error, EventKind, FileChange, HttpClient, InvolvedPull,
     Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
     LineTarget, MergeMethod, MergeOptions, NewIssue, NewPullRequest, NewRepository, Notification,
     NotificationPoll, Page, Person, Provider, ProviderKind, PullCommit, PullCommits, PullRequest,
@@ -953,14 +953,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 repo_url(full_name)?,
                 item_path(kind)?
             );
-            Ok(self
-                .every_comment(token, url)
-                .await?
-                .into_iter()
-                // Line comments show in Files.
-                .filter(|c| !c.deleted && c.inline.is_none())
-                .map(CommentBody::into_comment)
-                .collect())
+            Ok(split_comments(self.every_comment(token, url).await?).0)
         })
     }
 
@@ -1122,64 +1115,23 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 "{}/pullrequests/{number}/comments?pagelen=100&sort=created_on",
                 repo_url(full_name)?
             );
-            let page = Values {
-                values: self.every_comment(token, url).await?,
-                next: None,
-            };
-            // A reply names its parent; its thread is the first comment's.
-            let parents: std::collections::HashMap<u64, Option<u64>> = page
-                .values
-                .iter()
-                .map(|c| (c.id, c.parent.as_ref().map(|p| p.id)))
-                .collect();
-            let root = |mut id: u64| {
-                for _ in 0..32 {
-                    match parents.get(&id).copied().flatten() {
-                        Some(parent) => id = parent,
-                        None => break,
-                    }
-                }
-                id
-            };
-            let places: std::collections::HashMap<u64, Place> = page
-                .values
-                .iter()
-                .filter_map(|c| {
-                    let inline = c.inline.as_ref()?;
-                    let (start_line, old_start_line) = inline.start();
-                    Some((
-                        c.id,
-                        Place {
-                            path: inline.path.clone(),
-                            line: inline.to,
-                            old_line: inline.to.is_none().then_some(inline.from).flatten(),
-                            start_line,
-                            old_start_line,
-                            resolved: c.resolution.as_ref().is_some_and(|r| !r.is_null()),
-                        },
-                    ))
-                })
-                .collect();
-            Ok(page
-                .values
-                .into_iter()
-                .filter(|c| !c.deleted)
-                .filter_map(|c| {
-                    let thread = root(c.id);
-                    let place = places.get(&thread)?.clone();
-                    Some(LineComment {
-                        start_line: place.start_line,
-                        old_start_line: place.old_start_line,
-                        path: place.path,
-                        line: place.line,
-                        old_line: place.old_line,
-                        thread: thread.to_string(),
-                        resolved: place.resolved,
-                        comment: c.into_comment(),
-                    })
-                })
-                .collect())
+            Ok(split_comments(self.every_comment(token, url).await?).1)
         })
+    }
+
+    fn comments_with_line_comments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> Option<BoxFuture<'a, Result<Discussion>>> {
+        Some(Box::pin(async move {
+            let url = format!(
+                "{}/pullrequests/{number}/comments?pagelen=100&sort=created_on",
+                repo_url(full_name)?
+            );
+            Ok(split_comments(self.every_comment(token, url).await?))
+        }))
     }
 
     fn reply_to_thread<'a>(
@@ -2619,6 +2571,73 @@ impl Pull {
             web_url: self.links.html.href,
         }
     }
+}
+
+/// A pull request's comments as Bitbucket lists them, all at one
+/// place, told apart: its conversation, and the comments on its diff's
+/// lines, each with its thread's place.
+fn split_comments(all: Vec<CommentBody>) -> Discussion {
+    // A reply names its parent; its thread is the first comment's.
+    let parents: std::collections::HashMap<u64, Option<u64>> = all
+        .iter()
+        .map(|c| (c.id, c.parent.as_ref().map(|p| p.id)))
+        .collect();
+    let root = |mut id: u64| {
+        for _ in 0..32 {
+            match parents.get(&id).copied().flatten() {
+                Some(parent) => id = parent,
+                None => break,
+            }
+        }
+        id
+    };
+    let places: std::collections::HashMap<u64, Place> = all
+        .iter()
+        .filter_map(|c| {
+            let inline = c.inline.as_ref()?;
+            let (start_line, old_start_line) = inline.start();
+            Some((
+                c.id,
+                Place {
+                    path: inline.path.clone(),
+                    line: inline.to,
+                    old_line: inline.to.is_none().then_some(inline.from).flatten(),
+                    start_line,
+                    old_start_line,
+                    resolved: c.resolution.as_ref().is_some_and(|r| !r.is_null()),
+                },
+            ))
+        })
+        .collect();
+    let (mut conversation, mut on_lines) = (Vec::new(), Vec::new());
+    for c in all.into_iter().filter(|c| !c.deleted) {
+        // The conversation's are the ones that aren't on a line
+        // themselves; a thread's are those under a comment that is.
+        let general = c.inline.is_none();
+        let thread = root(c.id);
+        match places.get(&thread) {
+            Some(place) => {
+                let place = place.clone();
+                let comment = c.into_comment();
+                if general {
+                    conversation.push(comment.clone());
+                }
+                on_lines.push(LineComment {
+                    start_line: place.start_line,
+                    old_start_line: place.old_start_line,
+                    path: place.path,
+                    line: place.line,
+                    old_line: place.old_line,
+                    thread: thread.to_string(),
+                    resolved: place.resolved,
+                    comment,
+                });
+            }
+            None if general => conversation.push(c.into_comment()),
+            None => {}
+        }
+    }
+    (conversation, on_lines)
 }
 
 #[derive(Deserialize)]

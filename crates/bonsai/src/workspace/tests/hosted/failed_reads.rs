@@ -50,20 +50,13 @@ fn reads(cx: &mut VisualTestContext, fake: &Fake, kind: ProviderKind, path: &str
 }
 
 /// Checks that `got` reads of the conversation's `path` are `want`
-/// reads of the conversation. Bitbucket and Azure DevOps list the
-/// comments on the diff's lines at the same place, and those are read
-/// with the conversation: there each read may be two (one, when both
-/// go out at once and share the answer).
+/// reads of the conversation, on every host. Bitbucket and Azure DevOps
+/// list the comments on the diff's lines at the same place, and those
+/// are read with the conversation: from its read, not by one of their
+/// own. Before, that place was read twice there for each read here.
 #[track_caller]
 fn assert_reads(kind: ProviderKind, got: usize, want: usize) {
-    if matches!(kind, ProviderKind::Bitbucket | ProviderKind::AzureDevOps) {
-        assert!(
-            (want..=2 * want).contains(&got),
-            "{kind:?}: {got} for {want}"
-        );
-    } else {
-        assert_eq!(got, want, "{kind:?}");
-    }
+    assert_eq!(got, want, "{kind:?}");
 }
 
 fn comments(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext) -> Option<usize> {

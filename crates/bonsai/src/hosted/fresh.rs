@@ -73,6 +73,15 @@ impl Retries {
         self.due.remove(&number);
     }
 
+    /// Item `number`'s part failed to be read along with another part,
+    /// for `why`: it stays as last read and says so, and is read again
+    /// when that part is, with no wait of its own.
+    pub(super) fn failed_with(&mut self, number: u64, why: SharedString) {
+        self.stale.insert(number, why);
+        self.task.remove(&number);
+        self.due.remove(&number);
+    }
+
     /// Another repository or account: nothing of the old one's is read
     /// again.
     pub(super) fn clear(&mut self) {

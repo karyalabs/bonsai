@@ -4,13 +4,17 @@
 //! thread to the next, kept under a file marked viewed while they wait,
 //! and shown under the files when their file is no longer changed.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use bonsai_providers::LineComment;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AnyElement, App, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled, Window,
+    canvas, div, px,
 };
 
 use crate::ui::{
@@ -35,6 +39,39 @@ const DIFF_LINE: f32 = 19.5;
 
 /// About how tall a file's header draws.
 const FILE_HEADER: f32 = 34.;
+
+/// How far under the top of the pane a thread jumped to is put, so the
+/// lines it is about read above it.
+const JUMP_MARGIN: f32 = 64.;
+
+/// How many frames a jump waits for its thread to be laid out before
+/// it is left where the reckoning put it.
+const SETTLE_FRAMES: u8 = 2;
+
+/// A jump to a thread made by reckoning, to be set right once the
+/// thread is laid out.
+pub(super) struct Settle {
+    number: u64,
+    thread: String,
+    /// The row of the detail pane the thread is in.
+    row: usize,
+    /// How many frames were drawn since.
+    frames: u8,
+}
+
+/// About how far into its row of the pane row `placed` of a file's
+/// diff is, in part `part` of the file: a little above the line, so it
+/// reads in its place.
+fn lines_offset(placed: Option<usize>, part: usize) -> f32 {
+    let lines = placed.map_or(0, |row| row.saturating_sub(part * FILE_CHUNK));
+    #[allow(clippy::cast_precision_loss)]
+    let above = lines.saturating_sub(3) as f32 * DIFF_LINE;
+    if part == 0 && lines > 3 {
+        above + FILE_HEADER
+    } else {
+        above
+    }
+}
 
 /// A thread of comments on a line of a pull request's diff, as the
 /// conversation lists it.
@@ -101,9 +138,12 @@ impl HostedView {
                     cx.notify();
                     return;
                 }
+                // Read by themselves: no longer waiting for the
+                // conversation's read.
+                this.threads_follow.remove(&number);
                 match comments {
                     Ok(comments) => {
-                        this.line_comments.insert(number, comments);
+                        this.set_line_comments(number, comments);
                         this.thread_retries.succeeded(number);
                     }
                     // The threads still show, as they were last read,
@@ -130,48 +170,71 @@ impl HostedView {
         }));
     }
 
-    /// The first comment of each thread on pull request `number`'s
-    /// diff, by its place among the line comments, in the order the
-    /// threads were first read in.
-    fn thread_roots(&self, number: u64) -> Vec<usize> {
-        let mut seen: HashSet<&str> = HashSet::new();
-        self.line_comments(number)
-            .iter()
-            .enumerate()
-            .filter(|(_, comment)| seen.insert(comment.thread.as_str()))
-            .map(|(at, _)| at)
-            .collect()
+    /// Why the threads the conversation lists for pull request `number`
+    /// are as they were last read, when reading them again failed. Not
+    /// when the conversation says the same of itself, for the same
+    /// reason: where both are one read, one line says it.
+    pub(super) fn threads_stale(&self, number: u64) -> Option<&str> {
+        self.line_comments_stale(number)
+            .filter(|why| self.conversation_stale(number) != Some(*why))
+    }
+
+    /// Pull request `number`'s line comments, as just read.
+    pub(super) fn set_line_comments(&mut self, number: u64, comments: Vec<LineComment>) {
+        self.thread_index.get_mut().remove(&number);
+        self.line_comments.insert(number, comments);
+    }
+
+    /// Pull request `number`'s line comments, to change in place: one
+    /// sent, edited, deleted or resolved from here.
+    pub(super) fn line_comments_mut(&mut self, number: u64) -> &mut Vec<LineComment> {
+        self.thread_index.get_mut().remove(&number);
+        self.line_comments.entry(number).or_default()
+    }
+
+    /// Pull request `number`'s files, as just read, being read or
+    /// failed.
+    pub(super) fn set_files(&mut self, number: u64, files: Files) {
+        self.thread_index.get_mut().remove(&number);
+        self.files.insert(number, files);
+    }
+
+    /// What is worked out of pull request `number`'s line comments and
+    /// files for every frame: its threads as the conversation lists
+    /// them, the unresolved ones in Files' order, the comments of each
+    /// file and those on files no longer changed. Worked out once for
+    /// each read of the line comments or the files, and each change
+    /// made to them here. Before, every frame walked all the comments
+    /// again for the conversation's rows, and once more for each row
+    /// that draws a thread.
+    pub(super) fn thread_index(&self, number: u64) -> Rc<ThreadIndex> {
+        if let Some(index) = self.thread_index.borrow().get(&number) {
+            return index.clone();
+        }
+        #[cfg(test)]
+        self.thread_index_builds
+            .set(self.thread_index_builds.get() + 1);
+        let files = match self.files(number) {
+            Some(Files::Loaded(files)) => Some(files.as_slice()),
+            _ => None,
+        };
+        let index = Rc::new(ThreadIndex::new(self.line_comments(number), files));
+        self.thread_index.borrow_mut().insert(number, index.clone());
+        index
+    }
+
+    /// How many times what is worked out of the line comments was
+    /// worked out again.
+    #[cfg(test)]
+    pub(crate) fn thread_index_builds(&self) -> usize {
+        self.thread_index_builds.get()
     }
 
     /// The threads on pull request `number`'s diff, as the conversation
     /// lists them.
     #[must_use]
     pub fn review_threads(&self, number: u64) -> Vec<ThreadSummary> {
-        let comments = self.line_comments(number);
-        let mut replies: HashMap<&str, usize> = HashMap::new();
-        for comment in comments {
-            *replies.entry(comment.thread.as_str()).or_default() += 1;
-        }
-        self.thread_roots(number)
-            .into_iter()
-            .map(|at| {
-                let root = &comments[at];
-                let count = replies.get(root.thread.as_str()).copied().unwrap_or(1);
-                summary_of(root, count.saturating_sub(1))
-            })
-            .collect()
-    }
-
-    /// The thread at `at` of [`Self::review_threads`], alone: a row of
-    /// the conversation draws one, not all of them again.
-    fn review_thread(&self, number: u64, at: usize) -> Option<ThreadSummary> {
-        let comments = self.line_comments(number);
-        let root = &comments[*self.thread_roots(number).get(at)?];
-        let count = comments
-            .iter()
-            .filter(|comment| comment.thread == root.thread)
-            .count();
-        Some(summary_of(root, count.saturating_sub(1)))
+        self.thread_index(number).summaries.clone()
     }
 
     /// The unresolved threads of pull request `number`, as Files shows
@@ -179,32 +242,7 @@ impl HostedView {
     /// longer changed last.
     #[must_use]
     pub fn unresolved_threads(&self, number: u64) -> Vec<String> {
-        let comments = self.line_comments(number);
-        let files: HashMap<&str, usize> = match self.files(number) {
-            Some(Files::Loaded(files)) => files
-                .iter()
-                .enumerate()
-                .map(|(i, file)| (file.path.as_str(), i))
-                .collect(),
-            _ => HashMap::new(),
-        };
-        let mut open: Vec<(usize, u32, usize)> = self
-            .thread_roots(number)
-            .into_iter()
-            .filter(|at| !comments[*at].resolved)
-            .map(|at| {
-                let root = &comments[at];
-                (
-                    files.get(root.path.as_str()).copied().unwrap_or(usize::MAX),
-                    root.line.or(root.old_line).unwrap_or(u32::MAX),
-                    at,
-                )
-            })
-            .collect();
-        open.sort_unstable();
-        open.into_iter()
-            .map(|(.., at)| comments[at].thread.clone())
-            .collect()
+        self.thread_index(number).unresolved.clone()
     }
 
     /// The thread last jumped to on the selected pull request.
@@ -234,7 +272,8 @@ impl HostedView {
         let Some(number) = self.selected else {
             return;
         };
-        let open = self.unresolved_threads(number);
+        let index = self.thread_index(number);
+        let open = &index.unresolved;
         if open.is_empty() {
             return;
         }
@@ -259,8 +298,8 @@ impl HostedView {
         let Some(number) = self.selected else {
             return;
         };
-        match self.unresolved_threads(number).into_iter().next() {
-            Some(thread) => self.show_thread(&thread, cx),
+        match self.thread_index(number).unresolved.first() {
+            Some(thread) => self.show_thread(thread, cx),
             None => self.show_section(DetailSection::Files, cx),
         }
     }
@@ -268,6 +307,17 @@ impl HostedView {
     /// The row of the detail pane, among `rows` of pull request
     /// `number`'s Files, that holds the thread to jump to, and about
     /// how far into the row it is; once, as the rows first hold it.
+    ///
+    /// How far is only reckoned, from the lines above it: the cards
+    /// of other threads, a box that is open and lines that wrap all
+    /// add to it. So the jump is set right once the row is laid out
+    /// and the thread's place in it is known (see
+    /// [`Self::settle_thread_jump`]). Before, the reckoning was all
+    /// there was, and it took a file short enough for one row to start
+    /// at the thread.
+    ///
+    /// A jump isn't kept for files that couldn't be read: it would
+    /// take the pane from wherever it is once they are.
     pub(super) fn take_thread_jump(
         &self,
         number: u64,
@@ -280,8 +330,13 @@ impl HostedView {
             return None;
         }
         // Not before the files and the threads are in.
-        let Some(Files::Loaded(files)) = self.files(number) else {
-            return None;
+        let files = match self.files(number) {
+            Some(Files::Loaded(files)) => files,
+            Some(Files::Failed(_)) => {
+                *pending = None;
+                return None;
+            }
+            _ => return None,
         };
         let comments = self.line_comments(number);
         let Some(root) = comments.iter().find(|comment| comment.thread == *thread) else {
@@ -303,32 +358,108 @@ impl HostedView {
                     .iter()
                     .filter(|row| matches!(row.row, DetailRow::File(file, _) if file == i))
                     .count();
+                // A file marked viewed draws no lines: its threads are
+                // under its header.
+                let viewed = facts.is_some_and(|facts| {
+                    self.viewed_key(number).is_some_and(|key| {
+                        self.progress
+                            .is_viewed_at(&key, number, &root.path, &facts.mark)
+                    })
+                });
                 let on_file: Vec<&LineComment> = comments
                     .iter()
                     .filter(|comment| comment.path == root.path)
                     .collect();
-                let placed = match (files[i].patch.as_deref(), facts, parts > 1) {
-                    (Some(patch), Some(facts), true) => on_file
+                // Also in a file that is one row of the pane.
+                let placed = match (files[i].patch.as_deref(), facts) {
+                    (Some(patch), Some(facts)) if !viewed => on_file
                         .iter()
                         .position(|comment| std::ptr::eq(*comment, root))
                         .and_then(|at| comment_rows(patch, &facts.numbers, &on_file)[at]),
                     _ => None,
                 };
                 let part = if parts > 1 { part_of(placed, parts) } else { 0 };
-                // A little above the line, so it reads in its place.
-                let lines = placed.map_or(0, |row| row.saturating_sub(part * FILE_CHUNK));
-                #[allow(clippy::cast_precision_loss)]
-                let offset = (lines.saturating_sub(3) as f32) * DIFF_LINE
-                    + if part == 0 && lines > 3 {
-                        FILE_HEADER
-                    } else {
-                        0.
-                    };
-                row_of(DetailRow::File(i, part)).map(|at| (at, offset))
+                row_of(DetailRow::File(i, part)).map(|at| (at, lines_offset(placed, part)))
             }
         };
+        if let Some((row, _)) = found {
+            *self.thread_settle.borrow_mut() = Some(Settle {
+                number,
+                thread: thread.clone(),
+                row,
+                frames: 0,
+            });
+        }
         *pending = None;
         found
+    }
+
+    /// A frame of Files is drawn: a jump whose thread wasn't laid out
+    /// in the frames since it was made isn't set right any more, so it
+    /// can't take the pane back later.
+    pub(super) fn age_thread_settle(&self) {
+        let mut settle = self.thread_settle.borrow_mut();
+        match settle.as_mut() {
+            Some(waiting) if waiting.frames < SETTLE_FRAMES => waiting.frames += 1,
+            _ => *settle = None,
+        }
+    }
+
+    /// No thread is being jumped to: the pull request or the section
+    /// changed under it.
+    pub(super) fn drop_thread_jump(&self) {
+        self.thread_jump.take();
+        self.thread_settle.take();
+    }
+
+    /// What marks where thread `thread` starts, when it was just
+    /// jumped to by reckoning: nothing to see, but once it is laid
+    /// out its place is known, and the pane is put right on it.
+    pub(super) fn thread_marker(&self, view: &Entity<Self>, thread: &str) -> Option<AnyElement> {
+        let settle = self.thread_settle.borrow();
+        let settle = settle.as_ref()?;
+        if Some(settle.number) != self.selected || settle.thread != thread {
+            return None;
+        }
+        let view = view.downgrade();
+        let thread = thread.to_owned();
+        Some(
+            canvas(
+                move |bounds, window, cx| {
+                    let top = bounds.top();
+                    // Once the frame is laid out: the list knows its
+                    // rows' places then.
+                    window.defer(cx, move |_, cx| {
+                        if let Some(view) = view.upgrade() {
+                            view.update(cx, |this, cx| this.settle_thread_jump(&thread, top, cx));
+                        }
+                    });
+                },
+                |_, (), _, _| {},
+            )
+            .w_full()
+            .h(px(0.))
+            .into_any_element(),
+        )
+    }
+
+    /// Thread `thread`, just jumped to, was laid out with its top at
+    /// `top` in the window: scrolls so that it is a little under the
+    /// top of the pane, wherever the reckoning had put it.
+    fn settle_thread_jump(&mut self, thread: &str, top: Pixels, cx: &mut Context<Self>) {
+        let waiting = self
+            .thread_settle
+            .borrow_mut()
+            .take_if(|settle| Some(settle.number) == self.selected && settle.thread == thread);
+        let Some(settle) = waiting else {
+            return;
+        };
+        let Some(row_top) = self.detail_list.row_top(settle.row) else {
+            return;
+        };
+        let offset = (f32::from(top - row_top) - JUMP_MARGIN).max(0.);
+        self.detail_list.scroll_to(settle.row, offset);
+        cx.notify();
     }
 
     /// The comments of the threads that still show under the file at
@@ -337,6 +468,13 @@ impl HostedView {
     /// one jumped to. Before, a viewed file hid them all, and a reply
     /// showed nowhere.
     pub(super) fn threads_kept_when_viewed(&self, number: u64, path: &str) -> Vec<&LineComment> {
+        let index = self.thread_index(number);
+        // Only this file's comments are looked at, and when each was
+        // written was read once, not on every frame.
+        let Some(on_file) = index.by_path.get(path) else {
+            return Vec::new();
+        };
+        let comments = self.line_comments(number);
         let viewed_at = self
             .viewed_key(number)
             .and_then(|key| self.progress.viewed_at(&key, number, path))
@@ -346,25 +484,22 @@ impl HostedView {
             .as_ref()
             .filter(|(n, _)| *n == number)
             .map(|(_, thread)| thread.as_str());
-        let on_file = || {
-            self.line_comments(number)
-                .iter()
-                .filter(move |comment| comment.path == path)
-        };
-        let kept: HashSet<&str> = on_file()
-            .filter(|comment| {
+        let kept: HashSet<&str> = on_file
+            .iter()
+            .filter_map(|&at| Some((comments.get(at)?, index.written.get(at)?)))
+            .filter(|(comment, written)| {
                 !comment.resolved
                     || focus == Some(comment.thread.as_str())
-                    || viewed_at.is_some_and(|at| {
-                        parse_time(&comment.comment.created_at).is_some_and(|written| written > at)
-                    })
+                    || viewed_at.is_some_and(|at| written.is_some_and(|written| written > at))
             })
-            .map(|comment| comment.thread.as_str())
+            .map(|(comment, _)| comment.thread.as_str())
             .collect();
         if kept.is_empty() {
             return Vec::new();
         }
-        on_file()
+        on_file
+            .iter()
+            .filter_map(|&at| comments.get(at))
             .filter(|comment| kept.contains(comment.thread.as_str()))
             .collect()
     }
@@ -373,17 +508,12 @@ impl HostedView {
     /// change, as far as its files are read: its diff has no line to
     /// show them under.
     pub(super) fn orphan_comments(&self, number: u64) -> Vec<&LineComment> {
-        let Some(Files::Loaded(files)) = self.files(number) else {
-            return Vec::new();
-        };
+        let index = self.thread_index(number);
         let comments = self.line_comments(number);
-        if comments.is_empty() {
-            return Vec::new();
-        }
-        let paths: HashSet<&str> = files.iter().map(|file| file.path.as_str()).collect();
-        comments
+        index
+            .orphans
             .iter()
-            .filter(|comment| !paths.contains(comment.path.as_str()))
+            .filter_map(|&at| comments.get(at))
             .collect()
     }
 
@@ -507,7 +637,8 @@ impl HostedView {
         cx: &App,
     ) -> Option<AnyElement> {
         let this = view.read(cx);
-        let open = this.unresolved_threads(number);
+        let index = this.thread_index(number);
+        let open = &index.unresolved;
         if open.is_empty() {
             return None;
         }
@@ -576,7 +707,8 @@ impl HostedView {
         cx: &App,
     ) -> Option<AnyElement> {
         let this = view.read(cx);
-        let thread = this.review_thread(number, at)?;
+        let index = this.thread_index(number);
+        let thread = index.summaries.get(at)?;
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let open = view.clone();
@@ -673,6 +805,100 @@ impl HostedView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// What a pull request's line comments and files come to, worked out
+/// once for each read of either (see [`HostedView::thread_index`]).
+/// Comments are named by their place among the line comments.
+pub(super) struct ThreadIndex {
+    /// Its threads as the conversation lists them, in the order they
+    /// were first read in.
+    pub(super) summaries: Vec<ThreadSummary>,
+    /// The unresolved threads, as Files shows them from its top.
+    pub(super) unresolved: Vec<String>,
+    /// The comments on each file.
+    by_path: HashMap<String, Vec<usize>>,
+    /// Those on files the pull request doesn't change, as far as its
+    /// files are read.
+    orphans: Vec<usize>,
+    /// When each comment was written, where the host's time reads.
+    written: Vec<Option<std::time::SystemTime>>,
+}
+
+impl ThreadIndex {
+    fn new(comments: &[LineComment], files: Option<&[bonsai_providers::ChangedFile]>) -> Self {
+        // The first comment of each thread, and how many it has.
+        let mut roots: Vec<usize> = Vec::new();
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        let mut by_path: HashMap<String, Vec<usize>> = HashMap::new();
+        for (at, comment) in comments.iter().enumerate() {
+            let count = counts.entry(comment.thread.as_str()).or_default();
+            if *count == 0 {
+                roots.push(at);
+            }
+            *count += 1;
+            match by_path.get_mut(comment.path.as_str()) {
+                Some(on_file) => on_file.push(at),
+                None => {
+                    by_path.insert(comment.path.clone(), vec![at]);
+                }
+            }
+        }
+        let summaries = roots
+            .iter()
+            .map(|&at| {
+                let root = &comments[at];
+                let count = counts.get(root.thread.as_str()).copied().unwrap_or(1);
+                summary_of(root, count.saturating_sub(1))
+            })
+            .collect();
+        let file_at: HashMap<&str, usize> = files
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(i, file)| (file.path.as_str(), i))
+            .collect();
+        let mut open: Vec<(usize, u32, usize)> = roots
+            .iter()
+            .filter(|at| !comments[**at].resolved)
+            .map(|&at| {
+                let root = &comments[at];
+                (
+                    file_at
+                        .get(root.path.as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX),
+                    root.line.or(root.old_line).unwrap_or(u32::MAX),
+                    at,
+                )
+            })
+            .collect();
+        open.sort_unstable();
+        let unresolved = open
+            .into_iter()
+            .map(|(.., at)| comments[at].thread.clone())
+            .collect();
+        let orphans = match files {
+            Some(_) => comments
+                .iter()
+                .enumerate()
+                .filter(|(_, comment)| !file_at.contains_key(comment.path.as_str()))
+                .map(|(at, _)| at)
+                .collect(),
+            None => Vec::new(),
+        };
+        let written = comments
+            .iter()
+            .map(|comment| parse_time(&comment.comment.created_at))
+            .collect();
+        Self {
+            summaries,
+            unresolved,
+            by_path,
+            orphans,
+            written,
+        }
     }
 }
 

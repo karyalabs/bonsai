@@ -283,7 +283,7 @@ impl HostedView {
                 match result {
                     Ok(()) => {
                         this.edits += 1;
-                        for comment in this.line_comments.entry(number).or_default() {
+                        for comment in this.line_comments_mut(number) {
                             if comment.thread == thread {
                                 comment.resolved = !current;
                             }
@@ -336,7 +336,7 @@ impl HostedView {
                 match result {
                     Ok(comment) => {
                         this.edits += 1;
-                        let comments = this.line_comments.entry(number).or_default();
+                        let comments = this.line_comments_mut(number);
                         // After the thread's last comment.
                         let at = comments
                             .iter()
@@ -395,7 +395,7 @@ impl HostedView {
                 match result {
                     Ok(comment) => {
                         this.edits += 1;
-                        this.line_comments.entry(number).or_default().push(comment);
+                        this.line_comments_mut(number).push(comment);
                         this.line_target = None;
                         this.line_selection = None;
                         composer.update(cx, |input, cx| input.set_value("", window, cx));
@@ -608,6 +608,9 @@ impl HostedView {
             let expanded = !resolved || this.expanded_threads.contains(thread);
             let resolving = this.resolving.as_deref() == Some(thread);
             let c = &theme.colors;
+            // Where a thread just jumped to starts, for the pane to be
+            // put right on it.
+            out.extend(this.thread_marker(view, thread));
             if resolved {
                 let toggle = view.clone();
                 let id = thread.to_owned();

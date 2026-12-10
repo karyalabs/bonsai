@@ -191,14 +191,14 @@ impl HostedView {
         let (target, api, provider) = match self.session() {
             Ok(session) => session,
             Err(error) => {
-                self.files.insert(number, Files::Failed(error));
+                self.set_files(number, Files::Failed(error));
                 return;
             }
         };
         self.reading(number, fresh::Part::Files, stamp.clone());
         // Files already shown stay until the new ones are in.
         if !matches!(self.files.get(&number), Some(Files::Loaded(_))) {
-            self.files.insert(number, Files::Loading);
+            self.set_files(number, Files::Loading);
         }
         self.tasks.push(cx.spawn(async move |this, cx| {
             // All of the read is off the main thread, which this is
@@ -246,7 +246,7 @@ impl HostedView {
                     }
                     Err(error) => Files::Failed(error.to_string().into()),
                 };
-                this.files.insert(number, files);
+                this.set_files(number, files);
                 if read {
                     this.reanchor_drafts(number, cx);
                 }

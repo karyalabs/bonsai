@@ -2,7 +2,8 @@
 //! deleting and reacting to comments, and drawing them.
 
 use bonsai_providers::{
-    Comment, EventKind, ItemState, Person, REACTIONS, Reaction, TimelineEvent, reaction_emoji,
+    Comment, EventKind, ItemState, LineComment, Person, REACTIONS, Reaction, TimelineEvent,
+    reaction_emoji,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -18,7 +19,8 @@ use crate::ui::{
 };
 
 use super::{
-    Candidates, HostedEvent, HostedView, Item, closing_issues, display::when, fresh, parse_time,
+    Candidates, DetailSection, HostedEvent, HostedView, Item, closing_issues, display::when, fresh,
+    parse_time,
 };
 
 /// Where one comment is in being edited or deleted.
@@ -109,6 +111,10 @@ impl HostedView {
         self.load_merge_preview(cx);
         self.load_checks(cx);
         self.load_readiness(cx);
+        // Where the host lists them at the same place, the line
+        // comments come with the conversation's read: they aren't read
+        // by themselves, below.
+        let with_threads = self.claim_threads(cx);
         self.load_files(cx);
         self.load_commits(cx);
         self.load_assignee_names(cx);
@@ -121,15 +127,7 @@ impl HostedView {
             return;
         };
         let stamp = self.stamp(item);
-        // The wait after a read that failed ended while another item
-        // showed: read now.
-        let now = cx.background_executor().now();
-        if self.conversation_retries.take_due(number, now) {
-            self.invalidate(number, fresh::Part::Conversation);
-        }
-        if self.conversations.contains_key(&number)
-            && self.is_fresh(number, fresh::Part::Conversation, &stamp)
-        {
+        if !self.conversation_wanted(number, &stamp, cx) {
             return;
         }
         let (target, api, provider) = match self.session() {
@@ -151,10 +149,25 @@ impl HostedView {
         let kind = self.item_kind();
         let edits = self.edits;
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = provider
-                .comments(&api, &target.full_name, kind, number)
-                .await;
+            let repo = target.full_name.as_str();
+            let both = with_threads
+                .then(|| provider.comments_with_line_comments(&api, repo, number))
+                .flatten();
+            // The line comments read with it, or why they weren't.
+            let (result, threads) = match both {
+                Some(read) => match read.await {
+                    Ok((comments, threads)) => (Ok(comments), Some(Ok(threads))),
+                    Err(error) => {
+                        let why = error.to_string();
+                        (Err(error), Some(Err(why)))
+                    }
+                },
+                None => (provider.comments(&api, repo, kind, number).await, None),
+            };
             let _ = this.update(cx, |this, cx| {
+                if let Some(threads) = threads {
+                    this.threads_came(number, &stamp, edits, threads, cx);
+                }
                 if !this.is_fresh(number, fresh::Part::Conversation, &stamp) {
                     return;
                 }
@@ -201,6 +214,107 @@ impl HostedView {
                 cx.notify();
             });
         }));
+    }
+
+    /// Whether item `number`'s conversation is to be read for `stamp`
+    /// now: it wasn't yet, or the wait after a read that failed ended
+    /// while another item showed.
+    fn conversation_wanted(
+        &mut self,
+        number: u64,
+        stamp: &fresh::Stamp,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = cx.background_executor().now();
+        if self.conversation_retries.take_due(number, now) {
+            self.invalidate(number, fresh::Part::Conversation);
+        }
+        !(self.conversations.contains_key(&number)
+            && self.is_fresh(number, fresh::Part::Conversation, stamp))
+    }
+
+    /// Whether the selected pull request's line comments come with the
+    /// read of its conversation that is about to be made, and marks
+    /// them as being read if so. They do on a host that lists both at
+    /// one place (Bitbucket, Azure DevOps), when they are wanted too.
+    /// Before, that place was read once for each, whenever a pull
+    /// request opened or was read again.
+    fn claim_threads(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = self.selected() else {
+            return false;
+        };
+        if item.pull.is_none()
+            || !matches!(
+                self.section,
+                DetailSection::Conversation | DetailSection::Files
+            )
+        {
+            return false;
+        }
+        let number = item.number;
+        let stamp = self.stamp(item);
+        if !self.conversation_wanted(number, &stamp, cx) {
+            return false;
+        }
+        let Ok((target, api, provider)) = self.session() else {
+            return false;
+        };
+        if provider
+            .comments_with_line_comments(&api, &target.full_name, number)
+            .is_none()
+        {
+            return false;
+        }
+        let now = cx.background_executor().now();
+        if self.thread_retries.take_due(number, now) {
+            self.invalidate(number, fresh::Part::Threads);
+        }
+        // Not read for this yet, or last failed with the conversation
+        // and waiting for this read of it.
+        if self.is_fresh(number, fresh::Part::Threads, &stamp)
+            && !self.threads_follow.contains(&number)
+        {
+            return false;
+        }
+        self.reading(number, fresh::Part::Threads, stamp);
+        true
+    }
+
+    /// Pull request `number`'s line comments came with its
+    /// conversation's read for `stamp`, or failed with it for the reason
+    /// given. One that failed is read again with the conversation, when
+    /// that is: it has no wait of its own, or the place both are listed
+    /// at would be asked twice each time.
+    fn threads_came(
+        &mut self,
+        number: u64,
+        stamp: &fresh::Stamp,
+        edits: u64,
+        threads: Result<Vec<LineComment>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_fresh(number, fresh::Part::Threads, stamp) {
+            return;
+        }
+        if self.edits != edits {
+            // Asked before a line comment was sent or changed here.
+            self.threads_follow.remove(&number);
+            self.invalidate(number, fresh::Part::Threads);
+            cx.notify();
+            return;
+        }
+        match threads {
+            Ok(threads) => {
+                self.threads_follow.remove(&number);
+                self.set_line_comments(number, threads);
+                self.thread_retries.succeeded(number);
+            }
+            Err(why) => {
+                self.threads_follow.insert(number);
+                self.thread_retries.failed_with(number, why.into());
+            }
+        }
+        cx.notify();
     }
 
     /// The selected item's events besides comments, once read.
@@ -453,9 +567,7 @@ impl HostedView {
                         }
                         if line
                             && let Some(comment) = this
-                                .line_comments
-                                .entry(number)
-                                .or_default()
+                                .line_comments_mut(number)
                                 .iter_mut()
                                 .find(|c| c.comment.id == id)
                         {
@@ -525,9 +637,8 @@ impl HostedView {
                 match result {
                     Ok(()) if line => {
                         this.edits += 1;
-                        if let Some(comments) = this.line_comments.get_mut(&number) {
-                            comments.retain(|c| c.comment.id != id);
-                        }
+                        this.line_comments_mut(number)
+                            .retain(|c| c.comment.id != id);
                     }
                     Ok(()) => {
                         this.edits += 1;

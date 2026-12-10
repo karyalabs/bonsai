@@ -553,12 +553,19 @@ pub struct HostedView {
     /// The pull requests whose line comments couldn't be read, and when
     /// each is read again: the ones shown stay, as last read.
     thread_retries: fresh::Retries,
+    /// The pull requests whose line comments failed to be read with
+    /// their conversation, on a host that lists both at one place:
+    /// they are read again with it, not by a wait of their own.
+    threads_follow: std::collections::HashSet<u64>,
     /// The thread last jumped to, with its pull request: it is marked
     /// in Files, shows even in a viewed file, and is where Previous and
     /// Next go on from.
     thread_focus: Option<(u64, String)>,
     /// The thread Files scrolls to as it next draws with it.
     thread_jump: std::cell::RefCell<Option<(u64, String)>>,
+    /// The jump just made, until its thread is laid out and the pane
+    /// is put right on it.
+    thread_settle: std::cell::RefCell<Option<threads::Settle>>,
     /// The editor for a review's summary, over the files, the pull
     /// request it holds the summary of, and the summaries written for
     /// others meanwhile.
@@ -641,6 +648,14 @@ pub struct HostedView {
     file_facts: std::collections::HashMap<u64, Vec<FileFacts>>,
     /// Each pull request's line comments, loaded with its files.
     line_comments: std::collections::HashMap<u64, Vec<LineComment>>,
+    /// What each pull request's line comments and files come to, kept
+    /// from one frame to the next until either changes (see
+    /// [`Self::thread_index`]).
+    thread_index:
+        std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<threads::ThreadIndex>>>,
+    /// How many times that was worked out.
+    #[cfg(test)]
+    thread_index_builds: std::cell::Cell<usize>,
     /// The editor for a new line comment, and the line it is for.
     line_composer: Option<Entity<TextareaState>>,
     line_target: Option<(u64, LineTarget)>,
@@ -985,8 +1000,10 @@ impl HostedView {
             checks: std::collections::HashMap::new(),
             checks_stale: std::collections::HashMap::new(),
             thread_retries: fresh::Retries::default(),
+            threads_follow: std::collections::HashSet::new(),
             thread_focus: None,
             thread_jump: std::cell::RefCell::new(None),
+            thread_settle: std::cell::RefCell::new(None),
             review_summary: None,
             summary_for: None,
             summaries: std::collections::HashMap::new(),
@@ -1017,6 +1034,9 @@ impl HostedView {
             files: std::collections::HashMap::new(),
             file_facts: std::collections::HashMap::new(),
             line_comments: std::collections::HashMap::new(),
+            thread_index: std::cell::RefCell::default(),
+            #[cfg(test)]
+            thread_index_builds: std::cell::Cell::new(0),
             line_composer: None,
             line_target: None,
             line_selection: None,
@@ -1225,8 +1245,9 @@ impl HostedView {
             self.conversation_retries.clear();
             self.reviewer_retries.clear();
             self.thread_retries.clear();
+            self.threads_follow.clear();
             self.thread_focus = None;
-            self.thread_jump.take();
+            self.drop_thread_jump();
             self.summaries.clear();
             // The summary in the box was written for the old
             // repository's pull request: with no pull request to be
@@ -1243,6 +1264,7 @@ impl HostedView {
             self.files_failed.clear();
             self.commits_more.clear();
             self.line_comments.clear();
+            self.thread_index.get_mut().clear();
             self.file_facts.clear();
             // Another repository has its own, and another account may
             // see others; a read still out for the old one is dropped.

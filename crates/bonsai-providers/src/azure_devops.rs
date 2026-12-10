@@ -24,13 +24,13 @@ use serde_json::json;
 
 use crate::{
     Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, ChangedFiles, Check,
-    CheckState, CiArtifact, CiRun, Comment, Error, FileChange, HttpClient, InvolvedPull,
-    Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
-    MergeOptions, NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page,
-    PendingApproval, Person, Provider, ProviderKind, PullCommit, PullCommits, PullRequest,
-    RemoteRepository, RepositoryQuery, Request, Response, Result, RunInputs, StateFilter,
-    TimelineEvent, Verdict, Workflow, attachment_markdown, commit_title, path_on_host,
-    percent_encode, remote_url,
+    CheckState, CiArtifact, CiRun, Comment, Discussion, Error, FileChange, HttpClient,
+    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment,
+    LineTarget, MergeOptions, NewIssue, NewPullRequest, NewRepository, Notification,
+    NotificationPoll, Page, PendingApproval, Person, Provider, ProviderKind, PullCommit,
+    PullCommits, PullRequest, RemoteRepository, RepositoryQuery, Request, Response, Result,
+    RunInputs, StateFilter, TimelineEvent, Verdict, Workflow, attachment_markdown, commit_title,
+    path_on_host, percent_encode, remote_url,
     types::{image_bytes, image_request},
 };
 
@@ -764,6 +764,26 @@ impl<C: HttpClient> AzureDevOps<C> {
             .collect())
     }
 
+    /// The pull request's threads, each where it is in the latest
+    /// iteration, whose diff is the one that shows: a thread made
+    /// before a push is otherwise still at the lines it was made on,
+    /// which have since moved.
+    async fn followed_threads(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<Vec<Thread>> {
+        let last = self.last_iteration(token, full_name, number).await?;
+        match self.threads_at(token, full_name, number, last).await {
+            // A server that won't follow them still lists them.
+            Err(error) if last.is_some() && !error.is_no_answer() => {
+                self.threads(token, full_name, number).await
+            }
+            threads => threads,
+        }
+    }
+
     /// The pull request's latest iteration: what its source branch last
     /// pushed, and what its files are listed for. `None` for a pull
     /// request with none (an old one, from before Azure DevOps kept
@@ -1310,22 +1330,7 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             if kind == ItemKind::Issue {
                 return self.work_item_comments(token, full_name, number).await;
             }
-            let mut comments: Vec<Comment> = self
-                .threads(token, full_name, number)
-                .await?
-                .into_iter()
-                .filter(|thread| thread.file_path().is_none())
-                .flat_map(|thread| {
-                    let id = thread.id;
-                    thread
-                        .comments
-                        .into_iter()
-                        .filter(ThreadComment::is_text)
-                        .map(move |comment| comment.into_comment(id))
-                })
-                .collect();
-            comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-            Ok(comments)
+            Ok(split_threads(self.threads(token, full_name, number).await?).0)
         })
     }
 
@@ -1451,26 +1456,21 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<LineComment>>> {
         Box::pin(async move {
-            // Each where it is in the latest iteration, whose diff is the
-            // one that shows: a thread made before a push is otherwise
-            // still at the lines it was made on, which have since moved.
-            let last = self.last_iteration(token, full_name, number).await?;
-            let threads = match self.threads_at(token, full_name, number, last).await {
-                // A server that won't follow them still lists them.
-                Err(error) if last.is_some() && !error.is_no_answer() => {
-                    self.threads(token, full_name, number).await?
-                }
-                threads => threads?,
-            };
-            let mut comments: Vec<LineComment> = threads
-                .into_iter()
-                .flat_map(Thread::into_line_comments)
-                .collect();
-            // All of them: Azure DevOps answers with every thread at once,
-            // and cutting the list here would drop the newest.
-            comments.sort_by(|a, b| a.comment.created_at.cmp(&b.comment.created_at));
-            Ok(comments)
+            let threads = self.followed_threads(token, full_name, number).await?;
+            Ok(split_threads(threads).1)
         })
+    }
+
+    fn comments_with_line_comments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> Option<BoxFuture<'a, Result<Discussion>>> {
+        Some(Box::pin(async move {
+            let threads = self.followed_threads(token, full_name, number).await?;
+            Ok(split_threads(threads))
+        }))
     }
 
     fn add_line_comment<'a>(
@@ -2959,6 +2959,33 @@ struct Thread {
     is_deleted: bool,
 }
 
+/// A pull request's threads as Azure DevOps lists them, all at one
+/// place, told apart: its conversation (the threads on no file), and
+/// the comments on its diff's lines, each oldest first. All of them:
+/// Azure DevOps answers with every thread at once, and cutting the list
+/// here would drop the newest.
+fn split_threads(threads: Vec<Thread>) -> Discussion {
+    let (mut conversation, mut on_lines) = (Vec::new(), Vec::new());
+    for mut thread in threads {
+        thread.place();
+        if thread.file_path().is_none() {
+            let id = thread.id;
+            conversation.extend(
+                thread
+                    .comments
+                    .into_iter()
+                    .filter(ThreadComment::is_text)
+                    .map(|comment| comment.into_comment(id)),
+            );
+        } else {
+            on_lines.extend(thread.into_line_comments());
+        }
+    }
+    conversation.sort_by(|a: &Comment, b| a.created_at.cmp(&b.created_at));
+    on_lines.sort_by(|a: &LineComment, b| a.comment.created_at.cmp(&b.comment.created_at));
+    (conversation, on_lines)
+}
+
 impl Thread {
     fn file_path(&self) -> Option<&str> {
         self.context
@@ -2968,11 +2995,11 @@ impl Thread {
             .filter(|p| !p.is_empty())
     }
 
-    fn into_line_comments(mut self) -> Vec<LineComment> {
-        // Followed to an iteration, `threadContext` is where the thread
-        // is there, and that is what shows. One that came back with no
-        // place there still has the one it was made at, which keeps it
-        // on the diff rather than nowhere.
+    /// Followed to an iteration, `threadContext` is where the thread
+    /// is there, and that is what shows. One that came back with no
+    /// place there still has the one it was made at, which keeps it
+    /// on the diff rather than nowhere.
+    fn place(&mut self) {
         if !self.context.as_ref().is_some_and(ThreadContext::is_placed)
             && let Some(made_at) = self
                 .pull_context
@@ -2983,6 +3010,10 @@ impl Thread {
         {
             self.context = Some(made_at);
         }
+    }
+
+    fn into_line_comments(mut self) -> Vec<LineComment> {
+        self.place();
         let Some(path) = self
             .file_path()
             .map(|p| p.trim_start_matches('/').to_owned())

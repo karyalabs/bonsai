@@ -47,6 +47,9 @@ pub(super) enum DetailRow {
     ConversationStatus,
     /// That the comments below couldn't be read again, and why.
     ConversationStale,
+    /// That the threads on the diff's lines, listed below, couldn't be
+    /// read again, and why.
+    ThreadsStale,
     /// The comment at this index of the conversation.
     Comment(usize),
     /// The event at this index of the item's events.
@@ -143,6 +146,12 @@ impl HostedView {
 
     /// Shows the selected pull request's conversation, commits or files.
     pub fn show_section(&mut self, section: DetailSection, cx: &mut Context<Self>) {
+        // A thread asked for in Files isn't jumped to once Files is
+        // left: before, the jump waited, and took the pane there
+        // whenever Files next drew.
+        if section != DetailSection::Files {
+            self.drop_thread_jump();
+        }
         self.section = section;
         self.load_files(cx);
         self.load_commits(cx);
@@ -182,10 +191,11 @@ impl HostedView {
             .show_covered((number, section), &rows, covered);
         // A thread asked for from the conversation, the merge box or
         // Previous and Next is scrolled to once its row is listed.
-        if section == DetailSection::Files
-            && let Some((at, offset)) = this.take_thread_jump(number, &rows)
-        {
-            this.detail_list.scroll_to(at, offset);
+        if section == DetailSection::Files {
+            this.age_thread_settle();
+            if let Some((at, offset)) = this.take_thread_jump(number, &rows) {
+                this.detail_list.scroll_to(at, offset);
+            }
         }
         let rows: Rc<Vec<DetailRow>> = Rc::new(rows.into_iter().map(|row| row.row).collect());
         let last = rows.len().saturating_sub(1);
@@ -267,7 +277,13 @@ impl HostedView {
             .flex()
             .flex_col()
             .children(failed)
-            .child(div().flex_1().min_h_0().child(body));
+            .child(
+                div()
+                    .debug_selector(|| "hosted.detail.rows".into())
+                    .flex_1()
+                    .min_h_0()
+                    .child(body),
+            );
         if section != DetailSection::Files {
             return pane.into_any_element();
         }
@@ -393,7 +409,14 @@ impl HostedView {
             DetailSection::Conversation => {
                 // The threads on the diff's lines are part of what was
                 // said: each is listed where it started.
-                let threads = self.review_threads(number);
+                let index = self.thread_index(number);
+                let threads = &index.summaries;
+                // That they are as last read, when reading them again
+                // failed: before, only Files said so.
+                let threads_stale = || {
+                    self.threads_stale(number)
+                        .map(|_| Row::new(DetailRow::ThreadsStale, "threads stale").restless())
+                };
                 match self.conversation(number) {
                     Some(Conversation::Loaded(comments))
                         if !(comments.is_empty()
@@ -406,6 +429,7 @@ impl HostedView {
                                     .restless(),
                             );
                         }
+                        rows.extend(threads_stale());
                         let events = self.events(number);
                         let edited = self.comment_edit.as_ref().filter(|(n, ..)| *n == number);
                         let confirming = self.confirming_delete_comment();
@@ -462,7 +486,12 @@ impl HostedView {
                             }
                         }));
                     }
-                    _ => rows.push(Row::new(DetailRow::ConversationStatus, "status").restless()),
+                    other => {
+                        if matches!(other, Some(Conversation::Loaded(_))) {
+                            rows.extend(threads_stale());
+                        }
+                        rows.push(Row::new(DetailRow::ConversationStatus, "status").restless());
+                    }
                 }
                 rows.push(
                     Row::new(DetailRow::Reply, "reply")
@@ -521,6 +550,12 @@ impl HostedView {
             DetailRow::ConversationStale => super::stale_note(
                 "hosted.conversation.stale",
                 format!("Not updated. {}", this.conversation_stale(number)?),
+                cx,
+            )
+            .into_any_element(),
+            DetailRow::ThreadsStale => super::stale_note(
+                "hosted.conversation.threads-stale",
+                format!("Threads not updated. {}", this.threads_stale(number)?),
                 cx,
             )
             .into_any_element(),

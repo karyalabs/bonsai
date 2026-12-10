@@ -301,6 +301,12 @@ impl<K: PartialEq> Rows<K> {
         self.state.logical_scroll_top().offset_in_item.into()
     }
 
+    /// Where the top of row `at` was when the list was last laid out,
+    /// in the window: `None` for a row that wasn't.
+    pub(crate) fn row_top(&self, at: usize) -> Option<Pixels> {
+        self.state.bounds_for_item(at).map(|row| row.top())
+    }
+
     /// Scrolls to `offset` into row `row`.
     pub(crate) fn scroll_to(&self, row: usize, offset: f32) {
         self.state.scroll_to(ListOffset {
