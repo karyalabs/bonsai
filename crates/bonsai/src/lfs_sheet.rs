@@ -36,6 +36,12 @@ use crate::{
 
 const TITLE: &str = "Move Files into Git LFS";
 
+/// Why a move failed, and its backup if it wrote one.
+type MoveError = (String, Option<PathBuf>);
+
+const MOVE: &str = "Move files into Git LFS";
+const RESTORE: &str = "Restore from backup";
+
 /// A finished force push: the remote and Git's error, if any.
 type PushOutcome = (String, Result<(), String>);
 
@@ -53,7 +59,8 @@ pub enum Phase {
     Running,
     Restoring,
     Done(LfsMigrateReport),
-    Failed(SharedString),
+    /// Git's error, and the backup when the move wrote one first.
+    Failed(SharedString, Option<PathBuf>),
     Restored(usize),
     /// Asks before restoring `bundle`; Cancel goes back to `back`.
     ConfirmRestore {
@@ -81,7 +88,7 @@ pub struct LfsSheet {
     pattern: Entity<InputState>,
     /// The repository's name, typed to confirm the rewrite.
     confirm: Entity<InputState>,
-    outcome: Arc<Mutex<Option<Result<LfsMigrateReport, String>>>>,
+    outcome: Arc<Mutex<Option<Result<LfsMigrateReport, MoveError>>>>,
     step: Arc<Mutex<Option<LfsMigrateStep>>>,
     restored: Arc<Mutex<Option<Result<usize, String>>>>,
     pushed: Arc<Mutex<Vec<PushOutcome>>>,
@@ -115,13 +122,17 @@ impl LfsSheet {
                 _ => {}
             }),
             cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
-                if let RepositoryEvent::OperationFinished { error, .. } = event {
+                if let RepositoryEvent::OperationFinished { name, error, .. } = event {
                     this.pick_up_outcome(cx);
-                    // It failed before the rewrite could say so.
-                    if matches!(this.phase, Phase::Running | Phase::Restoring)
-                        && let Some(error) = error
-                    {
-                        this.phase = Phase::Failed(error.clone());
+                    // Ours failed before it could say so, such as when it
+                    // couldn't start.
+                    let ours = match this.phase {
+                        Phase::Running => name.as_ref() == MOVE,
+                        Phase::Restoring => name.as_ref() == RESTORE,
+                        _ => false,
+                    };
+                    if ours && let Some(error) = error {
+                        this.phase = Phase::Failed(error.clone(), None);
                         cx.notify();
                     }
                 }
@@ -186,9 +197,10 @@ impl LfsSheet {
                             .collect();
                         Phase::Pick(scan)
                     }
-                    Err(error) => {
-                        Phase::Failed(format!("Bonsai couldn't read history: {error}").into())
-                    }
+                    Err(error) => Phase::Failed(
+                        format!("Bonsai couldn't read history: {error}").into(),
+                        None,
+                    ),
                 };
                 cx.notify();
             });
@@ -251,7 +263,11 @@ impl LfsSheet {
         let Phase::Pick(scan) = &self.phase else {
             return;
         };
-        if self.selected.is_empty() || !scan.blockers.is_empty() || !scan.lfs_installed {
+        if self.selected.is_empty()
+            || !scan.blockers.is_empty()
+            || !scan.lfs_installed
+            || scan.detached
+        {
             return;
         }
         self.phase = Phase::Review(scan.clone());
@@ -269,7 +285,7 @@ impl LfsSheet {
         let step = self.step.clone();
         self.model.update(cx, |model, cx| {
             model.run_with(
-                "Move files into Git LFS",
+                MOVE,
                 UndoHints {
                     irreversible: true,
                     ..UndoHints::default()
@@ -281,7 +297,13 @@ impl LfsSheet {
                                 *slot = Some(s);
                             }
                         })
-                        .map_err(|e| e.to_string());
+                        .map_err(|error| {
+                            let backup = match &error {
+                                bonsai_git::Error::Purge { backup, .. } => backup.clone(),
+                                _ => None,
+                            };
+                            (error.to_string(), backup)
+                        });
                     if let Ok(mut slot) = outcome.lock() {
                         *slot = Some(report);
                     }
@@ -315,13 +337,13 @@ impl LfsSheet {
         if let Some(outcome) = self.outcome.lock().ok().and_then(|mut slot| slot.take()) {
             self.phase = match outcome {
                 Ok(report) => Phase::Done(report),
-                Err(error) => Phase::Failed(error.into()),
+                Err((error, backup)) => Phase::Failed(error.into(), backup),
             };
         }
         if let Some(restored) = self.restored.lock().ok().and_then(|mut slot| slot.take()) {
             self.phase = match restored {
                 Ok(count) => Phase::Restored(count),
-                Err(error) => Phase::Failed(error.into()),
+                Err(error) => Phase::Failed(error.into(), None),
             };
         }
         let pushed = self
@@ -349,7 +371,8 @@ impl LfsSheet {
             return;
         };
         let remotes = self.remote_names(cx);
-        let Some(branches) = rewritten_by_remote(&report.refs, &remotes).remove(&remote) else {
+        let Some(branches) = rewritten_by_remote(&report.remote_updates, &remotes).remove(&remote)
+        else {
             return;
         };
         self.pushes.insert(remote.clone(), None);
@@ -388,10 +411,10 @@ impl LfsSheet {
         self.phase = Phase::Restoring;
         self.model.update(cx, |model, cx| {
             model.run(
-                "Restore from backup",
+                RESTORE,
                 move |repository| {
                     let restored = repository
-                        .restore_backup(&bundle)
+                        .restore_lfs_backup(&bundle)
                         .map(|changes| changes.len())
                         .map_err(|e| e.to_string());
                     if let Ok(mut slot) = slot.lock() {
@@ -557,7 +580,10 @@ impl LfsSheet {
     fn render_pick(&self, scan: &LfsHistoryScan, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let ready = scan.blockers.is_empty() && scan.lfs_installed && !self.selected.is_empty();
+        let ready = scan.blockers.is_empty()
+            && scan.lfs_installed
+            && !scan.detached
+            && !self.selected.is_empty();
         let (versions, bytes) = self.picked_totals(scan);
         let can_add = self.typed_pattern(cx).is_some();
         div()
@@ -573,7 +599,7 @@ impl LfsSheet {
                     LucideIcon::TriangleExclamationPoint,
                     c.warning,
                     &[
-                        "Git LFS isn't installed. Install it, such as with brew install git-lfs, then open this again.",
+                        "Git LFS isn't installed. Install it (brew install git-lfs), then open this again.",
                     ],
                     &theme,
                 ))
@@ -620,7 +646,14 @@ impl LfsSheet {
                         )),
                 )
             })
-            .children(scan.blockers.iter().map(|b| {
+            .children(
+                scan.blockers
+                    .iter()
+                    .map(bonsai_git::PurgeBlocker::lfs_message)
+                    .chain(scan.detached.then(|| {
+                        "HEAD isn't on a branch, so it would stay on the old history. Switch to a branch first.".to_owned()
+                    }))
+                    .map(|message| {
                 div()
                     .flex()
                     .items_center()
@@ -633,7 +666,7 @@ impl LfsSheet {
                             .flex_none()
                             .text_color(c.destructive),
                     )
-                    .child(b.lfs_message())
+                    .child(message)
             }))
             .child(
                 dialog_footer(cx)
@@ -665,13 +698,13 @@ impl LfsSheet {
         let name = self.repository_name(cx);
         let (versions, bytes) = self.picked_totals(scan);
         let mut warnings = vec![
-            "Every branch, tag and remote branch is rewritten, so commit hashes change and signatures on rewritten commits and tags are dropped. Stashes keep the old history.",
+            "Every local branch and tag is rewritten, so commit hashes change and signatures on rewritten commits and tags are dropped. Stashes keep the old history.",
             "Bonsai saves a backup of every branch and tag first, adds the kinds to .gitattributes in every commit, and never pushes on its own.",
         ];
         let remotes = !self.remote_names(cx).is_empty();
         if remotes {
             warnings.push(
-                "Branches already on a remote need a force push afterwards, and anyone who cloned should clone again. The remote must accept Git LFS uploads.",
+                "Branches already on a remote need a force push afterwards, and anyone who cloned should clone again. The remote must accept Git LFS uploads. Remote branches you don't have locally keep the files.",
             );
         }
         div()
@@ -716,7 +749,7 @@ impl LfsSheet {
                                     div()
                                         .text_xs()
                                         .text_color(c.muted_foreground)
-                                        .child("moved out of Git's history"),
+                                        .child("to move to Git LFS"),
                                 ),
                         ),
                 )
@@ -820,7 +853,7 @@ impl LfsSheet {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let remotes = self.remote_names(cx);
-        let by_remote = rewritten_by_remote(&report.refs, &remotes);
+        let by_remote = rewritten_by_remote(&report.remote_updates, &remotes);
         let backup = report.backup.clone();
         let names: Vec<String> = report.refs.iter().map(|r| r.name.clone()).collect();
         let tags = names.iter().any(|n| n.starts_with("refs/tags/"));
@@ -863,7 +896,7 @@ impl LfsSheet {
         ];
         if tags {
             advice.push(
-                "Rewritten tags aren't pushed. If the remote has them, replace them there with git push --force --tags.",
+                "Rewritten tags aren't pushed. If the remote has them, push each one again with force from Terminal.",
             );
         }
         div()
@@ -955,7 +988,7 @@ impl LfsSheet {
             .gap(px(10.))
             .child(dialog_title("lfs.title", cx).child("Restore from Backup?"))
             .child(dialog_description("lfs.restore-description", cx).child(format!(
-                "Every branch, tag and remote branch in {file} goes back to where the backup has it. Commits made on them since the backup are no longer on those branches, though Recover Lost Commits can still find them. .gitattributes keeps its LFS lines until you check out a restored commit."
+                "Every branch and tag in {file} goes back to where the backup has it, and .gitattributes loses the lines the move added. Commits made on them since the backup are no longer on those branches, though Recover Lost Commits can still find them."
             )))
             .child(
                 Confirm::new(
@@ -968,6 +1001,41 @@ impl LfsSheet {
                     move |this, _, cx| this.restore(restore.clone(), cx),
                 )
                 .footer(cx),
+            )
+            .into_any_element()
+    }
+}
+
+impl LfsSheet {
+    /// A failure after the backup: history may be part rewritten, so
+    /// offer the backup.
+    fn render_failed(
+        &self,
+        error: &SharedString,
+        backup: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(dialog_title("lfs.title", cx).child("Moving into Git LFS Failed"))
+            .child(div().text_sm().child(error.clone()))
+            .child(
+                dialog_footer(cx)
+                    .child(
+                        Button::new("lfs.failed-restore")
+                            .variant(ButtonVariant::Outline)
+                            .label("Restore Original History")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ask_restore(backup.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("lfs.close")
+                            .label("Close")
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                    ),
             )
             .into_any_element()
     }
@@ -1022,14 +1090,17 @@ impl Render for LfsSheet {
             Phase::Running => self.render_running(&theme, cx),
             Phase::Restoring => status("Restoring the backup…", cx),
             Phase::Done(report) => self.render_done(&report, cx),
-            Phase::Failed(error) => closing("Moving into Git LFS Failed", error, cx),
+            Phase::Failed(error, None) => closing("Moving into Git LFS Failed", error, cx),
+            Phase::Failed(error, Some(backup)) => self.render_failed(&error, backup, cx),
             Phase::ConfirmRestore { bundle, back } => {
                 self.render_confirm_restore(&bundle, *back, cx)
             }
             Phase::Restored(count) => closing(
                 "History Restored",
                 format!(
-                    "{count} branches, tags and remote branches are back where they were before the move."
+                    "{count} {} back where {} before the move.",
+                    noun(count, "branch or tag is", "branches and tags are"),
+                    noun(count, "it was", "they were")
                 )
                 .into(),
                 cx,
@@ -1142,5 +1213,6 @@ mod tests {
             Phase::Restored(_)
         ));
         assert_eq!(git(&root, &["rev-parse", "HEAD"]), before);
+        assert_eq!(git(&root, &["status", "--porcelain"]), "");
     }
 }

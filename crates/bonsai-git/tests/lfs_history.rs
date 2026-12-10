@@ -54,8 +54,15 @@ fn moves_big_files_in_history_into_lfs() {
     std::fs::write(root.join("notes.md"), "notes\n").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-qm", "Start"]);
+    // A remote with the first commit.
+    git(base, &["init", "-q", "--bare", "origin.git"]);
+    git(&root, &["remote", "add", "origin", "../origin.git"]);
+    git(&root, &["push", "-q", "origin", "main"]);
+    git(&root, &["fetch", "-q", "origin"]);
+    let pushed = git(&root, &["rev-parse", "origin/main"]);
     std::fs::write(root.join("art/cover.psd"), noise(600_000, 2)).unwrap();
     std::fs::write(root.join("song.wav"), noise(200_000, 3)).unwrap();
+    std::fs::write(root.join("art/BACK.PSD"), noise(300_000, 4)).unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-qm", "Cover, take two"]);
     git(&root, &["tag", "v1"]);
@@ -65,8 +72,9 @@ fn moves_big_files_in_history_into_lfs() {
     assert_eq!(scan.blockers, []);
     let patterns: Vec<&str> = scan.candidates.iter().map(|c| c.pattern.as_str()).collect();
     assert_eq!(patterns, ["*.psd"], "*.wav is under a megabyte in all");
-    assert_eq!(scan.candidates[0].versions, 2);
-    assert_eq!(scan.candidates[0].bytes, 1_300_000);
+    assert_eq!(scan.candidates[0].versions, 3, "*.PSD counts as *.psd");
+    assert_eq!(scan.candidates[0].bytes, 1_600_000);
+    assert!(!scan.detached);
     assert!(!scan.candidates[0].tracked);
 
     // A change in progress stops it.
@@ -83,6 +91,8 @@ fn moves_big_files_in_history_into_lfs() {
         [PurgeBlocker::UncommittedChanges]
     );
     git(&root, &["checkout", "--", "notes.md"]);
+    // Untracked files don't stop it, and stay.
+    std::fs::write(root.join("scratch.txt"), "mine\n").unwrap();
 
     let steps = std::cell::RefCell::new(Vec::new());
     let report = repository
@@ -98,11 +108,25 @@ fn moves_big_files_in_history_into_lfs() {
             LfsMigrateStep::Verify
         ]
     );
-    assert_eq!((report.versions, report.bytes), (2, 1_300_000));
+    assert_eq!((report.versions, report.bytes), (3, 1_600_000));
     assert!(report.backup.exists());
     let moved: Vec<&str> = report.refs.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(moved, ["refs/heads/main", "refs/tags/v1"]);
-    for rev in ["HEAD:art/cover.psd", "HEAD~1:art/cover.psd"] {
+    // The remote branch is left for a force push, from its old commit.
+    assert_eq!(report.remote_updates.len(), 1);
+    let update = &report.remote_updates[0];
+    assert_eq!(update.name, "refs/remotes/origin/main");
+    assert_eq!(update.old.as_ref().unwrap().as_str(), pushed.trim());
+    assert_eq!(git(&root, &["rev-parse", "origin/main"]), pushed);
+    assert_eq!(
+        git(&root, &["rev-parse", "HEAD~1"]).trim(),
+        update.new.as_ref().unwrap().as_str()
+    );
+    for rev in [
+        "HEAD:art/cover.psd",
+        "HEAD~1:art/cover.psd",
+        "HEAD:art/BACK.PSD",
+    ] {
         assert!(
             git(&root, &["show", rev]).starts_with("version https://git-lfs"),
             "{rev}"
@@ -113,7 +137,7 @@ fn moves_big_files_in_history_into_lfs() {
         std::fs::read(root.join("art/cover.psd")).unwrap(),
         noise(600_000, 2)
     );
-    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    assert_eq!(git(&root, &["status", "--porcelain"]), "?? scratch.txt\n");
     assert!(
         repository
             .lfs_history_scan(None)
@@ -127,4 +151,50 @@ fn moves_big_files_in_history_into_lfs() {
         .lfs_migrate_history(&["*.p,sd".into()], &base.join("backups"), &|_| {})
         .unwrap_err();
     assert!(error.to_string().contains("isn't a pattern"), "{error}");
+
+    // Restoring puts history back and leaves the work tree clean.
+    repository.restore_lfs_backup(&report.backup).unwrap();
+    assert_eq!(
+        git(&root, &["cat-file", "-s", "HEAD:art/cover.psd"]),
+        "600000\n"
+    );
+    assert!(!root.join(".gitattributes").exists());
+    assert_eq!(git(&root, &["status", "--porcelain"]), "?? scratch.txt\n");
+}
+
+#[test]
+fn refuses_before_any_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let root = base.join("app");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    if repository.lfs_version().is_none() {
+        eprintln!("Git LFS isn't installed; skipping");
+        return;
+    }
+    std::fs::write(root.join("a.psd"), noise(300_000, 5)).unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "Start"]);
+    let backups = base.join("backups");
+
+    // A hook of the repository's own where Git LFS needs its own.
+    let hook = root.join(".git/hooks/pre-push");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    let error = repository
+        .lfs_migrate_history(&["*.psd".into()], &backups, &|_| {})
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Purge { backup: None, message } if message.contains("already has a pre-push hook")),
+        "{error}"
+    );
+    std::fs::remove_file(&hook).unwrap();
+
+    git(&root, &["checkout", "-q", "--detach"]);
+    assert!(repository.lfs_history_scan(None).unwrap().detached);
+    let error = repository
+        .lfs_migrate_history(&["*.psd".into()], &backups, &|_| {})
+        .unwrap_err();
+    assert!(error.to_string().contains("isn't on a branch"), "{error}");
+    assert!(!backups.exists());
 }
