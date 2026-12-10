@@ -3,7 +3,7 @@
 //! with `--single-branch`, may fetch only some; this reads and changes
 //! that choice, keeping any refspecs Bonsai doesn't understand.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{Error, Repository, Result};
 
@@ -111,7 +111,7 @@ impl Repository {
     fn fetch_scope_problem(&self, remote: &str) -> Result<Option<String>> {
         if self.config_true(&format!("remote.{remote}.mirror"))? {
             return Ok(Some(format!(
-                "{remote} is a mirror, which fetches everything by design."
+                "{remote} is set up as a mirror for pushing, so its fetch settings are left as they are."
             )));
         }
         if self.config_true(&format!("remote.{remote}.bonsaiBundle"))? {
@@ -120,10 +120,34 @@ impl Repository {
             )));
         }
         let all = self.fetch_lines(remote, false)?;
-        let local = self.fetch_lines(remote, true)?;
-        if all.len() != local.len() {
+        let mut own = self.fetch_lines(remote, true)?;
+        // What's left of `all` once this repository's own lines are taken
+        // out: those come from global settings, includes or the like.
+        let outside: Vec<&String> = all
+            .iter()
+            .filter(|line| {
+                if let Some(index) = own.iter().position(|mine| mine == *line) {
+                    own.remove(index);
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if outside
+            .iter()
+            .any(|line| standard_line(remote, line).is_some() || takes_branches(line))
+        {
             return Ok(Some(format!(
-                "Some of {remote}'s fetch settings come from outside this repository (your global Git settings), so they can't be changed here."
+                "Which branches {remote} fetches is set outside this repository's own settings, so it can't be changed here."
+            )));
+        }
+        if all
+            .iter()
+            .any(|line| line.trim_start_matches('+') == "refs/*:refs/*")
+        {
+            return Ok(Some(format!(
+                "{remote} is a mirror that fetches everything, so its fetch settings are left as they are."
             )));
         }
         if all
@@ -201,7 +225,7 @@ impl Repository {
             &git.command(["for-each-ref", "--format=%(refname)", prefix.as_str()])
                 .cwd(self.root()),
         )?;
-        let nested: Vec<String> = self
+        let mut nested: Vec<String> = self
             .remote_names()?
             .into_iter()
             .filter_map(|other| {
@@ -210,10 +234,20 @@ impl Repository {
                     .map(|_| format!("refs/remotes/{other}/"))
             })
             .collect();
+        // Copies other fetch lines bring in, such as pull requests under
+        // origin/pr/: not branches, and theirs to keep.
+        nested.extend(
+            self.fetch_lines(remote, false)?
+                .iter()
+                .filter(|line| standard_line(remote, line).is_none())
+                .filter_map(|line| line.split_once(':').map(|(_, to)| to))
+                .filter(|to| to.starts_with(&prefix))
+                .map(|to| to.trim_end_matches('*').to_owned()),
+        );
         Ok(output
             .stdout_lossy()
             .lines()
-            .filter(|name| *name != format!("{prefix}HEAD"))
+            .filter(|name| *name != format!("{prefix}HEAD") && !name.contains('\u{fffd}'))
             .filter(|name| !nested.iter().any(|other| name.starts_with(other.as_str())))
             .map(str::to_owned)
             .collect())
@@ -228,7 +262,7 @@ impl Repository {
             &git.command(["config", "--get-regexp", r"^branch\..*\.(remote|merge)$"])
                 .cwd(self.root()),
         )?;
-        let mut remotes = std::collections::HashMap::<String, String>::new();
+        let mut remotes = HashMap::<String, String>::new();
         let mut merges: Vec<(String, String)> = Vec::new();
         for line in output.stdout_lossy().lines() {
             let Some((key, value)) = line.rsplit_once(' ') else {
@@ -307,17 +341,22 @@ impl Repository {
     fn write_fetch_lines(&self, remote: &str, lines: &[String]) -> Result<()> {
         let key = format!("remote.{remote}.fetch");
         let git = self.git();
-        let cleared = git.run_unchecked(
-            &git.command(["config", "--local", "--unset-all", key.as_str()])
-                .cwd(self.root()),
+        let Some((first, rest)) = lines.split_first() else {
+            return Ok(());
+        };
+        // One rewrite replaces them all, so there is never a moment with
+        // no fetch lines.
+        git.run(
+            &git.command([
+                "config",
+                "--local",
+                "--replace-all",
+                key.as_str(),
+                first.as_str(),
+            ])
+            .cwd(self.root()),
         )?;
-        // 5: there were none.
-        if !cleared.status.success() && cleared.status.code() != Some(5) {
-            return Err(Error::Failed {
-                record: Box::new(cleared.record),
-            });
-        }
-        for line in lines {
+        for line in rest {
             git.run(
                 &git.command(["config", "--local", "--add", key.as_str(), line.as_str()])
                     .cwd(self.root()),

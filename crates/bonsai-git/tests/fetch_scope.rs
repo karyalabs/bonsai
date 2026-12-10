@@ -153,7 +153,20 @@ fn handles_deleted_branches_followed_copies_and_odd_settings() {
     );
     assert!(repository.fetch_scope("origin").unwrap().all);
 
-    // Narrow to main and old; main's copy is followed, so it stays.
+    // Pull requests under origin/pr/ belong to their own line.
+    std::fs::create_dir_all(origin.join(".git/refs/pull/7")).unwrap();
+    run(&origin, &["update-ref", "refs/pull/7/head", "HEAD"]);
+    run(
+        &clone,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/pull/*/head:refs/remotes/origin/pr/*",
+        ],
+    );
+    run(&clone, &["fetch", "-q", "origin"]);
+    // Narrow to old; main's copy is followed, so it stays.
     let chosen = ["old".to_owned()];
     repository
         .set_fetch_branches("origin", Some(&chosen), true)
@@ -164,6 +177,14 @@ fn handles_deleted_branches_followed_copies_and_odd_settings() {
         "{copies:?}"
     );
     assert!(copies.contains(&"refs/remotes/origin/old".to_owned()));
+    assert!(copies.contains(&"refs/remotes/origin/pr/7".to_owned()));
+    assert!(
+        !repository
+            .fetch_scope("origin")
+            .unwrap()
+            .available
+            .contains(&"pr/7".to_owned())
+    );
     assert!(!copies.contains(&"refs/remotes/origin/feature".to_owned()));
     assert!(
         run(
@@ -182,6 +203,20 @@ fn handles_deleted_branches_followed_copies_and_odd_settings() {
     let scope = repository.fetch_scope("origin").unwrap();
     assert_eq!(scope.gone, ["old"]);
     assert_eq!(scope.followed, ["main"]);
+
+    // A global fetch line for branches can't be changed here.
+    let global = base.join("global");
+    std::fs::write(
+        &global,
+        "[remote \"origin\"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+    )
+    .unwrap();
+    run(
+        &clone,
+        &["config", "include.path", global.to_str().unwrap()],
+    );
+    assert!(repository.fetch_scope("origin").is_err());
+    run(&clone, &["config", "--unset", "include.path"]);
 
     // Mirrors are refused.
     run(&clone, &["config", "remote.origin/fork.mirror", "true"]);

@@ -5130,11 +5130,11 @@ impl RefsPanel {
                     Some(Err(error)) => error.clone(),
                     Some(Ok(scope)) => {
                         let mut text = format!(
-                            "Fetch brings in {} now. Leaving branches out keeps a big repository fast; they stay on {remote}.",
+                            "Right now, Fetch brings in {}. Leaving branches out keeps a big repository fast; they stay on {remote}.",
                             match scope.chosen.as_slice() {
                                 _ if scope.all => "every branch".to_owned(),
                                 [] => "no branches".to_owned(),
-                                [one] => one.clone(),
+                                [one] => format!("only {one}"),
                                 chosen => format!("{} of its branches", chosen.len()),
                             }
                         );
@@ -5655,14 +5655,15 @@ impl RefsPanel {
                 },
                 |this, available| {
                     let all = self.fetch_all;
-                    let (gone, followed, listed) = match &self.fetch_scope {
+                    let (gone, followed_list, listed) = match &self.fetch_scope {
                         Some(Ok(scope)) => (
                             scope.gone.clone(),
-                            scope.followed.len(),
+                            scope.followed.clone(),
                             scope.listed_by_remote,
                         ),
-                        _ => (Vec::new(), 0, false),
+                        _ => (Vec::new(), Vec::new(), false),
                     };
+                    let followed = followed_list.len();
                     let chosen: std::collections::HashSet<String> =
                         self.fetch_chosen.iter().cloned().collect();
                     let remote = match &open {
@@ -5672,6 +5673,7 @@ impl RefsPanel {
                     let rows = available.into_iter().enumerate().map(|(i, branch)| {
                         let checked = all || chosen.contains(&branch);
                         let deleted = gone.contains(&branch);
+                        let follows = followed_list.contains(&branch);
                         div()
                             .flex()
                             .items_center()
@@ -5704,6 +5706,22 @@ impl RefsPanel {
                                         .text_xs()
                                         .text_color(c.muted_foreground)
                                         .child("deleted on the remote"),
+                                )
+                            })
+                            .when(follows && !deleted, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if checked {
+                                            c.muted_foreground
+                                        } else {
+                                            c.destructive
+                                        })
+                                        .child(if checked {
+                                            "your branch follows it"
+                                        } else {
+                                            "your branch follows it: pulling it stops working"
+                                        }),
                                 )
                             })
                     });
