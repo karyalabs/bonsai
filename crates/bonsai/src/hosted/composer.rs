@@ -186,6 +186,15 @@ impl HostedView {
             cx.observe(&composer, |_, _, cx| cx.notify()).detach();
             self.line_composer = Some(composer);
         }
+        if self.review_summary.is_none() {
+            let summary = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(1, 8)
+                    .placeholder("Review summary (optional for Approve and Comment)")
+            });
+            cx.observe(&summary, |_, _, cx| cx.notify()).detach();
+            self.review_summary = Some(summary);
+        }
     }
 
     /// Offers the people again for the `@` the comment's caret is in,
@@ -315,6 +324,36 @@ impl HostedView {
             .unwrap_or_default();
         composer.update(cx, |input, cx| input.set_value(next, window, cx));
         self.composer_for = self.selected;
+        self.swap_summary(window, cx);
+    }
+
+    /// Puts the selected pull request's review summary in its box over
+    /// the files, keeping the one it held for the pull request it was
+    /// written for, while this view lives.
+    pub(super) fn swap_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Another repository's or account's is emptied even when no
+        // pull request is selected yet, or one of the same number is.
+        if self.summary_for == self.selected && !self.summary_dropped {
+            return;
+        }
+        let Some(summary) = self.review_summary.clone() else {
+            return;
+        };
+        self.summary_dropped = false;
+        let text = summary.read(cx).value().to_string();
+        if let Some(previous) = self.summary_for {
+            if text.trim().is_empty() {
+                self.summaries.remove(&previous);
+            } else {
+                self.summaries.insert(previous, text);
+            }
+        }
+        let next = self
+            .selected
+            .and_then(|number| self.summaries.remove(&number))
+            .unwrap_or_default();
+        summary.update(cx, |input, cx| input.set_value(next, window, cx));
+        self.summary_for = self.selected;
     }
 
     /// Empties the comment just sent on item `number`: the composer, or

@@ -115,6 +115,13 @@ impl HostedView {
         let Some((rows, target)) = range_target(file, anchor, head) else {
             return;
         };
+        // A held-back comment being moved takes the line picked.
+        if let Some((moving, id)) = self.moving_draft
+            && moving == number
+        {
+            self.place_draft(number, id, target, cx);
+            return;
+        }
         let selection = LineSelection {
             number,
             path: path.to_owned(),
@@ -276,7 +283,7 @@ impl HostedView {
                 match result {
                     Ok(()) => {
                         this.edits += 1;
-                        for comment in this.line_comments.entry(number).or_default() {
+                        for comment in this.line_comments_mut(number) {
                             if comment.thread == thread {
                                 comment.resolved = !current;
                             }
@@ -329,7 +336,7 @@ impl HostedView {
                 match result {
                     Ok(comment) => {
                         this.edits += 1;
-                        let comments = this.line_comments.entry(number).or_default();
+                        let comments = this.line_comments_mut(number);
                         // After the thread's last comment.
                         let at = comments
                             .iter()
@@ -365,6 +372,9 @@ impl HostedView {
             .and_then(|i| i.pull.as_ref())
             .and_then(|p| p.head_sha.clone())
         else {
+            // Said, not skipped: before, the button did nothing.
+            self.action_error = Some((number, super::review::NO_HEAD.into()));
+            cx.notify();
             return;
         };
         let (repo, api, provider) = match self.session() {
@@ -385,7 +395,7 @@ impl HostedView {
                 match result {
                     Ok(comment) => {
                         this.edits += 1;
-                        this.line_comments.entry(number).or_default().push(comment);
+                        this.line_comments_mut(number).push(comment);
                         this.line_target = None;
                         this.line_selection = None;
                         composer.update(cx, |input, cx| input.set_value("", window, cx));
@@ -598,12 +608,19 @@ impl HostedView {
             let expanded = !resolved || this.expanded_threads.contains(thread);
             let resolving = this.resolving.as_deref() == Some(thread);
             let c = &theme.colors;
+            // Where a thread just jumped to starts, for the pane to be
+            // put right on it.
+            out.extend(this.thread_marker(view, thread));
             if resolved {
                 let toggle = view.clone();
                 let id = thread.to_owned();
                 out.push(
                     div()
                         .id(SharedString::from(format!("hosted.thread.{thread}")))
+                        .debug_selector({
+                            let thread = thread.to_owned();
+                            move || format!("hosted.thread.{thread}")
+                        })
                         .mx(px(10.))
                         .my(px(4.))
                         .px(px(10.))
@@ -646,6 +663,7 @@ impl HostedView {
                 let number = this.selected.unwrap_or_default();
                 let state = CommentState::of(this, number, &comment.comment.id);
                 let extras = LineCardExtras {
+                    focused: this.focused_thread() == Some(thread),
                     actions: (state.idle() && this.can_edit_line_comment(comment)).then(|| {
                         Self::comment_actions(
                             view,
@@ -885,6 +903,8 @@ impl HostedView {
 /// the account's own, its editor while it is edited, and the question
 /// before it is deleted.
 struct LineCardExtras {
+    /// It is in the thread last jumped to.
+    focused: bool,
     actions: Option<AnyElement>,
     editor: Option<AnyElement>,
     confirm: Option<AnyElement>,
@@ -897,96 +917,110 @@ fn line_comment_card(
 ) -> impl IntoElement {
     let c = &theme.colors;
     let LineCardExtras {
+        focused,
         actions,
         editor,
         confirm,
     } = extras;
     let confirming = confirm.is_some();
     let line = comment_lines_text(comment);
-    div().px(px(10.)).py(px(6.)).child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .p(px(10.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(if confirming { c.destructive } else { c.border })
-            .bg(c.background)
-            .font_family(theme.fonts.body.clone())
-            .whitespace_normal()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_xs()
-                    .child(
-                        div()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .child(comment.comment.author.name().to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(c.muted_foreground)
-                            .child(format!("{} · {line}", when(&comment.comment.created_at))),
-                    )
-                    .children(actions),
-            )
-            .map(
-                |card| match (editor, split_suggestion(&comment.comment.body)) {
-                    (Some(editor), _) => card.child(editor),
-                    (None, None) => card.child(div().text_sm().child(comment.comment.body.clone())),
-                    (None, Some((before, code, after))) => card
-                        .when(!before.is_empty(), |card| {
-                            card.child(div().text_sm().child(before))
-                        })
+    let (thread, id) = (comment.thread.clone(), comment.comment.id.clone());
+    div()
+        .debug_selector(move || format!("hosted.line-comment.{thread}.{id}"))
+        .px(px(10.))
+        .py(px(6.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .p(px(10.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if confirming {
+                    c.destructive
+                } else if focused {
+                    c.primary
+                } else {
+                    c.border
+                })
+                .bg(c.background)
+                .font_family(theme.fonts.body.clone())
+                .whitespace_normal()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_xs()
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(c.border)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .bg(c.muted)
-                                        .text_xs()
-                                        .text_color(c.muted_foreground)
-                                        .child("Suggested change"),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(8.))
-                                        .py(px(6.))
-                                        .bg(gpui_kit::Hsla::from(c.success).opacity(0.12))
-                                        .code_font(&theme.fonts.mono)
-                                        .text_sm()
-                                        .whitespace_nowrap()
-                                        .flex()
-                                        .flex_col()
-                                        .children(code.lines().map(|l| {
-                                            div().child(if l.is_empty() {
-                                                " ".to_owned()
-                                            } else {
-                                                l.to_owned()
-                                            })
-                                        }))
-                                        .when(code.is_empty(), |box_| {
-                                            box_.text_color(c.muted_foreground)
-                                                .child("Remove these lines")
-                                        }),
-                                ),
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .child(comment.comment.author.name().to_owned()),
                         )
-                        .when(!after.is_empty(), |card| {
-                            card.child(div().text_sm().child(after))
-                        }),
-                },
-            )
-            .children(confirm),
-    )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(c.muted_foreground)
+                                .child(format!("{} · {line}", when(&comment.comment.created_at))),
+                        )
+                        .children(actions),
+                )
+                .map(
+                    |card| match (editor, split_suggestion(&comment.comment.body)) {
+                        (Some(editor), _) => card.child(editor),
+                        (None, None) => {
+                            card.child(div().text_sm().child(comment.comment.body.clone()))
+                        }
+                        (None, Some((before, code, after))) => card
+                            .when(!before.is_empty(), |card| {
+                                card.child(div().text_sm().child(before))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(c.border)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .bg(c.muted)
+                                            .text_xs()
+                                            .text_color(c.muted_foreground)
+                                            .child("Suggested change"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.))
+                                            .py(px(6.))
+                                            .bg(gpui_kit::Hsla::from(c.success).opacity(0.12))
+                                            .code_font(&theme.fonts.mono)
+                                            .text_sm()
+                                            .whitespace_nowrap()
+                                            .flex()
+                                            .flex_col()
+                                            .children(code.lines().map(|l| {
+                                                div().child(if l.is_empty() {
+                                                    " ".to_owned()
+                                                } else {
+                                                    l.to_owned()
+                                                })
+                                            }))
+                                            .when(code.is_empty(), |box_| {
+                                                box_.text_color(c.muted_foreground)
+                                                    .child("Remove these lines")
+                                            }),
+                                    ),
+                            )
+                            .when(!after.is_empty(), |card| {
+                                card.child(div().text_sm().child(after))
+                            }),
+                    },
+                )
+                .children(confirm),
+        )
 }

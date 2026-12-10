@@ -347,7 +347,9 @@ impl HostedView {
         let now = cx.background_executor().now();
         let conversation = self.conversation_retries.set_in_front(in_front, now);
         let reviews = self.reviewer_retries.set_in_front(in_front, now);
-        if conversation || reviews {
+        // And its line comments.
+        let threads = self.thread_retries.set_in_front(in_front, now);
+        if conversation || reviews || threads {
             cx.notify();
         }
     }

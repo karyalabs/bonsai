@@ -246,12 +246,35 @@ pub(super) fn comment_lines_text(comment: &LineComment) -> String {
     lines_text(start, (comment.old_line, comment.line))
 }
 
+/// Where a held-back line comment stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DraftState {
+    /// On the head commit: a review sends it.
+    Pending,
+    /// Written on an older commit, and not on a line of the head's.
+    Older,
+    /// It followed its line through a push, among lines that changed:
+    /// not sent before its line is confirmed.
+    Moved,
+}
+
+impl DraftState {
+    /// What its badge says.
+    pub(super) fn badge(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Older => "Older commit",
+            Self::Moved => "Moved, check its line",
+        }
+    }
+}
+
 /// What a held-back line comment's card says beside its badge.
-pub(super) fn draft_note(target: &LineTarget, stale: bool) -> String {
-    let note = if stale {
-        "Written on an older commit · Not sent"
-    } else {
-        "Sent with your review"
+pub(super) fn draft_note(target: &LineTarget, state: DraftState) -> String {
+    let note = match state {
+        DraftState::Older => "Written on an older commit · Not sent",
+        DraftState::Moved => "Not sent until you keep it here or move it",
+        DraftState::Pending => "Sent with your review",
     };
     match target.start {
         Some(_) => format!("{} · {note}", capitalize(&target_lines_text(target))),

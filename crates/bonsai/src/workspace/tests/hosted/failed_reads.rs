@@ -49,6 +49,16 @@ fn reads(cx: &mut VisualTestContext, fake: &Fake, kind: ProviderKind, path: &str
         .count()
 }
 
+/// Checks that `got` reads of the conversation's `path` are `want`
+/// reads of the conversation, on every host. Bitbucket and Azure DevOps
+/// list the comments on the diff's lines at the same place, and those
+/// are read with the conversation: from its read, not by one of their
+/// own. Before, that place was read twice there for each read here.
+#[track_caller]
+fn assert_reads(kind: ProviderKind, got: usize, want: usize) {
+    assert_eq!(got, want, "{kind:?}");
+}
+
 fn comments(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext) -> Option<usize> {
     view.read_with(cx, |view, _| match view.conversation(1) {
         Some(Conversation::Loaded(comments)) => Some(comments.len()),
@@ -81,7 +91,7 @@ fn a_conversation_that_failed_to_load_is_read_again(cx: &mut TestAppContext, kin
     // Still offline then: asked once, and later the next time.
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(11));
-    assert_eq!(reads(cx, &fake, kind, path), 1);
+    assert_reads(kind, reads(cx, &fake, kind, path), 1);
     assert_eq!(comments(&view, cx), None);
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(41));
@@ -91,7 +101,7 @@ fn a_conversation_that_failed_to_load_is_read_again(cx: &mut TestAppContext, kin
     fake.host.recover();
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(40));
-    assert_eq!(reads(cx, &fake, kind, path), 1);
+    assert_reads(kind, reads(cx, &fake, kind, path), 1);
     assert_eq!(comments(&view, cx), Some(1), "{kind:?}");
     assert_eq!(stale(&view, cx), None);
     // And nothing more is asked once it is in.
@@ -124,7 +134,7 @@ fn a_conversation_shown_stays_and_says_it_wasnt_updated(
     fake.host.take();
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(41));
-    assert_eq!(reads(cx, &fake, kind, path), 1);
+    assert_reads(kind, reads(cx, &fake, kind, path), 1);
     assert_eq!(comments(&view, cx), Some(1));
     assert_eq!(stale(&view, cx), None);
     assert!(cx.debug_bounds("hosted.conversation.stale").is_none());
@@ -211,7 +221,7 @@ fn a_part_that_keeps_failing_isnt_read_once_long_behind(
     }
     // 20 minutes: at 40 s, 2 min, 4 min 40 s, 9 min 40 s, 14 min 40 s
     // and 19 min 40 s.
-    assert_eq!(asked.iter().sum::<usize>(), 6, "{kind:?}: {asked:?}");
+    assert_reads(kind, asked.iter().sum::<usize>(), 6);
     // Behind other windows: still asked for half an hour.
     cx.deactivate_window();
     settle(cx);
@@ -237,7 +247,7 @@ fn a_part_that_keeps_failing_isnt_read_once_long_behind(
     fake.host.recover();
     fake.host.take();
     cx.update(|window, _| window.activate_window());
-    assert_eq!(reads(cx, &fake, kind, path), 1, "{kind:?}: back in front");
+    assert_reads(kind, reads(cx, &fake, kind, path), 1);
     assert_eq!(comments(&view, cx), Some(1), "{kind:?}");
 }
 on_each_host!(a_part_that_keeps_failing_isnt_read_once_long_behind);

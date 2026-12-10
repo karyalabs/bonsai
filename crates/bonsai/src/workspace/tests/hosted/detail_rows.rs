@@ -77,8 +77,9 @@ fn the_detail_pane_has_a_row_for_each_entry_and_each_part_of_a_file(cx: &mut Tes
         view.read_with(cx, |view, _| view.selected_number()),
         Some(2)
     );
-    // The top, two comments with an event between them, the reply box.
-    assert_eq!(view.read_with(cx, |view, _| view.detail_scroll()), (0, 5));
+    // The top, two comments with an event between them, the thread on
+    // its diff where it started, the reply box.
+    assert_eq!(view.read_with(cx, |view, _| view.detail_scroll()), (0, 6));
     // Two pull requests, and nothing more to load.
     assert_eq!(view.read_with(cx, |view, _| view.list_scroll()), (0, 2));
 
@@ -144,10 +145,12 @@ fn comments(ids: &[u32], long: Option<u32>) -> String {
     format!("[{}]", all.join(","))
 }
 
-/// A host whose pull request 2 has comments 1 to 40 and no events.
+/// A host whose pull request 2 has comments 1 to 40, no events and no
+/// threads on its diff.
 fn talkative() -> std::sync::Arc<Host> {
     let host = host();
     host.set("/issues/2/events", "[]".to_owned());
+    host.set("/pulls/2/comments", "[]".to_owned());
     host.set(
         "/issues/2/comments",
         comments(&(1..=40).collect::<Vec<_>>(), None),

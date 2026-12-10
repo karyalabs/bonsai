@@ -4,8 +4,8 @@
 use bonsai_providers::{DraftComment, Verdict};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement as _, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -13,13 +13,14 @@ use crate::{
     pending_comments::HeldComment,
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
+        textarea::{Textarea, TextareaState},
         theme::UiTheme,
     },
 };
 
 use super::{
     Availability, HostedView, fresh,
-    lines::{draft_note, target_lines_text},
+    lines::{DraftState, draft_note, target_lines_text},
 };
 
 impl HostedView {
@@ -42,10 +43,36 @@ impl HostedView {
     }
 
     /// Approves the selected pull request, or asks for changes, with the
-    /// composer's text as the review's message and the line comments held
-    /// back for it.
+    /// conversation's composer's text as the review's message and the
+    /// line comments held back for it.
     pub fn review(&mut self, verdict: Verdict, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit_review(Some(verdict), window, cx);
+        let Some(composer) = self.composer.clone() else {
+            return;
+        };
+        let body = composer.read(cx).value().trim().to_owned();
+        self.submit_review(Some(verdict), body, ReviewBox::Conversation, window, cx);
+    }
+
+    /// The review's summary, written over the files.
+    #[must_use]
+    pub fn review_summary(&self) -> Option<&Entity<TextareaState>> {
+        self.review_summary.as_ref()
+    }
+
+    /// Sends a review from the bar over the files: its summary and the
+    /// line comments held back, with `verdict`, or as a comment with
+    /// none. What is half-written under the conversation stays there.
+    pub fn review_from_files(
+        &mut self,
+        verdict: Option<Verdict>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(summary) = self.review_summary.clone() else {
+            return;
+        };
+        let body = summary.read(cx).value().trim().to_owned();
+        self.submit_review(verdict, body, ReviewBox::Files, window, cx);
     }
 
     /// Holds the line composer's text back to send with a review, instead
@@ -76,6 +103,7 @@ impl HostedView {
             if drafts.is_empty() {
                 self.drafts.remove(&number);
             }
+            self.forget_moved_away();
             self.keep_unsent_now(number, cx);
             cx.notify();
         }
@@ -84,48 +112,97 @@ impl HostedView {
     /// Drops every line comment held back for pull request `number`.
     pub fn discard_drafts(&mut self, number: u64, cx: &mut Context<Self>) {
         self.drafts.remove(&number);
+        self.moving_draft = None;
         self.keep_unsent_now(number, cx);
         cx.notify();
     }
 
+    /// Puts the words of a held-back line comment on the clipboard, to
+    /// write them again elsewhere.
+    pub fn copy_draft(&self, number: u64, index: usize, cx: &mut Context<Self>) {
+        if let Some(held) = self.drafts(number).get(index) {
+            cx.write_to_clipboard(ClipboardItem::new_string(held.draft.body.clone()));
+        }
+    }
+
+    /// Has the next line picked in the selected pull request's diff
+    /// take held-back line comment `index`, or with `None` leaves it
+    /// where it is.
+    pub fn move_draft(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        // Kept by what the comment is, not where it is listed: the
+        // list changes under it as a review sends others.
+        self.moving_draft = self.selected.zip(index).and_then(|(number, index)| {
+            let held = self.drafts(number).get(index)?;
+            Some((number, held.id))
+        });
+        if self.moving_draft.is_some() {
+            self.line_target = None;
+            self.line_selection = None;
+            self.reply_thread = None;
+        }
+        cx.notify();
+    }
+
+    /// The held-back line comment the next line picked takes, by its
+    /// place among pull request `number`'s.
+    #[must_use]
+    pub fn moving_draft(&self, number: u64) -> Option<usize> {
+        let (_, id) = self.moving_draft.filter(|(moving, _)| *moving == number)?;
+        self.drafts(number).iter().position(|held| held.id == id)
+    }
+
+    /// No comment is being moved once the one that was is gone.
+    fn forget_moved_away(&mut self) {
+        if let Some((number, _)) = self.moving_draft
+            && self.moving_draft(number).is_none()
+        {
+            self.moving_draft = None;
+        }
+    }
+
     /// Sends a review of the selected pull request: the held-back line
-    /// comments, and the composer's text with `verdict`, or as a comment
-    /// when there is none.
+    /// comments, and `body` with `verdict`, or as a comment when there
+    /// is none. `from` is the box `body` was written in, emptied once
+    /// it is sent. Before, the body was always the conversation's
+    /// composer's, also from Files, where that box doesn't show.
     pub fn submit_review(
         &mut self,
         verdict: Option<Verdict>,
+        body: String,
+        from: ReviewBox,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(item) = self.selected().cloned() else {
             return;
         };
-        let Some(composer) = self.composer.clone() else {
-            return;
-        };
-        let body = composer.read(cx).value().trim().to_owned();
         if item.pull.is_none() || !item.state.is_open() || self.reviewing.is_some() {
             return;
         }
         let number = item.number;
+        let body = body.trim().to_owned();
         // Ones written on an older commit stay behind: their lines may hold
-        // something else now.
-        let sent: Vec<HeldComment> = self
-            .drafts(number)
-            .iter()
-            .filter(|d| !self.is_stale_draft(number, d))
-            .cloned()
-            .collect();
-        let drafts: Vec<DraftComment> = sent.iter().map(|d| d.draft.clone()).collect();
-        if verdict == Some(Verdict::RequestChanges) && body.is_empty() {
-            return;
-        }
-        if verdict.is_none() && drafts.is_empty() && body.is_empty() {
-            return;
-        }
-        let Some(sha) = item.pull.as_ref().and_then(|p| p.head_sha.clone()) else {
-            return;
+        // something else now. So do ones that followed their lines
+        // through a push and wait to be checked.
+        let sent = self.sendable_drafts(number);
+        // Why nothing is sent is said: before, the button did nothing.
+        let refused = if verdict == Some(Verdict::RequestChanges) && body.is_empty() {
+            Some("Say what to change: Request Changes needs a message.")
+        } else if verdict.is_none() && sent.is_empty() && body.is_empty() {
+            Some(if self.drafts(number).is_empty() {
+                "Nothing to send yet. Write a summary, or add a comment to a line."
+            } else {
+                LEFT_BEHIND
+            })
+        } else {
+            None
         };
+        if let Some(why) = refused {
+            self.action_error = Some((number, why.into()));
+            cx.notify();
+            return;
+        }
+        let known = item.pull.as_ref().and_then(|p| p.head_sha.clone());
         let (target, api, provider) = match self.session() {
             Ok(session) => session,
             Err(error) => {
@@ -137,21 +214,56 @@ impl HostedView {
         self.reviewing = Some(number);
         self.action_error = None;
         self.tasks.push(cx.spawn_in(window, async move |this, cx| {
-            let result = provider
-                .submit_review(
-                    &api,
-                    &target.full_name,
-                    number,
-                    &sha,
-                    verdict,
-                    &body,
-                    &drafts,
-                )
-                .await;
+            // A pull request listed without its head commit (a search's
+            // answer, say) is asked for it first. Before, Approve did
+            // nothing at all on one.
+            let sha = match known {
+                Some(sha) => Ok(Some(sha)),
+                None => provider
+                    .pull_request(&api, &target.full_name, number)
+                    .await
+                    .map(|pull| super::Item::from(pull).pull.and_then(|pull| pull.head_sha)),
+            };
+            // Against the commit just read, only what was written on
+            // it goes. Before, every comment went, whatever commit it
+            // was written on: with no head listed, none looked old.
+            let mut sent = sent;
+            let held = sent.len();
+            if let Ok(Some(sha)) = &sha {
+                sent.retain(|held| !held.is_stale(Some(sha)));
+            }
+            let behind = held - sent.len();
+            let nothing = verdict.is_none() && sent.is_empty() && body.is_empty();
+            let drafts: Vec<DraftComment> = sent.iter().map(|d| d.draft.clone()).collect();
+            let result = match &sha {
+                Ok(Some(_)) if nothing => Outcome::Nothing,
+                Ok(Some(sha)) => Outcome::Sent(
+                    provider
+                        .submit_review(
+                            &api,
+                            &target.full_name,
+                            number,
+                            sha,
+                            verdict,
+                            &body,
+                            &drafts,
+                        )
+                        .await,
+                ),
+                Ok(None) => Outcome::NoHead,
+                // Why it couldn't be read, as the host put it. Before,
+                // any failure read as a head commit that isn't known.
+                Err(error) => Outcome::HeadUnread(error.to_string()),
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.reviewing = None;
                 match result {
-                    Ok(()) => {
+                    Outcome::NoHead => this.action_error = Some((number, NO_HEAD.into())),
+                    Outcome::Nothing => this.action_error = Some((number, LEFT_BEHIND.into())),
+                    Outcome::HeadUnread(why) => {
+                        this.action_error = Some((number, head_unread_note(&why).into()));
+                    }
+                    Outcome::Sent(Ok(())) => {
                         if let Some(verdict) = verdict {
                             this.reviewed.insert(number, verdict);
                         }
@@ -162,13 +274,24 @@ impl HostedView {
                         if !body.is_empty() {
                             // The review's message joins the conversation.
                             this.invalidate(number, fresh::Part::Conversation);
-                            this.clear_sent(number, window, cx);
+                            match from {
+                                ReviewBox::Conversation => this.clear_sent(number, window, cx),
+                                ReviewBox::Files => this.clear_summary(number, window, cx),
+                            }
+                        }
+                        // The review went, without the comments written
+                        // on another commit than the one read for it.
+                        if behind > 0 {
+                            this.action_error = Some((number, behind_note(behind).into()));
                         }
                     }
                     // Sent in parts, and stopped part-way: the comments
                     // that went leave the review, so sending the rest
                     // doesn't post them a second time.
-                    Err(bonsai_providers::Error::PartlySent { sent: count, error }) => {
+                    Outcome::Sent(Err(bonsai_providers::Error::PartlySent {
+                        sent: count,
+                        error,
+                    })) => {
                         let gone = &sent[..count.min(sent.len())];
                         this.drop_sent(number, gone, cx);
                         this.action_error = Some((
@@ -176,12 +299,28 @@ impl HostedView {
                             partly_sent_note(gone.len(), sent.len(), &error.to_string()).into(),
                         ));
                     }
-                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                    Outcome::Sent(Err(error)) => {
+                        this.action_error = Some((number, error.to_string().into()));
+                    }
                 }
+                // A push read while the review was on its way: the
+                // comments left follow their lines now.
+                this.reanchor_drafts(number, cx);
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    /// Empties the review summary just sent for pull request `number`.
+    fn clear_summary(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.summary_for == Some(number) {
+            if let Some(summary) = self.review_summary.clone() {
+                summary.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        } else {
+            self.summaries.remove(&number);
+        }
     }
 
     /// Takes the line comments `sent` out of the review held back for
@@ -198,7 +337,9 @@ impl HostedView {
                 self.drafts.remove(&number);
             }
         }
+        self.forget_moved_away();
         self.keep_unsent_now(number, cx);
+        self.invalidate(number, fresh::Part::Threads);
         self.invalidate(number, fresh::Part::Review);
         self.load_files(cx);
     }
@@ -222,10 +363,20 @@ impl HostedView {
                 target.path == path && target.old_line == old && target.new_line == new
             })
             .map(|(index, held)| {
-                let stale = this.is_stale_draft(number, held);
+                let older = this.is_stale_draft(number, held);
+                let check = this.awaits_check(number, held);
+                let state = if older {
+                    DraftState::Older
+                } else if check {
+                    DraftState::Moved
+                } else {
+                    DraftState::Pending
+                };
                 let draft = &held.draft;
-                let remove = view.clone();
+                let (remove, confirm) = (view.clone(), view.clone());
+                let selector = format!("hosted.draft.{}", held.id);
                 div()
+                    .debug_selector(move || selector)
                     .px(px(10.))
                     .py(px(4.))
                     .font_family(theme.fonts.body.clone())
@@ -253,14 +404,27 @@ impl HostedView {
                                             .rounded(px(4.))
                                             .bg(gpui_kit::Hsla::from(c.warning).opacity(0.15))
                                             .text_color(c.warning)
-                                            .child(if stale { "Older commit" } else { "Pending" }),
+                                            .child(state.badge()),
                                     )
                                     .child(
                                         div()
                                             .flex_1()
                                             .text_color(c.muted_foreground)
-                                            .child(draft_note(&draft.target, stale)),
+                                            .child(draft_note(&draft.target, state)),
                                     )
+                                    .when(check, |row| {
+                                        row.child(
+                                            Button::new(("hosted.draft.confirm", index))
+                                                .variant(ButtonVariant::Outline)
+                                                .size(ButtonSize::Sm)
+                                                .label("Keep Here")
+                                                .on_click(move |_, _, cx| {
+                                                    confirm.update(cx, |this, cx| {
+                                                        this.confirm_draft(number, index, cx);
+                                                    });
+                                                }),
+                                        )
+                                    })
                                     .child(
                                         Button::new(("hosted.draft.remove", index))
                                             .variant(ButtonVariant::Ghost)
@@ -285,8 +449,11 @@ impl HostedView {
             .collect()
     }
 
-    /// The review being written: how many line comments wait in it, and
-    /// buttons to send them or drop them.
+    /// The review being written, over the files of an open pull
+    /// request: how many line comments wait in it, its summary, and
+    /// Comment, Approve and Request Changes. Before, it showed only
+    /// once a line comment waited, and only to send or drop those:
+    /// approving meant going back to the end of the conversation.
     pub(super) fn render_review_bar(
         view: &Entity<Self>,
         number: u64,
@@ -295,26 +462,30 @@ impl HostedView {
     ) -> Option<AnyElement> {
         let this = view.read(cx);
         let held = this.drafts(number);
-        if held.is_empty() {
+        let reviewable = this
+            .item(number)
+            .is_some_and(|item| item.pull.is_some() && item.state.is_open());
+        if held.is_empty() && !reviewable {
             return None;
         }
         let count = this.current_drafts(number).len();
-        let stale: Vec<(usize, HeldComment)> = held
+        // Not sent as they are: written on an older commit, or moved
+        // with their lines and not checked yet (the `bool`).
+        let stale: Vec<(usize, HeldComment, bool)> = held
             .iter()
             .enumerate()
-            .filter(|(_, d)| this.is_stale_draft(number, d))
-            .map(|(i, d)| (i, d.clone()))
+            .filter_map(|(i, d)| {
+                let check = this.awaits_check(number, d);
+                (check || this.is_stale_draft(number, d)).then(|| (i, d.clone(), check))
+            })
             .collect();
+        let to_check = stale.iter().filter(|(.., check)| *check).count();
         let c = &theme.colors;
         let reviewing = this.reviewing == Some(number);
+        let moving = this.moving_draft(number);
         let discard = view.clone();
-        let submit = view.clone();
-        let summary = match (count, stale.len()) {
-            (0, 1) => "1 comment written on an older commit".to_owned(),
-            (0, n) => format!("{n} comments written on an older commit"),
-            (1, _) => "1 comment waits in your review".to_owned(),
-            (n, _) => format!("{n} comments wait in your review"),
-        };
+        let summary = pending_summary(count, stale.len() - to_check, to_check);
+        let tint = if held.is_empty() { c.border } else { c.warning };
         let bar = div()
             .flex()
             .items_center()
@@ -322,53 +493,168 @@ impl HostedView {
             .child(
                 lucide(LucideIcon::MessageSquareMore)
                     .size(px(14.))
-                    .text_color(c.warning),
-            )
-            .child(div().flex_1().text_sm().child(summary))
-            .child(
-                Button::new("hosted.review.discard")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Sm)
-                    .label("Discard")
-                    .disabled(reviewing)
-                    .on_click(move |_, _, cx| {
-                        discard.update(cx, |this, cx| this.discard_drafts(number, cx));
+                    .text_color(if held.is_empty() {
+                        c.muted_foreground
+                    } else {
+                        c.warning
                     }),
             )
-            .when(count > 0, |bar| {
+            .child(
+                div()
+                    .debug_selector(|| "hosted.review.pending".into())
+                    .flex_1()
+                    .text_sm()
+                    .child(summary),
+            )
+            .when(!held.is_empty(), |bar| {
                 bar.child(
-                    Button::new("hosted.review.submit")
+                    Button::new("hosted.review.discard")
+                        .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Sm)
-                        .label(if reviewing {
-                            "Sending…"
-                        } else {
-                            "Send Comments"
-                        })
+                        .label("Discard")
                         .disabled(reviewing)
-                        .on_click(move |_, window, cx| {
-                            submit.update(cx, |this, cx| this.submit_review(None, window, cx));
+                        .on_click(move |_, _, cx| {
+                            discard.update(cx, |this, cx| this.discard_drafts(number, cx));
                         }),
                 )
             });
+        // The summary and the three ways to send it.
+        let send = this
+            .review_summary
+            .clone()
+            .filter(|_| reviewable && this.summary_for == Some(number))
+            .map(|field| {
+                let empty = field.read(cx).value().trim().is_empty();
+                let (comment, approve, request) = (view.clone(), view.clone(), view.clone());
+                let reviewed = this.reviewed(number).map(|verdict| match verdict {
+                    Verdict::Approve => "You approved this pull request.",
+                    Verdict::RequestChanges => "You asked for changes.",
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(Textarea::new(&field).aria_label("Review summary"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .children(reviewed),
+                            )
+                            .when(this.can_request_changes(), |row| {
+                                row.child(
+                                    Button::new("hosted.review.request-changes")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm)
+                                        .label("Request Changes")
+                                        .disabled(empty || reviewing)
+                                        .on_click(move |_, window, cx| {
+                                            request.update(cx, |this, cx| {
+                                                this.review_from_files(
+                                                    Some(Verdict::RequestChanges),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("hosted.review.approve")
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm)
+                                    .child(
+                                        lucide(LucideIcon::Check)
+                                            .size(px(14.))
+                                            .text_color(c.success),
+                                    )
+                                    .label("Approve")
+                                    .disabled(reviewing)
+                                    .on_click(move |_, window, cx| {
+                                        approve.update(cx, |this, cx| {
+                                            this.review_from_files(
+                                                Some(Verdict::Approve),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("hosted.review.submit")
+                                    .size(ButtonSize::Sm)
+                                    .label(if reviewing { "Sending…" } else { "Comment" })
+                                    .disabled(reviewing || (empty && count == 0))
+                                    .on_click(move |_, window, cx| {
+                                        comment.update(cx, |this, cx| {
+                                            this.review_from_files(None, window, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+            });
+        // A comment being moved waits for a line.
+        let moving_note = moving.map(|_| {
+            let cancel = view.clone();
+            div()
+                .debug_selector(|| "hosted.review.moving".into())
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .pl(px(22.))
+                .text_xs()
+                .child(
+                    div()
+                        .flex_1()
+                        .child("Pick the line below that this comment belongs on."),
+                )
+                .child(
+                    Button::new("hosted.review.move.cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .label("Cancel")
+                        .on_click(move |_, _, cx| {
+                            cancel.update(cx, |this, cx| this.move_draft(None, cx));
+                        }),
+                )
+        });
         // Their lines may be gone from the diff, so they're listed here too,
-        // to read and remove.
+        // to read, copy, move to a line of the diff as it is, or remove.
         let older = (!stale.is_empty()).then(|| {
             div()
+                .debug_selector(|| "hosted.review.stale".into())
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .pl(px(22.))
-                .child(div().text_xs().text_color(c.muted_foreground).child(
-                    "Written on an older commit, so not sent: the lines may have changed. \
-                     Write them again on the current lines, or remove them.",
-                ))
-                .children(stale.into_iter().map(|(index, held)| {
-                    let remove = view.clone();
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(left_behind_note(stale.len() - to_check, to_check)),
+                )
+                .children(stale.into_iter().map(|(index, held, check)| {
+                    let (remove, copy, relocate) = (view.clone(), view.clone(), view.clone());
+                    let confirm = view.clone();
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.))
                         .text_xs()
+                        .when(check, |row| {
+                            row.debug_selector(|| "hosted.review.check".into())
+                        })
+                        .when(moving == Some(index), |row| {
+                            row.rounded(px(4.))
+                                .bg(gpui_kit::Hsla::from(c.primary).opacity(0.12))
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -385,6 +671,52 @@ impl HostedView {
                                 .min_w_0()
                                 .truncate()
                                 .child(held.draft.body.lines().next().unwrap_or("").to_owned()),
+                        )
+                        .when(check, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .rounded(px(4.))
+                                    .bg(gpui_kit::Hsla::from(c.warning).opacity(0.15))
+                                    .text_color(c.warning)
+                                    .child(DraftState::Moved.badge()),
+                            )
+                            .child(
+                                Button::new(("hosted.review.stale.confirm", index))
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label("Keep Here")
+                                    .disabled(reviewing)
+                                    .on_click(move |_, _, cx| {
+                                        confirm.update(cx, |this, cx| {
+                                            this.confirm_draft(number, index, cx);
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new(("hosted.review.stale.copy", index))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Copy Text")
+                                .on_click(move |_, _, cx| {
+                                    copy.update(cx, |this, cx| {
+                                        this.copy_draft(number, index, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(("hosted.review.stale.move", index))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Move to…")
+                                .disabled(reviewing)
+                                .on_click(move |_, _, cx| {
+                                    relocate.update(cx, |this, cx| {
+                                        this.move_draft(Some(index), cx);
+                                    });
+                                }),
                         )
                         .child(
                             Button::new(("hosted.review.stale.remove", index))
@@ -407,6 +739,7 @@ impl HostedView {
         });
         Some(
             div()
+                .debug_selector(|| "hosted.review.bar".into())
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -414,23 +747,111 @@ impl HostedView {
                 .py(px(8.))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(gpui_kit::Hsla::from(c.warning).opacity(0.6))
-                .bg(gpui_kit::Hsla::from(c.warning).opacity(0.08))
+                .border_color(gpui_kit::Hsla::from(tint).opacity(0.6))
+                .when(!held.is_empty(), |bar| {
+                    bar.bg(gpui_kit::Hsla::from(c.warning).opacity(0.08))
+                })
                 .child(bar)
+                .children(send)
+                .children(moving_note)
                 .children(older)
                 .into_any_element(),
         )
     }
 }
 
-/// Takes each of `sent` out of `held`, once: two comments alike on one
-/// line are two comments.
-fn drop_held(held: &mut Vec<HeldComment>, sent: &[HeldComment]) {
-    for sent in sent {
-        if let Some(at) = held.iter().position(|d| d == sent) {
-            held.remove(at);
+/// What the bar over the files says of the line comments in a review:
+/// `count` that it sends, `older` written on an older commit and
+/// `moved` that followed their lines and wait to be checked.
+fn pending_summary(count: usize, older: usize, moved: usize) -> String {
+    match (count, older, moved) {
+        (0, 0, 0) => {
+            "No line comments in your review yet. Pick a line below to add one.".to_owned()
+        }
+        (0, 1, 0) => "1 comment written on an older commit".to_owned(),
+        (0, n, 0) => format!("{n} comments written on an older commit"),
+        (0, 0, 1) => "1 comment moved with its line: check it before it is sent".to_owned(),
+        (0, 0, n) => format!("{n} comments moved with their lines: check each before it is sent"),
+        (0, older, moved) => format!("{} comments aren't sent yet", older + moved),
+        (1, ..) => "1 comment waits in your review".to_owned(),
+        (n, ..) => format!("{n} comments wait in your review"),
+    }
+}
+
+/// What says, over the comments a review doesn't send, why not and
+/// what to do: `older` were written on an older commit, `moved`
+/// followed their lines and wait to be checked.
+fn left_behind_note(older: usize, moved: usize) -> &'static str {
+    match (older > 0, moved > 0) {
+        (_, false) => {
+            "Written on an older commit, so not sent: their lines changed. \
+             Move each to the line it belongs on now, or remove it."
+        }
+        (false, true) => {
+            "Moved with their lines, which a push changed around them, so not sent yet. \
+             Check each: keep it where it is, or move it to the line it belongs on."
+        }
+        (true, true) => {
+            "Not sent yet. One marked \"Moved, check its line\" followed its line through a \
+             push: keep it there, or move it. The others were written on an older commit: \
+             move each to the line it belongs on now, or remove it."
         }
     }
+}
+
+/// Which box a review's message was written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewBox {
+    /// The composer under the conversation.
+    Conversation,
+    /// The summary over the files.
+    Files,
+}
+
+/// What says that nothing was sent to a pull request whose head commit
+/// the host doesn't say.
+pub(super) const NO_HEAD: &str =
+    "This pull request's head commit isn't known, so nothing was sent. Reload and try again.";
+
+/// What says that the line comments waiting weren't sent, as none is
+/// on the head commit with nothing left to check.
+const LEFT_BEHIND: &str = "The line comments in your review were written on an older commit, or moved with their lines and wait to be checked, so they weren't sent. Confirm or move each, or remove it.";
+
+/// How sending a review ended.
+enum Outcome {
+    /// The host doesn't say the pull request's head commit.
+    NoHead,
+    /// The head commit couldn't be read, and why.
+    HeadUnread(String),
+    /// Nothing was left to send against the head commit read.
+    Nothing,
+    Sent(bonsai_providers::Result<()>),
+}
+
+/// What says that a review wasn't sent because the pull request's head
+/// commit couldn't be read, for `why`.
+fn head_unread_note(why: &str) -> String {
+    format!("Nothing was sent: this pull request's head commit couldn't be read. {why}")
+}
+
+/// What says that a review went without `count` line comments written
+/// on another commit than the one it was sent on.
+fn behind_note(count: usize) -> String {
+    if count == 1 {
+        "Your review was sent, but 1 line comment was written on an older commit, so it wasn't sent. Move it to the line it belongs on now, or remove it.".to_owned()
+    } else {
+        format!(
+            "Your review was sent, but {count} line comments were written on an older commit, so they weren't sent. Move each to the line it belongs on now, or remove it."
+        )
+    }
+}
+
+/// Takes each of `sent` out of `held`, by its id: a comment sent is the
+/// same comment whatever a push has made of its line or its commit
+/// since. Before, one was looked for as it was when the review started,
+/// and one tied to a new head meanwhile stayed, to be posted again.
+fn drop_held(held: &mut Vec<HeldComment>, sent: &[HeldComment]) {
+    held.retain(|held| !sent.iter().any(|sent| sent.id == held.id));
 }
 
 /// What to say when a review sent in parts stopped with `error` after
@@ -459,8 +880,8 @@ mod tests {
     use super::*;
 
     fn held(line: u32, body: &str) -> HeldComment {
-        HeldComment {
-            draft: DraftComment {
+        HeldComment::new(
+            DraftComment {
                 target: LineTarget {
                     path: "src/sync.rs".into(),
                     old_path: None,
@@ -470,8 +891,8 @@ mod tests {
                 },
                 body: body.into(),
             },
-            head: Some("abc7".into()),
-        }
+            Some("abc7".into()),
+        )
     }
 
     #[test]
@@ -481,14 +902,39 @@ mod tests {
         let mut review = sent.clone();
         review.push(held(12, "Later"));
         drop_held(&mut review, &sent[..1]);
-        assert_eq!(
-            review,
-            [held(7, "Why?"), held(9, "And this"), held(12, "Later")]
-        );
-        // Two alike are two: one sent takes one out.
+        let left: Vec<&str> = review.iter().map(|d| d.draft.body.as_str()).collect();
+        assert_eq!(left, ["Why?", "And this", "Later"]);
+        // Two alike are two: one sent takes that one out.
         let mut twins = vec![held(3, "Same"), held(3, "Same")];
-        drop_held(&mut twins, &[held(3, "Same")]);
-        assert_eq!(twins, [held(3, "Same")]);
+        let second = twins[1].clone();
+        drop_held(&mut twins, std::slice::from_ref(&second));
+        assert_eq!(twins.len(), 1);
+        assert_ne!(twins[0].id, second.id);
+    }
+
+    /// A comment sent leaves the review though a push tied it to a new
+    /// head, or moved it with its line, while the review was on its
+    /// way. Before, it was looked for as it was when sent, and stayed.
+    #[test]
+    fn a_comment_sent_is_dropped_though_it_changed_meanwhile() {
+        let sent = vec![held(3, "Name this"), held(7, "Why?")];
+        let mut review = sent.clone();
+        review[0].head = Some("abc9".into());
+        review[1].head = Some("abc9".into());
+        review[1].draft.target.new_line = Some(8);
+        review.push(held(12, "Later"));
+        drop_held(&mut review, &sent);
+        let left: Vec<&str> = review.iter().map(|d| d.draft.body.as_str()).collect();
+        assert_eq!(left, ["Later"]);
+    }
+
+    #[test]
+    fn says_how_many_comments_stayed_behind() {
+        assert_eq!(
+            behind_note(1),
+            "Your review was sent, but 1 line comment was written on an older commit, so it wasn't sent. Move it to the line it belongs on now, or remove it."
+        );
+        assert!(behind_note(3).contains("3 line comments were written"));
     }
 
     #[test]

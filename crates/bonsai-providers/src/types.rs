@@ -1544,6 +1544,10 @@ impl Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// A pull request's conversation and the comments on its diff's lines,
+/// read together (see [`Provider::comments_with_line_comments`]).
+pub type Discussion = (Vec<Comment>, Vec<LineComment>);
+
 /// A Git hosting provider's API, for one host.
 pub trait Provider: Send + Sync {
     fn kind(&self) -> ProviderKind;
@@ -1890,6 +1894,21 @@ pub trait Provider: Send + Sync {
         full_name: &'a str,
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<LineComment>>>;
+
+    /// A pull request's conversation ([`Self::comments`]) and the
+    /// comments on its diff's lines ([`Self::line_comments`]) from one
+    /// read, on a host that lists both at one place (Bitbucket, Azure
+    /// DevOps): asking for each by itself reads that place twice.
+    /// `None` on a host that lists them apart.
+    fn comments_with_line_comments<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> Option<BoxFuture<'a, Result<Discussion>>> {
+        let _ = (token, full_name, number);
+        None
+    }
 
     /// Comments on one line of a pull request's diff at `head_sha`, its
     /// head commit.

@@ -272,6 +272,10 @@ impl HostedView {
     /// Selects item `number`. One the list doesn't hold, such as a closed
     /// issue under Open, has the list show every state to find it.
     pub fn select(&mut self, number: u64, cx: &mut Context<Self>) {
+        if self.selected != Some(number) {
+            // A thread of the one left isn't jumped to on coming back.
+            self.drop_thread_jump();
+        }
         self.selected = Some(number);
         // A merge waiting for the host goes only while nothing else was
         // selected meanwhile.
@@ -906,6 +910,7 @@ impl Render for HostedView {
         self.ensure_composer(window, cx);
         self.watch_keys(window, cx);
         self.swap_unsent(window, cx);
+        self.swap_summary(window, cx);
         let search = self.ensure_search(window, cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;

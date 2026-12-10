@@ -502,7 +502,7 @@ impl World {
     }
 
     /// [`Self::start_thread`] on a line of the file at `path`.
-    fn start_thread_in(
+    pub(super) fn start_thread_in(
         &mut self,
         path: &str,
         who: &'static str,

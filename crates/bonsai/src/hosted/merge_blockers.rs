@@ -9,8 +9,8 @@ use bonsai_providers::{
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, IntoElement as _, ParentElement as _, SharedString,
-    Styled as _, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 
 use super::{
@@ -1343,6 +1343,23 @@ pub fn render(view: &Entity<HostedView>, item: &Item, cx: &App) -> Option<AnyEle
                         let view = view.clone();
                         move |_, _, cx| view.update(cx, HostedView::update_branch)
                     })
+                    .into_any_element(),
+            ),
+            // To the first of them, in Files. Before, the line named a
+            // count and left finding them to the reader.
+            MergeBlocker::UnresolvedConversations(_) => Some(
+                div()
+                    .debug_selector(|| "hosted.blockers.unresolved".into())
+                    .child(
+                        Button::new(SharedString::from(format!("hosted.blockers.threads.{i}")))
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label("Show")
+                            .on_click({
+                                let view = view.clone();
+                                move |_, _, cx| view.update(cx, HostedView::show_first_unresolved)
+                            }),
+                    )
                     .into_any_element(),
             ),
             _ => None,

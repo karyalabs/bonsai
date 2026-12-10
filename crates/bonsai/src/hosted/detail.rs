@@ -29,7 +29,7 @@ use super::{
     merge::{MERGE_METHODS, behind_note, conflict_note},
     merge_blockers, merge_options,
     rows::{Row, focused_of},
-    timeline_order,
+    timeline_order_with,
 };
 
 /// The space around the detail pane's content.
@@ -47,10 +47,16 @@ pub(super) enum DetailRow {
     ConversationStatus,
     /// That the comments below couldn't be read again, and why.
     ConversationStale,
+    /// That the threads on the diff's lines, listed below, couldn't be
+    /// read again, and why.
+    ThreadsStale,
     /// The comment at this index of the conversation.
     Comment(usize),
     /// The event at this index of the item's events.
     Event(usize),
+    /// The thread on the diff's lines at this index of the pull
+    /// request's threads: where it is and how it starts.
+    Thread(usize),
     /// The box a new comment is written in.
     Reply,
     Commits,
@@ -60,6 +66,9 @@ pub(super) enum DetailRow {
     /// A part of the changed file at this index: its header and first
     /// lines, then each next [`FILE_CHUNK`] lines of its diff.
     File(usize, usize),
+    /// The threads on files the pull request no longer changes, under
+    /// its files.
+    OrphanThreads,
 }
 
 impl DetailRow {
@@ -69,7 +78,9 @@ impl DetailRow {
             Self::Top => PANE_PADDING,
             // Comments, events and files sit closer to each other than
             // to what's above them.
-            Self::Comment(_) | Self::Event(_) | Self::File(_, 0) if index > 1 => 10.,
+            Self::Comment(_) | Self::Event(_) | Self::Thread(_) | Self::File(_, 0) if index > 1 => {
+                10.
+            }
             // A file's parts join up.
             Self::File(..) if index > 1 => 0.,
             _ => 14.,
@@ -135,6 +146,12 @@ impl HostedView {
 
     /// Shows the selected pull request's conversation, commits or files.
     pub fn show_section(&mut self, section: DetailSection, cx: &mut Context<Self>) {
+        // A thread asked for in Files isn't jumped to once Files is
+        // left: before, the jump waited, and took the pane there
+        // whenever Files next drew.
+        if section != DetailSection::Files {
+            self.drop_thread_jump();
+        }
         self.section = section;
         self.load_files(cx);
         self.load_commits(cx);
@@ -172,6 +189,14 @@ impl HostedView {
         let state = this
             .detail_list
             .show_covered((number, section), &rows, covered);
+        // A thread asked for from the conversation, the merge box or
+        // Previous and Next is scrolled to once its row is listed.
+        if section == DetailSection::Files {
+            this.age_thread_settle();
+            if let Some((at, offset)) = this.take_thread_jump(number, &rows) {
+                this.detail_list.scroll_to(at, offset);
+            }
+        }
         let rows: Rc<Vec<DetailRow>> = Rc::new(rows.into_iter().map(|row| row.row).collect());
         let last = rows.len().saturating_sub(1);
         let row_view = view.clone();
@@ -252,7 +277,13 @@ impl HostedView {
             .flex()
             .flex_col()
             .children(failed)
-            .child(div().flex_1().min_h_0().child(body));
+            .child(
+                div()
+                    .debug_selector(|| "hosted.detail.rows".into())
+                    .flex_1()
+                    .min_h_0()
+                    .child(body),
+            );
         if section != DetailSection::Files {
             return pane.into_any_element();
         }
@@ -309,6 +340,20 @@ impl HostedView {
         self.detail_list.shows(at)
     }
 
+    /// What the height of each row of the detail pane follows from, for
+    /// the selected item's section that shows: a row whose number
+    /// changes is measured again.
+    #[cfg(test)]
+    pub(crate) fn detail_row_stamps(&self, window: &Window, cx: &App) -> Vec<u64> {
+        let Some(number) = self.selected else {
+            return Vec::new();
+        };
+        self.detail_rows(number, self.section, window, cx)
+            .iter()
+            .map(Row::stamp)
+            .collect()
+    }
+
     /// Scrolls the detail pane to `offset` into its row `row`.
     #[cfg(test)]
     pub(crate) fn scroll_detail_to(&self, row: usize, offset: f32) {
@@ -362,9 +407,21 @@ impl HostedView {
         ];
         match section {
             DetailSection::Conversation => {
+                // The threads on the diff's lines are part of what was
+                // said: each is listed where it started.
+                let index = self.thread_index(number);
+                let threads = &index.summaries;
+                // That they are as last read, when reading them again
+                // failed: before, only Files said so.
+                let threads_stale = || {
+                    self.threads_stale(number)
+                        .map(|_| Row::new(DetailRow::ThreadsStale, "threads stale").restless())
+                };
                 match self.conversation(number) {
                     Some(Conversation::Loaded(comments))
-                        if !(comments.is_empty() && self.events(number).is_empty()) =>
+                        if !(comments.is_empty()
+                            && self.events(number).is_empty()
+                            && threads.is_empty()) =>
                     {
                         if self.conversation_stale(number).is_some() {
                             rows.push(
@@ -372,11 +429,24 @@ impl HostedView {
                                     .restless(),
                             );
                         }
+                        rows.extend(threads_stale());
                         let events = self.events(number);
                         let edited = self.comment_edit.as_ref().filter(|(n, ..)| *n == number);
                         let confirming = self.confirming_delete_comment();
-                        rows.extend(timeline_order(comments, events).into_iter().map(|at| {
+                        let started: Vec<&str> =
+                            threads.iter().map(|t| t.created_at.as_str()).collect();
+                        let order = timeline_order_with(comments, events, &started);
+                        rows.extend(order.into_iter().map(|at| {
                             match at {
+                                EntryAt::Thread(i) => {
+                                    let thread = &threads[i];
+                                    Row::new(DetailRow::Thread(i), ("thread", &thread.thread))
+                                        .stamped((
+                                            thread.replies,
+                                            thread.resolved,
+                                            thread.first.len(),
+                                        ))
+                                }
                                 EntryAt::Comment(i) => {
                                     let comment = &comments[i];
                                     let editor = edited
@@ -416,7 +486,12 @@ impl HostedView {
                             }
                         }));
                     }
-                    _ => rows.push(Row::new(DetailRow::ConversationStatus, "status").restless()),
+                    other => {
+                        if matches!(other, Some(Conversation::Loaded(_))) {
+                            rows.extend(threads_stale());
+                        }
+                        rows.push(Row::new(DetailRow::ConversationStatus, "status").restless());
+                    }
                 }
                 rows.push(
                     Row::new(DetailRow::Reply, "reply")
@@ -426,8 +501,13 @@ impl HostedView {
             }
             DetailSection::Commits => rows.push(Row::new(DetailRow::Commits, "commits").restless()),
             DetailSection::Files => {
-                rows.push(Row::new(DetailRow::FilesHead, "files").restless());
+                rows.push(
+                    Row::new(DetailRow::FilesHead, "files")
+                        .restless()
+                        .focusable(self.review_summary.as_ref().map(|s| s.focus_handle(cx))),
+                );
                 rows.extend(self.file_rows(number, window, cx));
+                rows.extend(self.orphan_row(number, window, cx));
             }
         }
         rows
@@ -473,6 +553,12 @@ impl HostedView {
                 cx,
             )
             .into_any_element(),
+            DetailRow::ThreadsStale => super::stale_note(
+                "hosted.conversation.threads-stale",
+                format!("Threads not updated. {}", this.threads_stale(number)?),
+                cx,
+            )
+            .into_any_element(),
             DetailRow::Comment(i) => {
                 let Some(Conversation::Loaded(comments)) = this.conversation(number) else {
                     return None;
@@ -480,6 +566,8 @@ impl HostedView {
                 Self::render_comment(view, this, number, i, comments.get(i)?, cx)
             }
             DetailRow::Event(i) => Self::render_event(this.events(number).get(i)?, cx),
+            DetailRow::Thread(i) => Self::render_thread_row(view, number, i, cx)?,
+            DetailRow::OrphanThreads => Self::render_orphans(view, number, cx)?,
             DetailRow::Commits => Self::render_commits(view, number, cx),
             DetailRow::FilesHead => Self::render_files_head(view, number, cx),
             DetailRow::File(i, part) => Self::render_file(view, number, i, part, cx)?,
