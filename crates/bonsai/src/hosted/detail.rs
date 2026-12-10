@@ -1138,13 +1138,18 @@ impl HostedView {
                         .gap(px(8.))
                         .child(
                             lucide(LucideIcon::GitMerge)
+                                .flex_none()
                                 .size(px(16.))
                                 .text_color(merge_color),
                         )
+                        // Wraps beside the actions rather than running
+                        // under them, such as a queue's note with its
+                        // estimate.
                         .child(
                             div()
                                 .id("hosted.merge-note")
                                 .flex_1()
+                                .min_w_0()
                                 .text_sm()
                                 .child(merge_note)
                                 .when(!conflicts.is_empty(), |this| {
