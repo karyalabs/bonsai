@@ -286,6 +286,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::FileArchive,
             ),
             tool(
+                "repository.find-duplicates",
+                "Find Duplicate Commits",
+                "Find changes a branch has twice, often from pulling after a rebase, and take the copies out.",
+                LucideIcon::CopyMinus,
+            ),
+            tool(
                 "repository.test-commits",
                 "Test Every Commit",
                 "Run your build or tests on each commit of a branch before you push, so every commit works.",
