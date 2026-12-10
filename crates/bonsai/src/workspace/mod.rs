@@ -4902,6 +4902,8 @@ impl Workspace {
                 "Proxy CONNECT aborted",
                 "returned error: 407",
                 "server certificate verification failed",
+                "certificate verify failed",
+                "schannel",
             ]
             .iter()
             .any(|text| message.contains(text))
