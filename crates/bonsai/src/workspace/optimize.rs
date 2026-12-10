@@ -1,7 +1,9 @@
 //! Optimize Repository: how much room the repository's objects take, and
 //! packing them tighter with `git gc`.
 
-use bonsai_git::{CancelToken, DiskUsage, LfsPruneBlocker, LfsStorage, StorageStats};
+use bonsai_git::{
+    CancelToken, DiskUsage, FreeHistoryBlocker, LfsPruneBlocker, LfsStorage, StorageStats,
+};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
@@ -9,7 +11,7 @@ use gpui_kit::{
 
 use crate::{
     files::byte_size,
-    repository::{RepositoryEvent, RepositoryModel},
+    repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         button::{Button, ButtonVariant},
         checkbox::Checkbox,
@@ -24,6 +26,8 @@ pub const OPTIMIZE: &str = "Optimize repository";
 pub const DOWNLOAD: &str = "Download missing files";
 /// Deleting local copies of old Git LFS files the server has.
 pub const PRUNE_LFS: &str = "Free Git LFS space";
+/// Letting go of Git's recovery history now, then optimizing.
+pub const FREE_HISTORY: &str = "Free recovery history";
 
 /// What a partial clone left on the server: file versions missing from
 /// the current branch's history, and from all of it.
@@ -50,6 +54,8 @@ pub enum OptimizeStatus {
     Failed(SharedString),
 }
 
+// Independent switches: the thorough box, and three short-lived states.
+#[allow(clippy::struct_excessive_bools)]
 pub struct OptimizeDialog {
     model: Entity<RepositoryModel>,
     status: OptimizeStatus,
@@ -76,6 +82,10 @@ pub struct OptimizeDialog {
     /// While old LFS files are being deleted, and why it last failed.
     pruning: bool,
     prune_error: Option<SharedString>,
+    /// Asking whether to let go of the recovery history now.
+    confirm_free: bool,
+    /// What stops that now, read with the breakdown.
+    free_blocker: Option<FreeHistoryBlocker>,
     _events: Subscription,
 }
 
@@ -101,6 +111,8 @@ impl OptimizeDialog {
             let RepositoryEvent::OperationFinished { name, error, .. } = event else {
                 return;
             };
+            // Any operation may have finished or paused one.
+            this.read_blocker(cx);
             if name.as_ref() == DOWNLOAD {
                 // Stays "downloading" until the new count is in.
                 this.download_error = error
@@ -122,13 +134,18 @@ impl OptimizeDialog {
                     this.measure(cx);
                 }
                 cx.notify();
-            } else if name.as_ref() == OPTIMIZE {
+            } else if name.as_ref() == OPTIMIZE || name.as_ref() == FREE_HISTORY {
+                this.confirm_free = false;
                 if let Some(error) = error {
                     this.status = OptimizeStatus::Failed(error.clone());
                     cx.notify();
                 } else {
                     this.measure(cx);
                     this.measure_usage(cx);
+                    // Files only the recovery history kept may be prunable now.
+                    if name.as_ref() == FREE_HISTORY {
+                        this.measure_lfs(cx);
+                    }
                 }
             }
         });
@@ -148,6 +165,8 @@ impl OptimizeDialog {
             usage_cancel: None,
             pruning: false,
             prune_error: None,
+            confirm_free: false,
+            free_blocker: None,
             _events: events,
         };
         this.measure(cx);
@@ -268,15 +287,21 @@ impl OptimizeDialog {
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn({
             let cancel = cancel.clone();
-            async move { repository.disk_usage(None, Some(&cancel)) }
+            async move {
+                (
+                    repository.disk_usage(None, Some(&cancel)),
+                    repository.free_history_blocker(),
+                )
+            }
         });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, blocker) = task.await;
             if cancel.is_cancelled() {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
                 this.usage = result.ok();
+                this.free_blocker = blocker;
                 this.usage_cancel = None;
                 cx.notify();
             });
@@ -374,11 +399,65 @@ impl OptimizeDialog {
             return;
         }
         self.status = OptimizeStatus::Optimizing(before);
+        self.confirm_free = false;
         let thorough = self.thorough;
         self.model.update(cx, |model, cx| {
             model.run(
                 OPTIMIZE,
                 move |repository| repository.optimize(thorough),
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    /// Asks, or stops asking, whether to let go of the recovery history.
+    pub fn set_confirm_free(&mut self, confirm: bool, cx: &mut Context<Self>) {
+        self.confirm_free = confirm;
+        if confirm {
+            self.read_blocker(cx);
+        }
+        cx.notify();
+    }
+
+    /// Reads again what stops freeing the recovery history: a paused
+    /// operation finished elsewhere, or one started.
+    fn read_blocker(&mut self, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move { repository.free_history_blocker() });
+        cx.spawn(async move |this, cx| {
+            let blocker = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.free_blocker != blocker {
+                    this.free_blocker = blocker;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Lets go of Git's recovery history now and optimizes, once asked:
+    /// what only it kept is deleted for good, so undo starts over too.
+    pub fn free_history(&mut self, cx: &mut Context<Self>) {
+        let OptimizeStatus::Ready(before) = self.status else {
+            return;
+        };
+        if !self.confirm_free || self.busy(cx) || self.free_blocker.is_some() {
+            return;
+        }
+        self.confirm_free = false;
+        self.status = OptimizeStatus::Optimizing(before);
+        let thorough = self.thorough;
+        self.model.update(cx, |model, cx| {
+            model.run_with(
+                FREE_HISTORY,
+                // It deletes what undo would go back to.
+                UndoHints {
+                    irreversible: true,
+                    ..UndoHints::default()
+                },
+                move |repository| repository.free_recovery_history(thorough),
                 cx,
             );
         });
@@ -515,7 +594,7 @@ impl OptimizeDialog {
 impl OptimizeDialog {
     /// The branches, stashes and undo history that alone hold the most
     /// room; nothing when none holds any.
-    fn usage_rows(usage: &DiskUsage, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+    fn usage_rows(&self, usage: &DiskUsage, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
         const SHOWN: usize = 3;
         // Smaller than this is a commit or two: not worth a line.
         const NOTABLE: u64 = 16 * 1024;
@@ -579,6 +658,9 @@ impl OptimizeDialog {
                 .child(div().text_xs().text_color(c.muted_foreground).child(
                     "Deleting a branch or stash frees its room about a month later, once Git's recovery history lets go of it and you optimize.",
                 ))
+                .when(usage.reflog_only >= NOTABLE, |this| {
+                    this.child(self.free_history_row(usage.reflog_only, cx))
+                })
                 .when(usage.unmeasured > 0, |this| {
                     this.child(div().text_xs().text_color(c.muted_foreground).child(
                         match usage.unmeasured {
@@ -588,6 +670,59 @@ impl OptimizeDialog {
                     ))
                 }),
         )
+    }
+
+    /// A button to let go of the recovery history now, which asks first.
+    fn free_history_row(&self, bytes: u64, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let ready = matches!(self.status, OptimizeStatus::Ready(_))
+            && !self.busy(cx)
+            && self.free_blocker.is_none();
+        if let Some(blocker) = &self.free_blocker {
+            return div()
+                .pt(px(2.))
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child(blocker.to_string());
+        }
+        if !self.confirm_free {
+            return div().flex().pt(px(2.)).child(
+                Button::new("optimize.free_history")
+                    .variant(ButtonVariant::Outline)
+                    .label(format!("Free {} Now…", byte_size(bytes)))
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_confirm_free(true, cx))),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt(px(2.))
+            .child(div().text_xs().text_color(c.destructive).child(
+                "This deletes for good the commits you reset or rebased away, deleted branches and dropped stashes, in every worktree. Recover Lost Commits can't bring them back, and Undo starts over. Your branches, tags and stashes stay. Close other Git apps working on this repository first.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("optimize.free_history.keep")
+                            .variant(ButtonVariant::Outline)
+                            .label("Keep It")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.set_confirm_free(false, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("optimize.free_history.confirm")
+                            .variant(ButtonVariant::Destructive)
+                            .label(format!("Delete for Good and Free {}", byte_size(bytes)))
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _, _, cx| this.free_history(cx))),
+                    ),
+            )
     }
 
     /// Room Git LFS files take here, with a button to free what old,
@@ -690,7 +825,7 @@ impl Render for OptimizeDialog {
                 .when_some(
                     self.usage
                         .clone()
-                        .and_then(|usage| Self::usage_rows(&usage, cx)),
+                        .and_then(|usage| self.usage_rows(&usage, cx)),
                     gpui_kit::ParentElement::child,
                 )
                 .when(

@@ -847,6 +847,99 @@ fn optimizes_the_repository_and_says_what_it_saved(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn frees_what_only_the_recovery_history_keeps_once_asked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "attic");
+    let git = Git::locate(None).unwrap();
+    let run = |args: &[&str]| {
+        let mut full = vec![
+            "-c",
+            "user.name=Ada Lovelace",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        full.extend_from_slice(args);
+        git.run(&git.command(full).cwd(&root)).unwrap();
+    };
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "Start"]);
+    // A big file that doesn't compress, committed and then reset away.
+    let mut seed = 7u64;
+    let noise: Vec<u8> = (0..200_000)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed.to_be_bytes()[0]
+        })
+        .collect();
+    std::fs::write(root.join("big.bin"), noise).unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "Big"]);
+    run(&["reset", "-q", "--hard", "HEAD~1"]);
+
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+    // Something to undo, which can't be undone after.
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.update(cx, |model, cx| {
+        model.run(
+            "Create branch",
+            |r| r.create_branch("spare", None, false),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(model.read_with(cx, |model, _| model.undo_name().is_some()));
+    cx.dispatch_action(commands::OptimizeRepository);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.optimize_dialog().cloned().unwrap()
+    });
+    let kept = dialog.read_with(cx, |dialog, _| dialog.usage().unwrap().reflog_only);
+    assert!(kept > 150_000, "{kept}");
+    let before = match dialog.read_with(cx, |dialog, _| dialog.status().clone()) {
+        super::OptimizeStatus::Ready(stats) => stats,
+        other => panic!("not measured: {other:?}"),
+    };
+
+    // Not without asking first.
+    dialog.update(cx, super::OptimizeDialog::free_history);
+    cx.run_until_parked();
+    assert!(matches!(
+        dialog.read_with(cx, |dialog, _| dialog.status().clone()),
+        super::OptimizeStatus::Ready(_)
+    ));
+
+    dialog.update(cx, |dialog, cx| {
+        dialog.set_confirm_free(true, cx);
+        dialog.free_history(cx);
+    });
+    cx.run_until_parked();
+    match dialog.read_with(cx, |dialog, _| dialog.status().clone()) {
+        super::OptimizeStatus::Finished(was, now) => {
+            assert_eq!(was, before);
+            assert!(
+                now.total_bytes() + 150_000 < was.total_bytes(),
+                "{was:?} -> {now:?}"
+            );
+        }
+        other => panic!("not finished: {other:?}"),
+    }
+    assert_eq!(
+        dialog.read_with(cx, |dialog, _| dialog.usage().unwrap().reflog_only),
+        0
+    );
+    assert!(model.read_with(cx, |model, _| model.undo_name().is_none()));
+}
+
+#[gpui_kit::test]
 fn checks_the_repository_for_damage(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let root = repository(dir.path(), "vault");

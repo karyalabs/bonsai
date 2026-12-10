@@ -135,7 +135,9 @@ pub use log::{
     LogScope, SignatureStatus,
 };
 pub use mailmap::MailmapSeparated;
-pub use maintenance::{ObjectCheck, PathIndex, StorageStats, parse_count_objects, parse_fsck};
+pub use maintenance::{
+    FreeHistoryBlocker, ObjectCheck, PathIndex, StorageStats, parse_count_objects, parse_fsck,
+};
 pub use merge_preview::{MergePreview, REBASE_PREVIEW_SINCE, RebasePreview, RebaseStop};
 pub use merge_rules::{MergeRule, MergeSetting};
 pub use mirror::CopyPlan;

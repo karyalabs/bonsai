@@ -1,7 +1,67 @@
 //! How much room a repository's objects take, and packing them tighter
 //! (`git gc`).
 
+use std::path::{Path, PathBuf};
+
 use crate::{Repository, Result};
+
+/// Why Bonsai won't let go of the recovery history right now: deleting
+/// every unreachable object at once is only safe while nothing else needs
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FreeHistoryBlocker {
+    /// A rebase, merge, cherry-pick, revert or bisect is paused in the
+    /// worktree at this path: the commits and autostash it goes back to
+    /// are often in no branch.
+    Paused(PathBuf),
+    /// A Git command looks to be running in the worktree at `worktree`:
+    /// it holds `lock`, and the objects it writes aren't in a branch yet.
+    Busy { worktree: PathBuf, lock: PathBuf },
+    /// A worktree whose folder is gone still has a paused operation or a
+    /// lock file in its Git folder.
+    MissingWorktree(PathBuf),
+}
+
+impl std::fmt::Display for FreeHistoryBlocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Paused(path) => write!(
+                f,
+                "A rebase, merge, cherry-pick, revert or bisect is paused in {}. Finish or cancel it first.",
+                path.display()
+            ),
+            Self::Busy { worktree, lock } => write!(
+                f,
+                "A Git command seems to be running in {}. Try again once it's done. If nothing is running, a command that crashed left {} behind: delete it.",
+                worktree.display(),
+                lock.display()
+            ),
+            Self::MissingWorktree(path) => write!(
+                f,
+                "The folder of a worktree is missing: {}. Remove that worktree first.",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// State Git leaves in a worktree's git dir while an operation is paused.
+const PAUSED: [&str; 8] = [
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "MERGE_HEAD",
+    "MERGE_AUTOSTASH",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_START",
+];
+
+/// Lock files a running Git command holds in a worktree's git dir.
+const LOCKS: [&str; 2] = ["index.lock", "HEAD.lock"];
+
+/// Lock files in the shared Git folder.
+const SHARED_LOCKS: [&str; 2] = ["packed-refs.lock", "shallow.lock"];
 
 /// What `git count-objects -v` reports, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,9 +182,133 @@ impl Repository {
     /// leaves out, so file history and blame skip commits that didn't
     /// touch the file.
     pub fn optimize(&self, thorough: bool) -> Result<()> {
+        self.pack(thorough, None)
+    }
+
+    /// Lets go of Git's recovery history now, rather than in about a
+    /// month, then optimizes with nothing kept back: commits reset or
+    /// rebased away, deleted branches and dropped stashes are deleted for
+    /// good, so Recover Lost Commits and undo can't bring them back.
+    ///
+    /// Only the recovery entries no branch still reaches go (the
+    /// unreachable ones of `git reflog expire`), in every worktree, so
+    /// `git switch -` and the like keep working. Settings that keep a
+    /// ref's entries longer (`gc.<pattern>.reflogExpireUnreachable`) are
+    /// respected; a plain `gc.reflogExpireUnreachable` is overridden. The
+    /// stash list is a reflog too: Git never expires it unless a
+    /// `gc.<pattern>` setting matches `refs/stash`, and then it keeps
+    /// what that setting says, as `git gc` would. The `-c` settings below
+    /// say the same for a Git that doesn't.
+    ///
+    /// Refuses while an operation is paused or a Git command seems to be
+    /// running in any worktree ([`Self::free_history_blocker`]): what they
+    /// need may be in no branch, and every unreachable object goes at once.
+    pub fn free_recovery_history(&self, thorough: bool) -> Result<()> {
+        // Objects another Git writes from here on aren't in a branch yet
+        // either: only older ones go. (A grace period instead would keep
+        // everything a recent repack touched.)
+        let cutoff = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        if let Some(blocker) = self.free_history_blocker() {
+            return Err(crate::Error::Refused(blocker.to_string()));
+        }
         let git = self.git();
+        git.run(
+            &git.command([
+                "-c",
+                "gc.reflogExpireUnreachable=now",
+                "-c",
+                "gc.refs/stash.reflogExpire=never",
+                "-c",
+                "gc.refs/stash.reflogExpireUnreachable=never",
+                "reflog",
+                "expire",
+                "--all",
+            ])
+            .cwd(self.root()),
+        )?;
+        self.pack(thorough, Some(cutoff))
+    }
+
+    /// What stops [`Self::free_recovery_history`] now, in any worktree.
+    #[must_use]
+    pub fn free_history_blocker(&self) -> Option<FreeHistoryBlocker> {
+        let common = self.common_dir();
+        let common = std::fs::canonicalize(&common).unwrap_or(common);
+        // The main worktree's git dir is the shared one: shown as its
+        // folder when it's a `.git` in one, else as itself (a bare
+        // repository, a submodule's or a separate Git folder).
+        let main = if common.file_name().is_some_and(|name| name == ".git") {
+            common
+                .parent()
+                .map_or_else(|| common.clone(), Path::to_path_buf)
+        } else {
+            common.clone()
+        };
+        let mut dirs: Vec<(PathBuf, PathBuf)> = vec![(common.clone(), main)];
+        // Each linked worktree has its own under worktrees/, whose gitdir
+        // file names the worktree's `.git` file, relative to it or not.
+        if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                let shown = std::fs::read_to_string(dir.join("gitdir"))
+                    .ok()
+                    .map(|text| dir.join(text.trim_end_matches(['\n', '\r'])))
+                    .and_then(|file| file.parent().map(Path::to_path_buf))
+                    .map_or_else(
+                        || dir.clone(),
+                        |path| std::fs::canonicalize(&path).unwrap_or(path),
+                    );
+                dirs.push((dir, shown));
+            }
+        }
+        let found = |dir: &Path, shown: &Path, blocker: FreeHistoryBlocker| {
+            if shown.exists() || *dir == common {
+                blocker
+            } else {
+                FreeHistoryBlocker::MissingWorktree(shown.to_path_buf())
+            }
+        };
+        for (dir, shown) in &dirs {
+            if PAUSED.iter().any(|name| dir.join(name).exists()) {
+                return Some(found(dir, shown, FreeHistoryBlocker::Paused(shown.clone())));
+            }
+        }
+        for (dir, shown) in &dirs {
+            if let Some(lock) = LOCKS
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|lock| lock.exists())
+            {
+                let busy = FreeHistoryBlocker::Busy {
+                    worktree: shown.clone(),
+                    lock,
+                };
+                return Some(found(dir, shown, busy));
+            }
+        }
+        SHARED_LOCKS
+            .iter()
+            .map(|name| common.join(name))
+            .find(|lock| lock.exists())
+            .map(|lock| FreeHistoryBlocker::Busy {
+                worktree: dirs[0].1.clone(),
+                lock,
+            })
+    }
+
+    /// `git gc`, deleting the unreachable objects older than `prune_before`
+    /// (seconds since 1970) when given, rather than only ones older than
+    /// Git's grace period, then the commit-graph.
+    fn pack(&self, thorough: bool, prune_before: Option<u64>) -> Result<()> {
+        let git = self.git();
+        let prune = prune_before.map(|seconds| format!("--prune=@{seconds}"));
         // The graph is written below, with the filters, so not twice.
         let mut args = vec!["-c", "gc.writeCommitGraph=false", "gc", "--quiet"];
+        if let Some(prune) = &prune {
+            args.push(prune);
+        }
         if thorough {
             args.push("--aggressive");
         }
