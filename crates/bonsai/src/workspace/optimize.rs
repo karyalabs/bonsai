@@ -268,7 +268,7 @@ impl OptimizeDialog {
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn({
             let cancel = cancel.clone();
-            async move { repository.disk_usage(Some(&cancel)) }
+            async move { repository.disk_usage(None, Some(&cancel)) }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -517,16 +517,22 @@ impl OptimizeDialog {
     /// room; nothing when none holds any.
     fn usage_rows(usage: &DiskUsage, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
         const SHOWN: usize = 3;
+        // Smaller than this is a commit or two: not worth a line.
+        const NOTABLE: u64 = 16 * 1024;
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let mut rows: Vec<(String, u64)> = usage
+        let branches: Vec<_> = usage
             .branches
+            .iter()
+            .filter(|branch| branch.bytes >= NOTABLE)
+            .collect();
+        let mut rows: Vec<(String, u64)> = branches
             .iter()
             .take(SHOWN)
             .map(|branch| (branch.name.clone(), branch.bytes))
             .collect();
-        let rest: u64 = usage.branches.iter().skip(SHOWN).map(|b| b.bytes).sum();
-        let more = usage.branches.len().saturating_sub(SHOWN);
+        let rest: u64 = branches.iter().skip(SHOWN).map(|b| b.bytes).sum();
+        let more = branches.len().saturating_sub(SHOWN);
         if more > 0 {
             rows.push((
                 match more {
@@ -536,11 +542,14 @@ impl OptimizeDialog {
                 rest,
             ));
         }
-        if usage.stashes > 0 {
+        if usage.stashes >= NOTABLE {
             rows.push(("Stashes".to_owned(), usage.stashes));
         }
-        if usage.undo_only > 0 {
-            rows.push(("Only undo can bring back".to_owned(), usage.undo_only));
+        if usage.reflog_only >= NOTABLE {
+            rows.push((
+                "Kept for Recover Lost Commits".to_owned(),
+                usage.reflog_only,
+            ));
         }
         if rows.is_empty() {
             return None;
@@ -568,13 +577,15 @@ impl OptimizeDialog {
                         .child(byte_size(bytes))
                 }))
                 .child(div().text_xs().text_color(c.muted_foreground).child(
-                    "Deleting a branch or stash frees its room once undo no longer needs it, the next time you optimize.",
+                    "Deleting a branch or stash frees its room about a month later, once Git's recovery history lets go of it and you optimize.",
                 ))
                 .when(usage.unmeasured > 0, |this| {
-                    this.child(div().text_xs().text_color(c.muted_foreground).child(format!(
-                        "{} more branches weren't measured.",
-                        usage.unmeasured
-                    )))
+                    this.child(div().text_xs().text_color(c.muted_foreground).child(
+                        match usage.unmeasured {
+                            1 => "1 more branch wasn't measured.".to_owned(),
+                            n => format!("{n} more branches weren't measured."),
+                        },
+                    ))
                 }),
         )
     }
@@ -681,6 +692,18 @@ impl Render for OptimizeDialog {
                         .clone()
                         .and_then(|usage| Self::usage_rows(&usage, cx)),
                     gpui_kit::ParentElement::child,
+                )
+                .when(
+                    self.usage.is_none() && self.usage_cancel.is_some(),
+                    |this| {
+                        this.child(
+                            div()
+                                .pt(px(6.))
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child("Measuring where the room goes…"),
+                        )
+                    },
                 )
                 .when_some(self.left, |this, left| {
                     this.child(self.left_on_server_row(left, cx))

@@ -23,6 +23,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 /// Bytes that don't compress, so their room on disk is about their size.
+#[allow(clippy::cast_possible_truncation)]
 fn noise(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
     (0..len)
@@ -30,7 +31,7 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            (state >> 33) as u8
+            (state >> 56) as u8
         })
         .collect()
 }
@@ -49,6 +50,17 @@ fn says_where_the_room_goes() {
     std::fs::write(root.join("big.bin"), noise(1, 200_000)).unwrap();
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "Add assets"]);
+    // A branch whose big file main also has, by a cherry-pick.
+    git(root, &["switch", "-q", "main"]);
+    git(root, &["switch", "-qc", "picked"]);
+    std::fs::write(root.join("shared.bin"), noise(4, 150_000)).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "Add shared"]);
+    git(root, &["switch", "-q", "main"]);
+    std::fs::write(root.join("main.txt"), "main\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "Main moves on"]);
+    git(root, &["cherry-pick", "picked"]);
     // A branch with nothing of its own.
     git(root, &["switch", "-q", "main"]);
     git(root, &["branch", "merged"]);
@@ -62,11 +74,21 @@ fn says_where_the_room_goes() {
     git(root, &["reset", "-q", "--hard", "HEAD~1"]);
 
     let repository = Repository::open(&Git::locate(None).unwrap(), root).unwrap();
-    let usage = repository.disk_usage(None).unwrap();
-    assert_eq!(usage.branches.len(), 1, "{usage:?}");
+    let usage = repository.disk_usage(None, None).unwrap();
+    assert_eq!(usage.branches.len(), 2, "{usage:?}");
     assert_eq!(usage.branches[0].name, "assets");
     assert!(usage.branches[0].bytes > 190_000, "{usage:?}");
+    // Its file is on main too: only its own commit and tree count.
+    assert_eq!(usage.branches[1].name, "picked");
+    assert!(usage.branches[1].bytes < 1_000, "{usage:?}");
     assert!((45_000..120_000).contains(&usage.stashes), "{usage:?}");
-    assert!((75_000..150_000).contains(&usage.undo_only), "{usage:?}");
+    assert!((75_000..150_000).contains(&usage.reflog_only), "{usage:?}");
     assert_eq!(usage.unmeasured, 0);
+    // Only some branches, as Clean Up asks.
+    let usage = repository
+        .disk_usage(Some(&["picked".to_owned()]), None)
+        .unwrap();
+    assert_eq!(usage.branches.len(), 1);
+    assert!(usage.branches[0].bytes < 1_000, "{usage:?}");
+    assert_eq!((usage.stashes, usage.reflog_only), (0, 0));
 }

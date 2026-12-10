@@ -7,7 +7,7 @@ use bonsai_git::{CancelToken, Head, StaleBranch, StaleReason};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
-    px,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -79,7 +79,6 @@ impl CleanUpDialog {
             sizes_cancel: None,
         };
         this.load(cx);
-        this.measure_sizes(cx);
         this
     }
 
@@ -102,6 +101,8 @@ impl CleanUpDialog {
                             })
                             .map(|b| b.name.clone())
                             .collect();
+                        let names = branches.iter().map(|b| b.name.clone()).collect();
+                        this.measure_sizes(names, cx);
                         Status::Ready(branches)
                     }
                     Err(error) => Status::Failed(error.to_string().into()),
@@ -113,13 +114,16 @@ impl CleanUpDialog {
     }
 
     /// Measures what each branch alone holds, after the list shows.
-    fn measure_sizes(&mut self, cx: &mut Context<Self>) {
+    fn measure_sizes(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            return;
+        }
         let cancel = CancelToken::new();
         self.sizes_cancel = Some(cancel.clone());
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn({
             let cancel = cancel.clone();
-            async move { repository.disk_usage(Some(&cancel)) }
+            async move { repository.disk_usage(Some(&names), Some(&cancel)) }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -238,10 +242,12 @@ impl Render for CleanUpDialog {
                             "Deleted on the remote; may have unmerged commits".to_owned()
                         }
                     };
-                    let detail = match self.sizes.get(&branch.name) {
-                        Some(&bytes) => format!("{detail} · {} only on it", byte_size(bytes)),
-                        None => detail,
-                    };
+                    // A commit or two isn't worth a mention.
+                    let size = self
+                        .sizes
+                        .get(&branch.name)
+                        .filter(|&&bytes| bytes >= 16 * 1024)
+                        .map(|&bytes| format!("{} only on it", byte_size(bytes)));
                     let warn = matches!(
                         branch.reason,
                         StaleReason::UpstreamGone | StaleReason::PatchInBase
@@ -267,13 +273,26 @@ impl Render for CleanUpDialog {
                                 .child(div().text_sm().truncate().child(branch.name.clone()))
                                 .child(
                                     div()
+                                        .flex()
+                                        .gap(px(4.))
                                         .text_xs()
-                                        .text_color(if warn {
-                                            c.warning
-                                        } else {
-                                            c.muted_foreground
-                                        })
-                                        .child(detail),
+                                        .child(
+                                            div()
+                                                .text_color(if warn {
+                                                    c.warning
+                                                } else {
+                                                    c.muted_foreground
+                                                })
+                                                .child(detail),
+                                        )
+                                        .when_some(size, |this, size| {
+                                            this.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(c.muted_foreground)
+                                                    .child(format!("· {size}")),
+                                            )
+                                        }),
                                 ),
                         )
                 }))
