@@ -25,6 +25,15 @@ pub(super) const READINESS_EVERY: Duration = Duration::from_mins(5);
 /// queued them by then.
 pub(super) const RERUN_SETTLE: Duration = Duration::from_secs(3);
 
+/// How long after that read they are read again, and again, while the
+/// host still lists none as running: it may queue them later than that,
+/// and checks of which none runs aren't read again by themselves.
+const RERUN_AGAIN: [Duration; 3] = [
+    Duration::from_secs(6),
+    Duration::from_secs(12),
+    Duration::from_secs(24),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Checks {
     Loading,
@@ -233,12 +242,27 @@ impl HostedView {
                 {
                     this.fetch_readiness(number, cx);
                 }
-                if again
-                    && this.shown
-                    && this.selected == Some(number)
-                    && this.checks_running(number)
-                {
+                let showing = this.shown && this.selected == Some(number);
+                // Started again from here, and not listed as running yet.
+                let awaited = this
+                    .checks_restarted
+                    .filter(|(restarted, _)| *restarted == number)
+                    .and_then(|(_, read)| RERUN_AGAIN.get(read).copied());
+                if this.checks_running(number) || !showing || awaited.is_none() {
+                    this.checks_restarted = this
+                        .checks_restarted
+                        .filter(|(restarted, _)| *restarted != number);
+                }
+                if again && showing && this.checks_running(number) {
                     let wait = this.checks_watch.wait(CHECKS_POLL);
+                    this.poll_checks(number, sha, wait, cx);
+                } else if again
+                    && showing
+                    && let Some(wait) = awaited
+                {
+                    this.checks_restarted = this
+                        .checks_restarted
+                        .map(|(restarted, read)| (restarted, read + 1));
                     this.poll_checks(number, sha, wait, cx);
                 } else if again {
                     // Done, or not shown: read as they next show.
@@ -335,7 +359,10 @@ impl HostedView {
             let _ = this.update(cx, |this, cx| {
                 this.rerunning = None;
                 match result {
-                    Ok(_) => this.poll_checks(number, sha, RERUN_SETTLE, cx),
+                    Ok(_) => {
+                        this.checks_restarted = Some((number, 0));
+                        this.poll_checks(number, sha, RERUN_SETTLE, cx);
+                    }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
                 }
                 cx.notify();

@@ -60,6 +60,15 @@ use crate::{
 /// How often runs are read again while one is queued or running.
 const POLL: Duration = Duration::from_secs(20);
 
+/// How long after the host accepts something that starts or stops a run
+/// the runs are read again, each wait counted from the read before,
+/// while none shows as going: 4, 12 and 28 seconds after.
+const SETTLE: [Duration; 3] = [
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+];
+
 /// The space around the detail pane's content.
 const PANE_PADDING: f32 = 20.;
 
@@ -760,15 +769,7 @@ impl RunsView {
                             )
                             .into(),
                         ));
-                        this.load(cx);
-                        // Hosts queue a run a moment after they accept it.
-                        this.started_task = Some(cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(Duration::from_secs(4)).await;
-                            let _ = this.update(cx, |this, cx| {
-                                this.started_task = None;
-                                this.load(cx);
-                            });
-                        }));
+                        this.read_until_queued(cx);
                     }
                     Err(error) => {
                         this.notice =
@@ -777,6 +778,34 @@ impl RunsView {
                 }
                 cx.notify();
             });
+        }));
+    }
+
+    /// Reads the runs now that the host has accepted a run, a run started
+    /// again, a job started by hand or a cancel, and again [`SETTLE`]
+    /// later: a host queues or stops a run a moment after it accepts,
+    /// and until it has, the runs read as they were, with none going, so
+    /// nothing else would read them again. Once one is going, the usual
+    /// watch reads on.
+    fn read_until_queued(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
+        self.started_task = Some(cx.spawn(async move |this, cx| {
+            for (nth, wait) in SETTLE.into_iter().enumerate() {
+                cx.background_executor().timer(wait).await;
+                let read = this.update(cx, |this, cx| {
+                    // The first is read whatever shows: a cancel leaves
+                    // its run going until the host stops it.
+                    let read = this.active && (nth == 0 || this.poll.is_none());
+                    if read {
+                        this.load(cx);
+                    }
+                    read
+                });
+                if !read.unwrap_or(false) {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, _| this.started_task = None);
         }));
     }
 
@@ -1287,7 +1316,7 @@ impl RunsView {
                             this.approval_comment = None;
                         }
                         this.notice = Some((true, done.into()));
-                        this.load(cx);
+                        this.read_until_queued(cx);
                     }
                     Err(error) => {
                         this.notice = Some((false, error.to_string().into()));

@@ -464,3 +464,31 @@ fake host is.
   write) keeps this fast. Without one it is several times slower.
 - A message or author search reads the whole history in Git (0.6 s here). It
   runs in the background, and the list updates when it finishes.
+
+### After something is done here
+
+Counted on 2026-12-10 by `workspace::tests::hosted::flows`, which drives
+the flows against a fake GitHub: what a key or an action sends, and what
+shows once the host has answered.
+
+| What | Before | After |
+|---|---|---|
+| ⌘Enter in a comment box | the app's Commit: Changes shown, the comment unsent | the comment, line comment, reply or edit is sent |
+| Approve, close, reopen, merge, draft or ready, labels, assignees, milestone, base | the change, and nothing read: no "closed" or "merged" on the timeline, no approval in the reviewers' row, until Reload | the events read again (1 request), and after a change of state or a review the reviews (2) and the merge's ask |
+| Close, reopen, or draft or ready a pull request | the branch's badge as it was until the next fetch | the open pull requests read again (1) |
+| Open a pull request or an issue | the list's filter switched to All | listed first at once under the filter chosen; the badge read again |
+| A comment, review or resolve that fails, the pane scrolled away from its top | why was said under the merge box, out of view | said over the rows, wherever they're scrolled to |
+| Re-run a finished run, the host still listing it as failed | 1 read; "failed" for good | read 4, 12 and 28 s on while none is going, then every 20 s as ever |
+| Re-run a pull request's failed checks, the host slow to queue them | 1 read, 3 s on; "failing" for good | read 9, 21 and 45 s on too while none runs |
+
+- **What was done is read, not assumed.** `HostedView::changed_here`
+  reads an item's events again after each thing done to it from here,
+  keeping the ones shown until the answer is in, and a pull request's
+  reviews after its state changes or a review is sent. Each is a
+  conditional GET: unchanged, it's a 304.
+- **A host queues after it accepts.** A run started again is still
+  listed as it ended for a moment. The runs were read once as the host
+  accepted, and are read on only while one is going, so the run stayed
+  "failed" under "Started again". `RunsView::read_until_queued` reads
+  them a few more times (4, 12 and 28 seconds on), then leaves the host
+  alone; a pull request's checks do the same after Re-run Failed Jobs.

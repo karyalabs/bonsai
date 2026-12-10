@@ -548,6 +548,10 @@ pub struct HostedView {
     readiness_retried: Option<u64>,
     /// The pull request whose failed checks are being started again.
     rerunning: Option<u64>,
+    /// The pull request whose failed checks were started again and
+    /// aren't listed as running yet, and how many reads since have found
+    /// them so: they are read a few more times.
+    checks_restarted: Option<(u64, usize)>,
     /// Each pull request's changed files, loaded when Files is first shown.
     files: std::collections::HashMap<u64, Files>,
     /// What the Files tab shows of each loaded file, by pull request, in
@@ -889,6 +893,7 @@ impl HostedView {
             readiness_asked: None,
             shown: true,
             rerunning: None,
+            checks_restarted: None,
             files: std::collections::HashMap::new(),
             file_facts: std::collections::HashMap::new(),
             line_comments: std::collections::HashMap::new(),

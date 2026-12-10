@@ -474,3 +474,162 @@ fn why_something_failed_shows_wherever_the_pane_is_scrolled_to(cx: &mut TestAppC
     settle(cx);
     assert!(cx.debug_bounds("hosted.action-error").is_none());
 }
+
+#[gpui_kit::test]
+fn a_run_started_again_is_followed_once_the_host_queues_it(cx: &mut TestAppContext) {
+    use bonsai_providers::CheckState;
+
+    use super::open_screens::{run, runs_host};
+
+    // Nothing is going: one run failed, one passed.
+    let host = runs_host();
+    let done = format!(
+        r#"{{"workflow_runs":[{},{}]}}"#,
+        run(10, "completed", r#""failure""#),
+        run(9, "completed", r#""success""#),
+    );
+    host.set("/actions/runs?", done);
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+    host.take();
+    let state = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.selected().map(|run| run.state))
+    };
+    let runs_reads = |cx: &mut VisualTestContext, host: &Host| {
+        seen(cx, host)
+            .iter()
+            .filter(|asked| asked.starts_with("GET /actions/runs") && !asked.contains("/runs/"))
+            .count()
+    };
+    assert_eq!(state(cx), Some(CheckState::Failure));
+
+    // Re-run Failed Jobs: the host accepts it, and still lists the run as
+    // failed for a moment.
+    view.update(cx, |view, cx| view.rerun(true, cx));
+    assert_eq!(runs_reads(cx, &host), 1);
+    assert_eq!(state(cx), Some(CheckState::Failure));
+    // A few seconds on it is queued. Before, nothing read the runs again
+    // (none was going when they were read), so it stayed "failed" under
+    // "Started again. It shows here once the host queues it." for good.
+    host.set(
+        "/actions/runs?",
+        format!(
+            r#"{{"workflow_runs":[{},{}]}}"#,
+            run(10, "in_progress", "null"),
+            run(9, "completed", r#""success""#),
+        ),
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    assert_eq!(runs_reads(cx, &host), 1);
+    assert_eq!(state(cx), Some(CheckState::Pending));
+    // Now that it's going it is read every 20 seconds, until it's green.
+    host.set(
+        "/actions/runs?",
+        format!(
+            r#"{{"workflow_runs":[{},{}]}}"#,
+            run(10, "completed", r#""success""#),
+            run(9, "completed", r#""success""#),
+        ),
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(21));
+    assert_eq!(runs_reads(cx, &host), 1);
+    assert_eq!(state(cx), Some(CheckState::Success));
+    // Done: nothing more is read.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(120));
+    assert_eq!(runs_reads(cx, &host), 0);
+}
+
+#[gpui_kit::test]
+fn a_host_slow_to_queue_a_run_is_asked_a_few_times_then_left(cx: &mut TestAppContext) {
+    use super::open_screens::{run, runs_host};
+
+    let host = runs_host();
+    host.set(
+        "/actions/runs?",
+        format!(
+            r#"{{"workflow_runs":[{},{}]}}"#,
+            run(10, "completed", r#""failure""#),
+            run(9, "completed", r#""success""#),
+        ),
+    );
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+    host.take();
+    view.update(cx, |view, cx| view.rerun(true, cx));
+    // The host never queues it: the runs are read as it's accepted, then
+    // 4, 12 and 28 seconds on, and no more.
+    let mut reads = 0;
+    for _ in 0..40 {
+        reads += seen(cx, &host)
+            .iter()
+            .filter(|asked| asked.starts_with("GET /actions/runs") && !asked.contains("/runs/"))
+            .count();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+    }
+    assert_eq!(reads, 4);
+}
+
+#[gpui_kit::test]
+fn a_pull_requests_checks_started_again_are_followed_once_queued(cx: &mut TestAppContext) {
+    use bonsai_providers::CheckState;
+
+    use crate::hosted::Checks;
+
+    let failed = r#"{"total_count":1,"check_runs":[{"name":"macos","status":"completed","conclusion":"failure","html_url":"https://github.com/ada/engine/actions/runs/77/job/5"}]}"#;
+    let host = host();
+    host.set("/check-runs", failed.to_owned());
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    host.take();
+    let reads = |cx: &mut VisualTestContext, host: &Host, seconds: u64| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(seconds));
+        // A read of the checks asks for the statuses too; starting them
+        // again reads the check runs alone, for their runs.
+        seen(cx, host)
+            .iter()
+            .filter(|asked| asked.starts_with("GET /commits/abc1/status"))
+            .count()
+    };
+    let state = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| match view.checks(1) {
+            Some(Checks::Loaded(checks)) => Some(checks[0].state),
+            _ => None,
+        })
+    };
+    view.update(cx, HostedView::rerun_failed_checks);
+    // Read 3 seconds on, when the host still lists the check as failed.
+    assert_eq!(reads(cx, &host, 4), 1);
+    assert_eq!(state(cx), Some(CheckState::Failure));
+    // It queues it a moment later. Before, nothing read the checks
+    // again, as none was running: "1 failing check" until Reload.
+    host.set(
+        "/check-runs",
+        r#"{"total_count":1,"check_runs":[{"name":"macos","status":"in_progress","conclusion":null,"html_url":"https://github.com/ada/engine/actions/runs/77/job/5"}]}"#
+            .to_owned(),
+    );
+    assert_eq!(reads(cx, &host, 6), 1);
+    assert_eq!(state(cx), Some(CheckState::Pending));
+    // Running: read every 20 seconds from then on.
+    assert_eq!(reads(cx, &host, 21), 1);
+    // A host that never queues it is asked three more times, then left.
+    host.set("/check-runs", failed.to_owned());
+    assert_eq!(reads(cx, &host, 21), 1);
+    view.update(cx, HostedView::rerun_failed_checks);
+    let mut asked = 0;
+    for _ in 0..30 {
+        asked += reads(cx, &host, 5);
+    }
+    assert_eq!(asked, 4);
+}
