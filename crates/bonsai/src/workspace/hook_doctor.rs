@@ -35,6 +35,7 @@ const SHOWN_LINES: usize = 40;
 enum Trial {
     Running(CancelToken),
     Done(HookTrial),
+    Stopped,
     Failed(SharedString),
 }
 
@@ -43,6 +44,7 @@ pub struct HookDoctorDialog {
     hooks: Option<Result<Vec<Hook>, SharedString>>,
     trials: Vec<(String, Trial)>,
     shell_path: ShellPath,
+    save_error: Option<SharedString>,
 }
 
 /// The login shell's `PATH`, as far as Bonsai has read it.
@@ -63,15 +65,8 @@ impl ShellPath {
 
 impl EventEmitter<HookDoctorEvent> for HookDoctorDialog {}
 
-impl Drop for HookDoctorDialog {
-    fn drop(&mut self) {
-        for (_, trial) in &self.trials {
-            if let Trial::Running(cancel) = trial {
-                cancel.cancel();
-            }
-        }
-    }
-}
+// Closing the dialog leaves hooks being tried to finish: stopping one
+// midway could leave what it set aside, such as unstaged changes, there.
 
 impl HookDoctorDialog {
     pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
@@ -100,6 +95,7 @@ impl HookDoctorDialog {
             hooks: None,
             trials: Vec::new(),
             shell_path: ShellPath::Reading,
+            save_error: None,
         }
     }
 
@@ -161,6 +157,7 @@ impl HookDoctorDialog {
                 if let Some((_, trial)) = this.trials.iter_mut().find(|(hook, _)| *hook == name) {
                     *trial = match result {
                         Ok(done) => Trial::Done(done),
+                        Err(bonsai_git::Error::Cancelled) => Trial::Stopped,
                         Err(error) => Trial::Failed(error.to_string().into()),
                     };
                 }
@@ -183,7 +180,11 @@ impl HookDoctorDialog {
             return;
         }
         self.model.read(cx).repository().git().use_path(path);
-        let _ = crate::settings::update(cx, |settings| settings.git_uses_shell_path = on);
+        self.save_error = crate::settings::update(cx, |settings| {
+            settings.git_uses_shell_path = on;
+        })
+        .err()
+        .map(|error| format!("Bonsai couldn't save this choice: {error}").into());
         // What failed for want of a program is worth trying again.
         let again: Vec<String> = self
             .trials
@@ -212,7 +213,9 @@ impl HookDoctorDialog {
             _ if !hook.enabled => ("Off: Git skips it".into(), c.muted_foreground),
             None if triable => (String::new(), c.muted_foreground),
             None => (
-                "Runs only during a real rebase or push to here".into(),
+                bonsai_git::needs_real(&hook.name)
+                    .trim_end_matches('.')
+                    .into(),
                 c.muted_foreground,
             ),
             Some(Trial::Running(_)) => ("Running…".into(), c.muted_foreground),
@@ -221,11 +224,12 @@ impl HookDoctorDialog {
             }
             Some(Trial::Done(done)) => (
                 done.code.map_or_else(
-                    || "Stopped".to_owned(),
+                    || "Ended by a signal".to_owned(),
                     |code| format!("Failed with exit code {code}"),
                 ),
                 c.destructive,
             ),
+            Some(Trial::Stopped) => ("Stopped".into(), c.muted_foreground),
             Some(Trial::Failed(error)) => (error.to_string(), c.destructive),
         };
         let output = match trial {
@@ -253,7 +257,7 @@ impl HookDoctorDialog {
                 Some(if crate::settings::get(cx).git_uses_shell_path {
                     "A program it runs wasn't found, even with your shell's PATH."
                 } else {
-                    "A program it runs wasn't found. If it passes in Terminal, Git here needs your shell's PATH: turn on Use my shell's PATH above."
+                    "A program it runs wasn't found. If it passes in Terminal, Git in Bonsai needs your shell's PATH: turn on Use my shell's PATH above."
                 })
             }
             _ => None,
@@ -334,9 +338,9 @@ impl Render for HookDoctorDialog {
         let path_text: String = match &self.shell_path {
             ShellPath::Reading => "Reading your shell's PATH…".into(),
             ShellPath::Unreadable => "Bonsai couldn't read your shell's PATH.".into(),
-            ShellPath::Read(_) if on => "Git and its hooks here use your shell's PATH.".into(),
+            ShellPath::Read(_) if on => "Git and its hooks in Bonsai use your shell's PATH.".into(),
             ShellPath::Read(_) if missing.is_empty() => {
-                "Git here already finds everything your shell's PATH has.".into()
+                "Git in Bonsai already finds everything your shell's PATH has.".into()
             }
             ShellPath::Read(_) => {
                 let shown: Vec<String> = missing
@@ -346,7 +350,7 @@ impl Render for HookDoctorDialog {
                     .collect();
                 let more = missing.len().saturating_sub(shown.len());
                 format!(
-                    "Git here can't see {} that your shell has{}.",
+                    "Git in Bonsai can't see {} that your shell has{}.",
                     shown.join(", "),
                     if more > 0 {
                         format!(", and {more} more")
@@ -418,7 +422,12 @@ impl Render for HookDoctorDialog {
                                     .text_xs()
                                     .text_color(c.muted_foreground)
                                     .child(path_text),
-                            ),
+                            )
+                            .when_some(self.save_error.clone(), |column, error| {
+                                column.child(
+                                    div().text_xs().text_color(c.destructive).child(error),
+                                )
+                            }),
                     )
                     .child(
                         Switch::new("hook-doctor.shell-path")

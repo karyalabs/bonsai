@@ -8,7 +8,7 @@ use crate::{CancelToken, Hook, Repository, Result};
 
 /// Hooks that can be tried without a real commit, push or checkout, with
 /// the arguments Git would pass made up.
-pub const TRIABLE_HOOKS: [&str; 7] = [
+pub const TRIABLE_HOOKS: [&str; 8] = [
     "pre-commit",
     "prepare-commit-msg",
     "commit-msg",
@@ -16,7 +16,32 @@ pub const TRIABLE_HOOKS: [&str; 7] = [
     "pre-push",
     "post-checkout",
     "post-merge",
+    "pre-merge-commit",
 ];
+
+/// The first Git with `git hook run`.
+pub const HOOK_RUN_SINCE: crate::GitVersion = crate::GitVersion::new(2, 36, 0);
+
+/// How long a stopped hook gets to put things back before it's killed.
+const HOOK_GRACE: Duration = Duration::from_secs(5);
+
+/// Why hook `name` can't be tried on its own: what it needs to run.
+#[must_use]
+pub fn needs_real(name: &str) -> &'static str {
+    match name {
+        "pre-rebase" | "post-rewrite" => "Runs only during a real rebase.",
+        "applypatch-msg" | "pre-applypatch" | "post-applypatch" => {
+            "Runs only while applying patches from email."
+        }
+        "pre-receive" | "update" | "proc-receive" | "post-receive" | "post-update"
+        | "push-to-checkout" => "Runs only when something is pushed to this repository.",
+        "reference-transaction" => "Runs only as Git changes branches and tags.",
+        "pre-auto-gc" => "Runs only before Git tidies up on its own.",
+        "sendemail-validate" => "Runs only when sending patches by email.",
+        "fsmonitor-watchman" => "Runs only when Git asks a file watcher for changes.",
+        _ => "Runs only during a real Git operation.",
+    }
+}
 
 /// How long a tried hook may run before it's stopped.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -25,7 +50,7 @@ const HOOK_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookTrial {
     pub success: bool,
-    /// Its exit code; `None` when it was stopped.
+    /// Its exit code; `None` when a signal ended it.
     pub code: Option<i32>,
     /// What it printed, both streams.
     pub output: String,
@@ -33,16 +58,28 @@ pub struct HookTrial {
 }
 
 impl HookTrial {
-    /// Whether it failed the way a missing program does: exit 127, or a
-    /// shell's "command not found".
+    /// Whether it failed the way a missing program does: exit 127, a
+    /// shell's "command not found", or a script whose interpreter isn't
+    /// there.
     #[must_use]
     pub fn missing_program(&self) -> bool {
         !self.success
             && (self.code == Some(127)
-                || self.output.contains("command not found")
-                || self.output.contains("No such file or directory"))
+                || self.output.lines().any(|line| {
+                    let line = line.trim();
+                    !line.starts_with("fatal:")
+                        && !line.starts_with("error:")
+                        && (line.contains("command not found")
+                            || line.contains("bad interpreter")
+                            || line.ends_with(": not found")
+                            || (line.starts_with("env: ")
+                                && line.ends_with("No such file or directory")))
+                }))
     }
 }
+
+/// Trials so far, to name each one's message file.
+static TRIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A file deleted when dropped.
 struct MessageFile(std::path::PathBuf);
@@ -59,7 +96,18 @@ impl Repository {
     /// # Errors
     /// When Git can't say where hooks are.
     pub fn hooks(&self) -> Result<Vec<Hook>> {
-        Ok(crate::repo_settings::list_hooks(&self.hooks_dir()?))
+        let folder = self.hooks_dir()?;
+        let mut hooks = crate::repo_settings::list_hooks(&folder);
+        // Husky 9 points core.hooksPath at .husky/_, which has a stub for
+        // every hook; only those with a script in .husky do anything.
+        if folder.file_name().is_some_and(|name| name == "_")
+            && let Some(husky) = folder
+                .parent()
+                .filter(|parent| parent.file_name().is_some_and(|name| name == ".husky"))
+        {
+            hooks.retain(|hook| husky.join(&hook.name).is_file());
+        }
+        Ok(hooks)
     }
 
     /// Runs hook `name` with `git hook run`, as Git would before a commit
@@ -73,16 +121,23 @@ impl Repository {
     pub fn try_hook(&self, name: &str, cancel: Option<CancelToken>) -> Result<HookTrial> {
         if !TRIABLE_HOOKS.contains(&name) {
             return Err(crate::Error::Refused(format!(
-                "Bonsai can't try the {name} hook on its own: it needs a real {}.",
-                match name {
-                    "pre-rebase" | "post-rewrite" => "rebase",
-                    "pre-receive" | "update" | "post-receive" | "post-update" => "push to here",
-                    _ => "Git operation",
-                }
+                "Bonsai can't try the {name} hook on its own. {}",
+                needs_real(name)
             )));
         }
-        // Beside Git's own COMMIT_EDITMSG, gone when done.
-        let message = MessageFile(self.git_dir().join("BONSAI_HOOK_TRIAL_MSG"));
+        let git = self.git();
+        if git.version() < HOOK_RUN_SINCE {
+            return Err(crate::Error::GitTooOld {
+                found: git.version(),
+                required: HOOK_RUN_SINCE,
+            });
+        }
+        // Beside Git's own COMMIT_EDITMSG, one per trial, gone when done.
+        let trial = TRIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let message = MessageFile(self.git_dir().join(format!(
+            "BONSAI_HOOK_TRIAL_MSG-{}-{trial}",
+            std::process::id()
+        )));
         std::fs::write(&message.0, "Try the hook\n").map_err(|source| crate::Error::Io {
             path: message.0.clone(),
             source,
@@ -98,29 +153,44 @@ impl Repository {
         match name {
             "commit-msg" | "prepare-commit-msg" => args.push(message_path),
             "pre-push" => {
-                let git = self.git();
                 let remote = git
                     .run(&git.command(["remote"]).cwd(self.root()))
                     .ok()
                     .and_then(|o| o.stdout_lossy().lines().next().map(str::to_owned))
                     .unwrap_or_else(|| "origin".to_owned());
                 let url = git
-                    .run(&git.command(["remote", "get-url", &remote]).cwd(self.root()))
+                    .run(
+                        &git.command(["remote", "get-url", "--push", &remote])
+                            .cwd(self.root()),
+                    )
                     .map_or_else(|_| remote.clone(), |o| o.stdout_lossy().trim().to_owned());
                 args.extend([remote, url]);
             }
             "post-checkout" => {
-                let git = self.git();
                 let head = git
                     .run(&git.command(["rev-parse", "HEAD"]).cwd(self.root()))
-                    .map_or_else(|_| "0".repeat(40), |o| o.stdout_lossy().trim().to_owned());
+                    .map_or_else(
+                        |_| {
+                            let sha256 = git
+                                .run(
+                                    &git.command(["rev-parse", "--show-object-format"])
+                                        .cwd(self.root()),
+                                )
+                                .is_ok_and(|o| o.stdout_lossy().trim() == "sha256");
+                            "0".repeat(if sha256 { 64 } else { 40 })
+                        },
+                        |o| o.stdout_lossy().trim().to_owned(),
+                    );
                 args.extend([head.clone(), head, "1".into()]);
             }
             "post-merge" => args.push("0".into()),
             _ => {}
         }
-        let git = self.git();
-        let mut command = git.command(args).cwd(self.root()).timeout(HOOK_TIMEOUT);
+        let mut command = git
+            .command(args)
+            .cwd(self.root())
+            .timeout(HOOK_TIMEOUT)
+            .stop_gently(HOOK_GRACE);
         if let Some(cancel) = cancel {
             command = command.cancel(cancel);
         }

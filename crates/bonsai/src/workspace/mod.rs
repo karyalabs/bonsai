@@ -434,10 +434,15 @@ impl Workspace {
             && crate::settings::get(cx).git_uses_shell_path
         {
             let git = git.clone();
-            cx.background_spawn(async move {
-                if let Some(path) = crate::custom_commands::shell_path() {
-                    git.use_path(Some(path));
-                }
+            let path = cx.background_spawn(async move { crate::custom_commands::shell_path() });
+            cx.spawn(async move |_, cx| {
+                let path = path.await;
+                // Unless it was turned off while the shell was starting.
+                cx.update(|cx| {
+                    if path.is_some() && crate::settings::get(cx).git_uses_shell_path {
+                        git.use_path(path);
+                    }
+                });
             })
             .detach();
         }

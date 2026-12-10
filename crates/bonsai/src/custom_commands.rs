@@ -241,12 +241,39 @@ pub fn capture(
 }
 
 /// The `PATH` the person's login shell sets up (with nvm, pyenv, Homebrew
-/// and so on), read by running it; `None` when it can't be read.
+/// and so on), read by running it once per run of Bonsai; `None` when it
+/// can't be read, or the shell's startup takes over 10 seconds.
 #[must_use]
 pub fn shell_path() -> Option<std::ffi::OsString> {
+    static READ: std::sync::Mutex<Option<std::ffi::OsString>> = std::sync::Mutex::new(None);
+    let mut read = READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if read.is_none() {
+        *read = read_shell_path();
+    }
+    read.clone()
+}
+
+fn read_shell_path() -> Option<std::ffi::OsString> {
     // Markers, since startup files can print things of their own.
     let text = "printf '__BONSAI_PATH__%s__BONSAI_END__' \"$PATH\"";
-    let ran = capture("PATH", text, &[], &std::env::temp_dir(), 64 * 1024, None).ok()?;
+    // Startup files can wait on a prompt that never comes.
+    let cancel = bonsai_git::CancelToken::new();
+    let timer = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        timer.cancel();
+    });
+    let ran = capture(
+        "PATH",
+        text,
+        &[],
+        &std::env::temp_dir(),
+        64 * 1024,
+        Some(&cancel),
+    )
+    .ok()?;
     let (_, rest) = ran.output.split_once("__BONSAI_PATH__")?;
     let (path, _) = rest.split_once("__BONSAI_END__")?;
     (ran.success && !path.trim().is_empty()).then(|| path.into())
