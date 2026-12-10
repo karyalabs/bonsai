@@ -21,6 +21,10 @@ use crate::{
     },
 };
 
+/// At most this many tracked-but-ignored files are listed; Select All
+/// takes the rest too.
+const TRACKED_SHOWN: usize = 500;
+
 pub enum RemoveIgnoredEvent {
     /// Removing started, or the user dismissed the dialog.
     Done,
@@ -38,6 +42,10 @@ pub struct RemoveIgnoredDialog {
     selected: BTreeSet<String>,
     /// The rule that ignores each entry, by path, where Git could tell.
     sources: HashMap<String, IgnoreSource>,
+    /// Tracked files the ignore rules match, which Git keeps tracking.
+    tracked: Vec<String>,
+    /// Those ticked to stop tracking.
+    untrack: BTreeSet<String>,
 }
 
 impl EventEmitter<RemoveIgnoredEvent> for RemoveIgnoredDialog {}
@@ -49,6 +57,8 @@ impl RemoveIgnoredDialog {
             status: Status::Loading,
             selected: BTreeSet::new(),
             sources: HashMap::new(),
+            tracked: Vec::new(),
+            untrack: BTreeSet::new(),
         };
         this.load(cx);
         this
@@ -58,7 +68,9 @@ impl RemoveIgnoredDialog {
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move {
             let entries = repository.ignored_entries()?;
-            let paths: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+            let tracked = repository.tracked_ignored().unwrap_or_default();
+            let mut paths: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+            paths.extend(tracked.iter().cloned());
             // Where each rule is matters less than the list itself.
             let sources: HashMap<String, IgnoreSource> = repository
                 .ignore_sources(&paths)
@@ -67,14 +79,18 @@ impl RemoveIgnoredDialog {
                 .zip(paths)
                 .filter_map(|(source, path)| Some((path, source?)))
                 .collect();
-            Ok::<_, bonsai_git::Error>((entries, sources))
+            Ok::<_, bonsai_git::Error>((entries, sources, tracked))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.status = match result {
-                    Ok((entries, sources)) => {
+                    Ok((entries, sources, tracked)) => {
                         this.sources = sources;
+                        // Some are tracked on purpose, such as an example
+                        // settings file: none start ticked.
+                        this.untrack = BTreeSet::new();
+                        this.tracked = tracked;
                         // Folders are usually build output or caches that
                         // tools recreate; single files are often local
                         // settings or secrets such as `.env`, so they start
@@ -135,6 +151,45 @@ impl RemoveIgnoredDialog {
         cx.notify();
     }
 
+    #[must_use]
+    pub fn tracked(&self) -> &[String] {
+        &self.tracked
+    }
+
+    pub fn toggle_untrack(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.untrack.remove(path) {
+            self.untrack.insert(path.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// Ticks every tracked-but-ignored file, or none when all are ticked.
+    pub fn toggle_all_untrack(&mut self, cx: &mut Context<Self>) {
+        self.untrack = if self.untrack.len() == self.tracked.len() {
+            BTreeSet::new()
+        } else {
+            self.tracked.iter().cloned().collect()
+        };
+        cx.notify();
+    }
+
+    /// Stops tracking the ticked tracked-but-ignored files, keeping them
+    /// on disk; the removal is staged for the next commit.
+    pub fn stop_tracking(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<std::path::PathBuf> = self.untrack.iter().map(Into::into).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let name = match paths.as_slice() {
+            [one] => format!("Stop tracking {}", one.display()),
+            many => format!("Stop tracking {} ignored files", many.len()),
+        };
+        self.model.update(cx, |model, cx| {
+            model.run(name, move |repository| repository.untrack(&paths), cx);
+        });
+        cx.emit(RemoveIgnoredEvent::Done);
+    }
+
     /// Deletes the ticked entries.
     pub fn remove(&mut self, cx: &mut Context<Self>) {
         let paths: Vec<String> = self.selected.iter().cloned().collect();
@@ -174,7 +229,7 @@ impl Render for RemoveIgnoredDialog {
             Status::Ready(entries) if entries.is_empty() => div()
                 .text_sm()
                 .text_color(c.muted_foreground)
-                .child("Nothing to remove. No files in the working tree are ignored.")
+                .child("Nothing to remove. No untracked files are ignored.")
                 .into_any_element(),
             Status::Ready(entries) => div()
                 .id("remove-ignored.list")
@@ -241,6 +296,105 @@ impl Render for RemoveIgnoredDialog {
                 }))
                 .into_any_element(),
         };
+        let tracked = (!self.tracked.is_empty()).then(|| {
+            let untrack = self.untrack.len();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.border)
+                .bg(c.muted.opacity(0.4))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(match self.tracked.len() {
+                            1 => "1 tracked file matches your ignore rules".to_owned(),
+                            n => format!("{n} tracked files match your ignore rules"),
+                        }),
+                )
+                .child(div().text_xs().text_color(c.muted_foreground).child(
+                    "Git keeps tracking a file that was added before it was ignored, or added on purpose. Stopping keeps your copy, but your next commit removes it from the repository, so it's deleted for others when they pull.",
+                ))
+                .child(
+                    div()
+                        .id("remove-ignored.tracked")
+                        .max_h(px(140.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(self.tracked.iter().take(TRACKED_SHOWN).enumerate().map(|(i, path)| {
+                            let toggle = path.clone();
+                            let rule = self.sources.get(path).map(IgnoreSource::describe);
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .py(px(3.))
+                                .child(
+                                    Checkbox::new(("remove-ignored.tracked-entry", i))
+                                        .checked(self.untrack.contains(path))
+                                        .aria_label(SharedString::from(path.clone()))
+                                        .on_change(cx.listener(move |this, _: &bool, _, cx| {
+                                            this.toggle_untrack(&toggle, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().text_sm().truncate().child(path.clone()))
+                                        .when_some(rule, |this, rule| {
+                                            this.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c.muted_foreground)
+                                                    .truncate()
+                                                    .child(rule),
+                                            )
+                                        }),
+                                )
+                        })),
+                )
+                .when(self.tracked.len() > TRACKED_SHOWN, |this| {
+                    this.child(div().text_xs().text_color(c.muted_foreground).child(format!(
+                        "And {} more not shown. Select All includes them.",
+                        self.tracked.len() - TRACKED_SHOWN
+                    )))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(
+                            Button::new("remove-ignored.tracked-all")
+                                .variant(ButtonVariant::Ghost)
+                                .label(if untrack == self.tracked.len() {
+                                    "Select None"
+                                } else {
+                                    "Select All"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_all_untrack(cx))),
+                        )
+                        .child(
+                        Button::new("remove-ignored.stop-tracking")
+                            .variant(ButtonVariant::Outline)
+                            .label(match untrack {
+                                0 => "Stop Tracking".to_owned(),
+                                1 => "Stop Tracking 1 File".to_owned(),
+                                n => format!("Stop Tracking {n} Files"),
+                            })
+                            .disabled(untrack == 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_tracking(cx))),
+                        ),
+                )
+        });
         let count = self.selected.len();
         let bytes = self.selected_bytes();
         let has_entries = !self.entries().is_empty();
@@ -252,6 +406,7 @@ impl Render for RemoveIgnoredDialog {
             .child(dialog_description("remove-ignored.description", cx).child(
                 "Files and folders your .gitignore keeps out of Git, such as build output, caches and dependencies. Tools make them again when needed. Removing them can't be undone.",
             ))
+            .when_some(tracked, gpui_kit::ParentElement::child)
             .child(body)
             .child(
                 dialog_footer(cx)

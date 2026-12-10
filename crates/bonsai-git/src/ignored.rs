@@ -58,11 +58,19 @@ impl Repository {
             input.extend_from_slice(path.as_bytes());
             input.push(0);
         }
-        // Exits 1 when nothing is ignored; --non-matching lists every path.
+        // Exits 1 when nothing is ignored; --non-matching lists every path,
+        // and --no-index finds rules for tracked ones too.
         let output = self.git().run_unchecked(
             &self
                 .git()
-                .command(["check-ignore", "-v", "-z", "--non-matching", "--stdin"])
+                .command([
+                    "check-ignore",
+                    "-v",
+                    "-z",
+                    "--non-matching",
+                    "--no-index",
+                    "--stdin",
+                ])
                 .cwd(self.root())
                 .stdin(input),
         )?;
@@ -118,6 +126,44 @@ impl Repository {
             .collect();
         entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
         Ok(entries)
+    }
+
+    /// Tracked files that the ignore rules match: added before the rule
+    /// was, or forced in with `add -f`. Git keeps tracking them, so
+    /// ignoring them does nothing until they stop being tracked.
+    pub fn tracked_ignored(&self) -> Result<Vec<String>> {
+        let output = self.git().run(
+            &self
+                .git()
+                .command([
+                    "ls-files",
+                    "-z",
+                    "--stage",
+                    "-t",
+                    "--cached",
+                    "--ignored",
+                    "--exclude-standard",
+                ])
+                .cwd(self.root()),
+        )?;
+        let text = output.stdout_lossy();
+        let mut paths: Vec<String> = text
+            .split('\0')
+            // "<tag> <mode> <oid> <stage>\t<path>"
+            .filter_map(|record| {
+                let (info, path) = record.split_once('\t')?;
+                let mut fields = info.split(' ');
+                let tag = fields.next()?;
+                let mode = fields.next()?;
+                // Not a submodule (untracking one leaves .gitmodules
+                // behind), nor outside a sparse checkout (newer Git's `rm`
+                // leaves those alone), nor conflicted (untracking would
+                // settle the conflict as a deletion).
+                (mode != "160000" && tag != "S" && tag != "M").then(|| path.to_owned())
+            })
+            .collect();
+        paths.dedup();
+        Ok(paths)
     }
 
     /// Deletes these ignored files and folders from disk. `-X` keeps Git

@@ -117,6 +117,24 @@ impl Repository {
         }
     }
 
+    /// Stops tracking these already ignored paths, keeping the files on
+    /// disk. The removal is staged, ready to commit.
+    pub fn untrack(&self, paths: &[PathBuf]) -> Result<()> {
+        // Names as they are, not patterns; and `-f`, since a staged change
+        // would otherwise stop the lot (the file on disk stays either way).
+        self.run_with_paths(
+            &[
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "-f",
+                "-q",
+                "--ignore-unmatch",
+            ],
+            paths,
+        )
+    }
+
     /// Stops tracking these paths and ignores each one, keeping the files
     /// on disk. The removal is staged, ready to commit.
     pub fn stop_tracking(&self, paths: &[PathBuf]) -> Result<()> {
