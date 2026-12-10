@@ -2,7 +2,7 @@
 //! aborting an operation that stopped (CONTEXT.md: Operation in progress).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -420,6 +420,7 @@ impl Repository {
         let listed = git.run(
             &git.command([
                 "log",
+                "--no-show-signature",
                 "--reverse",
                 "--format=%s",
                 &format!("{base}..{fork_point}"),
@@ -435,10 +436,11 @@ impl Repository {
         // commit's author, author date and summary; commits
         // that were only taken away (committed there by mistake, a reset
         // fast-forward, a push someone else overwrote) have no such copy.
-        let stamps = |range: String| -> Result<HashSet<String>> {
+        let stamps = |range: String| -> Result<HashMap<String, usize>> {
             let output = git.run(
                 &git.command([
                     "log",
+                    "--no-show-signature",
                     "--no-merges",
                     "--format=%an%x00%ae%x00%at%x00%s",
                     &range,
@@ -446,11 +448,23 @@ impl Repository {
                 ])
                 .cwd(self.root()),
             )?;
-            Ok(output.stdout_lossy().lines().map(str::to_owned).collect())
+            let mut counted = HashMap::new();
+            for stamp in output.stdout_lossy().lines() {
+                *counted.entry(stamp.to_owned()).or_insert(0) += 1;
+            }
+            Ok(counted)
         };
         let old = stamps(format!("{base}..{fork_point}"))?;
         let new = stamps(format!("{base}..{onto}"))?;
-        let rewritten = !old.is_empty() && old.iter().all(|stamp| new.contains(stamp));
+        let rewritten = !old.is_empty()
+            && old
+                .iter()
+                .all(|(stamp, n)| new.get(stamp).is_some_and(|m| m >= n));
+        // Leaving them out of a branch with nothing after them would leave
+        // it with no commits of its own: only for a real rewrite.
+        if !rewritten && read(&["rev-parse", "HEAD"])?.as_deref() == Some(fork_point.as_str()) {
+            return Ok(None);
+        }
         Ok(Some(UpstreamRewrite {
             fork_point,
             left_out,
@@ -1132,8 +1146,8 @@ pub struct UpstreamRewrite {
     /// The old commits of the base the branch still has, by summary,
     /// oldest first: a plain rebase would replay them as its own.
     pub left_out: Vec<String>,
-    /// Whether the base has a new copy of each of them (same author and
-    /// author date), so they were rewritten rather than taken away. When
+    /// Whether the base has a new copy of each of them (same author,
+    /// author date and summary), so they were rewritten rather than taken away. When
     /// not, they may be the branch's own work.
     pub rewritten: bool,
 }

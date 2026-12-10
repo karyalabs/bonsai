@@ -2062,12 +2062,13 @@ impl RefsPanel {
         };
         let hint = if rewrite.rewritten {
             format!(
-                "{revision} was rewritten since this branch started from it. {names} {} copies it no longer has; unchecked, they're replayed as this branch's own.",
+                "{revision} was rewritten since this branch started from it. {names} {} it no longer has; unchecked, {} replayed as this branch's own.",
                 if count == 1 {
                     "is an old copy"
                 } else {
-                    "are old"
-                }
+                    "are old copies"
+                },
+                if count == 1 { "it's" } else { "they're" },
             )
         } else {
             let (object, subject) = if count == 1 {
@@ -6931,7 +6932,10 @@ mod tests {
             let open = panel.dialog().unwrap().clone();
             let (label, hint, checked) = panel.rewrite_choice(&open).unwrap();
             assert_eq!(label, "Leave out 1 old commit of main");
-            assert!(hint.contains("\u{201c}B\u{201d}"), "{hint}");
+            assert_eq!(
+                hint,
+                "main was rewritten since this branch started from it. \u{201c}B\u{201d} is an old copy it no longer has; unchecked, it's replayed as this branch's own."
+            );
             assert!(checked);
         });
         panel.update_in(cx, RefsPanel::confirm);

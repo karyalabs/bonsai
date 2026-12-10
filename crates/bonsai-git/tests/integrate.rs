@@ -1156,6 +1156,9 @@ fn a_commit_taken_off_the_base_may_be_the_branchs_own() {
     run(root, &["reset", "-q", "--hard", "HEAD~1"]);
     commit(root, "y.txt", "y\n", "Y");
     run(root, &["switch", "-q", "feature"]);
+    // With nothing after it, leaving it out would empty the branch.
+    assert_eq!(repository.upstream_rewrite("main").unwrap(), None);
+    commit(root, "z.txt", "z\n", "Z");
     let rewrite = repository.upstream_rewrite("main").unwrap().unwrap();
     assert_eq!(rewrite.left_out, ["X"]);
     assert!(!rewrite.rewritten);
