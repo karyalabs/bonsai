@@ -673,21 +673,23 @@ fn rebase_badge(item: MenuItem, panel: WeakEntity<RefsPanel>, revision: String) 
                 {
                     Some(("Asks about dropped commits".to_owned(), true))
                 }
-                Some(RebaseOutlook::Ready(preview)) => match &preview.plain.stop {
-                    Some(stop) => Some((
-                        format!("Stops at {} of {}", stop.position, preview.plain.commits),
-                        true,
-                    )),
-                    None if preview.up_to_date() => Some(("Up to date".to_owned(), false)),
-                    None if preview.fast_forwards() => Some(("Fast-forward".to_owned(), false)),
-                    None if preview.plain.kept() == 0 => {
-                        Some(("Nothing to replay".to_owned(), false))
+                Some(RebaseOutlook::Ready(preview)) => {
+                    let replay =
+                        preview.replay(panel.reapply_copies_for(&revision).unwrap_or(false));
+                    match &replay.stop {
+                        Some(stop) => Some((
+                            format!("Stops at {} of {}", stop.position, replay.commits),
+                            true,
+                        )),
+                        None if preview.up_to_date() => Some(("Up to date".to_owned(), false)),
+                        None if preview.fast_forwards() => Some(("Fast-forward".to_owned(), false)),
+                        None if replay.kept() == 0 => Some(("Nothing to replay".to_owned(), false)),
+                        None if replay.complete => Some(("No conflicts".to_owned(), false)),
+                        None => panel
+                            .merge_outlook(&revision)
+                            .and_then(|outlook| outlook.rebase_badge()),
                     }
-                    None if preview.plain.complete => Some(("No conflicts".to_owned(), false)),
-                    None => panel
-                        .merge_outlook(&revision)
-                        .and_then(|outlook| outlook.rebase_badge()),
-                },
+                }
                 None => panel
                     .merge_outlook(&revision)
                     .and_then(|outlook| outlook.rebase_badge()),
@@ -762,7 +764,11 @@ fn rebase_note(
                 0 => "Replays nothing".to_owned(),
                 kept => format!("Replays {} without conflicts", commits(kept)),
             };
-            let has = format!("leaves out {left_out} that {target} already has");
+            let has = if !replays_copies && preview.unchecked_copies() > 0 {
+                format!("leaves out {left_out} that {target} has copies of")
+            } else {
+                format!("leaves out {left_out} that {target} already has")
+            };
             let undid = format!("drops {lost} that {target} undid or changed");
             match (left_out, lost) {
                 (0, 0) => (replays, false),
@@ -772,6 +778,33 @@ fn rebase_note(
             }
         }
     })
+}
+
+/// Whether a rebase replays the copies of its commits the target has,
+/// unless someone chose: when some still change something or weren't
+/// checked, unless replaying them stops at one for conflicts that a plain
+/// rebase avoids; and whenever replaying them all goes through.
+fn reapply_by_default(preview: &bonsai_git::RebasePreview) -> bool {
+    let Some(replay) = &preview.with_copies else {
+        return false;
+    };
+    let worth = preview.copies.iter().any(|c| {
+        matches!(
+            c.check,
+            bonsai_git::CopyCheck::Changes | bonsai_git::CopyCheck::Unchecked
+        )
+    });
+    (worth && stopping_copy(preview).is_none()) || replay.stop.is_none()
+}
+
+/// The copy a rebase replaying copies would stop at for conflicts, if any.
+fn stopping_copy(preview: &bonsai_git::RebasePreview) -> Option<&bonsai_git::RebaseStop> {
+    preview
+        .with_copies
+        .as_ref()?
+        .stop
+        .as_ref()
+        .filter(|stop| preview.copies.iter().any(|c| c.oid == stop.oid))
 }
 
 /// Up to two file names, then how many more; folders only where two
@@ -2385,7 +2418,9 @@ impl RefsPanel {
                 };
                 let reapply = match reapply_copies {
                     Some(reapply) => reapply,
-                    None => repository.rebase_leaves_out_copies(&onto)?,
+                    // Unsure, replay them: Git still leaves out those
+                    // `onto` has all of, and nothing is lost.
+                    None => repository.rebase_leaves_out_copies(&onto).unwrap_or(true),
                 };
                 repository.rebase_with(&onto, keep, reapply).map(|_| ())
             },
@@ -2409,14 +2444,11 @@ impl RefsPanel {
         if found.with_copies.is_none() {
             return Some(false);
         }
-        Some(preview.reapply_copies.unwrap_or_else(|| {
-            found.copies.iter().any(|c| {
-                matches!(
-                    c.check,
-                    bonsai_git::CopyCheck::Changes | bonsai_git::CopyCheck::Unchecked
-                )
-            })
-        }))
+        Some(
+            preview
+                .reapply_copies
+                .unwrap_or_else(|| reapply_by_default(found)),
+        )
     }
 
     /// For a rebase in the Integrate dialog onto a revision that has copies
@@ -2447,7 +2479,8 @@ impl RefsPanel {
             return Some((
                 format!("Replay commits {revision} already has"),
                 format!(
-                    "{revision} has copies of {unchecked} of this branch's commits, too many to check one by one. Checked, they're replayed too, and Git leaves out any whose changes {revision} already has."
+                    "{revision} has copies of {} of this branch's commits, too many to check one by one. Checked, they're replayed too, and Git leaves out any whose changes {revision} already has.",
+                    preview.copies.len()
                 ),
                 checked,
             ));
@@ -2476,24 +2509,26 @@ impl RefsPanel {
         let mut hint = format!(
             "{names} {verb} on {revision} too, but {revision} undid or changed {object} since. Checked, {subject} replayed in place, as merging would keep {object}; unchecked, the rebase leaves {object} out and this branch loses {possessive} changes."
         );
-        let conflicts = changed
-            .iter()
-            .filter(|c| c.check == bonsai_git::CopyCheck::Conflicts)
-            .count();
-        if conflicts == count {
-            hint += if count == 1 {
-                " Replaying it meets conflicts."
-            } else {
-                " Replaying them meets conflicts."
-            };
-        } else if conflicts > 0 {
-            let _ = write!(hint, " Replaying {conflicts} of them meets conflicts.");
-        }
-        if unchecked > 0 {
+        // In order, as the rebase replays them: alone, a copy can meet
+        // conflicts that an earlier one settles.
+        if let Some(stop) = stopping_copy(preview) {
             let _ = write!(
                 hint,
-                " {unchecked} more copies weren't checked; replayed, Git keeps any that still change something."
+                " Replaying \u{201c}{}\u{201d} stops for conflicts.",
+                stop.summary
             );
+        }
+        match unchecked {
+            0 => {}
+            1 => {
+                hint += " One more copy wasn't checked; replayed, Git keeps it if it still changes something.";
+            }
+            _ => {
+                let _ = write!(
+                    hint,
+                    " Another {unchecked} copies weren't checked; replayed, Git keeps any that still change something."
+                );
+            }
         }
         Some((label, hint, checked))
     }
@@ -8968,7 +9003,7 @@ mod tests {
 mod rebase_note_tests {
     use bonsai_git::{BranchCommit, CopyCheck, Oid, RebasePreview, Replay};
 
-    use super::rebase_note;
+    use super::{reapply_by_default, rebase_note};
 
     fn commit(summary: &str, check: CopyCheck) -> BranchCommit {
         BranchCommit {
@@ -9044,5 +9079,51 @@ mod rebase_note_tests {
             rebase_note(&undone, "main", true).map(|(note, _)| note),
             Some("Replays 1 commit without conflicts".to_owned())
         );
+    }
+
+    #[test]
+    fn replays_copies_unless_one_stops_for_conflicts() {
+        let stop = |summary: &str| bonsai_git::RebaseStop {
+            position: 1,
+            oid: Oid::new(summary.repeat(40)),
+            summary: summary.to_owned(),
+            files: vec!["a".to_owned()],
+        };
+        let copy = |summary: &str, check| BranchCommit {
+            oid: Oid::new(summary.repeat(40)),
+            summary: summary.to_owned(),
+            check,
+        };
+        let preview =
+            |copies: Vec<BranchCommit>, stop: Option<bonsai_git::RebaseStop>| RebasePreview {
+                copies,
+                with_copies: Some(Replay {
+                    stop,
+                    ..Replay::default()
+                }),
+                ..RebasePreview::default()
+            };
+        // Changed and clean in order.
+        assert!(reapply_by_default(&preview(
+            vec![copy("a", CopyCheck::Changes)],
+            None
+        )));
+        // Conflicts alone, but clean in order.
+        assert!(reapply_by_default(&preview(
+            vec![copy("a", CopyCheck::Conflicts)],
+            None
+        )));
+        // Stops at the copy: a plain rebase is left alone.
+        assert!(!reapply_by_default(&preview(
+            vec![copy("a", CopyCheck::Conflicts)],
+            Some(stop("a"))
+        )));
+        // Stops at the branch's own commit, which a plain rebase may too.
+        assert!(reapply_by_default(&preview(
+            vec![copy("a", CopyCheck::Changes)],
+            Some(stop("b"))
+        )));
+        // Nothing to replay them for.
+        assert!(!reapply_by_default(&RebasePreview::default()));
     }
 }

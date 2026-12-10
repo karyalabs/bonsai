@@ -235,3 +235,32 @@ fn rebasing_with_copies_keeps_only_what_the_target_lacks() {
     assert!(!root.join("y").exists());
     assert!(!repository.rebase_leaves_out_copies("main").unwrap());
 }
+
+#[test]
+fn replays_copies_in_order_where_one_alone_would_conflict() {
+    use bonsai_git::{CopyCheck, REBASE_PREVIEW_SINCE};
+    if git().version() < REBASE_PREVIEW_SINCE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    commit(root, "a", "one\n");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "x", "x\n");
+    commit(root, "x", "x changed\n");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m", "m\n");
+    // main takes both, then undoes both.
+    run(root, &["cherry-pick", "feature~1", "feature"]);
+    run(root, &["revert", "--no-edit", "HEAD", "HEAD~1"]);
+    run(root, &["switch", "-q", "feature"]);
+
+    let preview = repository.rebase_preview("main", None).unwrap();
+    let checks: Vec<CopyCheck> = preview.copies.iter().map(|c| c.check).collect();
+    // Alone, the second edits a file main no longer has.
+    assert_eq!(checks, [CopyCheck::Changes, CopyCheck::Conflicts]);
+    let with_copies = preview.with_copies.unwrap();
+    assert_eq!(with_copies.stop, None);
+    assert_eq!(with_copies.kept(), 2);
+}
