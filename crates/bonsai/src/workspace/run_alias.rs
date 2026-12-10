@@ -240,6 +240,8 @@ impl Render for RunAliasDialog {
                             .rounded(px(6.))
                             .bg(c.muted)
                             .font_family(theme.fonts.mono.clone())
+                            // Output reads as printed: no ligatures turning -> into an arrow.
+                            .font_features(crate::ui::plain_features())
                             .text_xs()
                             .children(lines.iter().map(|line| div().child((*line).to_owned()))),
                     )
