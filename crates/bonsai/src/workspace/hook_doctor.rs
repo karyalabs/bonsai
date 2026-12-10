@@ -85,6 +85,14 @@ impl HookDoctorDialog {
         cx.spawn(async move |this, cx| {
             let path = path.await;
             let _ = this.update(cx, |this, cx| {
+                // Startup may have failed to read it where this succeeded.
+                let git = this.model.read(cx).repository().git().clone();
+                if let Some(path) = &path
+                    && crate::settings::get(cx).git_uses_shell_path
+                    && git.path().is_none()
+                {
+                    git.use_path(Some(path.clone()));
+                }
                 this.shell_path = path.map_or(ShellPath::Unreadable, ShellPath::Read);
                 cx.notify();
             });
@@ -254,7 +262,7 @@ impl HookDoctorDialog {
         };
         let hint = match trial {
             Some(Trial::Done(done)) if done.missing_program() => {
-                Some(if crate::settings::get(cx).git_uses_shell_path {
+                Some(if self.model.read(cx).repository().git().path().is_some() {
                     "A program it runs wasn't found, even with your shell's PATH."
                 } else {
                     "A program it runs wasn't found. If it passes in Terminal, Git in Bonsai needs your shell's PATH: turn on Use my shell's PATH above."
@@ -296,9 +304,12 @@ impl HookDoctorDialog {
                             "Try"
                         };
                         let hook_name = name.clone();
+                        // One hook at a time: they can share the index.
+                        let busy = !running && self.trying();
                         row.child(
                             Button::new(SharedString::from(format!("hook-doctor.try.{name}")))
                                 .label(label)
+                                .disabled(busy)
                                 .variant(ButtonVariant::Outline)
                                 .size(ButtonSize::Sm)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -333,11 +344,14 @@ impl Render for HookDoctorDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let on = crate::settings::get(cx).git_uses_shell_path;
+        // What Git really uses, which the setting only asks for.
+        let on = self.model.read(cx).repository().git().path().is_some();
         let missing = self.missing_folders(cx);
         let path_text: String = match &self.shell_path {
             ShellPath::Reading => "Reading your shell's PATH…".into(),
-            ShellPath::Unreadable => "Bonsai couldn't read your shell's PATH.".into(),
+            ShellPath::Unreadable => {
+                "Bonsai couldn't read your shell's PATH. It reads it from zsh or bash.".into()
+            }
             ShellPath::Read(_) if on => "Git and its hooks in Bonsai use your shell's PATH.".into(),
             ShellPath::Read(_) if missing.is_empty() => {
                 "Git in Bonsai already finds everything your shell's PATH has.".into()

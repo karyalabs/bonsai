@@ -120,7 +120,7 @@ fn a_stopped_hook_gets_to_put_things_back() {
     executable(
         &root.join(".git/hooks/pre-commit"),
         &format!(
-            "#!/bin/sh\ntrap 'touch {}; exit 1' TERM\nwhile :; do sleep 0.1; done\n",
+            "#!/bin/sh\ntrap 'sleep 1; touch {}; exit 1' TERM\nwhile :; do sleep 0.1; done\n",
             put_back.display()
         ),
     );

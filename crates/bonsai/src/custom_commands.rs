@@ -256,6 +256,11 @@ pub fn shell_path() -> Option<std::ffi::OsString> {
 }
 
 fn read_shell_path() -> Option<std::ffi::OsString> {
+    // Only zsh and bash run as login shells here; /bin/sh would just echo
+    // Bonsai's own PATH back.
+    if shell().0 == "/bin/sh" {
+        return None;
+    }
     // Markers, since startup files can print things of their own.
     let text = "printf '__BONSAI_PATH__%s__BONSAI_END__' \"$PATH\"";
     // Startup files can wait on a prompt that never comes.

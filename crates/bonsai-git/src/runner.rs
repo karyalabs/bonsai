@@ -380,10 +380,11 @@ impl Git {
                 cancelled = true;
                 if let Some(grace) = command.grace {
                     signal_group(child.id(), Signal::Term);
+                    // Git passes the signal on and dies at once; what it
+                    // ran is still cleaning up, so wait for the whole group.
                     let asked = Instant::now();
-                    while asked.elapsed() < grace
-                        && child.try_wait().map_err(Error::Spawn)?.is_none()
-                    {
+                    while asked.elapsed() < grace && group_alive(child.id()) {
+                        let _ = child.try_wait();
                         thread::sleep(POLL_INTERVAL);
                     }
                 }
@@ -398,7 +399,11 @@ impl Git {
             thread::sleep(POLL_INTERVAL);
         };
 
-        if let Some(writer) = stdin_writer {
+        // Something a gently stopped command left running can hold stdin
+        // open without reading it; don't wait on the writer then.
+        if let Some(writer) = stdin_writer
+            && command.grace.is_none()
+        {
             let _ = writer.join();
         }
         let (stdout, stderr) = if command.grace.is_some() {
@@ -692,6 +697,22 @@ enum Signal {
     Kill,
 }
 
+/// Whether any process in the group led by `id` is still running.
+fn group_alive(id: u32) -> bool {
+    #[cfg(unix)]
+    {
+        i32::try_from(id)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .is_some_and(|group| rustix::process::test_kill_process_group(group).is_ok())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        false
+    }
+}
+
 fn signal_group(id: u32, signal: Signal) {
     #[cfg(unix)]
     if let Some(group) = i32::try_from(id)
@@ -712,7 +733,7 @@ fn signal_group(id: u32, signal: Signal) {
 struct PipeReader {
     handle: thread::JoinHandle<Vec<u8>>,
     /// What's been read so far, when it can be taken before the end.
-    shared: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+    shared: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>>,
 }
 
 impl PipeReader {
@@ -729,29 +750,45 @@ impl PipeReader {
                 shared: None,
             };
         }
-        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new())));
         let filled = buffer.clone();
         let handle = thread::spawn(move || {
             let Some(mut pipe) = pipe else {
                 return Vec::new();
             };
             let mut chunk = [0_u8; 4096];
+            let mut line = Vec::new();
             loop {
                 let read = match pipe.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(read) => read,
                 };
                 if let Some(sink) = &sink {
-                    for line in String::from_utf8_lossy(&chunk[..read]).split(['\r', '\n']) {
-                        if !line.is_empty() {
-                            (sink.0)(line);
+                    for byte in &chunk[..read] {
+                        if matches!(byte, b'\r' | b'\n') {
+                            if !line.is_empty() {
+                                (sink.0)(&String::from_utf8_lossy(&line));
+                                line.clear();
+                            }
+                        } else {
+                            line.push(*byte);
                         }
                     }
                 }
-                filled
+                // Once taken, keep draining the pipe, so whatever holds it
+                // isn't cut off, but keep none of it.
+                if let Some(bytes) = filled
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend_from_slice(&chunk[..read]);
+                    .as_mut()
+                {
+                    bytes.extend_from_slice(&chunk[..read]);
+                }
+            }
+            if let Some(sink) = &sink
+                && !line.is_empty()
+            {
+                (sink.0)(&String::from_utf8_lossy(&line));
             }
             Vec::new()
         });
@@ -765,11 +802,7 @@ impl PipeReader {
     fn finish(self) -> Vec<u8> {
         let bytes = self.handle.join().unwrap_or_default();
         match self.shared {
-            Some(buffer) => std::mem::take(
-                &mut *buffer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ),
+            Some(buffer) => take(&buffer),
             None => bytes,
         }
     }
@@ -777,14 +810,17 @@ impl PipeReader {
     /// What's been read so far, leaving the thread to whatever still holds
     /// the pipe open.
     fn so_far(self) -> Vec<u8> {
-        self.shared.map_or_else(Vec::new, |buffer| {
-            std::mem::take(
-                &mut *buffer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
-        })
+        self.shared.map_or_else(Vec::new, |buffer| take(&buffer))
     }
+}
+
+/// Takes what a shared reader has kept, and has it keep no more.
+fn take(buffer: &std::sync::Mutex<Option<Vec<u8>>>) -> Vec<u8> {
+    buffer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default()
 }
 
 /// Reads a pipe to its end. With a sink, each line is also passed on as it

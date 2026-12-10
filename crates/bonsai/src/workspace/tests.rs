@@ -8879,16 +8879,15 @@ fn checks_hooks_by_trying_them(cx: &mut TestAppContext) {
             .collect()
     });
     assert_eq!(names, ["commit-msg", "pre-commit"]);
-    dialog.update(cx, |dialog, cx| {
-        dialog.try_hook("pre-commit", cx);
-        dialog.try_hook("commit-msg", cx);
-    });
-    for _ in 0..300 {
-        cx.run_until_parked();
-        if !dialog.read_with(cx, |dialog, _| dialog.trying()) {
-            break;
+    for hook in ["pre-commit", "commit-msg"] {
+        dialog.update(cx, |dialog, cx| dialog.try_hook(hook, cx));
+        for _ in 0..300 {
+            cx.run_until_parked();
+            if !dialog.read_with(cx, |dialog, _| dialog.trying()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     dialog.read_with(cx, |dialog, _| {
         let passed = dialog.trial("pre-commit").unwrap();

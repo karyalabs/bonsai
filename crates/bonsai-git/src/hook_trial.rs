@@ -81,6 +81,35 @@ impl HookTrial {
 /// Trials so far, to name each one's message file.
 static TRIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Work trees with a hook being tried: one at a time each, since hooks
+/// like lint-staged set changes aside and take the index.
+static TRYING: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// A work tree marked as having a hook tried, until dropped.
+struct Trying(std::path::PathBuf);
+
+impl Trying {
+    fn claim(root: &std::path::Path) -> Option<Self> {
+        let mut trying = TRYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if trying.iter().any(|busy| busy == root) {
+            return None;
+        }
+        trying.push(root.to_owned());
+        Some(Self(root.to_owned()))
+    }
+}
+
+impl Drop for Trying {
+    fn drop(&mut self) {
+        TRYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|busy| *busy != self.0);
+    }
+}
+
 /// A file deleted when dropped.
 struct MessageFile(std::path::PathBuf);
 
@@ -132,6 +161,12 @@ impl Repository {
                 required: HOOK_RUN_SINCE,
             });
         }
+        let Some(_trying) = Trying::claim(self.root()) else {
+            return Err(crate::Error::Refused(
+                "Another hook is being tried in this repository. Try this one once it finishes."
+                    .into(),
+            ));
+        };
         // Beside Git's own COMMIT_EDITMSG, one per trial, gone when done.
         let trial = TRIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let message = MessageFile(self.git_dir().join(format!(
