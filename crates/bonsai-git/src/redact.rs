@@ -45,7 +45,60 @@ const SAFE_HEADERS: &[&str] = &[
     "transfer-encoding",
     "vary",
     "x-github-request-id",
+    "www-authenticate",
+    "proxy-authenticate",
 ];
+
+fn is_safe_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    // HTTP/2 pseudo-headers: method, path, scheme, authority, status.
+    name.starts_with(':') || SAFE_HEADERS.contains(&name.as_str())
+}
+
+/// curl's HTTP/2 echo of a request header, `[name: value]` after one of
+/// its prefixes (`[HTTP/2] [1] `, `h2 `, `h2h3 `): the header's name and
+/// where its value starts.
+fn h2_header(line: &str) -> Option<(usize, &str)> {
+    let info = line.find("Info: ")? + "Info: ".len();
+    let mut rest = &line[info..];
+    let mut at = info;
+    for prefix in ["h2h3 ", "h2 "] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            at += prefix.len();
+            rest = after;
+        }
+    }
+    if let Some(after) = rest.strip_prefix("[HTTP/2] [") {
+        let close = after.find("] ")?;
+        if !after[..close].bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let skip = "[HTTP/2] [".len() + close + 2;
+        at += skip;
+        rest = &rest[skip..];
+    }
+    let inner = rest.strip_prefix('[')?;
+    let (name_start, body) = inner.strip_prefix(':').map_or((0, inner), |body| (1, body));
+    let colon = body.find(": ")?;
+    let name = &inner[..name_start + colon];
+    if name.is_empty() || name.contains(' ') {
+        return None;
+    }
+    Some((at + 1 + name.len() + 2, name))
+}
+
+/// Hides the user name in curl's `... auth using Basic with user 'x'`:
+/// with a token in the URL, the user name is the token.
+fn hide_auth_user(line: &str) -> String {
+    const MARKER: &str = "with user '";
+    if let Some(at) = line.find(MARKER) {
+        let start = at + MARKER.len();
+        if let Some(len) = line[start..].find('\'') {
+            return format!("{}***{}", &line[..start], &line[start + len..]);
+        }
+    }
+    line.to_owned()
+}
 
 /// Cleans traced Git output (`GIT_TRACE_CURL`, `ssh -v`) for showing: URL
 /// credentials hidden, and header values hidden except for headers known
@@ -59,11 +112,16 @@ pub(crate) fn redact_trace(text: &str) -> String {
             if let Some(start) = header
                 && let Some((name, _)) = line[start..].split_once(':')
                 && !name.contains(' ')
-                && !SAFE_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+                && !is_safe_header(name)
             {
                 return format!("{}{name}: <hidden>", &line[..start]);
             }
-            redact(line)
+            if let Some((value_start, name)) = h2_header(line)
+                && !is_safe_header(name)
+            {
+                return format!("{}<hidden>]", &line[..value_start]);
+            }
+            redact(&hide_auth_user(line))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -91,6 +149,15 @@ mod tests {
         assert_eq!(
             super::redact_trace(trace),
             "=> Send header: Authorization: <hidden>\n=> Send header: X-Tok: <hidden>\n=> Send header: Host: x.com\n<= Recv header: Set-Cookie: <hidden>\n<= Recv header: HTTP/1.1 200 OK\nhttps://***@x.com/a"
+        );
+    }
+
+    #[test]
+    fn hides_http2_header_values() {
+        let trace = "== Info: [HTTP/2] [1] [authorization: Basic eDp5]\n== Info: [HTTP/2] [1] [:path: /a/b.git/info/refs]\n== Info: h2 [x-tok: s3cret]\n== Info: h2h3 [cookie: a=b]\n== Info: h2h3 [user-agent: git/2.43]\n== Info: Server auth using Basic with user 'ghp_abc'";
+        assert_eq!(
+            super::redact_trace(trace),
+            "== Info: [HTTP/2] [1] [authorization: <hidden>]\n== Info: [HTTP/2] [1] [:path: /a/b.git/info/refs]\n== Info: h2 [x-tok: <hidden>]\n== Info: h2h3 [cookie: <hidden>]\n== Info: h2h3 [user-agent: git/2.43]\n== Info: Server auth using Basic with user '***'"
         );
     }
 

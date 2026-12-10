@@ -47,7 +47,18 @@ impl ConnectionProblem {
             .collect::<Vec<_>>()
             .join("\n");
         match Self::classify_text(&own) {
-            Self::Other => Self::classify_text(stderr),
+            // Once connected, earlier attempts' failures don't explain it.
+            Self::Other
+                if stderr.contains("debug1: Connection established")
+                    || stderr.contains("Connected to ") =>
+            {
+                Self::Other
+            }
+            // Otherwise the last thing traced is the likeliest reason.
+            Self::Other => {
+                let traced: Vec<&str> = stderr.lines().filter(|line| is_trace_line(line)).collect();
+                Self::classify_text(&traced[traced.len().saturating_sub(8)..].join("\n"))
+            }
             problem => problem,
         }
     }
@@ -162,8 +173,11 @@ impl ConnectionProblem {
 /// A line of tracing (curl's or SSH's) rather than Git's own message.
 fn is_trace_line(line: &str) -> bool {
     let line = line.trim_start();
-    line.starts_with("debug1:")
-        || line.starts_with("debug2:")
+    let debug = line
+        .strip_prefix("debug")
+        .and_then(|rest| rest.strip_prefix(|c: char| c.is_ascii_digit()))
+        .is_some_and(|rest| rest.starts_with(':'));
+    debug
         || line.starts_with("== Info")
         || line.starts_with("=> ")
         || line.starts_with("<= ")
@@ -323,7 +337,43 @@ fn proxy_variables(git: &crate::Git, transport: Transport) -> Vec<(String, Strin
 /// The host a proxy setting names.
 fn proxy_host(proxy: &str) -> Option<String> {
     let rest = proxy.split_once("://").map_or(proxy, |(_, rest)| rest);
-    host_of(rest.split('/').next().unwrap_or(rest))
+    host_of(rest.split('/').next().unwrap_or(rest)).map(|host| host.to_ascii_lowercase())
+}
+
+/// A proxy setting with its credentials hidden, `user:pass@host` included.
+fn redact_proxy(value: &str) -> String {
+    if value.contains("://") {
+        return crate::redact::redact(value);
+    }
+    let authority = value.split('/').next().unwrap_or(value);
+    match authority.rfind('@') {
+        Some(at) => format!("***{}", &value[at..]),
+        None => value.to_owned(),
+    }
+}
+
+/// How Git talks to this SSH program: `plink` and `putty` take `-v` but not `-o`,
+/// and the `simple` variant takes neither.
+fn ssh_trace_args(command: &str, variant: Option<&str>) -> &'static str {
+    let variant = variant.map(str::to_ascii_lowercase);
+    let program = command
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_matches(|c| c == '\'' || c == '"');
+    let program = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let program = program.strip_suffix(".exe").unwrap_or(&program);
+    match variant.as_deref() {
+        Some("simple") => "",
+        Some("plink" | "putty" | "tortoiseplink") => " -v",
+        Some("ssh") => " -v -o ConnectTimeout=20",
+        _ if matches!(program, "plink" | "tortoiseplink" | "putty") => " -v",
+        _ => " -v -o ConnectTimeout=20",
+    }
 }
 
 fn is_false(value: &str) -> bool {
@@ -388,6 +438,8 @@ impl Repository {
                             name: key.to_owned(),
                             value: if HIDDEN_SETTINGS.contains(&name) {
                                 "(hidden)".to_owned()
+                            } else if name == "proxy" {
+                                redact_proxy(value)
                             } else {
                                 crate::redact::redact(value)
                             },
@@ -400,7 +452,7 @@ impl Repository {
                     }
                     settings.push(ConnectionSetting {
                         name,
-                        value: crate::redact::redact(&value),
+                        value: redact_proxy(&value),
                         risky: false,
                     });
                 }
@@ -470,7 +522,17 @@ impl Repository {
             Transport::Ssh => {
                 // SSH says which keys it offered and why it gave up.
                 let ssh = ssh_command.unwrap_or_else(|| "ssh".to_owned());
-                command = command.env("GIT_SSH_COMMAND", format!("{ssh} -v -o ConnectTimeout=20"));
+                let variant = git.env_var("GIT_SSH_VARIANT").or_else(|| {
+                    git.run_unchecked(
+                        &git.command(["config", "--get", "ssh.variant"])
+                            .cwd(self.root()),
+                    )
+                    .ok()
+                    .map(|output| output.stdout_lossy().trim().to_owned())
+                    .filter(|value| !value.is_empty() && value != "auto")
+                });
+                let args = ssh_trace_args(&ssh, variant.as_deref());
+                command = command.env("GIT_SSH_COMMAND", format!("{ssh}{args}"));
             }
             Transport::Local | Transport::Other => {}
         }
@@ -501,9 +563,26 @@ impl Repository {
             }
             Err(Error::TimedOut(_)) => {
                 let log = so_far();
-                // Waiting on a sign-in, not on the server.
-                let problem = if log.contains(" 401") || log.contains("credential-") {
+                let status = |code: &str| {
+                    log.lines().any(|line| {
+                        line.split_once("Recv header: HTTP/")
+                            .is_some_and(|(_, rest)| rest.split_whitespace().nth(1) == Some(code))
+                    })
+                };
+                // Waiting on a prompt, not on the server.
+                let problem = if status("401") {
                     ConnectionProblem::Authentication
+                } else if status("407") {
+                    ConnectionProblem::Proxy
+                } else if log.contains("Are you sure you want to continue connecting")
+                    || log.contains("authenticity of host")
+                {
+                    ConnectionProblem::HostKey
+                } else if log.contains("Next authentication method")
+                    || log.contains("read_passphrase")
+                    || log.contains("Enter passphrase")
+                {
+                    ConnectionProblem::SshKey
                 } else {
                     ConnectionProblem::TimedOut
                 };
@@ -515,16 +594,28 @@ impl Repository {
         let outcome = match (outcome, &proxy) {
             (
                 Err(
-                    ConnectionProblem::Unreachable
+                    problem @ (ConnectionProblem::Unreachable
                     | ConnectionProblem::TimedOut
-                    | ConnectionProblem::Name,
+                    | ConnectionProblem::Name),
                 ),
                 Some(proxy),
             ) if proxy_host(proxy).is_some_and(|host| {
                 let log = log.to_ascii_lowercase();
-                log.contains(&format!("failed to connect to {host}"))
-                    || log.contains(&format!("could not resolve host: {host}"))
-                    || log.contains(&format!("could not resolve proxy: {host}"))
+                let names = |prefix: &str| {
+                    log.match_indices(&format!("{prefix}{host}"))
+                        .any(|(at, found)| {
+                            log[at + found.len()..]
+                                .chars()
+                                .next()
+                                .is_none_or(|next| matches!(next, ' ' | ':' | '\n' | '\'' | ','))
+                        })
+                };
+                names("failed to connect to ")
+                    || names("could not resolve host: ")
+                    || names("could not resolve proxy: ")
+                    // A proxy that never answers: no connection got made.
+                    || (log.contains("trying ") && !log.contains("connected to ")
+                        && problem == ConnectionProblem::TimedOut)
             }) =>
             {
                 Err(ConnectionProblem::Proxy)
@@ -549,6 +640,44 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hides_proxy_credentials() {
+        assert_eq!(redact_proxy("me:pw@proxy:8080"), "***@proxy:8080");
+        assert_eq!(
+            redact_proxy("http://me:pw@proxy:8080"),
+            "http://***@proxy:8080"
+        );
+        assert_eq!(redact_proxy("proxy:8080"), "proxy:8080");
+        assert_eq!(
+            proxy_host("http://Proxy.Corp:8080").as_deref(),
+            Some("proxy.corp")
+        );
+    }
+
+    #[test]
+    fn traces_ssh_programs_they_accept() {
+        assert_eq!(
+            ssh_trace_args("ssh -i key", None),
+            " -v -o ConnectTimeout=20"
+        );
+        assert_eq!(ssh_trace_args("'C:\\PuTTY\\plink.exe'", None), " -v");
+        assert_eq!(ssh_trace_args("/usr/bin/tortoiseplink -batch", None), " -v");
+        assert_eq!(ssh_trace_args("myssh", Some("simple")), "");
+        assert_eq!(ssh_trace_args("myssh", Some("putty")), " -v");
+    }
+
+    #[test]
+    fn finds_trace_lines() {
+        assert!(is_trace_line("debug3: send packet"));
+        assert!(is_trace_line(
+            "12:00:00.000000 http.c:756 => Send header: a"
+        ));
+        assert!(!is_trace_line(
+            "fatal: Could not read from remote repository."
+        ));
+        assert!(!is_trace_line("débuté"));
+    }
 
     #[test]
     fn tells_transports_apart() {
