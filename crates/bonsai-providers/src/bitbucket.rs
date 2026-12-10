@@ -1091,12 +1091,15 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 .iter()
                 .filter_map(|c| {
                     let inline = c.inline.as_ref()?;
+                    let (start_line, old_start_line) = inline.start();
                     Some((
                         c.id,
                         Place {
                             path: inline.path.clone(),
                             line: inline.to,
                             old_line: inline.to.is_none().then_some(inline.from).flatten(),
+                            start_line,
+                            old_start_line,
                             resolved: c.resolution.as_ref().is_some_and(|r| !r.is_null()),
                         },
                     ))
@@ -1110,8 +1113,8 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                     let thread = root(c.id);
                     let place = places.get(&thread)?.clone();
                     Some(LineComment {
-                        start_line: None,
-                        old_start_line: None,
+                        start_line: place.start_line,
+                        old_start_line: place.old_start_line,
                         path: place.path,
                         line: place.line,
                         old_line: place.old_line,
@@ -1159,12 +1162,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         body: &'a str,
     ) -> BoxFuture<'a, Result<LineComment>> {
         Box::pin(async move {
-            let mut inline = json!({ "path": target.path });
-            match (target.new_line, target.old_line) {
-                (Some(line), _) => inline["to"] = json!(line),
-                (None, Some(line)) => inline["from"] = json!(line),
-                (None, None) => return Err(Error::Rejected("Pick a line to comment on.".into())),
-            }
+            let inline = inline_place(target)?;
             let response = self
                 .send(
                     Request::post(
@@ -1176,9 +1174,22 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 )
                 .await?;
             let comment: CommentBody = parse(&response.body)?;
+            // Where Bitbucket says it put the comment; where it was sent,
+            // when the answer leaves that out.
+            let (start_line, old_start_line) = match &comment.inline {
+                Some(placed) => placed.start(),
+                None => (
+                    inline["start_to"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok()),
+                    inline["start_from"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok()),
+                ),
+            };
             Ok(LineComment {
-                start_line: None,
-                old_start_line: None,
+                start_line,
+                old_start_line,
                 path: target.path.clone(),
                 line: target.new_line,
                 old_line: target
@@ -1270,6 +1281,10 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 })
                 .collect())
         })
+    }
+
+    fn can_comment_on_line_ranges(&self) -> bool {
+        true
     }
 
     fn can_add_ssh_key(&self) -> bool {
@@ -2548,6 +2563,8 @@ struct Place {
     path: String,
     line: Option<u32>,
     old_line: Option<u32>,
+    start_line: Option<u32>,
+    old_start_line: Option<u32>,
     resolved: bool,
 }
 
@@ -2559,8 +2576,61 @@ struct CommentId {
 #[derive(Deserialize)]
 struct Inline {
     path: String,
+    /// The line in the old file: the last, of a comment on several.
     from: Option<u32>,
+    /// The line in the new file: the last, of a comment on several.
     to: Option<u32>,
+    /// The first line of a comment on several lines, in the old file.
+    #[serde(default)]
+    start_from: Option<u32>,
+    /// The first line of a comment on several lines, in the new file.
+    #[serde(default)]
+    start_to: Option<u32>,
+}
+
+impl Inline {
+    /// A range's first line as a [`LineComment`] has it, `(start_line,
+    /// old_start_line)`: the new file's when Bitbucket names one, and
+    /// neither for a comment on one line.
+    fn start(&self) -> (Option<u32>, Option<u32>) {
+        let ends_new = self.to.is_some();
+        match (self.start_to, self.start_from) {
+            (Some(start), _) if !(ends_new && self.to == Some(start)) => (Some(start), None),
+            (None, Some(start)) if self.from != Some(start) => (None, Some(start)),
+            _ => (None, None),
+        }
+    }
+}
+
+/// Where a new inline comment goes: `to` is its line in the new file and
+/// `from` its line in the old one, and for a comment on several lines
+/// `start_to` or `start_from` is the first of them. A range is all on its
+/// last line's side: a first line on the other side starts it at the line
+/// after.
+fn inline_place(target: &LineTarget) -> Result<serde_json::Value> {
+    let mut inline = json!({ "path": target.path });
+    match (target.new_line, target.old_line) {
+        (Some(line), _) => {
+            inline["to"] = json!(line);
+            let start = target
+                .start
+                .map(|start| start.new_line.unwrap_or(start.start_position.1));
+            if let Some(start) = start.filter(|start| *start < line) {
+                inline["start_to"] = json!(start);
+            }
+        }
+        (None, Some(line)) => {
+            inline["from"] = json!(line);
+            let start = target
+                .start
+                .map(|start| start.old_line.unwrap_or(start.start_position.0));
+            if let Some(start) = start.filter(|start| *start < line) {
+                inline["start_from"] = json!(start);
+            }
+        }
+        (None, None) => return Err(Error::Rejected("Pick a line to comment on.".into())),
+    }
+    Ok(inline)
 }
 
 impl CommentBody {

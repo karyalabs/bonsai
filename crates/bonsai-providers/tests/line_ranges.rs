@@ -60,9 +60,9 @@ fn says_which_hosts_comment_on_ranges() {
     assert!(GitHub::new(&client).can_comment_on_line_ranges());
     assert!(GitLab::new(&client).can_comment_on_line_ranges());
     assert!(AzureDevOps::new(&client, "dev.azure.com").can_comment_on_line_ranges());
-    // Neither documents a range in its API.
+    assert!(Bitbucket::new(&client).can_comment_on_line_ranges());
+    // Its API documents no range.
     assert!(!Gitea::new(&client, "codeberg.org").can_comment_on_line_ranges());
-    assert!(!Bitbucket::new(&client).can_comment_on_line_ranges());
 }
 
 #[test]
@@ -435,4 +435,212 @@ fn azure_devops_reads_a_range_of_removed_lines() {
         (Some(3), Some(5))
     );
     assert_eq!((comment.start_line, comment.line), (None, None));
+}
+
+const BITBUCKET_COMMENTS: &str =
+    "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/12/comments";
+
+/// An inline comment as Bitbucket answers with one, at `inline`.
+fn bitbucket_comment(id: u64, inline: &str) -> String {
+    format!(
+        r#"{{"id":{id},"user":{{"display_name":"Ada Lovelace","nickname":"ada"}},"content":{{"raw":"Merge these"}},"deleted":false,"created_on":"2026-12-01T10:00:00.000000+00:00","inline":{inline}}}"#
+    )
+}
+
+#[test]
+fn bitbucket_sends_a_range_as_one_comment_with_its_first_line() {
+    let client = Recorded::new(vec![(
+        Method::Post,
+        BITBUCKET_COMMENTS,
+        json(
+            201,
+            &bitbucket_comment(
+                7,
+                r#"{"path":"src/sync.rs","from":null,"to":12,"start_from":null,"start_to":11}"#,
+            ),
+        ),
+    )]);
+    let comment = block_on(Bitbucket::new(&client).add_line_comment(
+        "t",
+        "analytical/engine",
+        12,
+        "abc",
+        &added_lines(),
+        "Merge these",
+    ))
+    .unwrap();
+    // One comment, which ends at `to` and starts at `start_to`.
+    assert_eq!(client.requests().len(), 1);
+    assert_eq!(
+        body(&client.requests()[0].body),
+        serde_json::json!({
+            "content": {"raw": "Merge these"},
+            "inline": {"path": "src/sync.rs", "to": 12, "start_to": 11},
+        })
+    );
+    assert_eq!((comment.start_line, comment.line), (Some(11), Some(12)));
+    assert_eq!((comment.old_start_line, comment.old_line), (None, None));
+    assert!(client.finished());
+}
+
+#[test]
+fn bitbucket_keeps_a_range_on_its_last_lines_side() {
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            BITBUCKET_COMMENTS,
+            json(
+                201,
+                &bitbucket_comment(
+                    7,
+                    r#"{"path":"src/sync.rs","from":null,"to":12,"start_from":null,"start_to":11}"#,
+                ),
+            ),
+        ),
+        (
+            Method::Post,
+            BITBUCKET_COMMENTS,
+            json(
+                201,
+                &bitbucket_comment(
+                    8,
+                    r#"{"path":"src/sync.rs","from":5,"to":null,"start_from":3,"start_to":null}"#,
+                ),
+            ),
+        ),
+        (
+            Method::Post,
+            BITBUCKET_COMMENTS,
+            // An answer that doesn't say where the comment is.
+            json(201, &bitbucket_comment(9, "null")),
+        ),
+    ]);
+    let bitbucket = Bitbucket::new(&client);
+    let send = |target: &LineTarget| {
+        block_on(bitbucket.add_line_comment(
+            "t",
+            "analytical/engine",
+            12,
+            "abc",
+            target,
+            "Merge these",
+        ))
+        .unwrap()
+    };
+    // The range starts on a removed line: in the new file it starts at
+    // the line after it.
+    let comment = send(&across_sides());
+    assert_eq!(
+        body(&client.requests()[0].body)["inline"],
+        serde_json::json!({"path": "src/sync.rs", "to": 12, "start_to": 11})
+    );
+    assert_eq!((comment.start_line, comment.line), (Some(11), Some(12)));
+    // Removed lines alone: all in the old file.
+    let removed = LineTarget {
+        path: "src/sync.rs".into(),
+        old_path: None,
+        old_line: Some(5),
+        new_line: None,
+        start: Some(RangeStart {
+            old_line: Some(3),
+            new_line: None,
+            start_position: (3, 4),
+            end_position: (5, 4),
+        }),
+    };
+    let comment = send(&removed);
+    assert_eq!(
+        body(&client.requests()[1].body)["inline"],
+        serde_json::json!({"path": "src/sync.rs", "from": 5, "start_from": 3})
+    );
+    assert_eq!(
+        (comment.old_start_line, comment.old_line),
+        (Some(3), Some(5))
+    );
+    assert_eq!((comment.start_line, comment.line), (None, None));
+    // Where the answer doesn't say, the range is as it was sent.
+    let comment = send(&added_lines());
+    assert_eq!((comment.start_line, comment.line), (Some(11), Some(12)));
+    assert!(client.finished());
+}
+
+#[test]
+fn bitbucket_sends_one_line_with_no_start() {
+    let client = Recorded::new(vec![(
+        Method::Post,
+        BITBUCKET_COMMENTS,
+        json(
+            201,
+            &bitbucket_comment(
+                7,
+                r#"{"path":"src/sync.rs","from":null,"to":12,"start_from":null,"start_to":null}"#,
+            ),
+        ),
+    )]);
+    let target = LineTarget {
+        start: None,
+        ..added_lines()
+    };
+    let comment = block_on(Bitbucket::new(&client).add_line_comment(
+        "t",
+        "analytical/engine",
+        12,
+        "abc",
+        &target,
+        "Merge these",
+    ))
+    .unwrap();
+    assert_eq!(
+        body(&client.requests()[0].body)["inline"],
+        serde_json::json!({"path": "src/sync.rs", "to": 12})
+    );
+    assert_eq!((comment.start_line, comment.line), (None, Some(12)));
+}
+
+#[test]
+fn bitbucket_reads_ranges_on_either_side() {
+    let comments = [
+        bitbucket_comment(
+            1,
+            r#"{"path":"src/sync.rs","from":null,"to":12,"start_from":null,"start_to":11}"#,
+        ),
+        bitbucket_comment(
+            2,
+            r#"{"path":"src/sync.rs","from":5,"to":null,"start_from":3,"start_to":null}"#,
+        ),
+        // On one line: no start, or (as an unchanged line has both of
+        // its numbers) none that differs.
+        bitbucket_comment(3, r#"{"path":"src/sync.rs","from":null,"to":12}"#),
+        bitbucket_comment(
+            4,
+            r#"{"path":"src/sync.rs","from":10,"to":10,"start_from":null,"start_to":null}"#,
+        ),
+        // From a removed line to an added one.
+        bitbucket_comment(
+            5,
+            r#"{"path":"src/sync.rs","from":null,"to":12,"start_from":11,"start_to":null}"#,
+        ),
+    ];
+    let client = Recorded::new(vec![(
+        Method::Get,
+        "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/12/comments?pagelen=100&sort=created_on",
+        json(200, &format!(r#"{{"values":[{}]}}"#, comments.join(","))),
+    )]);
+    let read =
+        block_on(Bitbucket::new(&client).line_comments("t", "analytical/engine", 12)).unwrap();
+    let places: Vec<_> = read
+        .iter()
+        .map(|c| (c.start_line, c.line, c.old_start_line, c.old_line))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (Some(11), Some(12), None, None),
+            (None, None, Some(3), Some(5)),
+            (None, Some(12), None, None),
+            (None, Some(10), None, None),
+            (None, Some(12), Some(11), None),
+        ]
+    );
+    assert!(client.finished());
 }

@@ -1682,8 +1682,9 @@ pub trait Provider: Send + Sync {
     }
 
     /// Whether one line comment can cover several lines
-    /// ([`LineTarget::start`]): GitHub, GitLab and Azure DevOps. Elsewhere
-    /// a comment is on one line, and a range's start is left out.
+    /// ([`LineTarget::start`]): GitHub, GitLab, Bitbucket and Azure
+    /// DevOps. On Gitea a comment is on one line, and a range's start is
+    /// left out.
     fn can_comment_on_line_ranges(&self) -> bool {
         false
     }
