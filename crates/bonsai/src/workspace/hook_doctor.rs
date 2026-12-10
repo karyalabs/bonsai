@@ -427,6 +427,7 @@ impl Render for HookDoctorDialog {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .flex()
                             .flex_col()
                             .gap(px(2.))
