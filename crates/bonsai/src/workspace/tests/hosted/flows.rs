@@ -448,6 +448,18 @@ fn why_something_failed_shows_wherever_the_pane_is_scrolled_to(cx: &mut TestAppC
     settle(cx);
     assert!(view.read_with(cx, |view, _| view.detail_scroll().0 > 0));
     assert!(cx.debug_bounds("hosted.action-error").is_none());
+    // Scrolled down to the reply box, the last row: it shows whole, its
+    // buttons too.
+    view.read_with(cx, |view, _| {
+        view.scroll_detail_to(view.detail_scroll().1 - 1, 0.);
+    });
+    settle(cx);
+    let reply_shows = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.detail_row_shows(view.detail_scroll().1 - 1)
+        })
+    };
+    assert!(reply_shows(cx));
     // The host fails the comment.
     host.fail_once("/issues/1/comments");
     cx.simulate_keystrokes(SEND);
@@ -469,6 +481,10 @@ fn why_something_failed_shows_wherever_the_pane_is_scrolled_to(cx: &mut TestAppC
         error.top() >= gpui_kit::px(0.) && error.bottom() <= window.height,
         "{error:?}"
     );
+    // The line takes from the pane's height, and the pane, scrolled down
+    // to the reply box, stays there: it kept its top, and the buttons
+    // under the box went below the window's edge.
+    assert!(reply_shows(cx));
     // Dismissed, it's gone.
     view.update(cx, HostedView::dismiss_action_error);
     settle(cx);

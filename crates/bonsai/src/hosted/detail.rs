@@ -166,7 +166,10 @@ impl HostedView {
             DetailSection::Conversation
         };
         let rows = this.detail_rows(number, section, window, cx);
-        let state = this.detail_list.show((number, section), &rows);
+        let covered = this.action_error(number).is_some();
+        let state = this
+            .detail_list
+            .show_covered((number, section), &rows, covered);
         let rows: Rc<Vec<DetailRow>> = Rc::new(rows.into_iter().map(|row| row.row).collect());
         let last = rows.len().saturating_sub(1);
         let row_view = view.clone();
@@ -291,6 +294,13 @@ impl HostedView {
     #[cfg(test)]
     pub(crate) fn detail_offset(&self) -> f32 {
         self.detail_list.top_offset()
+    }
+
+    /// Whether row `at` of the detail pane was wholly on screen when
+    /// last drawn.
+    #[cfg(test)]
+    pub(crate) fn detail_row_shows(&self, at: usize) -> bool {
+        self.detail_list.shows(at)
     }
 
     /// Scrolls the detail pane to `offset` into its row `row`.
