@@ -73,26 +73,48 @@ fn summarizes_a_pushed_branch_for_maintainers() {
     let error = repository.request_pull("feature", None, None).unwrap_err();
     assert!(error.to_string().contains("aren't pushed"), "{error}");
 
-    // Pushed to a fork under another name, upstream kept on origin: the
-    // summary compares with the upstream and names the fork's branch.
+    // A tag named like the branch doesn't confuse it.
+    git(root, &["tag", "feature", "main"]);
+    git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+    let text = repository.request_pull("feature", None, None).unwrap();
+    assert!(text.contains("Add the feature"), "{text}");
+
+    // Nothing to pull: main is the base itself.
+    let error = repository.request_pull("main", None, None).unwrap_err();
+    assert!(error.to_string().contains("nothing to pull"), "{error}");
+
+    // A fork under Git's default push settings: pushed to the fork,
+    // tracking origin/main. No origin/HEAD either.
+    git(root, &["remote", "set-head", "origin", "--delete"]);
     git(root, &["remote", "add", "fork", fork.to_str().unwrap()]);
     git(root, &["switch", "-qc", "topic", "main"]);
     git(root, &["branch", "-q", "--set-upstream-to=origin/main"]);
-    git(root, &["config", "branch.topic.pushRemote", "fork"]);
+    git(root, &["config", "remote.pushDefault", "fork"]);
+    commit(root, "d.txt", "Topic work");
+    git(root, &["push", "-q", "fork", "topic"]);
+    let text = repository.request_pull("topic", None, None).unwrap();
+    assert!(text.contains(fork.to_str().unwrap()), "{text}");
+    assert!(text.contains("Topic work"), "{text}");
+    assert!(!text.contains("Add the feature"), "{text}");
+
+    // A branch on origin itself, with no origin/HEAD: main is the base.
+    git(root, &["config", "--unset", "remote.pushDefault"]);
+    git(root, &["switch", "-qc", "solo", "main"]);
+    commit(root, "e.txt", "Solo work");
+    git(root, &["push", "-q", "-u", "origin", "solo"]);
+    let text = repository.request_pull("solo", None, None).unwrap();
+    assert!(text.contains("Solo work"), "{text}");
+
+    // A remote that can't be reached says so, not "push first".
     git(
         root,
         &[
-            "config",
-            "remote.fork.push",
-            "refs/heads/topic:refs/heads/my-topic",
+            "remote",
+            "set-url",
+            "origin",
+            dir.path().join("gone.git").to_str().unwrap(),
         ],
     );
-    commit(root, "d.txt", "Topic work");
-    git(root, &["push", "-q", "fork"]);
-    git(root, &["fetch", "-q", "fork"]);
-    let text = repository.request_pull("topic", None, None).unwrap();
-    assert!(text.contains(fork.to_str().unwrap()), "{text}");
-    assert!(text.contains("my-topic"), "{text}");
-    assert!(text.contains("Topic work"), "{text}");
-    assert!(!text.contains("Add the feature"), "{text}");
+    let error = repository.request_pull("solo", None, None).unwrap_err();
+    assert!(!error.to_string().contains("Push"), "{error}");
 }

@@ -3729,7 +3729,7 @@ impl RefsPanel {
                     })),
             );
         }
-        if branch.upstream.is_some() || branch.push.is_some() {
+        if !snapshot.remotes.is_empty() {
             items.push(
                 MenuItem::new("refs.request-pull", "Copy Pull Request Summary")
                     .icon(LucideIcon::Mail)

@@ -621,8 +621,14 @@ impl Workspace {
                             .retain(|(waiting, operation, _)| *waiting != id || operation != name);
                         this.note_after
                             .retain(|(waiting, operation, _)| *waiting != id || operation != name);
-                        this.copy_after
-                            .retain(|(waiting, operation, _)| *waiting != id || operation != name);
+                        // Only this run's: another may be queued.
+                        if let Some(index) = this
+                            .copy_after
+                            .iter()
+                            .position(|(waiting, operation, _)| *waiting == id && operation == name)
+                        {
+                            this.copy_after.remove(index);
+                        }
                         this.message = Some(error.clone());
                         this.message_details = Some(error.clone());
                     }
@@ -2371,7 +2377,7 @@ impl Workspace {
         let Some(bonsai_git::Head::Branch { name, .. }) =
             model.read(cx).snapshot().map(|snapshot| &snapshot.head)
         else {
-            self.message = Some("Switch to the branch to summarize first.".into());
+            self.message = Some("Switch to a branch first.".into());
             cx.notify();
             return;
         };
