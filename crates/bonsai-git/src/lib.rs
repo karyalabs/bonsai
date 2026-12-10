@@ -61,6 +61,7 @@ mod remote;
 mod remote_head;
 mod repo_settings;
 mod repository;
+mod request_pull;
 mod rerere;
 mod runner;
 mod scaffold;

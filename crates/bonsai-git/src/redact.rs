@@ -23,6 +23,12 @@ pub(crate) fn redact(text: &str) -> String {
     out
 }
 
+/// Leaves out the userinfo of any `scheme://user:secret@host` URL, for
+/// text people share.
+pub(crate) fn strip_userinfo(text: &str) -> String {
+    redact(text).replace("://***@", "://")
+}
+
 /// Headers whose values are safe to show in a trace.
 const SAFE_HEADERS: &[&str] = &[
     "host",
@@ -129,7 +135,19 @@ pub(crate) fn redact_trace(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{redact, strip_userinfo};
+
+    #[test]
+    fn leaves_credentials_out_of_shared_text() {
+        assert_eq!(
+            strip_userinfo("  https://ada:token@example.com/team/app.git feature"),
+            "  https://example.com/team/app.git feature"
+        );
+        assert_eq!(
+            strip_userinfo("git@example.com:team/app.git"),
+            "git@example.com:team/app.git"
+        );
+    }
 
     #[test]
     fn hides_url_credentials() {

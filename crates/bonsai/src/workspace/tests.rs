@@ -494,6 +494,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.apply-patch",
         "repository.save-bundle",
         "repository.anonymized-copy",
+        "repository.request-pull",
         "repository.save-bundle-since",
         "repository.fetch-bundle",
         "repository.split-folder",
@@ -937,6 +938,62 @@ fn frees_what_only_the_recovery_history_keeps_once_asked(cx: &mut TestAppContext
         0
     );
     assert!(model.read_with(cx, |model, _| model.undo_name().is_none()));
+}
+
+#[gpui_kit::test]
+fn copies_the_pull_request_summary_of_a_pushed_branch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "press");
+    let origin = dir.path().join("origin.git");
+    let git = Git::locate(None).unwrap();
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let mut full = vec![
+            "-c",
+            "user.name=Ada Lovelace",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        full.extend_from_slice(args);
+        git.run(&git.command(full).cwd(cwd)).unwrap();
+    };
+    run(
+        dir.path(),
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-q", "-m", "Start"]);
+    run(
+        &root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    run(&root, &["push", "-q", "-u", "origin", "main"]);
+    run(&root, &["remote", "set-head", "origin", "main"]);
+    run(&root, &["switch", "-q", "-c", "faster-press"]);
+    std::fs::write(root.join("press.txt"), "faster\n").unwrap();
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-q", "-m", "Make the press faster"]);
+    run(&root, &["push", "-q", "-u", "origin", "faster-press"]);
+
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(commands::RequestPull);
+    cx.run_until_parked();
+    let text = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(
+        text.contains("are available in the Git repository at:"),
+        "{text}"
+    );
+    assert!(text.contains("faster-press"), "{text}");
+    assert!(text.contains("Make the press faster"), "{text}");
 }
 
 #[gpui_kit::test]
