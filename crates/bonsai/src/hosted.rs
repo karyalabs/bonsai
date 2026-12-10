@@ -118,6 +118,10 @@ pub enum HostedEvent {
     /// here: the branches' badges, which list the open ones, are out of
     /// date.
     PullsChanged,
+    /// Activated, the view found the accounts or the remotes it reads
+    /// changed: whether the section asks to sign in is read again, so
+    /// it agrees with what the view now reads.
+    AvailabilityChanged,
     ManageAccounts,
     CreatePullRequest,
     CreateIssue,
@@ -1247,6 +1251,7 @@ impl HostedView {
         let next = availability(self.model.read(cx).snapshot(), accounts.list());
         if next != self.availability || !self.started {
             self.availability = next;
+            cx.emit(HostedEvent::AvailabilityChanged);
             self.relist();
             self.started = true;
             self.selected = None;

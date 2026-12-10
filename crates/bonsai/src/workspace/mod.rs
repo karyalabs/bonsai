@@ -1925,6 +1925,9 @@ impl Workspace {
             |this, _, event: &AccountsEvent, window, cx| match event {
                 AccountsEvent::Dismissed => {
                     this.load_account_hosts(cx);
+                    // An account just added shows at once, not once the
+                    // list read for the sign-in page is a while old.
+                    this.connected.take();
                     // A repository that wasn't found may be private, and
                     // visible to an account just added or signed in again.
                     if let Some(clone) = &this.clone {
@@ -5334,6 +5337,13 @@ impl Workspace {
             }
             HostedEvent::CleanUpBranches => {
                 this.sheet_request = Some(SheetRequest::CleanUp);
+                cx.notify();
+            }
+            HostedEvent::AvailabilityChanged => {
+                // The accounts read for the sign-in page may be up to
+                // two seconds old: one the view no longer reads, or
+                // not yet the one it does, would cover the view.
+                this.connected.take();
                 cx.notify();
             }
             HostedEvent::PullsChanged => {

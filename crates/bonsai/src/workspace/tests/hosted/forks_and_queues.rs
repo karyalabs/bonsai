@@ -951,11 +951,24 @@ fn what_another_sign_in_said_of_a_branchs_queue_is_forgotten(cx: &mut TestAppCon
     settle(cx);
     fake.change(|world| world.queue = Queue::Empty);
     sign_in(KIND, &root, &store);
+    fake.host.take();
     let answer = fake.host.hold_once("/graphql");
     view.update(cx, HostedView::activate);
     settle(cx);
     view.update(cx, |view, cx| view.select(1, cx));
     settle(cx);
+    // What is held is this sign-in's read of the merge, and it is the
+    // only GraphQL asked. Before, the page asking to sign in, read up
+    // to two seconds before, could still cover the list: nothing was
+    // asked, and the answer let go below was to no request.
+    let graphql: Vec<_> = fake
+        .host
+        .take()
+        .into_iter()
+        .filter(|seen| seen.url().ends_with("/graphql"))
+        .collect();
+    assert_eq!(graphql.len(), 1, "{graphql:?}");
+    assert!(graphql[0].sent("isMergeQueueEnabled"));
     // The merge waits for this sign-in's answer. Before, what was said
     // before signing out held, and a plain merge would have gone to a
     // queue's branch.
