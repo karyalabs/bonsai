@@ -226,18 +226,22 @@ impl HostedView {
                         .child(error.to_owned()),
                 )
                 .child(
-                    Button::new("hosted.action-error.dismiss")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::IconSm)
-                        .aria_label("Dismiss")
+                    div()
+                        .debug_selector(|| "hosted.action-error.dismiss".into())
                         .child(
-                            lucide(LucideIcon::X)
-                                .size(px(13.))
-                                .text_color(c.muted_foreground),
-                        )
-                        .on_click(move |_, _, cx| {
-                            dismiss.update(cx, Self::dismiss_action_error);
-                        }),
+                            Button::new("hosted.action-error.dismiss")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::IconSm)
+                                .aria_label("Dismiss")
+                                .child(
+                                    lucide(LucideIcon::X)
+                                        .size(px(13.))
+                                        .text_color(c.muted_foreground),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    dismiss.update(cx, Self::dismiss_action_error);
+                                }),
+                        ),
                 )
         });
         let pane = div()

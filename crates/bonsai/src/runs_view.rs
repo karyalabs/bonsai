@@ -60,6 +60,10 @@ use crate::{
 /// How often runs are read again while one is queued or running.
 const POLL: Duration = Duration::from_secs(20);
 
+/// What shows under a run started again until the host lists it as
+/// queued or running.
+const RERUN_NOTE: &str = "Started again. It shows here once the host queues it.";
+
 /// How long after the host accepts something that starts or stops a run
 /// the runs are read again, each wait counted from the read before,
 /// while none shows as going: 4, 12 and 28 seconds after.
@@ -516,6 +520,18 @@ impl RunsView {
                         if this.selected().is_none() {
                             this.selected = this.runs.first().map(|run| run.id);
                         }
+                        // The run started again is queued or running now:
+                        // the note that it will be has had its say.
+                        if this
+                            .notice
+                            .as_ref()
+                            .is_some_and(|(_, note)| note == RERUN_NOTE)
+                            && this
+                                .selected()
+                                .is_some_and(|run| run.state == CheckState::Pending)
+                        {
+                            this.notice = None;
+                        }
                         this.load_jobs(cx);
                         this.schedule_poll(cx);
                     }
@@ -796,7 +812,11 @@ impl RunsView {
                     // The first is read whatever shows: a cancel leaves
                     // its run going until the host stops it.
                     let read = this.active && (nth == 0 || this.poll.is_none());
-                    if read {
+                    // Not while the host said to wait, nor over a read
+                    // still on its way, which it would start again.
+                    let waits = this.watch.held(cx.background_executor().now()).is_some()
+                        || this.task.is_some();
+                    if read && !waits {
                         this.load(cx);
                     }
                     read
@@ -1238,7 +1258,7 @@ impl RunsView {
             move |provider, api, full_name, id| {
                 provider.rerun_ci_run(api, full_name, id, failed_only)
             },
-            "Started again. It shows here once the host queues it.",
+            RERUN_NOTE,
             cx,
         );
     }
@@ -1982,7 +2002,14 @@ fn render_approvals(
         block = block
             .when_some(comment, |block, comment| {
                 block.child(
-                    Input::new(&comment).aria_label("Comment for the deployment's reviewers"),
+                    div()
+                        // ⌘Enter here neither decides, which wants a
+                        // button pressed, nor reaches the app's Commit.
+                        .on_action(|_: &crate::commands::Commit, _, _| {})
+                        .child(
+                            Input::new(&comment)
+                                .aria_label("Comment for the deployment's reviewers"),
+                        ),
                 )
             })
             .child(

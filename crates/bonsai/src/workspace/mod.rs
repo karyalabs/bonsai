@@ -191,6 +191,7 @@ struct RepositoryTab {
     _bisect_events: Subscription,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct Workspace {
     git: Result<Git, SharedString>,
     tabs: Vec<RepositoryTab>,
@@ -318,6 +319,10 @@ pub struct Workspace {
     /// The tab and section whose hosted screen was last shown: see
     /// [`Self::sync_hosted_shown`].
     hosted_shown: Option<(u64, Section)>,
+    /// A hosted screen was left: the keyboard comes back to the window as
+    /// it next draws if it was in one of that screen's boxes, which GPUI
+    /// leaves it on though they no longer draw.
+    refocus_from_hosted: bool,
     /// Whether the window is in front of others, for a hosted screen
     /// built while it isn't: see [`Self::ensure_runs`].
     in_front: bool,
@@ -441,6 +446,7 @@ impl Workspace {
             window_save: None,
             window_bounds: None,
             hosted_shown: None,
+            refocus_from_hosted: false,
             in_front: window.is_window_active(),
             _window_activation: cx.observe_window_activation(
                 window,
@@ -3212,8 +3218,13 @@ impl Workspace {
                     let item = crate::hosted::Item::from((**pull).clone());
                     let _ = list.update(cx, |list, cx| list.show_created(item, cx));
                     // The branch has a pull request now: its badge and
-                    // the sync bar say so without waiting for a fetch.
-                    if let Some(tab) = this.tabs.get(this.active) {
+                    // the sync bar say so without waiting for a fetch. The
+                    // tab is the list's, which needn't be in front by now.
+                    if let Some(tab) = this.tabs.iter().find(|tab| {
+                        tab.pulls
+                            .as_ref()
+                            .is_some_and(|(view, _)| view.entity_id() == list.entity_id())
+                    }) {
                         tab.branch_pull
                             .update(cx, |pulls, cx| pulls.refresh(true, cx));
                     }
@@ -3709,6 +3720,9 @@ impl Workspace {
         }
         let previous = self.section;
         self.section = section;
+        if previous.hosted().is_some() {
+            self.refocus_from_hosted = true;
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             if previous == Section::Reflog {
                 tab.reflog.update(cx, |reflog, _| reflog.deactivate());
@@ -3831,6 +3845,27 @@ impl Workspace {
             self.show_hosted_section(cx);
         }
         self.hide_hosted(cx);
+        self.refocus_from_hosted = true;
+    }
+
+    /// Takes the keyboard back from a hosted screen that no longer shows:
+    /// its keys go to the window then, as Commit's ⌘Enter does.
+    fn refocus_left_hosted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.refocus_from_hosted) {
+            return;
+        }
+        let shown = (!self.welcome).then(|| self.hosted_view()).flatten();
+        let left = self.tabs.iter().any(|tab| {
+            [&tab.pulls, &tab.issues]
+                .into_iter()
+                .flatten()
+                .any(|(view, _)| {
+                    Some(view) != shown.as_ref() && view.read(cx).has_focus(window, cx)
+                })
+        });
+        if left {
+            window.focus(&self.focus, cx);
+        }
     }
 
     /// Accounts and HTTP for pull requests and issues, from now on.
@@ -5841,6 +5876,7 @@ impl Render for Workspace {
             None => {}
         }
         self.sync_hosted_shown(cx);
+        self.refocus_left_hosted(window, cx);
         if !self.welcome {
             self.ensure_hosted(cx);
         }

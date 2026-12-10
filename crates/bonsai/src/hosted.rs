@@ -474,6 +474,9 @@ pub struct HostedView {
     query: String,
     /// Built on first render, which has the window an input needs.
     search: Option<Entity<InputState>>,
+    /// The search field is emptied as it next draws, which has the window
+    /// that takes.
+    search_cleared: bool,
     /// The search field's placeholder, which names the filters this host
     /// has.
     search_hint: &'static str,
@@ -496,6 +499,10 @@ pub struct HostedView {
     /// `updated_at` when they were read so a newer item reads them again.
     /// `None` while loading; a host that fails to give them gives none.
     events: std::collections::HashMap<u64, (String, Option<Vec<TimelineEvent>>)>,
+    /// How many times each item's events were asked for again from here,
+    /// by number: part of what they are read for, so an answer to an
+    /// older ask can't replace a newer one.
+    events_rereads: std::collections::HashMap<u64, u64>,
     /// The work tree's `CODEOWNERS` rules, read once for the repository
     /// when a pull request is first shown, and again on Reload.
     code_owners: Option<CodeOwners>,
@@ -549,9 +556,10 @@ pub struct HostedView {
     /// The pull request whose failed checks are being started again.
     rerunning: Option<u64>,
     /// The pull request whose failed checks were started again and
-    /// aren't listed as running yet, and how many reads since have found
-    /// them so: they are read a few more times.
-    checks_restarted: Option<(u64, usize)>,
+    /// aren't listed as running yet, the head commit they're of, and how
+    /// many reads since have found them so: they are read a few more
+    /// times.
+    checks_restarted: Option<(u64, String, usize)>,
     /// Each pull request's changed files, loaded when Files is first shown.
     files: std::collections::HashMap<u64, Files>,
     /// What the Files tab shows of each loaded file, by pull request, in
@@ -703,6 +711,9 @@ pub struct HostedView {
     /// Where each pull request's reviews stand, by number, read when it is
     /// first shown and after a change to its reviewers.
     reviewer_states: std::collections::HashMap<u64, reviewers::ReviewerStates>,
+    /// How many times each pull request's reviews were asked for, by
+    /// number: only the latest ask's answer is taken.
+    reviewer_reads: std::collections::HashMap<u64, u64>,
     /// The teams that can be asked to review, where the host asks teams.
     teams: Option<reviewers::Teams>,
     /// Each shown reviewer's menu: remove, ask again, dismiss.
@@ -862,6 +873,7 @@ impl HostedView {
             query: String::new(),
             search: None,
             search_hint: "",
+            search_cleared: false,
             items: Vec::new(),
             list: ListCache::default(),
             next: None,
@@ -873,6 +885,7 @@ impl HostedView {
             started: false,
             conversations: std::collections::HashMap::new(),
             events: std::collections::HashMap::new(),
+            events_rereads: std::collections::HashMap::new(),
             code_owners: None,
             code_owners_reads: 0,
             code_owners_for: None,
@@ -958,6 +971,7 @@ impl HostedView {
             reviewers_menu,
             reviewers_menu_for: None,
             reviewer_states: std::collections::HashMap::new(),
+            reviewer_reads: std::collections::HashMap::new(),
             teams: None,
             reviewer_menus: Vec::new(),
             reviewer_menus_for: None,

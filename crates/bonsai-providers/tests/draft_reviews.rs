@@ -207,6 +207,60 @@ fn gitlab_sends_draft_notes_and_publishes_them_as_one_review() {
     assert!(client.finished());
 }
 
+/// The review's line comments are published, then the approval is
+/// refused: they're said to be sent, so sending the review again doesn't
+/// post them twice.
+#[test]
+fn a_gitlab_review_whose_approval_fails_after_publishing_says_its_comments_went() {
+    use bonsai_providers::Error;
+
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/version",
+            version("19.7.0-ee"),
+        ),
+        (Method::Get, MR, diff_refs()),
+        (
+            Method::Post,
+            &format!("{MR}/draft_notes"),
+            draft_note(5, "Name this"),
+        ),
+        (
+            Method::Post,
+            &format!("{MR}/draft_notes"),
+            draft_note(6, "Why remove it?"),
+        ),
+        (
+            Method::Post,
+            &format!("{MR}/draft_notes/bulk_publish"),
+            json(204, ""),
+        ),
+        (
+            Method::Post,
+            &format!("{MR}/approve"),
+            json(401, r#"{"message":"401 Unauthorized"}"#),
+        ),
+    ]);
+    let error = block_on(GitLab::new(&client).submit_review(
+        "t",
+        "ada/engine",
+        7,
+        "abc7",
+        Some(Verdict::Approve),
+        "",
+        &drafts(),
+    ))
+    .unwrap_err();
+    // Before, the 401 alone: the review was kept whole, and sending it
+    // again published both comments a second time.
+    assert!(
+        matches!(error, Error::PartlySent { sent: 2, .. }),
+        "{error:?}"
+    );
+    assert!(client.finished());
+}
+
 #[test]
 fn gitlab_requests_changes_when_it_publishes_the_review() {
     let client = Recorded::new(vec![

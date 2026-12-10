@@ -27,8 +27,9 @@ enum Focused {
     CommentEdit,
     /// The title or description being edited.
     Edit,
-    /// A box whose button isn't one to press by a key in passing: the
-    /// merge's commit message, why a review is dismissed.
+    /// A box whose button isn't one to press by a key in passing (the
+    /// merge's commit message, why a review is dismissed), or that has
+    /// none: the list's search.
     Other,
 }
 
@@ -59,7 +60,7 @@ impl HostedView {
     }
 
     /// The box of the view the keyboard is in, if it is in one.
-    fn focused_box(&self, window: &Window, cx: &Context<Self>) -> Option<Focused> {
+    fn focused_box(&self, window: &Window, cx: &gpui_kit::App) -> Option<Focused> {
         let has = |handle: gpui_kit::FocusHandle| handle.is_focused(window);
         if self
             .composer
@@ -100,13 +101,28 @@ impl HostedView {
             || self
                 .editing
                 .as_ref()
-                .is_some_and(|e| has(e.new_label.focus_handle(cx)));
+                .is_some_and(|e| has(e.new_label.focus_handle(cx)))
+            || self
+                .search
+                .as_ref()
+                .is_some_and(|s| has(s.focus_handle(cx)));
         other.then_some(Focused::Other)
+    }
+
+    /// Whether the keyboard is in one of the view's boxes.
+    pub(crate) fn has_focus(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.focused_box(window, cx).is_some()
     }
 
     /// Acts on `key` when the keyboard is in one of the view's boxes, and
     /// says whether the key was this view's: it goes no further then.
     fn key_pressed(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Left by the keyboard, it keeps the focus it had (GPUI leaves
+        // it on a box that no longer draws): the keys are another
+        // section's then. Before, ⌘Enter sent the comment from Changes.
+        if !self.shown {
+            return false;
+        }
         let Some(focused) = self.focused_box(window, cx) else {
             return false;
         };

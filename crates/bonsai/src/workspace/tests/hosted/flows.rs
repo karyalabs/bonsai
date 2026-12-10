@@ -291,6 +291,89 @@ fn a_pull_request_opened_here_shows_under_the_filter_chosen(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn a_pull_request_opened_as_another_tab_shows_badges_its_own_tab(cx: &mut TestAppContext) {
+    let host = host();
+    let created = pull(8, "feature/new", "ada/engine", false);
+    host.answer_writes("/repos/ada/engine/pulls", created.clone());
+    let (workspace, _view, cx, dir) = open_on_a_pushed_branch(cx, &host);
+    let badge = |cx: &mut VisualTestContext, tab: usize| {
+        workspace.read_with(cx, |w, cx| {
+            w.tabs[tab]
+                .branch_pull
+                .read(cx)
+                .badge("feature/new")
+                .map(|badge| badge.number)
+        })
+    };
+    cx.dispatch_action(commands::CreatePullRequest);
+    settle(cx);
+    let sheet = workspace
+        .read_with(cx, |w, _| w.create_pull_sheet().cloned())
+        .expect("the sheet opens");
+    // Another repository comes to the front while the sheet is open.
+    let other = dir.path().canonicalize().unwrap().join("other");
+    bonsai_git::Repository::init(
+        &bonsai_git::Git::locate(None).unwrap(),
+        &other,
+        Some("main"),
+    )
+    .unwrap();
+    workspace.update(cx, |w, cx| w.open_path(&other, true, cx).unwrap());
+    settle(cx);
+    assert_eq!(workspace.read_with(cx, |w, _| w.active), 1);
+    host.set(
+        "/repos/ada/engine/pulls?",
+        format!(
+            "[{created},{},{}]",
+            pull(1, "feature", "ada/engine", false),
+            pull(2, "other", "ada/engine", false)
+        ),
+    );
+    host.set("/pulls/8", created);
+    sheet.update(cx, crate::create_pull_sheet::CreatePullSheet::submit);
+    settle(cx);
+    // Before, the tab in front had its badges read again, and the one
+    // the pull request was opened from waited for a fetch.
+    assert_eq!(badge(cx, 0), Some(8));
+}
+
+#[gpui_kit::test]
+fn something_opened_under_a_search_is_listed(cx: &mut TestAppContext) {
+    use crate::hosted::Involves;
+
+    let host = host();
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    let created = view.read_with(cx, |view, _| {
+        let mut one = view.selected().cloned().unwrap();
+        one.number = 8;
+        one.title = "New thing".to_owned();
+        one
+    });
+    let search = view.read_with(cx, |view, _| view.search_input().cloned().unwrap());
+    cx.update(|window, cx| search.update(cx, |input, cx| input.focus(window, cx)));
+    cx.simulate_input("zebra");
+    settle(cx);
+    view.update(cx, |view, cx| {
+        view.set_involves(Involves::ReviewRequested, cx);
+    });
+    settle(cx);
+    assert!(view.read_with(cx, |view, _| view.shown().is_empty()));
+    view.update(cx, |view, cx| view.show_created(created, cx));
+    settle(cx);
+    // Before, it was selected but not listed: neither the search nor
+    // "review requested" took it in.
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.selected().map(|item| item.number), Some(8));
+        assert!(view.shown().iter().any(|item| item.number == 8));
+        assert_eq!(view.involves(), Involves::Everyone);
+    });
+    assert_eq!(
+        search.read_with(cx, |input, _| input.value().to_string()),
+        ""
+    );
+}
+
+#[gpui_kit::test]
 fn something_opened_under_closed_shows_under_open(cx: &mut TestAppContext) {
     use bonsai_providers::StateFilter;
 
@@ -485,9 +568,13 @@ fn why_something_failed_shows_wherever_the_pane_is_scrolled_to(cx: &mut TestAppC
     // to the reply box, stays there: it kept its top, and the buttons
     // under the box went below the window's edge.
     assert!(reply_shows(cx));
-    // Dismissed, it's gone.
-    view.update(cx, HostedView::dismiss_action_error);
+    // Dismissed by its ×, it's gone.
+    let dismiss = cx
+        .debug_bounds("hosted.action-error.dismiss")
+        .expect("the × is drawn");
+    cx.simulate_click(dismiss.center(), gpui_kit::Modifiers::default());
     settle(cx);
+    assert!(view.read_with(cx, |view, _| view.action_error(1).is_none()));
     assert!(cx.debug_bounds("hosted.action-error").is_none());
 }
 
@@ -527,6 +614,10 @@ fn a_run_started_again_is_followed_once_the_host_queues_it(cx: &mut TestAppConte
     view.update(cx, |view, cx| view.rerun(true, cx));
     assert_eq!(runs_reads(cx, &host), 1);
     assert_eq!(state(cx), Some(CheckState::Failure));
+    let note = "Started again. It shows here once the host queues it.";
+    let notice =
+        |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.notice().map(str::to_owned));
+    assert_eq!(notice(cx).as_deref(), Some(note));
     // A few seconds on it is queued. Before, nothing read the runs again
     // (none was going when they were read), so it stayed "failed" under
     // "Started again. It shows here once the host queues it." for good.
@@ -542,6 +633,9 @@ fn a_run_started_again_is_followed_once_the_host_queues_it(cx: &mut TestAppConte
         .advance_clock(std::time::Duration::from_secs(5));
     assert_eq!(runs_reads(cx, &host), 1);
     assert_eq!(state(cx), Some(CheckState::Pending));
+    // It shows as running: the note that it will is gone. Before, it
+    // stayed under the running run.
+    assert_eq!(notice(cx), None);
     // Now that it's going it is read every 20 seconds, until it's green.
     host.set(
         "/actions/runs?",
@@ -648,4 +742,553 @@ fn a_pull_requests_checks_started_again_are_followed_once_queued(cx: &mut TestAp
         asked += reads(cx, &host, 5);
     }
     assert_eq!(asked, 4);
+}
+
+/// The timeline's events and where the reviews stand, as the host has
+/// them; `events` closed events, and an approval by each of `approved`.
+fn set_timeline(host: &Host, events: usize, approved: &[&str]) {
+    let events: Vec<String> = (0..events)
+        .map(|i| {
+            format!(
+                r#"{{"event":"closed","actor":{{"login":"ada"}},"created_at":"2026-11-12T11:{i:02}:00Z"}}"#
+            )
+        })
+        .collect();
+    host.set("/issues/1/events", format!("[{}]", events.join(",")));
+    let reviews: Vec<String> = approved
+        .iter()
+        .enumerate()
+        .map(|(i, login)| {
+            format!(
+                r#"{{"id":{i},"user":{{"login":"{login}"}},"state":"APPROVED","submitted_at":"2026-11-12T10:00:00Z"}}"#
+            )
+        })
+        .collect();
+    host.set("/pulls/1/reviews", format!("[{}]", reviews.join(",")));
+}
+
+/// Who the reviewers row says approved the shown pull request.
+fn approved_by(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |view, _| {
+        let item = view.selected().cloned().unwrap();
+        view.shown_reviewers(&item)
+            .into_iter()
+            .filter(|status| status.state == bonsai_providers::ReviewState::Approved)
+            .map(|status| status.reviewer.name().to_owned())
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn a_failed_read_again_keeps_the_timeline_and_reviews_shown(cx: &mut TestAppContext) {
+    let host = host();
+    set_timeline(&host, 1, &["linus"]);
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    assert_eq!(view.read_with(cx, |view, _| view.events(1).len()), 1);
+    assert_eq!(approved_by(&view, cx), ["linus"]);
+
+    // Closed here: both are read again, and both reads fail.
+    set_timeline(&host, 2, &["linus"]);
+    host.fail_once("/issues/1/events");
+    host.fail_once("/pulls/1/reviews");
+    view.update(cx, HostedView::toggle_open);
+    settle(cx);
+    // Before, the timeline went empty and the reviews back to as asked.
+    assert_eq!(approved_by(&view, cx), ["linus"]);
+    assert_eq!(view.read_with(cx, |view, _| view.events(1).len()), 1);
+    // Not asked again with each frame drawn.
+    host.take();
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        settle(cx);
+    }
+    assert!(
+        !seen(cx, &host)
+            .iter()
+            .any(|asked| asked.starts_with("GET /issues/1/events")),
+        "asked again as it drew"
+    );
+    // Read again with the list, they're in.
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_eq!(view.read_with(cx, |view, _| view.events(1).len()), 2);
+    assert_eq!(approved_by(&view, cx), ["linus"]);
+}
+
+#[gpui_kit::test]
+fn an_older_answer_doesnt_replace_a_newer_one(cx: &mut TestAppContext) {
+    let host = host();
+    set_timeline(&host, 1, &["linus"]);
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+
+    // Closed here, and the host is slow to say so.
+    set_timeline(&host, 2, &["linus", "barbara"]);
+    let events = host.hold_once("/issues/1/events");
+    let reviews = host.hold_once("/pulls/1/reviews");
+    view.update(cx, HostedView::toggle_open);
+    settle(cx);
+    // Reopened, and this answer comes first.
+    set_timeline(&host, 3, &[]);
+    view.update(cx, HostedView::toggle_open);
+    settle(cx);
+    assert_eq!(view.read_with(cx, |view, _| view.events(1).len()), 3);
+    assert_eq!(approved_by(&view, cx), Vec::<String>::new());
+    // The first answers come last. Before, they replaced the newer ones.
+    events.send(()).unwrap();
+    reviews.send(()).unwrap();
+    settle(cx);
+    assert_eq!(view.read_with(cx, |view, _| view.events(1).len()), 3);
+    assert_eq!(approved_by(&view, cx), Vec::<String>::new());
+}
+
+/// Reads of pull request `number`'s checks for its head `sha` as `seconds`
+/// go by.
+fn checks_reads(cx: &mut VisualTestContext, host: &Host, sha: &str, seconds: u64) -> usize {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(seconds));
+    let status = format!("GET /commits/{sha}/status");
+    seen(cx, host)
+        .iter()
+        .filter(|asked| asked.starts_with(&status))
+        .count()
+}
+
+#[gpui_kit::test]
+fn checks_started_again_arent_followed_once_another_is_shown(cx: &mut TestAppContext) {
+    let failed = r#"{"total_count":1,"check_runs":[{"name":"macos","status":"completed","conclusion":"failure","html_url":"https://github.com/ada/engine/actions/runs/77/job/5"}]}"#;
+    let host = host();
+    host.set("/check-runs", failed.to_owned());
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    cx.update(|window, _| window.activate_window());
+    view.update(cx, |view, cx| view.select(2, cx));
+    settle(cx);
+    view.update(cx, |view, cx| view.select(1, cx));
+    settle(cx);
+    host.take();
+    view.update(cx, HostedView::rerun_failed_checks);
+    settle(cx);
+    // Another pull request shows before they're read.
+    view.update(cx, |view, cx| view.select(2, cx));
+    assert_eq!(checks_reads(cx, &host, "abc1", 4), 0);
+    // Back, and read again with the list: once. Before, the reads that
+    // follow checks started again came after it, 6, 12 and 24 seconds on.
+    view.update(cx, |view, cx| view.select(1, cx));
+    view.update(cx, HostedView::reload);
+    let mut reads = 0;
+    for _ in 0..12 {
+        reads += checks_reads(cx, &host, "abc1", 5);
+    }
+    assert_eq!(reads, 1);
+}
+
+#[gpui_kit::test]
+fn checks_started_again_arent_followed_once_the_head_moves(cx: &mut TestAppContext) {
+    let failed = r#"{"total_count":1,"check_runs":[{"name":"macos","status":"completed","conclusion":"failure","html_url":"https://github.com/ada/engine/actions/runs/77/job/5"}]}"#;
+    let host = host();
+    host.set("/check-runs", failed.to_owned());
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    host.take();
+    view.update(cx, HostedView::rerun_failed_checks);
+    settle(cx);
+    // The read that follows is slow to come back.
+    let slow = host.hold_once("/commits/abc1/check-runs");
+    checks_reads(cx, &host, "abc1", 4);
+    // Meanwhile a push moves the head.
+    let moved = pull(1, "feature", "ada/engine", false)
+        .replace("abc1", "abc9")
+        .replace("2026-11-12T09:00:00Z", "2026-11-12T12:00:00Z");
+    host.set(
+        "/repos/ada/engine/pulls?",
+        format!("[{moved},{}]", pull(2, "other", "ada/engine", false)),
+    );
+    host.set("/pulls/1", moved);
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    drop(slow);
+    // The new head's checks are read as it shows, and no more: they
+    // weren't started again. Before, they were followed as if they had.
+    let mut reads = checks_reads(cx, &host, "abc9", 0);
+    for _ in 0..12 {
+        reads += checks_reads(cx, &host, "abc9", 5);
+    }
+    assert_eq!(reads, 1);
+}
+
+/// CI Runs with one failed run, shown; the host as the test sets it up.
+fn open_runs<'a>(
+    cx: &'a mut TestAppContext,
+    host: &std::sync::Arc<Host>,
+) -> (
+    gpui_kit::Entity<crate::runs_view::RunsView>,
+    &'a mut VisualTestContext,
+    tempfile::TempDir,
+) {
+    use super::open_screens::run;
+
+    host.set(
+        "/actions/runs?",
+        format!(
+            r#"{{"workflow_runs":[{},{}]}}"#,
+            run(10, "completed", r#""failure""#),
+            run(9, "completed", r#""success""#),
+        ),
+    );
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, host);
+    cx.update(|window, _| window.activate_window());
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+    host.take();
+    (view, cx, dir)
+}
+
+/// Reads of the runs list as `seconds` go by.
+fn runs_listed(cx: &mut VisualTestContext, host: &Host, seconds: u64) -> usize {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(seconds));
+    seen(cx, host)
+        .iter()
+        .filter(|asked| asked.starts_with("GET /actions/runs") && !asked.contains("/runs/"))
+        .count()
+}
+
+#[gpui_kit::test]
+fn a_run_started_again_waits_as_the_host_says_before_reading_again(cx: &mut TestAppContext) {
+    let host = super::open_screens::runs_host();
+    let (view, cx, _dir) = open_runs(cx, &host);
+    // The read as the host accepts it fails: reads wait a while now.
+    host.fail_once("/actions/runs");
+    view.update(cx, |view, cx| view.rerun(true, cx));
+    assert_eq!(runs_listed(cx, &host, 0), 1);
+    // Before, the first of the reads that follow came 4 seconds on all
+    // the same.
+    assert_eq!(runs_listed(cx, &host, 5), 0);
+    assert_eq!(runs_listed(cx, &host, 20), 0);
+}
+
+#[gpui_kit::test]
+fn a_run_started_again_isnt_read_over_a_read_on_its_way(cx: &mut TestAppContext) {
+    let host = super::open_screens::runs_host();
+    let (view, cx, _dir) = open_runs(cx, &host);
+    // The read as the host accepts it is slow to come back.
+    let slow = host.hold_once("/actions/runs");
+    view.update(cx, |view, cx| view.rerun(true, cx));
+    assert_eq!(runs_listed(cx, &host, 0), 1);
+    // Before, the read 4 seconds on started it again.
+    assert_eq!(runs_listed(cx, &host, 5), 0);
+    drop(slow);
+    settle(cx);
+    assert!(view.read_with(cx, |view, _| view.selected().is_some()));
+}
+
+/// What was sent to the host since the last look, rather than read
+/// from it.
+fn posted(cx: &mut VisualTestContext, host: &Host) -> Vec<String> {
+    seen(cx, host)
+        .into_iter()
+        .filter(|asked| !asked.starts_with("GET "))
+        .collect()
+}
+
+/// The repository [`open`] made, with `new.txt` staged and an identity
+/// to commit with; its Changes read again.
+fn stage_a_file(
+    workspace: &gpui_kit::Entity<crate::workspace::Workspace>,
+    cx: &mut VisualTestContext,
+    dir: &tempfile::TempDir,
+) -> std::path::PathBuf {
+    let local = dir.path().canonicalize().unwrap().join("engine");
+    super::git(&local, &["config", "user.name", "Ada Lovelace"]);
+    super::git(&local, &["config", "user.email", "ada@example.com"]);
+    super::git(&local, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(local.join("new.txt"), "new\n").unwrap();
+    super::git(&local, &["add", "new.txt"]);
+    let _ = workspace;
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+    local
+}
+
+/// The summaries of the commits on `local`'s branch, newest first.
+fn commits(local: &std::path::Path) -> Vec<String> {
+    super::git(local, &["log", "--format=%s"])
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Writes `summary` in the Changes commit box.
+fn write_commit_message(
+    workspace: &gpui_kit::Entity<crate::workspace::Workspace>,
+    cx: &mut VisualTestContext,
+    summary: &str,
+) {
+    let composer = workspace.read_with(cx, |w, cx| {
+        w.tabs[w.active]
+            .changes
+            .read(cx)
+            .composer()
+            .cloned()
+            .unwrap()
+    });
+    cx.update(|window, cx| {
+        composer.update(cx, |composer, cx| composer.set_message(summary, window, cx));
+    });
+    settle(cx);
+}
+
+#[gpui_kit::test]
+fn the_send_key_commits_once_pull_requests_is_left_by_keyboard(cx: &mut TestAppContext) {
+    let host = host();
+    let (workspace, view, cx, dir) = open(cx, &host);
+    let local = stage_a_file(&workspace, cx, &dir);
+    let composer = view.read_with(cx, |view, _| view.composer().cloned().unwrap());
+    cx.update(|window, cx| composer.update(cx, |input, cx| input.focus(window, cx)));
+    settle(cx);
+    cx.simulate_input("Looks good");
+    settle(cx);
+    cx.dispatch_action(commands::ShowChanges);
+    settle(cx);
+    // The keyboard is the window's again, not the hidden reply box's.
+    assert!(cx.update(|window, cx| { workspace.read(cx).focus.is_focused(window) }));
+    write_commit_message(&workspace, cx, "Add new");
+    host.take();
+    // Before, the key sent the comment from Changes, and didn't commit.
+    cx.simulate_keystrokes(SEND);
+    assert_eq!(posted(cx, &host), Vec::<String>::new());
+    assert_eq!(commits(&local), ["Add new", "Start"]);
+    assert_eq!(
+        composer.read_with(cx, |input, _| input.value().to_string()),
+        "Looks good"
+    );
+}
+
+#[gpui_kit::test]
+fn a_hidden_view_leaves_the_send_key_alone(cx: &mut TestAppContext) {
+    let host = host();
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    let composer = view.read_with(cx, |view, _| view.composer().cloned().unwrap());
+    cx.update(|window, cx| composer.update(cx, |input, cx| input.focus(window, cx)));
+    settle(cx);
+    cx.simulate_input("Looks good");
+    settle(cx);
+    // Hidden, with the keyboard still in its box.
+    view.update(cx, |view, cx| view.set_shown(false, cx));
+    host.take();
+    cx.simulate_keystrokes(SEND);
+    assert_eq!(posted(cx, &host), Vec::<String>::new());
+}
+
+/// The section the workspace shows.
+fn section(
+    workspace: &gpui_kit::Entity<crate::workspace::Workspace>,
+    cx: &mut VisualTestContext,
+) -> Section {
+    workspace.read_with(cx, |w, _| w.section())
+}
+
+/// Puts the keyboard in `input`, at the end of what it holds.
+fn focus<T: gpui_kit::Focusable + 'static>(
+    cx: &mut VisualTestContext,
+    input: &gpui_kit::Entity<T>,
+) {
+    cx.update(|window, cx| {
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    });
+    settle(cx);
+}
+
+#[gpui_kit::test]
+fn the_send_key_in_the_search_does_nothing(cx: &mut TestAppContext) {
+    let host = host();
+    let (workspace, view, cx, dir) = open(cx, &host);
+    let local = stage_a_file(&workspace, cx, &dir);
+    write_commit_message(&workspace, cx, "Add new");
+    let search = view.read_with(cx, |view, _| view.search_input().cloned().unwrap());
+    focus(cx, &search);
+    cx.simulate_input("other");
+    settle(cx);
+    host.take();
+    // Before, the key was Commit's: it left for Changes and committed.
+    cx.simulate_keystrokes(SEND);
+    assert_eq!(posted(cx, &host), Vec::<String>::new());
+    assert_eq!(section(&workspace, cx), Section::PullRequests);
+    assert_eq!(commits(&local), ["Start"]);
+}
+
+#[gpui_kit::test]
+fn the_send_key_saves_a_comment_being_edited(cx: &mut TestAppContext) {
+    let host = host();
+    host.set(
+        "/issues/1/comments",
+        r#"[{"id":7,"user":{"login":"ada"},"body":"Looks good","created_at":"2026-11-12T10:00:00Z"}]"#
+            .to_owned(),
+    );
+    host.answer_writes(
+        "/issues/comments/7",
+        r#"{"id":7,"user":{"login":"ada"},"body":"Looks good!","created_at":"2026-11-12T10:00:00Z"}"#
+            .to_owned(),
+    );
+    let (workspace, view, cx, _dir) = open(cx, &host);
+    view.update_in(cx, |view, window, cx| view.edit_comment("7", window, cx));
+    settle(cx);
+    cx.simulate_input("!");
+    settle(cx);
+    host.take();
+    cx.simulate_keystrokes(SEND);
+    assert_eq!(posted(cx, &host), ["POST /issues/comments/7"]);
+    assert_eq!(section(&workspace, cx), Section::PullRequests);
+    assert!(view.read_with(cx, |view, _| view.comment_edit().is_none()));
+}
+
+#[gpui_kit::test]
+fn the_send_key_saves_the_title_and_description_being_edited(cx: &mut TestAppContext) {
+    let host = host();
+    let (workspace, view, cx, _dir) = open(cx, &host);
+    for in_body in [false, true] {
+        view.update_in(cx, HostedView::start_edit);
+        settle(cx);
+        if in_body {
+            let body = view.read_with(cx, |view, _| view.editing().unwrap().body.clone());
+            focus(cx, &body);
+        }
+        cx.simulate_input(" again");
+        settle(cx);
+        host.take();
+        cx.simulate_keystrokes(SEND);
+        assert_eq!(
+            posted(cx, &host),
+            ["POST /issues/1"],
+            "in the body: {in_body}"
+        );
+        assert_eq!(section(&workspace, cx), Section::PullRequests);
+        assert!(view.read_with(cx, |view, _| view.editing().is_none()));
+    }
+}
+
+#[gpui_kit::test]
+fn the_send_key_in_the_merge_message_does_nothing(cx: &mut TestAppContext) {
+    let host = host();
+    let (workspace, view, cx, dir) = open(cx, &host);
+    let local = stage_a_file(&workspace, cx, &dir);
+    write_commit_message(&workspace, cx, "Add new");
+    view.update_in(cx, HostedView::toggle_merge_message);
+    settle(cx);
+    let (title, body) = view.read_with(cx, |view, _| {
+        let message = view.merge_message().unwrap();
+        (message.title.clone(), message.body.clone())
+    });
+    for in_body in [false, true] {
+        if in_body {
+            focus(cx, &body);
+        } else {
+            focus(cx, &title);
+        }
+        host.take();
+        // Neither merges, which wants its button pressed, nor commits.
+        cx.simulate_keystrokes(SEND);
+        assert_eq!(posted(cx, &host), Vec::<String>::new());
+        assert_eq!(section(&workspace, cx), Section::PullRequests);
+        assert_eq!(commits(&local), ["Start"]);
+        assert!(view.read_with(cx, |view, _| view.merge_message().is_some()));
+    }
+}
+
+#[gpui_kit::test]
+fn the_send_key_opens_the_pull_request_the_sheet_holds(cx: &mut TestAppContext) {
+    let host = host();
+    let created = pull(8, "feature/new", "ada/engine", false);
+    host.answer_writes("/repos/ada/engine/pulls", created.clone());
+    let (workspace, _view, cx, _dir) = open_on_a_pushed_branch(cx, &host);
+    cx.dispatch_action(commands::CreatePullRequest);
+    settle(cx);
+    let sheet = workspace
+        .read_with(cx, |w, _| w.create_pull_sheet().cloned())
+        .expect("the sheet opens");
+    let title = sheet.read_with(cx, |sheet, _| sheet.title_input().clone());
+    focus(cx, &title);
+    // Without a title Create can't be pressed, and neither does the key.
+    cx.update(|window, cx| title.update(cx, |input, cx| input.set_value("", window, cx)));
+    settle(cx);
+    assert!(!sheet.read_with(cx, crate::create_pull_sheet::CreatePullSheet::can_submit));
+    host.take();
+    cx.simulate_keystrokes(SEND);
+    assert_eq!(posted(cx, &host), Vec::<String>::new());
+    assert_eq!(section(&workspace, cx), Section::PullRequests);
+    assert!(workspace.read_with(cx, |w, _| w.create_pull_sheet().is_some()));
+    // With one, it opens the pull request, as Create does. Before, it
+    // was the app's Commit.
+    cx.simulate_input("New thing");
+    settle(cx);
+    assert!(sheet.read_with(cx, crate::create_pull_sheet::CreatePullSheet::can_submit));
+    cx.simulate_keystrokes(SEND);
+    let posted = posted(cx, &host);
+    assert!(posted.contains(&"POST /pulls".to_owned()), "{posted:?}");
+    assert_eq!(section(&workspace, cx), Section::PullRequests);
+}
+
+#[gpui_kit::test]
+fn the_send_key_opens_the_issue_the_sheet_holds(cx: &mut TestAppContext) {
+    let host = host();
+    host.answer_writes(
+        "/repos/ada/engine/issues",
+        r#"{"number":12,"title":"Crash","body":"","user":{"login":"ada"},"state":"open","labels":[],"created_at":"2026-11-12T10:00:00Z","updated_at":"2026-11-12T10:00:00Z","html_url":"https://github.com/ada/engine/issues/12"}"#
+            .to_owned(),
+    );
+    let (workspace, _view, cx, _dir) = open(cx, &host);
+    cx.dispatch_action(commands::NewIssue);
+    settle(cx);
+    let sheet = workspace
+        .read_with(cx, |w, _| w.new_issue_sheet().cloned())
+        .expect("the sheet opens");
+    let title = sheet.read_with(cx, |sheet, _| sheet.title_input().clone());
+    focus(cx, &title);
+    assert!(!sheet.read_with(cx, crate::new_issue_sheet::NewIssueSheet::can_submit));
+    host.take();
+    cx.simulate_keystrokes(SEND);
+    assert_eq!(posted(cx, &host), Vec::<String>::new());
+    assert_eq!(section(&workspace, cx), Section::Issues);
+    cx.simulate_input("Crash");
+    settle(cx);
+    cx.simulate_keystrokes(SEND);
+    assert_eq!(posted(cx, &host), ["POST /issues"]);
+    assert_eq!(section(&workspace, cx), Section::Issues);
+}
+
+#[gpui_kit::test]
+fn the_send_key_in_a_deployments_comment_does_nothing(cx: &mut TestAppContext) {
+    let host = super::open_screens::runs_host();
+    host.set(
+        "/actions/runs?",
+        r#"{"total_count":1,"workflow_runs":[
+  {"id":12,"name":"Deploy","display_title":"Ship 2.0","head_branch":"main","head_sha":"abc123",
+   "event":"push","status":"waiting","conclusion":null,"created_at":"2026-12-02T09:00:00Z",
+   "html_url":"https://github.com/ada/engine/actions/runs/12","actor":{"login":"grace"}}]}"#
+            .to_owned(),
+    );
+    host.set(
+        "/pending_deployments",
+        r#"[{"environment":{"id":161171787,"name":"production"},"wait_timer":0,
+  "current_user_can_approve":true,"reviewers":[{"type":"Team","reviewer":{"name":"Ops","slug":"ops"}}]}]"#
+            .to_owned(),
+    );
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    let local = stage_a_file(&workspace, cx, &dir);
+    write_commit_message(&workspace, cx, "Add new");
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+    let comment = view.read_with(cx, |view, _| view.approval_comment().cloned().unwrap());
+    focus(cx, &comment);
+    cx.simulate_input("Ship it");
+    settle(cx);
+    host.take();
+    // Before, the key was Commit's: it left for Changes and committed.
+    cx.simulate_keystrokes(SEND);
+    assert_eq!(posted(cx, &host), Vec::<String>::new());
+    assert_eq!(section(&workspace, cx), Section::Runs);
+    assert_eq!(commits(&local), ["Start"]);
 }

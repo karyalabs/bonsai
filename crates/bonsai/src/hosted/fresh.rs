@@ -69,9 +69,8 @@ impl HostedView {
     /// events were read again only once the list said it had changed,
     /// which the list isn't asked after each thing done.
     pub(super) fn reread_events(&mut self, number: u64, cx: &mut Context<Self>) {
-        if let Some((read_for, _)) = self.events.get_mut(&number) {
-            read_for.clear();
-        }
+        // A new stamp: an answer to an ask before this one is left.
+        *self.events_rereads.entry(number).or_default() += 1;
         cx.notify();
     }
 

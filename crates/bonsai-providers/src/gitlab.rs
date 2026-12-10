@@ -1022,6 +1022,8 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     return Err(error);
                 }
             }
+            // The line comments are published by now: a failure from here
+            // on says so, so they aren't sent again.
             match verdict {
                 Some(Verdict::RequestChanges) => Ok(()),
                 Some(Verdict::Approve) => self.approve(token, full_name, number, body).await,
@@ -1031,6 +1033,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     .await
                     .map(|_| ()),
             }
+            .map_err(|error| Error::after_sending(comments.len(), error))
         })
     }
 

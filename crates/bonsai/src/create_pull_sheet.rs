@@ -1136,6 +1136,12 @@ impl CreatePullSheet {
         input.read(cx).value().trim().to_owned()
     }
 
+    /// The title's box.
+    #[must_use]
+    pub fn title_input(&self) -> &Entity<InputState> {
+        &self.title
+    }
+
     #[must_use]
     pub fn can_submit(&self, cx: &gpui_kit::App) -> bool {
         let base = Self::value(&self.base, cx);
@@ -1215,6 +1221,14 @@ impl CreatePullSheet {
         let body = self.body.clone();
         attach::finish_in(&body, &finished.placeholder, with, window, cx);
         cx.notify();
+    }
+
+    /// ⌘Enter in the sheet's boxes opens the pull request, as its button
+    /// does when it can be pressed; it never reaches the app's Commit.
+    fn on_send_key(&mut self, _: &crate::commands::Commit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.can_submit(cx) {
+            self.submit(cx);
+        }
     }
 
     /// Pushes the branch when the remote lacks commits, then creates the
@@ -1574,6 +1588,7 @@ impl CreatePullSheet {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .on_action(cx.listener(Self::on_send_key))
             .child(dialog_title("create-pull.title", cx).child("New Pull Request"))
             .child(dialog_description("create-pull.description", cx).child(description))
             .child(

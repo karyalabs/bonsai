@@ -244,6 +244,14 @@ impl NewIssueSheet {
         cx.notify();
     }
 
+    /// ⌘Enter in the sheet's boxes opens the issue, as Create Issue does
+    /// when it can be pressed; it never reaches the app's Commit.
+    fn on_send_key(&mut self, _: &crate::commands::Commit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.can_submit(cx) {
+            self.submit(cx);
+        }
+    }
+
     pub fn submit(&mut self, cx: &mut Context<Self>) {
         if !self.can_submit(cx) {
             return;
@@ -325,6 +333,7 @@ impl Render for NewIssueSheet {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .on_action(cx.listener(Self::on_send_key))
             .child(dialog_title("new-issue.title", cx).child("New Issue"))
             .child(
                 dialog_description("new-issue.description", cx)
