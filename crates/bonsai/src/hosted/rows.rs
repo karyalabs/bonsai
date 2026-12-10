@@ -134,31 +134,40 @@ impl<K: PartialEq> Rows<K> {
     /// still listed. Rows that came or went, between those that are the
     /// same things at the start and at the end, are replaced; of the
     /// rest, those with another stamp are measured again and keep their
-    /// place. Scrolled down to its last row, though, the list stays there.
+    /// place.
     pub(crate) fn show<R>(&self, key: K, rows: &[Row<R>]) -> ListState {
-        self.show_covered(key, rows, false)
+        self.show_rows(key, rows, None)
     }
 
     /// [`show`](Self::show), with whether something is drawn over the
     /// list and takes from its height: a line saying why something
-    /// failed. A list scrolled down to its last row keeps that row's
-    /// bottom at the pane's bottom as rows change or that comes and goes,
-    /// so the box just written in and its buttons don't slip out of view.
+    /// failed. Scrolled down to its last row, the list keeps that row's
+    /// bottom at the pane's bottom as that line comes and goes, and as
+    /// rows grow or shrink with none coming or going: the box just
+    /// written in, and its buttons, stay in view.
     pub(crate) fn show_covered<R>(&self, key: K, rows: &[Row<R>], covered: bool) -> ListState {
+        self.show_rows(key, rows, Some(covered))
+    }
+
+    fn show_rows<R>(&self, key: K, rows: &[Row<R>], covered: Option<bool>) -> ListState {
         // Where the list was, before anything changes how it measures.
-        let at_end = self.at_end();
-        let cover_changed = self.covered.replace(covered) != covered;
+        let at_end = covered.is_some() && self.at_end();
+        let cover_changed = covered.is_some_and(|covered| self.covered.replace(covered) != covered);
         let mut shown = self.shown.borrow_mut();
         let marks = || rows.iter().map(|row| row.mark.clone()).collect::<Vec<_>>();
         match &mut *shown {
             Some((old_key, old)) if *old_key == key => {
                 let new = marks();
                 let changed = *old != new || new.iter().any(|mark| mark.restless);
+                // Rows that come or go (comments read, Load More) are
+                // shown from where the pane is, not skipped past.
+                let same =
+                    old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| a.id == b.id);
                 if changed {
                     self.update(old, &new);
                     *old = new;
                 }
-                if at_end && (changed || cover_changed) {
+                if at_end && (cover_changed || (changed && same)) {
                     self.state.scroll_to_end();
                 }
             }
