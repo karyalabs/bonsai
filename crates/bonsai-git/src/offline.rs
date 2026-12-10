@@ -122,18 +122,26 @@ pub enum OfflineScope {
 }
 
 impl OfflinePlan {
-    /// What `readiness` says the current branch is missing, fetching first.
+    /// What `readiness` says the current branch is missing, fetching first
+    /// unless a fetch just ran.
     #[must_use]
     pub fn needed(readiness: &OfflineReadiness) -> Self {
+        let fetched_just_now = readiness.last_fetch.is_some_and(|at| {
+            SystemTime::now()
+                .duration_since(at)
+                .is_ok_and(|ago| ago < JUST_FETCHED)
+        });
+        let servers = !readiness.remotes.is_empty();
         Self {
-            fetch: !readiness.remotes.is_empty(),
+            fetch: servers && !fetched_just_now,
             full_history: readiness.shallow,
             files: readiness
                 .files
                 .as_ref()
                 .filter(|files| files.branch > 0 || !files.complete)
                 .map(|_| OfflineScope::Branch),
-            lfs: readiness.lfs.as_ref().is_some_and(OfflineLfs::needed),
+            // Git LFS downloads from a remote.
+            lfs: servers && readiness.lfs.as_ref().is_some_and(OfflineLfs::needed),
             submodules: !readiness.submodules.is_empty(),
         }
     }
@@ -143,6 +151,13 @@ impl OfflinePlan {
         *self == Self::default()
     }
 }
+
+/// How long after a fetch it isn't worth fetching again.
+const JUST_FETCHED: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Git that keeps a partial clone from downloading while it reads:
+/// `GIT_NO_LAZY_FETCH` arrived in 2.45.
+const NO_LAZY_FETCH_SINCE: crate::GitVersion = crate::GitVersion::new(2, 45, 0);
 
 /// A step of [`Repository::prepare_offline`] that failed, while the rest
 /// went on.
@@ -274,9 +289,13 @@ impl Repository {
         if remotes.is_empty() {
             return Ok(());
         }
-        let mut args: Vec<OsString> = ["fetch", "--progress", "--multiple", "--"]
-            .map(OsString::from)
-            .to_vec();
+        // With several, Git doesn't pass --progress on to each remote's
+        // fetch; with one, it reports progress.
+        let mut args: Vec<OsString> = vec!["fetch".into(), "--progress".into()];
+        if remotes.len() > 1 {
+            args.push("--multiple".into());
+        }
+        args.push("--".into());
         args.extend(remotes.iter().map(OsString::from));
         self.network(args, progress, cancel)
     }
@@ -358,13 +377,19 @@ impl Repository {
         let Some(head) = revisions.first() else {
             return Ok(None);
         };
-        let Some(mut wanted) = self.lfs_listed(head)? else {
+        // Older Git would download the files that point to LFS files to
+        // list them, and hang without a connection.
+        if self.git().version() < NO_LAZY_FETCH_SINCE && !self.promisor_remotes()?.is_empty() {
+            return Ok(self.has_lfs_attributes().then_some(OfflineLfs::Unknown));
+        }
+        let Some(listed) = self.lfs_listed(head)? else {
             return Ok(self.has_lfs_attributes().then_some(OfflineLfs::Unknown));
         };
+        let placeholders = self.lfs_placeholders(&listed)?.len();
+        let mut wanted: Vec<String> = listed.into_iter().map(|(oid, _)| oid).collect();
         for revision in &revisions[1..] {
             match self.lfs_listed(revision)? {
-                // Only the checked-out files can be placeholders.
-                Some(more) => wanted.extend(more.into_iter().map(|(oid, _)| (oid, false))),
+                Some(more) => wanted.extend(more.into_iter().map(|(oid, _)| oid)),
                 None => return Ok(Some(OfflineLfs::Unknown)),
             }
         }
@@ -374,35 +399,25 @@ impl Repository {
                 placeholders: 0,
             }));
         }
-        // Placeholders only count where Git LFS fills them in: without
-        // its filters, a filled-in file would show as changed.
-        let filters = self
-            .read_ok(&["config", "--get", "filter.lfs.smudge"])?
-            .is_some();
         let mut seen = HashSet::new();
-        let mut files = 0;
-        let mut placeholders = 0;
-        for (oid, placeholder) in wanted {
-            if placeholder && filters {
-                placeholders += 1;
-            }
-            if seen.insert(oid.clone()) && !crate::lfs::object_path(&media, &oid).is_file() {
-                files += 1;
-            }
-        }
+        let files = wanted
+            .into_iter()
+            .filter(|oid| {
+                seen.insert(oid.clone()) && !crate::lfs::object_path(&media, oid).is_file()
+            })
+            .count();
         Ok(Some(OfflineLfs::Missing {
             files,
             placeholders,
         }))
     }
 
-    /// The LFS files at `revision`, with whether each is a placeholder in
-    /// the work tree (meaningful for `HEAD` only). `None` when Git LFS
-    /// couldn't read them without downloading.
-    fn lfs_listed(&self, revision: &str) -> Result<Option<Vec<(String, bool)>>> {
+    /// The LFS files at `revision`, by object and path. `None` when Git
+    /// LFS couldn't read them without downloading.
+    fn lfs_listed(&self, revision: &str) -> Result<Option<Vec<(String, String)>>> {
         let git = self.git();
-        // GIT_NO_LAZY_FETCH (Git 2.45+) keeps a partial clone from
-        // downloading the files that point to LFS files; it fails instead.
+        // GIT_NO_LAZY_FETCH keeps a partial clone from downloading the
+        // files that point to LFS files; it fails instead.
         let output = git.run_unchecked(
             &git.command(["lfs", "ls-files", "--long", revision])
                 .env("GIT_NO_LAZY_FETCH", "1")
@@ -418,42 +433,60 @@ impl Repository {
                 .filter_map(|line| {
                     let mut parts = line.splitn(3, ' ');
                     let oid = parts.next()?;
-                    let marker = parts.next()?;
+                    let _marker = parts.next()?;
+                    let path = parts.next()?;
                     (oid.len() == 64 && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                        .then(|| (oid.to_owned(), marker == "-"))
+                        .then(|| (oid.to_owned(), path.to_owned()))
                 })
                 .collect(),
         ))
     }
 
-    /// Whether files use Git LFS by their attributes, read without it.
+    /// Which of the checked-out `listed` files are still placeholders
+    /// (pointer files) that Git LFS would fill in: only where its filters
+    /// are set up, since without them a filled-in file shows as changed.
+    /// A file deleted, edited, or outside a sparse checkout isn't one.
+    fn lfs_placeholders(&self, listed: &[(String, String)]) -> Result<Vec<String>> {
+        if self
+            .read_ok(&["config", "--get", "filter.lfs.smudge"])?
+            .is_none()
+        {
+            return Ok(Vec::new());
+        }
+        Ok(listed
+            .iter()
+            .filter(|(_, path)| is_lfs_pointer(&self.root().join(path)))
+            .map(|(_, path)| path.clone())
+            .collect())
+    }
+
+    /// Whether files use Git LFS by their attributes, read from the work
+    /// tree without Git LFS and without downloading.
     fn has_lfs_attributes(&self) -> bool {
         let git = self.git();
-        let in_tree = git
+        let listed = git
             .run_unchecked(
                 &git.command([
-                    "grep",
-                    "--cached",
-                    "-q",
-                    "-I",
-                    "-F",
-                    "filter=lfs",
+                    "ls-files",
+                    "-z",
                     "--",
                     ".gitattributes",
                     ":(glob)**/.gitattributes",
                 ])
-                .env("GIT_NO_LAZY_FETCH", "1")
                 .cwd(self.root()),
             )
-            .is_ok_and(|output| output.status.success());
-        in_tree
-            || std::fs::read_to_string(self.common_dir().join("info/attributes"))
-                .is_ok_and(|text| text.contains("filter=lfs"))
+            .map_or_default(|output| output.stdout_lossy());
+        listed
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(|path| self.root().join(path))
+            .chain([self.common_dir().join("info/attributes")])
+            .any(|path| std::fs::read_to_string(path).is_ok_and(|text| text.contains("filter=lfs")))
     }
 
     /// Downloads the LFS files of the current branch and its upstream
-    /// from the remote the history comes from, then fills in checked-out
-    /// placeholders where Git LFS's filters are set up.
+    /// from the remote the history comes from, then fills in the
+    /// checked-out placeholders, and only those.
     fn download_lfs(&self, progress: Option<Progress>, cancel: Option<CancelToken>) -> Result<()> {
         self.require_lfs()?;
         let remote = self.history_remote()?;
@@ -467,18 +500,23 @@ impl Repository {
             progress,
             cancel.clone(),
         );
-        git.run(&command)?;
-        if self
-            .read_ok(&["config", "--get", "filter.lfs.smudge"])?
-            .is_some()
-        {
-            let mut checkout = git.command(["lfs", "checkout"]).cwd(self.root());
+        // What did arrive still fills in placeholders.
+        let fetched = git.run(&command);
+        if matches!(fetched, Err(Error::Cancelled)) {
+            return fetched.map(|_| ());
+        }
+        let listed = self.lfs_listed("HEAD")?.unwrap_or_default();
+        let placeholders = self.lfs_placeholders(&listed)?;
+        if !placeholders.is_empty() {
+            let mut args: Vec<OsString> = vec!["lfs".into(), "checkout".into(), "--".into()];
+            args.extend(placeholders.into_iter().map(OsString::from));
+            let mut checkout = git.command(args).cwd(self.root());
             if let Some(cancel) = cancel {
                 checkout = checkout.cancel(cancel);
             }
             git.run(&checkout)?;
         }
-        Ok(())
+        fetched.map(|_| ())
     }
 
     /// Submodules not cloned yet, at any depth.
@@ -491,10 +529,65 @@ impl Repository {
             &git.command(["submodule", "status", "--recursive"])
                 .cwd(self.root()),
         )?;
+        let optional = self.optional_submodules()?;
         Ok(parse_submodule_status(&output.stdout_lossy())
             .into_iter()
-            .filter(|(_, _, _, state)| *state == SubmoduleState::NotInitialized)
+            .filter(|(path, _, _, state)| {
+                *state == SubmoduleState::NotInitialized && !optional.contains(path)
+            })
             .map(|(path, ..)| path)
+            .collect())
+    }
+
+    /// Submodules left out on purpose: `update = none` in `.gitmodules`
+    /// or here, or `active = false` here.
+    fn optional_submodules(&self) -> Result<HashSet<PathBuf>> {
+        let git = self.git();
+        let read = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .run_unchecked(&git.command(args).cwd(self.root()))?
+                .stdout_lossy())
+        };
+        let modules = read(&[
+            "config",
+            "-f",
+            ".gitmodules",
+            "--get-regexp",
+            r"^submodule\..*\.(path|update)$",
+        ])?;
+        let local = read(&[
+            "config",
+            "--get-regexp",
+            r"^submodule\..*\.(update|active)$",
+        ])?;
+        let mut paths = std::collections::HashMap::new();
+        let mut skipped = HashSet::new();
+        for line in modules.lines().chain(local.lines()) {
+            let Some((key, value)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some((name, field)) = key
+                .strip_prefix("submodule.")
+                .and_then(|rest| rest.rsplit_once('.'))
+            else {
+                continue;
+            };
+            match field {
+                "path" => {
+                    paths.insert(name.to_owned(), PathBuf::from(value));
+                }
+                "update" if value == "none" => {
+                    skipped.insert(name.to_owned());
+                }
+                "active" if value == "false" => {
+                    skipped.insert(name.to_owned());
+                }
+                _ => {}
+            }
+        }
+        Ok(skipped
+            .into_iter()
+            .filter_map(|name| paths.remove(&name))
             .collect())
     }
 
@@ -513,6 +606,7 @@ impl Repository {
                 .iter()
                 .any(|other| other != *path && path.starts_with(other))
         });
+        let mut failed = Vec::new();
         for path in top {
             let (dir, inner) = self.submodule_parent(path);
             let mut args: Vec<OsString> = [
@@ -532,9 +626,20 @@ impl Repository {
                 progress.clone(),
                 cancel.clone(),
             );
-            git.run(&command)?;
+            match git.run(&command) {
+                Ok(_) => {}
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => failed.push(format!("{}: {error}", path.display())),
+            }
         }
-        Ok(())
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Refused(format!(
+                "Some submodules couldn't be cloned.\n{}",
+                failed.join("\n")
+            )))
+        }
     }
 
     /// The cloned repository that holds the submodule at `path`, and the
@@ -559,4 +664,19 @@ impl Repository {
             rest = rest.strip_prefix(&prefix).map_or_default(Path::to_path_buf);
         }
     }
+}
+
+/// Whether `path` is a Git LFS pointer file rather than the file itself.
+fn is_lfs_pointer(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 1024 {
+        return false;
+    }
+    let mut start = [0; 24];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .is_ok_and(|()| start.starts_with(b"version https://git-lfs"))
 }

@@ -207,6 +207,36 @@ impl RepositoryModel {
         }
     }
 
+    /// Cancels the operation named `name`: stops it if it's running,
+    /// takes it off the queue if it's waiting, and leaves any other
+    /// operation alone.
+    pub fn cancel_named(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.as_ref() == name)
+        {
+            self.cancel_running();
+            return;
+        }
+        let Some(index) = self
+            .queue
+            .iter()
+            .position(|operation| operation.name.as_ref() == name)
+        else {
+            return;
+        };
+        if let Some(operation) = self.queue.remove(index) {
+            cx.emit(RepositoryEvent::OperationFinished {
+                name: operation.name,
+                error: Some(bonsai_git::Error::Cancelled.to_string().into()),
+                quiet: operation.quiet,
+                undo: UndoNote::None,
+            });
+            cx.notify();
+        }
+    }
+
     #[must_use]
     pub fn queued(&self) -> usize {
         self.queue.len()

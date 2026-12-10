@@ -111,8 +111,17 @@ impl OfflineDialog {
         cx.notify();
     }
 
+    /// Whether the download is running or waiting its turn.
     fn running(&self, cx: &Context<Self>) -> bool {
         self.model.read(cx).is_pending(PREPARE_OFFLINE)
+    }
+
+    /// Whether the download is the operation running now, not waiting.
+    fn started(&self, cx: &Context<Self>) -> bool {
+        self.model
+            .read(cx)
+            .running()
+            .is_some_and(|running| running.as_ref() == PREPARE_OFFLINE)
     }
 
     /// Checks again what's missing.
@@ -134,12 +143,26 @@ impl OfflineDialog {
                 }
                 this.read_cancel = None;
                 if let Ok(readiness) = &result {
-                    // Keep the person's choice of everyone's file versions.
-                    let all = this.plan.files == Some(OfflineScope::All);
-                    this.plan = OfflinePlan::needed(readiness);
-                    if all && readiness.files.as_ref().is_some_and(|files| files.all > 0) {
-                        this.plan.files = Some(OfflineScope::All);
+                    let before = this.plan;
+                    let checked_before = this.readiness().is_some();
+                    let mut plan = OfflinePlan::needed(readiness);
+                    // Keep what the person unticked, and their choice of
+                    // every branch's file versions.
+                    if checked_before {
+                        plan.fetch &= before.fetch;
+                        plan.full_history &= before.full_history;
+                        plan.lfs &= before.lfs;
+                        plan.submodules &= before.submodules;
+                        if before.files.is_none() {
+                            plan.files = None;
+                        }
                     }
+                    if before.files == Some(OfflineScope::All)
+                        && readiness.files.as_ref().is_some_and(|files| files.all > 0)
+                    {
+                        plan.files = Some(OfflineScope::All);
+                    }
+                    this.plan = plan;
                 }
                 this.readiness = Some(result.map_err(|error| error.to_string().into()));
                 cx.notify();
@@ -183,25 +206,29 @@ impl OfflineDialog {
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if self.running(cx) {
-            self.model.update(cx, |model, _| model.cancel_running());
+            self.model
+                .update(cx, |model, cx| model.cancel_named(PREPARE_OFFLINE, cx));
         }
     }
 }
 
 /// What a row says about the file versions a partial clone left behind.
 fn files_detail(files: &OfflineFiles) -> String {
+    if !files.complete && files.branch == 0 {
+        return "This is a partial clone. More file versions may be missing once older history arrives.".to_owned();
+    }
     let at_least = if files.complete { "" } else { "at least " };
-    if files.branch == 0 && files.complete {
+    if files.branch == 0 {
         if files.all == 0 {
             return "Every file version is here.".to_owned();
         }
         return format!(
-            "This branch has every file version. Other branches leave {at_least}{} on the server.",
-            plural(files.all, "version", "versions")
+            "This branch has every file version. Other branches and older work leave {} on the server.",
+            plural(files.all, "file version", "file versions")
         );
     }
     format!(
-        "This is a partial clone. This branch and its upstream leave {at_least}{} on the server, {} in all.",
+        "This is a partial clone. This branch and its upstream leave {at_least}{} on the server, {at_least}{} across everything kept here.",
         plural(files.branch, "file version", "file versions"),
         files.all
     )
@@ -213,6 +240,8 @@ impl Render for OfflineDialog {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let running = self.running(cx);
+        // Shown counts are from before the last download until this ends.
+        let checking = self.read_cancel.is_some() && self.readiness.is_some();
         let muted = c.muted_foreground;
         let row = |id: &'static str,
                    checkbox: Option<Checkbox>,
@@ -261,11 +290,16 @@ impl Render for OfflineDialog {
                 let plan = self.plan;
                 let mut rows = Vec::new();
                 // New commits.
-                let fetched = readiness
-                    .last_fetch
-                    .map_or("Never fetched here".to_owned(), |at| {
-                        format!("Last fetched {}", ago(at))
-                    });
+                let fetched = readiness.last_fetch.map_or_else(
+                    || format!("Never fetched. Remotes: {}.", readiness.remotes.join(", ")),
+                    |at| {
+                        format!(
+                            "Last fetched {} from {}.",
+                            ago(at),
+                            readiness.remotes.join(", ")
+                        )
+                    },
+                );
                 rows.push(if readiness.remotes.is_empty() {
                     row(
                         "offline.fetch",
@@ -288,7 +322,7 @@ impl Render for OfflineDialog {
                                 })),
                         ),
                         "New commits",
-                        format!("{fetched}, from {}.", readiness.remotes.join(", ")),
+                        fetched,
                         false,
                     )
                 });
@@ -352,7 +386,7 @@ impl Render for OfflineDialog {
                                         Checkbox::new("offline.files.all")
                                             .checked(plan.files == Some(OfflineScope::All))
                                             .disabled(running)
-                                            .aria_label("Every branch's too")
+                                            .aria_label("Include every branch")
                                             .on_change(cx.listener(
                                                 |this, checked: &bool, _, cx| {
                                                     this.plan.files = Some(if *checked {
@@ -364,7 +398,7 @@ impl Render for OfflineDialog {
                                                 },
                                             )),
                                     )
-                                    .child("Every branch's too"),
+                                    .child("Include every branch"),
                             )
                         }),
                     );
@@ -373,34 +407,42 @@ impl Render for OfflineDialog {
                 if let Some(lfs) = &readiness.lfs {
                     let detail = match lfs {
                         OfflineLfs::NotInstalled => {
-                            "Some files are kept with Git LFS, which isn't installed. Install it with brew install git-lfs.".to_owned()
+                            "Some files are kept with Git LFS, which isn't installed. Install it with “brew install git-lfs”, then check again.".to_owned()
                         }
                         OfflineLfs::Unknown => {
-                            "Git LFS can count its files once the file versions are downloaded.".to_owned()
+                            "Git LFS files can be counted once file versions are downloaded.".to_owned()
                         }
                         OfflineLfs::Missing {
                             files: 0,
                             placeholders: 0,
-                        } => "All of this branch's are here.".to_owned(),
+                        } => "All of this branch's large files are here.".to_owned(),
                         OfflineLfs::Missing {
                             files,
                             placeholders,
                         } => {
-                            let mut text = format!(
-                                "{} here for this branch and its upstream.",
-                                plural(*files, "file isn't", "files aren't")
-                            );
+                            let mut text = if *files == 0 {
+                                String::new()
+                            } else {
+                                format!(
+                                    "{} downloaded for this branch and its upstream.",
+                                    plural(*files, "file isn't", "files aren't")
+                                )
+                            };
                             if *placeholders > 0 {
+                                if !text.is_empty() {
+                                    text.push(' ');
+                                }
                                 let _ = write!(
                                     text,
-                                    " {} only placeholders until then.",
+                                    "{} placeholders; downloading fills them in.",
                                     plural(*placeholders, "checked-out file is", "checked-out files are")
                                 );
                             }
                             text
                         }
                     };
-                    let needed = lfs.needed();
+                    // Git LFS downloads from a remote.
+                    let needed = lfs.needed() && !readiness.remotes.is_empty();
                     rows.push(row(
                         "offline.lfs",
                         needed.then(|| {
@@ -450,7 +492,14 @@ impl Render for OfflineDialog {
                         false,
                     ));
                 }
-                let summary = if readiness.ready() {
+                let lfs_uninstalled = matches!(readiness.lfs, Some(OfflineLfs::NotInstalled));
+                let summary = if checking {
+                    "Checking again…"
+                } else if readiness.ready() && lfs_uninstalled {
+                    "Everything this branch needs from the server is here, but Git LFS needs installing to read its large files."
+                } else if readiness.ready() && !plan.fetch {
+                    "Everything this branch needs is on this Mac."
+                } else if readiness.ready() {
                     "Everything this branch needs is on this Mac. Fetch before you go to get the latest commits."
                 } else {
                     "Some of what this branch needs is still on the server."
@@ -468,17 +517,31 @@ impl Render for OfflineDialog {
             }
         };
         let progress = running.then(|| {
+            if !self.started(cx) {
+                let waiting = self
+                    .model
+                    .read(cx)
+                    .running()
+                    .map_or("Waiting…".to_owned(), |other| {
+                        format!("Waiting for {other} to finish…")
+                    });
+                return Progress::new("offline.progress").value(0.).label(waiting);
+            }
             let progress = self.model.read(cx).progress();
-            let (value, label) = progress.as_ref().map_or((0., "Waiting…".to_owned()), |p| {
+            let (value, label) = progress.as_ref().map_or((0., "Starting…".to_owned()), |p| {
                 let label = match (p.done, p.total) {
                     (Some(done), Some(total)) => format!("{} {done} of {total}", p.phase),
                     _ => p.phase.clone(),
                 };
-                (f64::from(p.overall().unwrap_or(0.)) * 100., label)
+                let fraction = p
+                    .overall()
+                    .or_else(|| p.percent.map(|percent| f32::from(percent) / 100.))
+                    .unwrap_or(0.);
+                (f64::from(fraction) * 100., label)
             });
             Progress::new("offline.progress").value(value).label(label)
         });
-        let can_download = !self.plan.is_empty() && self.readiness().is_some();
+        let can_download = !self.plan.is_empty() && self.readiness().is_some() && !checking;
         div()
             .flex()
             .flex_col()

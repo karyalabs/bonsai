@@ -8283,7 +8283,7 @@ fn gets_a_shallow_clone_ready_to_work_offline(cx: &mut TestAppContext) {
         let plan = dialog.plan();
         assert!(plan.fetch && plan.full_history, "{plan:?}");
     });
-    dialog.update(cx, |dialog, cx| dialog.download(cx));
+    dialog.update(cx, super::OfflineDialog::download);
     cx.run_until_parked();
     dialog.read_with(cx, |dialog, _| {
         let readiness = dialog.readiness().unwrap();

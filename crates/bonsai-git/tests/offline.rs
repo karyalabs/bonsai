@@ -360,3 +360,85 @@ fn a_partial_shallow_clone_counts_only_a_start() {
     assert_eq!(readiness.files.as_ref().unwrap().branch, 0);
     assert!(readiness.ready());
 }
+
+#[test]
+fn fills_in_lfs_placeholders_and_leaves_deleted_files_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    let server = Repository::init(&git(), &origin, Some("main")).unwrap();
+    if server.lfs_version().is_none() {
+        eprintln!("Git LFS isn't installed; skipping");
+        return;
+    }
+    server.lfs_track("*.psd").unwrap();
+    commit(&origin, "cover.psd", "front cover");
+    commit(&origin, "back.psd", "back cover");
+
+    let repository = clone(dir.path(), &origin, &[], "clone");
+    let root = repository.root().to_path_buf();
+    // Git LFS set up after the clone, as when it's installed later: the
+    // files are placeholders until downloaded.
+    run(&root, &["lfs", "install", "--local"]);
+    std::fs::remove_file(root.join("back.psd")).unwrap();
+    let readiness = repository.offline_readiness(None).unwrap();
+    assert_eq!(
+        readiness.lfs,
+        Some(OfflineLfs::Missing {
+            files: 2,
+            placeholders: 1
+        }),
+        "{readiness:?}"
+    );
+    let plan = OfflinePlan {
+        lfs: true,
+        ..OfflinePlan::default()
+    };
+    assert_eq!(
+        repository.prepare_offline(plan, None, None).unwrap().len(),
+        0
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("cover.psd")).unwrap(),
+        "front cover"
+    );
+    assert!(!root.join("back.psd").exists());
+    assert_eq!(
+        repository.offline_readiness(None).unwrap().lfs,
+        Some(OfflineLfs::Missing {
+            files: 0,
+            placeholders: 0
+        })
+    );
+}
+
+#[test]
+fn leaves_out_submodules_meant_to_stay_uncloned() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = origin(dir.path());
+    let app = dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    run(&app, &["init", "-q", "-b", "main"]);
+    let url = format!("file://{}", library.display());
+    run(&app, &["submodule", "add", "-q", &url, "docs"]);
+    run(&app, &["submodule", "add", "-q", &url, "vendor"]);
+    run(
+        &app,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.docs.update",
+            "none",
+        ],
+    );
+    run(&app, &["add", "."]);
+    run(&app, &["commit", "-qm", "Add both"]);
+    let repository = clone(dir.path(), &app, &[], "clone");
+    run(
+        repository.root(),
+        &["config", "submodule.vendor.active", "false"],
+    );
+    let readiness = repository.offline_readiness(None).unwrap();
+    assert_eq!(readiness.submodules, [] as [PathBuf; 0]);
+}
