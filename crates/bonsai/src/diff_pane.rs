@@ -3007,7 +3007,7 @@ impl DiffPane {
             .map_or((details.message.as_str(), ""), |(s, b)| (s, b.trim()));
         let (prose, mut trailers) = split_trailers(body);
         // Co-authors are named in the byline already.
-        trailers.retain(|(key, _)| !key.eq_ignore_ascii_case("co-authored-by"));
+        trailers.retain(|trailer| !trailer.key.eq_ignore_ascii_case("co-authored-by"));
         let short = |oid: &bonsai_git::Oid| oid.as_str().chars().take(7).collect::<String>();
         let dark = theme.mode == crate::ui::theme::ThemeMode::Dark;
         let full_hash = details.oid.as_str().to_owned();
@@ -3233,8 +3233,8 @@ impl DiffPane {
                         .flex_col()
                         .gap(px(2.))
                         .text_xs()
-                        .children(trailers.iter().enumerate().map(|(index, (key, value))| {
-                            let search = format!("{key}: {value}");
+                        .children(trailers.iter().enumerate().map(|(index, trailer)| {
+                            let search = format!("message:{}", trailer.search);
                             div()
                                 .id(("diff.commit.trailer", index))
                                 .flex()
@@ -3256,9 +3256,9 @@ impl DiffPane {
                                         .flex_shrink_0()
                                         .truncate()
                                         .text_color(c.muted_foreground)
-                                        .child(key.clone()),
+                                        .child(trailer.key.clone()),
                                 )
-                                .child(div().flex_1().min_w_0().child(value.clone()))
+                                .child(div().flex_1().min_w_0().child(trailer.value.clone()))
                         })),
                 )
             })
@@ -5359,35 +5359,51 @@ pub fn line_link(
     Some(web.file_lines(&revision, range.path(), Some(lines)))
 }
 
+/// A trailer as commit details show it, and the text that finds the
+/// commits that have it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trailer {
+    pub key: String,
+    pub value: String,
+    pub search: String,
+}
+
 /// A commit description split into its prose and the trailers that end
 /// it (`Reviewed-by: …`), as (key, value). Trailers count only as a last
 /// paragraph of nothing else; as Git reads them, a line starting with
 /// whitespace continues the one before, and `cherry-pick -x`'s
 /// `(cherry picked from commit …)` line belongs.
 #[must_use]
-pub fn split_trailers(body: &str) -> (&str, Vec<(String, String)>) {
+pub fn split_trailers(body: &str) -> (&str, Vec<Trailer>) {
     let body = body.trim_end();
     let lines: Vec<&str> = body.lines().collect();
     let belongs = |line: &&str| {
         crate::composer::is_trailer(line)
-            || line.starts_with([' ', '\t'])
+            || (line.starts_with([' ', '\t']) && !line.trim().is_empty())
             || line.starts_with("(cherry picked from commit ")
     };
     let count = lines.iter().rev().take_while(|line| belongs(line)).count();
     let start = lines.len() - count;
     let starts_paragraph = start == 0 || lines[start - 1].trim().is_empty();
-    let mut trailers: Vec<(String, String)> = Vec::new();
+    let mut trailers: Vec<Trailer> = Vec::new();
     for line in &lines[start..] {
         if let Some((key, value)) = crate::composer::trailer_key(line.trim_end()) {
-            trailers.push((key.to_owned(), value.to_owned()));
+            trailers.push(Trailer {
+                key: key.to_owned(),
+                value: value.to_owned(),
+                search: line.trim().to_owned(),
+            });
         } else if let Some(oid) = line.strip_prefix("(cherry picked from commit ") {
-            trailers.push((
-                "Cherry picked from".to_owned(),
-                oid.trim_end_matches(')').trim().to_owned(),
-            ));
-        } else if let Some((_, value)) = trailers.last_mut() {
-            value.push(' ');
-            value.push_str(line.trim());
+            let oid = oid.trim_end_matches(')').trim();
+            trailers.push(Trailer {
+                key: "Cherry picked from".to_owned(),
+                value: oid.to_owned(),
+                search: format!("cherry picked from commit {oid}"),
+            });
+        } else if let Some(trailer) = trailers.last_mut() {
+            // Git matches line by line: the search keeps the first line.
+            trailer.value.push(' ');
+            trailer.value.push_str(line.trim());
         } else {
             // A continuation with nothing to continue: not a trailer block.
             return (body, Vec::new());
@@ -5625,16 +5641,22 @@ index 0000000..2222222
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect()
         };
+        let split = |body| {
+            let (prose, trailers) = super::split_trailers(body);
+            let pairs: Vec<(String, String)> =
+                trailers.into_iter().map(|t| (t.key, t.value)).collect();
+            (prose, pairs)
+        };
         assert_eq!(
-            super::split_trailers("Why.\n\nReviewed-by: Grace\nFixes: #4\n"),
+            split("Why.\n\nReviewed-by: Grace\nFixes: #4\n"),
             ("Why.", owned(&[("Reviewed-by", "Grace"), ("Fixes", "#4")]))
         );
         assert_eq!(
-            super::split_trailers("Reviewed-by: Grace"),
+            split("Reviewed-by: Grace"),
             ("", owned(&[("Reviewed-by", "Grace")]))
         );
         assert_eq!(
-            super::split_trailers(
+            split(
                 "Why.\n\nSigned-off-by: Ada\nLink: https://example.com/a\n  /long\n(cherry picked from commit abc123)"
             ),
             (
@@ -5648,10 +5670,14 @@ index 0000000..2222222
         );
         // A line like a trailer at the end of prose stays prose.
         assert_eq!(
-            super::split_trailers("It works.\nNote: mostly"),
+            split("It works.\nNote: mostly"),
             ("It works.\nNote: mostly", vec![])
         );
-        assert_eq!(super::split_trailers(""), ("", vec![]));
+        assert_eq!(split(""), ("", vec![]));
+        let (_, trailers) =
+            super::split_trailers("x\n\nLink: a\n  b\n(cherry picked from commit abc)");
+        let searches: Vec<&str> = trailers.iter().map(|t| t.search.as_str()).collect();
+        assert_eq!(searches, ["Link: a", "cherry picked from commit abc"]);
     }
 
     #[test]

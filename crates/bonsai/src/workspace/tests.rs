@@ -2322,6 +2322,13 @@ mod hosted {
                 "\n\nReviewed-by: Grace <grace@example.com>"
             );
         });
+        // A line someone typed that only looks like one stays.
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_message("Plan\n\nLeft to do\nTODO:", window, cx);
+        });
+        composer.read_with(cx, |composer, cx| {
+            assert_eq!(composer.message(cx), "Plan\n\nLeft to do\nTODO:");
+        });
     }
 
     #[gpui_kit::test]

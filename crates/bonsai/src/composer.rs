@@ -164,13 +164,7 @@ pub fn add_issue_reference(body: &str, line: &str) -> String {
 #[must_use]
 pub fn compose_message(summary: &str, body: &str) -> String {
     let summary = summary.trim();
-    // A trailer started but never given a value (`Fixes:`) is left out.
-    let mut body = body.trim_end();
-    while let Some(last) = body.lines().next_back()
-        && trailer_key(last.trim_end()).is_some_and(|(_, value)| value.is_empty())
-    {
-        body = body[..body.len() - last.len()].trim_end();
-    }
+    let body = body.trim_end();
     if body.trim().is_empty() {
         summary.to_owned()
     } else {
@@ -291,6 +285,9 @@ pub struct CommitComposer {
     /// Trailers recent commits here use, offered with their values.
     trailers: Vec<TrailerKind>,
     trailers_menu: Entity<MenuState>,
+    /// The last trailer started from the menu without a value, such as
+    /// `Fixes:`, left out of the message while it has none.
+    started_trailer: Option<String>,
     /// The recent messages follow Conventional Commits: offer types.
     conventional: bool,
     types_menu: Entity<MenuState>,
@@ -450,6 +447,7 @@ impl CommitComposer {
             authors_menu,
             trailers: Vec::new(),
             trailers_menu,
+            started_trailer: None,
             conventional: false,
             types_menu,
             hosted: None,
@@ -545,7 +543,22 @@ impl CommitComposer {
 
     #[must_use]
     pub fn message(&self, cx: &gpui_kit::App) -> String {
-        compose_message(&self.summary.read(cx).value(), &self.body.read(cx).value())
+        let body = self.body.read(cx).value();
+        // A trailer started from the menu but never given a value is
+        // left out; anything typed stays as it is.
+        let body = match &self.started_trailer {
+            Some(key) => {
+                let trimmed = body.trim_end();
+                match trimmed.lines().next_back() {
+                    Some(last) if last.trim() == key.as_str() => {
+                        trimmed[..trimmed.len() - last.len()].trim_end().to_owned()
+                    }
+                    _ => body.to_string(),
+                }
+            }
+            None => body.to_string(),
+        };
+        compose_message(&self.summary.read(cx).value(), &body)
     }
 
     #[must_use]
@@ -937,6 +950,9 @@ impl CommitComposer {
         cx: &mut Context<Self>,
     ) {
         let body = add_trailer(&self.body.read(cx).value(), line);
+        if typing {
+            self.started_trailer = Some(line.trim().to_owned());
+        }
         let end = body.len();
         self.body.update(cx, |input, cx| {
             input.set_value(body, window, cx);

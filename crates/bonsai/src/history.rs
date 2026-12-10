@@ -202,6 +202,14 @@ pub fn parse_search(text: &str) -> Search {
         search.filter.conflict = (!path.is_empty()).then(|| PathBuf::from(path));
         return search;
     }
+    // Message text as it is, such as a trailer from commit details.
+    if let Some(message) = text.strip_prefix("message:") {
+        let message = message.trim();
+        if !message.is_empty() {
+            search.filter.message = Some(message.to_owned());
+        }
+        return search;
+    }
     if let Some(function) = text.strip_prefix("function:") {
         search.filter.function = parse_function(function.trim());
         return search;
@@ -3996,6 +4004,13 @@ mod tests {
         );
         assert_eq!(parse_search("lines:src/a.rs:9-3").filter.lines, None);
         // A trailer from commit details searches messages for itself.
+        assert_eq!(
+            parse_search("message:Reviewed-by: Grace  \"G\" path:x")
+                .filter
+                .message
+                .as_deref(),
+            Some("Reviewed-by: Grace  \"G\" path:x")
+        );
         assert_eq!(
             parse_search("Reviewed-by: Grace Hopper <grace@example.com>")
                 .filter
