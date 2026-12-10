@@ -2590,14 +2590,21 @@ struct Inline {
 
 impl Inline {
     /// A range's first line as a [`LineComment`] has it, `(start_line,
-    /// old_start_line)`: the new file's when Bitbucket names one, and
-    /// neither for a comment on one line.
+    /// old_start_line)`, and neither for a comment on one line.
+    ///
+    /// A start that is the comment's own line on its side is no start:
+    /// an unchanged line has both of its numbers, and may come with both
+    /// of them as its start too. Of the starts that are left, the one on
+    /// the side the comment ends on is taken (`to`'s, the new file's,
+    /// when it has one), and the other side's when that is the only one:
+    /// a comment from a removed line to an added one.
     fn start(&self) -> (Option<u32>, Option<u32>) {
+        let new = self.start_to.filter(|start| self.to != Some(*start));
+        let old = self.start_from.filter(|start| self.from != Some(*start));
         let ends_new = self.to.is_some();
-        match (self.start_to, self.start_from) {
-            (Some(start), _) if !(ends_new && self.to == Some(start)) => (Some(start), None),
-            (None, Some(start)) if self.from != Some(start) => (None, Some(start)),
-            _ => (None, None),
+        match new {
+            Some(start) if ends_new || old.is_none() => (Some(start), None),
+            _ => (None, old),
         }
     }
 }

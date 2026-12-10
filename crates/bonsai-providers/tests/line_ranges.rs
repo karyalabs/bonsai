@@ -644,3 +644,76 @@ fn bitbucket_reads_ranges_on_either_side() {
     );
     assert!(client.finished());
 }
+
+/// Shapes Bitbucket isn't known to send, but could: each still reads as
+/// the range it is. Before, a start in the new file that is the comment's
+/// own line hid the start the old file had, and a comment that ends on a
+/// removed line took its start from the other side though it had one on
+/// its own.
+#[test]
+fn bitbucket_keeps_the_range_of_an_unusual_start() {
+    let comments = [
+        // Ends on an added line, which `start_to` names again: the start
+        // is the removed line.
+        bitbucket_comment(
+            1,
+            r#"{"path":"src/sync.rs","from":null,"to":12,"start_from":9,"start_to":12}"#,
+        ),
+        // The same, with the end's own number in the old file.
+        bitbucket_comment(
+            2,
+            r#"{"path":"src/sync.rs","from":11,"to":12,"start_from":9,"start_to":12}"#,
+        ),
+        // Ends on a removed line, with a start only in the new file.
+        bitbucket_comment(
+            3,
+            r#"{"path":"src/sync.rs","from":5,"to":null,"start_from":null,"start_to":3}"#,
+        ),
+        // Ends on a removed line and starts on an unchanged one, which
+        // has both numbers: the old file's, where the end is.
+        bitbucket_comment(
+            4,
+            r#"{"path":"src/sync.rs","from":5,"to":null,"start_from":2,"start_to":3}"#,
+        ),
+        // The removed line again as the old file's start: the new
+        // file's is the start.
+        bitbucket_comment(
+            5,
+            r#"{"path":"src/sync.rs","from":5,"to":null,"start_from":5,"start_to":3}"#,
+        ),
+        // Both numbers of one unchanged line, twice: one line.
+        bitbucket_comment(
+            6,
+            r#"{"path":"src/sync.rs","from":8,"to":10,"start_from":8,"start_to":10}"#,
+        ),
+        // Between two unchanged lines: the new file's.
+        bitbucket_comment(
+            7,
+            r#"{"path":"src/sync.rs","from":8,"to":10,"start_from":6,"start_to":8}"#,
+        ),
+    ];
+    let client = Recorded::new(vec![(
+        Method::Get,
+        "https://api.bitbucket.org/2.0/repositories/analytical/engine/pullrequests/12/comments?pagelen=100&sort=created_on",
+        json(200, &format!(r#"{{"values":[{}]}}"#, comments.join(","))),
+    )]);
+    let read =
+        block_on(Bitbucket::new(&client).line_comments("t", "analytical/engine", 12)).unwrap();
+    let places: Vec<_> = read
+        .iter()
+        .map(|c| (c.start_line, c.line, c.old_start_line, c.old_line))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (None, Some(12), Some(9), None),
+            (None, Some(12), Some(9), None),
+            (Some(3), None, None, Some(5)),
+            (None, None, Some(2), Some(5)),
+            (Some(3), None, None, Some(5)),
+            (None, Some(10), None, None),
+            (Some(8), Some(10), None, None),
+        ]
+    );
+    assert!(client.finished());
+}
