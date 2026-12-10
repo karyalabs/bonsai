@@ -495,6 +495,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.save-bundle",
         "repository.anonymized-copy",
         "repository.request-pull",
+        "app.fetch-all",
         "repository.save-bundle-since",
         "repository.fetch-bundle",
         "repository.split-folder",

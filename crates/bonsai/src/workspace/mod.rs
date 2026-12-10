@@ -11,6 +11,7 @@ mod branch_versions;
 mod check;
 mod clean_up;
 mod clone;
+mod fetch_all;
 mod file_picker;
 mod git_flow;
 mod new_repo;
@@ -279,6 +280,8 @@ pub struct Workspace {
     recent_summaries: HashMap<PathBuf, Summary>,
     recent_summaries_task: Option<Task<()>>,
     recent_summaries_at: Option<Instant>,
+    /// Stops Fetch All Repositories, while it runs.
+    fetch_all: Option<bonsai_git::CancelToken>,
     /// A path to open Purge from History for on the next render.
     purge_requested: Option<PathBuf>,
     /// Repositories to open once the named operation in the given tab's
@@ -435,6 +438,7 @@ impl Workspace {
             recent_summaries: HashMap::new(),
             recent_summaries_task: None,
             recent_summaries_at: None,
+            fetch_all: None,
             purge_requested: None,
             open_after: Vec::new(),
             note_after: Vec::new(),
@@ -4807,6 +4811,87 @@ impl Workspace {
             .map(|tab| tab.sync.clone())
     }
 
+    /// Fetches every open tab through its own queue, and every pinned and
+    /// recent repository that isn't open in the background, then says
+    /// how it went.
+    fn on_fetch_all(&mut self, _: &commands::FetchAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.fetch_all(cx);
+    }
+
+    pub fn fetch_all(&mut self, cx: &mut Context<Self>) {
+        if self.fetch_all.is_some() {
+            return;
+        }
+        let Ok(git) = self.git.clone() else {
+            return;
+        };
+        let mut open = Vec::new();
+        let mut open_count = 0;
+        for tab in &self.tabs {
+            let model = tab.model.clone();
+            open.push(canonical(model.read(cx).repository().root()));
+            let has_remotes = model
+                .read(cx)
+                .snapshot()
+                .is_some_and(|snapshot| !snapshot.remotes.is_empty());
+            if has_remotes {
+                open_count += 1;
+                model.update(cx, |model, cx| {
+                    model.run_network(
+                        "Fetch",
+                        |repository, progress, cancel| {
+                            repository.fetch(None, true, Some(progress), Some(cancel))
+                        },
+                        cx,
+                    );
+                });
+            }
+        }
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for path in self
+            .session
+            .pinned
+            .iter()
+            .chain(self.session.unpinned_recents())
+        {
+            let canonical = canonical(path);
+            if path.exists() && !open.contains(&canonical) && !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+        let cancel = bonsai_git::CancelToken::new();
+        self.fetch_all = Some(cancel.clone());
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            fetch_all::fetch_repositories(&git, &paths, fetch_all::TIME_LIMIT, &cancel)
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.fetch_all = None;
+                // What's ahead and behind changed.
+                this.recent_summaries_at = None;
+                this.load_recent_summaries(cx);
+                let (title, description) = fetch_all::summary(&results, open_count);
+                let mut notice = Notice::new(title).timeout(Duration::from_secs(10));
+                if let Some(description) = description {
+                    notice = notice.description(description);
+                }
+                this.toasts.update(cx, |toasts, cx| {
+                    toasts.dismiss(&SharedString::from("workspace.fetch-all"), cx);
+                    toasts.push("workspace.fetch-all", notice, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[must_use]
+    pub fn fetching_all(&self) -> bool {
+        self.fetch_all.is_some()
+    }
+
     fn on_fetch(&mut self, _: &commands::Fetch, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(sync) = self.active_sync() {
             sync.update(cx, SyncBar::fetch);
@@ -6088,14 +6173,32 @@ impl Workspace {
                                                 .child("Recent"),
                                         )
                                         .child(
-                                            Button::new("welcome.recent.clear")
-                                                .variant(ButtonVariant::Ghost)
-                                                .label("Clear")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.session.recents.clear();
-                                                    this.save_session();
-                                                    cx.notify();
-                                                })),
+                                            div()
+                                                .flex()
+                                                .gap(px(4.))
+                                                .child(
+                                                    Button::new("welcome.recent.fetch-all")
+                                                        .variant(ButtonVariant::Ghost)
+                                                        .label(if self.fetch_all.is_some() {
+                                                            "Fetching…"
+                                                        } else {
+                                                            "Fetch All"
+                                                        })
+                                                        .disabled(self.fetch_all.is_some())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.fetch_all(cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("welcome.recent.clear")
+                                                        .variant(ButtonVariant::Ghost)
+                                                        .label("Clear")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.session.recents.clear();
+                                                            this.save_session();
+                                                            cx.notify();
+                                                        })),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -6720,6 +6823,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_save_bundle_since))
             .on_action(cx.listener(Self::on_anonymized_copy))
             .on_action(cx.listener(Self::on_request_pull))
+            .on_action(cx.listener(Self::on_fetch_all))
             .on_action(cx.listener(Self::on_fetch_bundle))
             .on_action(cx.listener(Self::on_split_folder))
             .on_action(cx.listener(Self::on_show_last_pull))
