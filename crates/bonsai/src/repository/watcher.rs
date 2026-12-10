@@ -25,7 +25,7 @@ impl Watcher {
         debounce: Duration,
         cx: &mut Context<RepositoryModel>,
     ) -> Option<Self> {
-        let (sender, mut receiver) = mpsc::unbounded::<()>();
+        let (sender, mut receiver) = mpsc::unbounded::<bool>();
         let git_dir = repository.git_dir().to_path_buf();
         let filter_dir = git_dir.clone();
         let mut watcher =
@@ -36,7 +36,12 @@ impl Watcher {
                         .iter()
                         .any(|path| is_relevant(path, &filter_dir))
                 {
-                    let _ = sender.unbounded_send(());
+                    // Whether a work tree file changed, for local history.
+                    let work_tree = event
+                        .paths
+                        .iter()
+                        .any(|path| !path.starts_with(&filter_dir));
+                    let _ = sender.unbounded_send(work_tree);
                 }
             })
             .ok()?;
@@ -49,10 +54,19 @@ impl Watcher {
         }
 
         let task = cx.spawn(async move |this, cx| {
-            while receiver.next().await.is_some() {
+            while let Some(first) = receiver.next().await {
                 cx.background_executor().timer(debounce).await;
-                while receiver.try_recv().is_ok() {}
-                if this.update(cx, RepositoryModel::refresh).is_err() {
+                let mut work_tree = first;
+                while let Ok(more) = receiver.try_recv() {
+                    work_tree |= more;
+                }
+                let refreshed = this.update(cx, |model, cx| {
+                    if work_tree {
+                        model.note_work_tree_touched(cx);
+                    }
+                    model.refresh(cx);
+                });
+                if refreshed.is_err() {
                     break;
                 }
             }

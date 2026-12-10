@@ -9,19 +9,21 @@ use bonsai_git::{LocalSnapshot, SnapshotChange, SnapshotFile};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
-    px,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, div, px,
 };
 
 use crate::{
     activity_panel::ago,
-    repository::{RepositoryModel, UndoHints, changed_paths},
+    repository::{RepositoryEvent, RepositoryModel, UndoHints, changed_paths},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         dialog::{dialog_description, dialog_footer, dialog_title},
         theme::UiTheme,
     },
 };
+
+const RESTORE: &str = "Restore from local history";
 
 /// Lines of a file's preview.
 const PREVIEW_LINES: usize = 40;
@@ -53,8 +55,11 @@ pub struct LocalHistoryDialog {
     files: Option<Result<Vec<SnapshotFile>, SharedString>>,
     file: Option<String>,
     preview: Preview,
-    /// What the last restore or snapshot did.
+    /// What the last restore or snapshot did, and whether it failed.
     note: Option<(SharedString, bool)>,
+    /// What the running restore says once it's done.
+    restoring: Option<SharedString>,
+    _subscription: Subscription,
 }
 
 impl EventEmitter<LocalHistoryEvent> for LocalHistoryDialog {}
@@ -71,6 +76,18 @@ fn when(snapshot: &LocalSnapshot) -> String {
 
 impl LocalHistoryDialog {
     pub fn new(model: Entity<RepositoryModel>, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
+            if let RepositoryEvent::OperationFinished { name, error, .. } = event
+                && name.as_ref() == RESTORE
+                && let Some(done) = this.restoring.take()
+            {
+                this.note = Some(match error {
+                    None => (done, false),
+                    Some(error) => (error.clone(), true),
+                });
+                cx.notify();
+            }
+        });
         let mut this = Self {
             model,
             status: Status::Loading,
@@ -80,6 +97,8 @@ impl LocalHistoryDialog {
             file: None,
             preview: Preview::Nothing,
             note: None,
+            restoring: None,
+            _subscription: subscription,
         };
         this.load(cx);
         this
@@ -201,19 +220,19 @@ impl LocalHistoryDialog {
             return;
         }
         let count = paths.len();
-        self.note = Some((
+        self.note = Some(("Restoring…".into(), false));
+        self.restoring = Some(
             if count == 1 {
                 format!("Restored {}. Undo puts the current version back.", paths[0])
             } else {
                 format!("Restored {count} files. Undo puts the current versions back.")
             }
             .into(),
-            false,
-        ));
+        );
         let backup: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
         self.model.update(cx, |model, cx| {
             model.run_with(
-                "Restore from local history",
+                RESTORE,
                 UndoHints {
                     backup,
                     ..UndoHints::default()
@@ -240,7 +259,7 @@ impl LocalHistoryDialog {
                 this.note = Some(match result {
                     Ok(Some(_)) => ("Snapshot taken.".into(), false),
                     Ok(None) => (
-                        "Nothing new to keep: the work tree matches the last snapshot or the last commit.".into(),
+                        "Nothing new to keep: no change since the last snapshot or commit, or only changes Bonsai doesn't keep.".into(),
                         false,
                     ),
                     Err(error) => (error.to_string().into(), true),
@@ -324,7 +343,14 @@ impl LocalHistoryDialog {
             Some(Ok(files)) => files.clone(),
         };
         let skipped = self.snapshot().map_or_default(|s| s.skipped);
-        let all: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+        let changed = files.len();
+        // Restore All brings back changed and added files; a deleted one,
+        // or one too big to keep, has its own row.
+        let all: Vec<String> = files
+            .iter()
+            .filter(|f| f.change != SnapshotChange::Deleted && !skipped.contains(&f.path))
+            .map(|f| f.path.clone())
+            .collect();
         let rows = files.into_iter().enumerate().map(|(i, file)| {
             let (badge, color) = match file.change {
                 SnapshotChange::Added => ("Added", c.success),
@@ -333,6 +359,8 @@ impl LocalHistoryDialog {
             };
             let shown = self.file.as_deref() == Some(file.path.as_str());
             let path = file.path.clone();
+            let kept = !skipped.contains(&path);
+            let deleting = file.change == SnapshotChange::Deleted;
             div()
                 .id(("local-history.file", i))
                 .flex()
@@ -368,8 +396,13 @@ impl LocalHistoryDialog {
                     Button::new(("local-history.restore", i))
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Sm)
-                        .label("Restore")
-                        .aria_label(SharedString::from(format!("Restore {path}")))
+                        .label(if deleting { "Delete" } else { "Restore" })
+                        .disabled(!kept)
+                        .aria_label(SharedString::from(if deleting {
+                            format!("Delete {path}, as in this snapshot")
+                        } else {
+                            format!("Restore {path}")
+                        }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.restore(vec![path.clone()], cx);
                         })),
@@ -421,9 +454,8 @@ impl LocalHistoryDialog {
                             .text_xs()
                             .text_color(c.muted_foreground)
                             .child(format!(
-                                "{} {} against the commit you were on",
-                                all.len(),
-                                if all.len() == 1 {
+                                "{changed} {} against the commit you were on",
+                                if changed == 1 {
                                     "file changed"
                                 } else {
                                     "files changed"
@@ -488,7 +520,7 @@ impl Render for LocalHistoryDialog {
                 .child(if self.enabled {
                     "No snapshots yet. Bonsai takes one when files change and then stay unchanged for half a minute."
                 } else {
-                    "Local history is off for this repository."
+                    "Local history is off for this repository. Snapshots taken before stay until they expire."
                 })
                 .into_any_element(),
             Status::Ready(_) => div()
@@ -504,7 +536,7 @@ impl Render for LocalHistoryDialog {
             .gap(px(14.))
             .child(dialog_title("local-history.title", cx).child("Local History"))
             .child(dialog_description("local-history.description", cx).child(
-                "While a repository is open, Bonsai quietly keeps snapshots of your uncommitted changes, so work lost to an editor, a reset or a checkout in Terminal can come back. Snapshots stay for 7 days and never leave this Mac; files over 1 MB and Git LFS files aren't kept.",
+                "While a repository is open, Bonsai quietly keeps snapshots of your uncommitted changes, so work lost to an editor, a reset or a checkout in Terminal can come back. Snapshots stay up to 7 days, thinned to one an hour after the first two hours, and never leave this Mac. Files over 1 MB and Git LFS files aren't kept.",
             ))
             .child(body)
             .when_some(self.note.clone(), |column, (note, error)| {

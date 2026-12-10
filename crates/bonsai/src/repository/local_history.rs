@@ -1,6 +1,6 @@
 //! Takes local history snapshots of uncommitted work in the background:
-//! after the work tree has been quiet for a while, or every few minutes
-//! while it keeps changing, never while an operation runs.
+//! once the work tree has been quiet for a while after a change, or every
+//! few minutes while changes keep coming, never while an operation runs.
 
 use std::{
     path::PathBuf,
@@ -19,20 +19,44 @@ const QUIET: Duration = Duration::from_secs(30);
 const LONGEST: Duration = Duration::from_mins(5);
 
 /// Snapshots are at least this far apart.
-const SHORTEST: Duration = Duration::from_secs(60);
+const SHORTEST: Duration = Duration::from_mins(1);
+
+/// How often the schedule is checked.
+const TICK: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct HistoryState {
     /// Whether snapshots are taken at all: only for a watched repository.
     on: bool,
-    /// The changed paths last seen.
-    dirty: Vec<PathBuf>,
-    /// When the changes not yet in a snapshot began.
-    since: Option<Instant>,
+    /// The first and latest change not yet in a snapshot.
+    first: Option<Instant>,
+    latest: Option<Instant>,
     last: Option<Instant>,
-    task: Option<Task<()>>,
     /// A snapshot is being written.
     taking: bool,
+    ticker: Option<Task<()>>,
+}
+
+impl HistoryState {
+    /// Snapshots are taken only when `on`: for a watched repository.
+    pub(super) fn new(on: bool) -> Self {
+        Self {
+            on,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a snapshot is due at `now`.
+    fn due(&self, now: Instant) -> bool {
+        let (Some(first), Some(latest)) = (self.first, self.latest) else {
+            return false;
+        };
+        let settled = now.duration_since(latest) >= QUIET || now.duration_since(first) >= LONGEST;
+        let spaced = self
+            .last
+            .is_none_or(|last| now.duration_since(last) >= SHORTEST);
+        settled && spaced && !self.taking
+    }
 }
 
 /// The paths a snapshot should look at: changed, conflicted and untracked,
@@ -47,65 +71,36 @@ pub fn changed_paths(snapshot: &Snapshot) -> Vec<PathBuf> {
         .collect()
 }
 
-impl HistoryState {
-    /// Snapshots are taken only when `on`: for a watched repository.
-    pub(super) fn new(on: bool) -> Self {
-        Self {
-            on,
-            ..Self::default()
-        }
-    }
-}
-
 impl RepositoryModel {
-    /// Notes a fresh snapshot's changes, and schedules a local history
-    /// snapshot when they're new.
-    pub(super) fn note_changes_for_history(&mut self, cx: &mut Context<Self>) {
+    /// Notes that files may have changed, as the watcher saw: the next
+    /// snapshot is due once they settle. Starts the schedule's ticker.
+    pub(super) fn note_work_tree_touched(&mut self, cx: &mut Context<Self>) {
         if !self.history.on {
             return;
         }
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        let dirty = changed_paths(snapshot);
-        if dirty == self.history.dirty {
-            return;
-        }
         let now = Instant::now();
-        let empty = dirty.is_empty();
-        self.history.dirty = dirty;
-        if empty {
-            self.history.since = None;
-            self.history.task = None;
-            return;
+        self.history.first.get_or_insert(now);
+        self.history.latest = Some(now);
+        if self.history.ticker.is_none() {
+            self.history.ticker = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(TICK).await;
+                    let Ok(()) = this.update(cx, Self::tick_history) else {
+                        break;
+                    };
+                }
+            }));
         }
-        let since = *self.history.since.get_or_insert(now);
-        // Quiet for a while, but no later than LONGEST after the first
-        // change, and no sooner than SHORTEST after the last snapshot.
-        let mut at = (now + QUIET).min(since + LONGEST);
-        if let Some(last) = self.history.last {
-            at = at.max(last + SHORTEST);
-        }
-        let wait = at.saturating_duration_since(now);
-        self.history.task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = this.update(cx, Self::take_history_snapshot);
-        }));
     }
 
-    fn take_history_snapshot(&mut self, cx: &mut Context<Self>) {
-        if self.history.taking {
+    fn tick_history(&mut self, cx: &mut Context<Self>) {
+        // Not mid-operation; the next tick tries again.
+        if !self.history.due(Instant::now()) || self.running.is_some() || !self.queue.is_empty() {
             return;
         }
-        // Not mid-operation: try again once it's done.
-        if self.running.is_some() || !self.queue.is_empty() {
-            self.history.task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
-                let _ = this.update(cx, Self::take_history_snapshot);
-            }));
-            return;
-        }
-        let changed = self.history.dirty.clone();
+        let changed = self.snapshot.as_ref().map_or_default(changed_paths);
+        self.history.first = None;
+        self.history.latest = None;
         if changed.is_empty() {
             return;
         }
@@ -118,16 +113,43 @@ impl RepositoryModel {
             if !repository.local_history_enabled() {
                 return;
             }
-            // Best effort: a failed snapshot only means one fewer.
-            let _ = repository.take_local_snapshot(&changed, seconds);
+            if let Err(error) = repository.take_local_snapshot(&changed, seconds) {
+                // Best effort: one fewer snapshot.
+                eprintln!("local history snapshot failed: {error}");
+            }
         });
-        self.history.task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             write.await;
             let _ = this.update(cx, |this, _| {
                 this.history.taking = false;
                 this.history.last = Some(Instant::now());
-                this.history.since = None;
             });
-        }));
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_changes_to_settle_but_not_forever() {
+        let start = Instant::now();
+        let mut state = HistoryState::new(true);
+        assert!(!state.due(start), "nothing changed");
+        state.first = Some(start);
+        state.latest = Some(start);
+        assert!(!state.due(start + Duration::from_secs(10)));
+        assert!(state.due(start + QUIET));
+        // Still changing every few seconds: due after LONGEST anyway.
+        state.latest = Some(start + Duration::from_secs(299));
+        assert!(!state.due(start + Duration::from_secs(299)));
+        assert!(state.due(start + LONGEST));
+        // Spaced from the last one.
+        state.last = Some(start + Duration::from_secs(295));
+        assert!(!state.due(start + LONGEST));
+        state.taking = true;
+        assert!(!state.due(start + LONGEST * 2));
     }
 }

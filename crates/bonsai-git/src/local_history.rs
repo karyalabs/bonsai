@@ -11,7 +11,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{Error, Oid, Repository, Result};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::{Error, Oid, PurgeTarget, Repository, Result};
 
 /// Where snapshots live; each worktree has its own folder.
 pub const HISTORY_REFS: &str = "refs/bonsai/history/";
@@ -22,18 +24,57 @@ pub const LARGEST: u64 = 1024 * 1024;
 /// A snapshot isn't taken with more changed files than this.
 pub const MOST_FILES: usize = 2000;
 
-/// How many snapshots each worktree keeps.
-pub const KEEP: usize = 100;
+/// The most snapshots each worktree keeps.
+pub const KEEP: usize = 500;
+
+/// Every snapshot this recent is kept; older ones thin to one an hour.
+pub const KEEP_ALL_SECONDS: i64 = 2 * 60 * 60;
 
 /// How long snapshots are kept.
 pub const KEEP_SECONDS: i64 = 7 * 24 * 60 * 60;
 
-/// Paths a purge took out of history, which snapshots never keep again,
-/// one Git pathspec per line.
+/// What purges took out of history, which snapshots never keep again,
+/// one target per line (`path:` or `glob:`).
 const EXCLUDE_FILE: &str = "bonsai-history-exclude";
 
 /// The scratch index's name in the Git folder; the watcher ignores it.
 pub const SCRATCH_PREFIX: &str = "bonsai-history-";
+
+/// Tells scratch indexes in one process apart.
+static SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+/// Percent-encodes a worktree name for a ref name.
+fn ref_safe(name: &str) -> String {
+    let mut out = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+            out.push(char::from(byte));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    out
+}
+
+/// A purge target as a line of the exclude file, and back.
+fn exclude_line(target: &PurgeTarget) -> String {
+    match target {
+        PurgeTarget::Path(path) => format!("path:{}", path.to_string_lossy()),
+        PurgeTarget::Glob(glob) => format!("glob:{glob}"),
+    }
+}
+
+fn exclude_target(line: &str) -> Option<PurgeTarget> {
+    if let Some(path) = line.strip_prefix("path:") {
+        Some(PurgeTarget::Path(PathBuf::from(path)))
+    } else {
+        line.strip_prefix("glob:")
+            .map(|glob| PurgeTarget::Glob(glob.to_owned()))
+    }
+}
 
 /// One snapshot of uncommitted work.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,26 +107,17 @@ pub struct SnapshotFile {
 }
 
 impl Repository {
-    /// This worktree's folder under [`HISTORY_REFS`].
+    /// This worktree's folder under [`HISTORY_REFS`]: `main/`, or
+    /// `worktrees/<name>/` for a linked worktree.
     fn history_dir(&self) -> String {
-        let name = if self.git_dir() == self.common_dir() {
-            "main".to_owned()
-        } else {
-            self.git_dir()
-                .file_name()
-                .map_or_else(|| "main".to_owned(), |n| n.to_string_lossy().into_owned())
-        };
-        let name: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        format!("{HISTORY_REFS}{name}/")
+        if self.git_dir() == self.common_dir() {
+            return format!("{HISTORY_REFS}main/");
+        }
+        let name = self
+            .git_dir()
+            .file_name()
+            .map_or_default(|n| n.to_string_lossy().into_owned());
+        format!("{HISTORY_REFS}worktrees/{}/", ref_safe(&name))
     }
 
     /// Whether local history is on for this repository
@@ -120,8 +152,14 @@ impl Repository {
         let excluded = self.history_excludes();
         let mut files: Vec<String> = Vec::new();
         for path in changed {
-            let text = path.to_string_lossy().replace('\\', "/");
-            if text.ends_with('/') || work_dir.join(path).is_dir() {
+            let text = path.to_string_lossy().into_owned();
+            let folder = text.ends_with('/');
+            // Not following a symlink to a folder.
+            if folder || std::fs::symlink_metadata(work_dir.join(path)).is_ok_and(|m| m.is_dir()) {
+                // A tracked file replaced by a folder goes too.
+                if !folder {
+                    files.push(text.clone());
+                }
                 // An untracked folder: what's in it, leaving out nested
                 // repositories (shown with a trailing slash).
                 let listed = git.run(
@@ -148,11 +186,7 @@ impl Repository {
         }
         files.sort();
         files.dedup();
-        files.retain(|f| {
-            !excluded
-                .iter()
-                .any(|e| f == e || f.starts_with(&format!("{e}/")))
-        });
+        files.retain(|f| !excluded.iter().any(|e| e.matches(f.as_bytes())));
         if files.is_empty() || files.len() > MOST_FILES {
             return Ok(None);
         }
@@ -162,10 +196,12 @@ impl Repository {
         for file in files {
             let keep = !filtered.contains(&file)
                 && match std::fs::symlink_metadata(work_dir.join(&file)) {
-                    // Deleted: the snapshot records that.
+                    // Deleted, or now a folder: the snapshot records that.
                     Err(_) => true,
                     Ok(meta) => {
-                        meta.file_type().is_symlink() || (meta.is_file() && meta.len() <= LARGEST)
+                        meta.is_dir()
+                            || meta.file_type().is_symlink()
+                            || (meta.is_file() && meta.len() <= LARGEST)
                     }
                 };
             if keep {
@@ -178,9 +214,12 @@ impl Repository {
             return Ok(None);
         }
 
-        let index = self
-            .git_dir()
-            .join(format!("{SCRATCH_PREFIX}{}.index", std::process::id()));
+        self.sweep_scratch_indexes();
+        let index = self.git_dir().join(format!(
+            "{SCRATCH_PREFIX}{}-{}.index",
+            std::process::id(),
+            SCRATCH.fetch_add(1, Ordering::Relaxed)
+        ));
         let real = self.git_dir().join("index");
         if real.exists() {
             std::fs::copy(&real, &index).map_err(|source| Error::Io {
@@ -221,7 +260,51 @@ impl Repository {
             input.extend_from_slice(path.as_bytes());
             input.push(0);
         }
-        git.run(&with_index(&["update-index", "-z", "--add", "--remove", "--stdin"]).stdin(input))?;
+        git.run(
+            &with_index(&[
+                "update-index",
+                "-z",
+                "--add",
+                "--remove",
+                "--replace",
+                "--stdin",
+            ])
+            .stdin(input),
+        )?;
+        // A skipped file mid-conflict keeps its stages, which write-tree
+        // refuses: keep our side.
+        if !skipped.is_empty() {
+            let mut args = vec!["ls-files", "-u", "-z", "--"];
+            args.extend(skipped.iter().map(String::as_str));
+            let unmerged = git.run(&with_index(&args))?;
+            let records: Vec<&[u8]> = unmerged
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|r| !r.is_empty())
+                .collect();
+            let mut info = Vec::new();
+            let mut done: Vec<&[u8]> = Vec::new();
+            for stage in *b"231" {
+                for record in &records {
+                    let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+                        continue;
+                    };
+                    let (head, path) = (&record[..tab], &record[tab + 1..]);
+                    if head.last() != Some(&stage) || done.contains(&path) || head.len() < 2 {
+                        continue;
+                    }
+                    // "mode oid stage" to "mode oid".
+                    info.extend_from_slice(&head[..head.len() - 2]);
+                    info.push(b'\t');
+                    info.extend_from_slice(path);
+                    info.push(0);
+                    done.push(path);
+                }
+            }
+            if !info.is_empty() {
+                git.run(&with_index(&["update-index", "-z", "--index-info"]).stdin(info))?;
+            }
+        }
         let tree = git
             .run(&with_index(&["write-tree"]))?
             .stdout_lossy()
@@ -356,7 +439,7 @@ impl Repository {
         Ok(text
             .split("\0\0")
             .filter_map(|record| {
-                let record = record.trim_start_matches('\n');
+                let record = record.trim_start_matches(['\0', '\n']);
                 let mut fields = record.splitn(4, '\0');
                 let (reference, oid, time, body) = (
                     fields.next()?,
@@ -467,7 +550,7 @@ impl Repository {
                 present.push(format!(":(literal){path}"));
             } else {
                 let file = work_dir.join(path);
-                if file.symlink_metadata().is_ok() {
+                if file.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
                     std::fs::remove_file(&file)
                         .map_err(|source| Error::Io { path: file, source })?;
                 }
@@ -517,7 +600,8 @@ impl Repository {
     }
 
     /// Turns local history on or off for this repository
-    /// (`bonsai.localHistory`); off also deletes its snapshots.
+    /// (`bonsai.localHistory`). Snapshots already taken stay until they
+    /// expire.
     ///
     /// # Errors
     /// When Git can't write the setting.
@@ -532,25 +616,74 @@ impl Repository {
             ])
             .cwd(self.root()),
         )?;
-        if !on {
-            self.forget_local_history(&[])?;
-        }
         Ok(())
     }
 
-    /// Drops snapshots over [`KEEP`] or older than [`KEEP_SECONDS`].
+    /// Thins snapshots: every one from the last two hours, then one an
+    /// hour, up to [`KEEP`]. Every worktree's snapshots go after
+    /// [`KEEP_SECONDS`], removed worktrees' too.
     ///
     /// # Errors
     /// When Git can't delete them.
     pub fn prune_local_history(&self, now: i64) -> Result<()> {
-        let stale: Vec<String> = self
-            .local_snapshots()?
-            .into_iter()
-            .enumerate()
-            .filter(|(i, s)| *i >= KEEP || now - s.time > KEEP_SECONDS)
-            .map(|(_, s)| s.reference)
-            .collect();
+        let mut stale = Vec::new();
+        let mut kept = 0;
+        let mut last_hour = None;
+        for snapshot in self.local_snapshots()? {
+            let age = now - snapshot.time;
+            let hour = snapshot.time.div_euclid(60 * 60);
+            let keep = kept < KEEP
+                && age <= KEEP_SECONDS
+                && (age <= KEEP_ALL_SECONDS || last_hour != Some(hour));
+            if keep {
+                kept += 1;
+                if age > KEEP_ALL_SECONDS {
+                    last_hour = Some(hour);
+                }
+            } else {
+                stale.push(snapshot.reference);
+            }
+        }
+        let git = self.git().without_log();
+        let all = git.run(
+            &git.command([
+                "for-each-ref",
+                "--format=%(refname) %(committerdate:unix)",
+                HISTORY_REFS,
+            ])
+            .cwd(self.root()),
+        )?;
+        for line in all.stdout_lossy().lines() {
+            if let Some((name, time)) = line.rsplit_once(' ')
+                && time.parse::<i64>().is_ok_and(|t| now - t > KEEP_SECONDS)
+                && !stale.iter().any(|s| s == name)
+            {
+                stale.push(name.to_owned());
+            }
+        }
         self.delete_refs(&stale)
+    }
+
+    /// Removes scratch indexes a crash left, over ten minutes old.
+    fn sweep_scratch_indexes(&self) {
+        let Ok(entries) = std::fs::read_dir(self.git_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let stale = entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(SCRATCH_PREFIX)
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() > 600);
+            if stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     fn delete_refs(&self, refs: &[String]) -> Result<()> {
@@ -577,7 +710,7 @@ impl Repository {
     ///
     /// # Errors
     /// When Git can't delete them.
-    pub fn forget_local_history(&self, paths: &[String]) -> Result<()> {
+    pub fn forget_local_history(&self, targets: &[PurgeTarget]) -> Result<()> {
         let git = self.git().without_log();
         let output = git.run(
             &git.command(["for-each-ref", "--format=%(refname)", HISTORY_REFS])
@@ -585,12 +718,13 @@ impl Repository {
         )?;
         let refs: Vec<String> = output.stdout_lossy().lines().map(str::to_owned).collect();
         self.delete_refs(&refs)?;
-        if !paths.is_empty() {
+        if !targets.is_empty() {
             let file = self.common_dir().join(EXCLUDE_FILE);
             let mut text = std::fs::read_to_string(&file).unwrap_or_default();
-            for path in paths {
-                if !text.lines().any(|line| line == path) {
-                    text.push_str(path);
+            for target in targets {
+                let line = exclude_line(target);
+                if !text.lines().any(|l| l == line) {
+                    text.push_str(&line);
                     text.push('\n');
                 }
             }
@@ -599,13 +733,9 @@ impl Repository {
         Ok(())
     }
 
-    /// Paths a purge took out, which snapshots leave out.
-    fn history_excludes(&self) -> Vec<String> {
-        std::fs::read_to_string(self.common_dir().join(EXCLUDE_FILE)).map_or_default(|text| {
-            text.lines()
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
+    /// What purges took out, which snapshots leave out.
+    fn history_excludes(&self) -> Vec<PurgeTarget> {
+        std::fs::read_to_string(self.common_dir().join(EXCLUDE_FILE))
+            .map_or_default(|text| text.lines().filter_map(exclude_target).collect())
     }
 }

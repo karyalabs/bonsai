@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use bonsai_git::{Git, Repository, SnapshotChange};
+use bonsai_git::{Git, PurgeTarget, Repository, SnapshotChange};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
@@ -118,11 +118,18 @@ fn snapshots_uncommitted_work_and_brings_it_back() {
     assert_eq!(repository.local_snapshots().unwrap(), [later]);
 
     // After a purge, nothing is left and the purged path is never kept.
-    repository.forget_local_history(&["notes".into()]).unwrap();
+    repository
+        .forget_local_history(&[
+            PurgeTarget::Path("notes".into()),
+            PurgeTarget::Glob("*.key".into()),
+        ])
+        .unwrap();
     assert_eq!(repository.local_snapshots().unwrap(), []);
+    std::fs::write(root.join("notes/new.md"), "later\n").unwrap();
+    std::fs::write(root.join("deploy.key"), "secret\n").unwrap();
     assert_eq!(
         repository
-            .take_local_snapshot(&paths(&["notes/"]), 2_000_000)
+            .take_local_snapshot(&paths(&["notes/", "deploy.key"]), 2_000_000)
             .unwrap(),
         None
     );
@@ -175,4 +182,112 @@ fn works_before_the_first_commit_and_in_a_conflict() {
     assert!(text.contains("<<<<<<<"), "{text}");
     // The merge is still in progress, untouched.
     assert!(git(&root, &["status", "--porcelain"]).starts_with("UU"));
+}
+
+#[test]
+fn copes_with_folders_swapped_for_files_and_big_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("a"), "file\n").unwrap();
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::fs::write(root.join("d/x"), "in a folder\n").unwrap();
+    std::fs::write(root.join("big"), "base\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "Start"]);
+
+    // A file becomes a folder, a folder a file.
+    std::fs::remove_file(root.join("a")).unwrap();
+    std::fs::create_dir(root.join("a")).unwrap();
+    std::fs::write(root.join("a/b"), "now a folder\n").unwrap();
+    std::fs::remove_dir_all(root.join("d")).unwrap();
+    std::fs::write(root.join("d"), "now a file\n").unwrap();
+    let snapshot = repository
+        .take_local_snapshot(&paths(&["a", "d", "d/x"]), 100)
+        .unwrap()
+        .expect("a snapshot");
+    let files: Vec<String> = repository
+        .local_snapshot_files(&snapshot)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+    assert_eq!(files, ["a", "a/b", "d", "d/x"]);
+    std::fs::remove_dir_all(root.join("a")).unwrap();
+    std::fs::remove_file(root.join("d")).unwrap();
+    git(&root, &["checkout", "--", "."]);
+
+    // A conflict in a file too big to keep.
+    git(&root, &["checkout", "-qb", "other"]);
+    std::fs::write(root.join("big"), "theirs\n").unwrap();
+    git(&root, &["commit", "-qam", "Theirs"]);
+    git(&root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("big"), "ours\n").unwrap();
+    git(&root, &["commit", "-qam", "Ours"]);
+    let merge = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Ada",
+            "-c",
+            "user.email=ada@example.com",
+            "merge",
+            "other",
+        ])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    std::fs::write(root.join("big"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(root.join("note.md"), "resolving\n").unwrap();
+    let snapshot = repository
+        .take_local_snapshot(&paths(&["big", "note.md"]), 200)
+        .unwrap()
+        .expect("a snapshot mid-conflict");
+    assert_eq!(snapshot.skipped, ["big"]);
+    assert_eq!(
+        git(&root, &["show", &format!("{}:big", snapshot.oid)]),
+        "ours\n"
+    );
+}
+
+#[test]
+fn keeps_worktrees_apart_and_thins_old_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "Start"]);
+    // A linked worktree named like the main one.
+    git(&root, &["worktree", "add", "-q", "-b", "side", "../main"]);
+    let linked = Repository::open(&Git::locate(None).unwrap(), &dir.path().join("main")).unwrap();
+    std::fs::write(dir.path().join("main/a.txt"), "linked\n").unwrap();
+    linked
+        .take_local_snapshot(&paths(&["a.txt"]), 10)
+        .unwrap()
+        .expect("the linked worktree's snapshot");
+    assert_eq!(repository.local_snapshots().unwrap(), []);
+    assert_eq!(linked.local_snapshots().unwrap().len(), 1);
+
+    // Every edit within two hours stays; older ones thin to one an hour.
+    let hour = 60 * 60;
+    let start = 1000 * hour;
+    for (i, at) in [0, 600, 1200, hour + 60, 3 * hour, 3 * hour + 30]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(root.join("a.txt"), format!("edit {i}\n")).unwrap();
+        repository
+            .take_local_snapshot(&paths(&["a.txt"]), start + at)
+            .unwrap();
+    }
+    let times: Vec<i64> = repository
+        .local_snapshots()
+        .unwrap()
+        .iter()
+        .map(|s| s.time - start)
+        .collect();
+    assert_eq!(times, [3 * hour + 30, 3 * hour, hour + 60, 1200]);
+    // The linked worktree's snapshot is long expired by now.
+    assert_eq!(linked.local_snapshots().unwrap(), []);
 }

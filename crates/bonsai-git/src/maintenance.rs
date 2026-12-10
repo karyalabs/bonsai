@@ -213,6 +213,8 @@ impl Repository {
         if let Some(blocker) = self.free_history_blocker() {
             return Err(crate::Error::Refused(blocker.to_string()));
         }
+        // Local history snapshots are recovery history too.
+        self.forget_local_history(&[])?;
         let git = self.git();
         git.run(
             &git.command([

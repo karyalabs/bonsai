@@ -8017,7 +8017,7 @@ fn brings_back_work_a_reset_threw_away_from_local_history(cx: &mut TestAppContex
     let model = workspace.read_with(cx, |workspace, _| {
         workspace.active_model().cloned().unwrap()
     });
-    model.update(cx, |model, cx| model.undo(cx));
+    model.update(cx, crate::repository::RepositoryModel::undo);
     cx.run_until_parked();
     assert_eq!(
         std::fs::read_to_string(root.join("notes.md")).unwrap(),

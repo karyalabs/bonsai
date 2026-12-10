@@ -439,6 +439,8 @@ impl Repository {
                 "{left} matching file versions are still in history after the move."
             ))));
         }
+        // Snapshots of uncommitted work hold the old copies too.
+        self.forget_local_history(&[]).map_err(failed)?;
         let refs_after = self.refs().map_err(failed)?;
         Ok(LfsMigrateReport {
             backup,

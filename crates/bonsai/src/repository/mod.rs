@@ -644,7 +644,6 @@ impl RepositoryModel {
                 if self.snapshot.as_ref() != Some(&snapshot) {
                     self.snapshot = Some(snapshot);
                     cx.emit(RepositoryEvent::SnapshotChanged);
-                    self.note_changes_for_history(cx);
                 }
             }
             Err(error) => self.snapshot_error = Some(error.to_string().into()),
