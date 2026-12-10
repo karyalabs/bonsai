@@ -37,6 +37,7 @@ mod merge_preview;
 mod merge_rules;
 mod mirror;
 mod moved;
+mod partial;
 mod patch;
 mod path;
 mod pick_onto;
@@ -124,6 +125,7 @@ pub use merge_preview::{MergePreview, REBASE_PREVIEW_SINCE, RebasePreview, Rebas
 pub use merge_rules::{MergeRule, MergeSetting};
 pub use mirror::CopyPlan;
 pub use moved::{MovedLines, moved_lines};
+pub use partial::MissingFiles;
 pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, partial_patch};
 pub use pick_onto::{PICK_ONTO_SINCE, PickedOnto, RebasedElsewhere};
 pub use purge::{

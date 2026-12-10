@@ -210,7 +210,7 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
             tool(
                 "repository.optimize",
                 "Optimize Repository",
-                "Pack objects and write the commit graph so Git stays fast.",
+                "Pack objects so Git stays fast, and download what a partial clone left on the server.",
                 LucideIcon::Gauge,
             ),
         ],
