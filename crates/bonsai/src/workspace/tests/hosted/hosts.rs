@@ -703,6 +703,11 @@ impl World {
                     "users?username=ada",
                     r#"[{"id":1,"username":"ada","name":"Ada"}]"#.to_owned(),
                 );
+                // Whose token it is: GitLab's 401s are told apart by it.
+                host.set(
+                    "/api/v4/user",
+                    r#"{"id":1,"username":"ada","name":"Ada","avatar_url":null}"#.to_owned(),
+                );
                 host.set("/merge_requests?state=opened", list(kind, &open));
                 host.set("/merge_requests?", list(kind, &any));
                 host.set("/merge_requests/1", self.pull());

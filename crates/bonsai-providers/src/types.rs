@@ -1367,6 +1367,24 @@ impl Error {
         }
     }
 
+    /// Whether a request that failed this way got no answer about what
+    /// it asked for: the host couldn't be reached, is limiting requests,
+    /// had trouble of its own, or refused the sign-in. Asked again later
+    /// it may answer, so what was known before still stands. Anything
+    /// else is the host's answer: not there (404), not for this account
+    /// (403, a missing scope), or something that can't be read.
+    #[must_use]
+    pub fn is_no_answer(&self) -> bool {
+        match self {
+            Self::Network { .. } | Self::RateLimited(..) | Self::Unauthorized(_) => true,
+            Self::Status { status, .. } => {
+                !(400..500).contains(status) || matches!(status, 408 | 429)
+            }
+            Self::PartlySent { error, .. } => error.is_no_answer(),
+            _ => false,
+        }
+    }
+
     /// `error`, which stopped a review sent in parts after `sent` of its
     /// line comments had gone: itself when none had.
     #[must_use]

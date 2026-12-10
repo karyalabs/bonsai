@@ -241,6 +241,13 @@ fn a_gitlab_review_whose_approval_fails_after_publishing_says_its_comments_went(
             &format!("{MR}/approve"),
             json(401, r#"{"message":"401 Unauthorized"}"#),
         ),
+        // GitLab's 401 here is a refusal to approve, with a token that
+        // still works.
+        (
+            Method::Get,
+            "https://gitlab.com/api/v4/user",
+            json(200, r#"{"id":1,"username":"ada","name":"Ada"}"#),
+        ),
     ]);
     let error = block_on(GitLab::new(&client).submit_review(
         "t",
@@ -254,9 +261,13 @@ fn a_gitlab_review_whose_approval_fails_after_publishing_says_its_comments_went(
     .unwrap_err();
     // Before, the 401 alone: the review was kept whole, and sending it
     // again published both comments a second time.
+    let Error::PartlySent { sent: 2, error } = error else {
+        panic!("{error:?}");
+    };
+    // And what stopped it is the approval, not the sign-in.
     assert!(
-        matches!(error, Error::PartlySent { sent: 2, .. }),
-        "{error:?}"
+        error.to_string().contains("approve this merge request"),
+        "{error}"
     );
     assert!(client.finished());
 }

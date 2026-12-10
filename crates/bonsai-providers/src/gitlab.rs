@@ -11,9 +11,9 @@ use crate::{
     Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
     CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient,
     InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
-    LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
-    NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page,
-    PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
+    LineComment, LineTarget, MergeMethod, MergeOptions, Method, Milestone, NewIssue,
+    NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject,
+    Page, PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
     ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
     Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent,
     Verdict, Workflow, draft_title, form_encode,
@@ -170,6 +170,7 @@ impl<C: HttpClient> GitLab<C> {
 
     /// Like [`Self::send`], but writes the body to `dest`.
     async fn download(&self, request: Request, token: &str, dest: &std::path::Path) -> Result<()> {
+        let asked = Asked::of(&request);
         let request = request
             .header("Accept", "*/*")
             .header("User-Agent", "Bonsai")
@@ -183,13 +184,56 @@ impl<C: HttpClient> GitLab<C> {
                 message,
             })?;
         if response.is_success() {
-            Ok(())
-        } else {
-            Err(self.error(&response))
+            return Ok(());
+        }
+        match self.error(&response) {
+            Error::Unauthorized(_) => Err(self.refused_or_expired(&asked, token).await),
+            error => Err(error),
         }
     }
 
+    /// Sends `request`, and tells a 401 that refuses what was asked from
+    /// one that refuses the token. GitLab answers 401 for both, with the
+    /// same body: a merge the account isn't allowed to make, say, as much
+    /// as a token that expired. Its own advice is to ask who the token
+    /// belongs to (see [`Self::refused_or_expired`]).
     async fn send(&self, request: Request, token: Option<&str>) -> Result<Response> {
+        let asked = Asked::of(&request);
+        match (self.send_as_is(request, token).await, token) {
+            (Err(Error::Unauthorized(_)), Some(token)) if !self.asks_who(&asked) => {
+                Err(self.refused_or_expired(&asked, token).await)
+            }
+            (answer, _) => answer,
+        }
+    }
+
+    /// Whether `asked` is itself the question of who the token belongs
+    /// to, or one about the token: a 401 there is about the token.
+    fn asks_who(&self, asked: &Asked) -> bool {
+        let path = asked.url.split('?').next().unwrap_or_default();
+        path == format!("{}/user", self.api)
+            || path == format!("{}/personal_access_tokens/self", self.api)
+            || !path.starts_with(&format!("{}/", self.api))
+    }
+
+    /// Why GitLab answered `asked` with 401: because the token is no
+    /// longer good, or because the account may not do what was asked.
+    /// The token is tried on `GET /user`, as GitLab's REST API
+    /// troubleshooting says to: 200 there is a token that works (403 one
+    /// that works and can't read the user), so the 401 was about the
+    /// request; 401 there is a token that doesn't. An answer that says
+    /// neither (the network's trouble, a rate limit, the host's own) is
+    /// passed on as it is, rather than guessed at.
+    async fn refused_or_expired(&self, asked: &Asked, token: &str) -> Error {
+        let who = Request::get(format!("{}/user", self.api));
+        match self.send_as_is(who, Some(token)).await {
+            Err(error) if error.is_no_answer() => error,
+            Ok(_) | Err(_) => Error::Rejected(asked.refusal(&self.host)),
+        }
+    }
+
+    /// Sends `request` and reads any 401 as the sign-in's.
+    async fn send_as_is(&self, request: Request, token: Option<&str>) -> Result<Response> {
         let mut request = request
             .header("Accept", "application/json")
             .header("User-Agent", "Bonsai");
@@ -383,6 +427,47 @@ fn head_moved(error: Error) -> Error {
     match error {
         Error::Rejected(message) if message.contains("SHA does not match") => Error::HeadMoved,
         other => other,
+    }
+}
+
+/// What a request asked for, kept to say what was refused.
+struct Asked {
+    method: Method,
+    url: String,
+}
+
+impl Asked {
+    fn of(request: &Request) -> Self {
+        Self {
+            method: request.method,
+            url: request.url.clone(),
+        }
+    }
+
+    /// What to say when `host` refused this with 401 though the token
+    /// works: what the account may not do, and that signing in again
+    /// won't help.
+    fn refusal(&self, host: &str) -> String {
+        let path = self.url.split('?').next().unwrap_or_default();
+        let in_merge_request = path.contains("/merge_requests/");
+        let what = if in_merge_request && path.ends_with("/merge") {
+            // Refused when the account may not merge into the target
+            // branch.
+            "merge this merge request: it may not have the role the target branch asks for"
+        } else if in_merge_request && path.ends_with("/approve") {
+            "approve this merge request"
+        } else if in_merge_request && path.ends_with("/unapprove") {
+            "take back an approval of this merge request"
+        } else if in_merge_request && path.ends_with("/reset_approvals") {
+            "reset this merge request's approvals"
+        } else if self.method == Method::Get {
+            "read this"
+        } else {
+            "do this"
+        };
+        format!(
+            "{host} doesn't allow this account to {what}. The sign-in itself still works, so signing in again won't change it."
+        )
     }
 }
 

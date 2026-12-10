@@ -3,7 +3,8 @@
 mod recorded;
 
 use bonsai_providers::{
-    Error, GitLab, Method, NewRepository, Pkce, Provider, ProviderKind, RepositoryQuery,
+    Error, GitLab, MergeOptions, Method, NewRepository, Pkce, Provider, ProviderKind,
+    RepositoryQuery, Verdict,
 };
 use futures::executor::block_on;
 use recorded::{Recorded, json, with_header};
@@ -235,5 +236,129 @@ fn reads_one_merge_request_as_it_stands_now() {
     assert_eq!(pull.title, "Speed up");
     assert_eq!(pull.state, bonsai_providers::ItemState::Merged);
     assert_eq!((pull.head.as_str(), pull.base.as_str()), ("fast", "main"));
+    assert!(client.finished());
+}
+
+const MERGE: &str = "https://gitlab.com/api/v4/projects/ada%2Fengine/merge_requests/7/merge";
+const WHO: &str = "https://gitlab.com/api/v4/user";
+/// What GitLab answers every 401 with: a token that expired and a merge
+/// the account may not make read the same.
+const UNAUTHORIZED: &str = r#"{"message":"401 Unauthorized"}"#;
+
+fn merge(client: &Recorded) -> Error {
+    block_on(GitLab::new(client).merge_pull_request("t", "ada/engine", 7, &MergeOptions::default()))
+        .unwrap_err()
+}
+
+/// GitLab answers a merge the account isn't allowed to make with 401
+/// (`PUT /projects/:id/merge_requests/:iid/merge`; its REST API
+/// troubleshooting names it), as it does a token that expired. The token
+/// still works on `GET /user`, so the sign-in isn't what was refused.
+#[test]
+fn a_merge_refused_with_401_isnt_an_expired_sign_in_while_the_token_works() {
+    let client = Recorded::new(vec![
+        (Method::Put, MERGE, json(401, UNAUTHORIZED)),
+        (
+            Method::Get,
+            WHO,
+            json(200, r#"{"id":1,"username":"ada","name":"Ada"}"#),
+        ),
+    ]);
+    let error = merge(&client);
+    // Before, `Unauthorized`: "The sign-in has expired or was revoked."
+    let Error::Rejected(why) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(why.contains("merge this merge request"), "{why}");
+    assert!(why.contains("gitlab.com"), "{why}");
+    assert!(!why.contains("expired"), "{why}");
+    assert!(!error.is_no_answer());
+    assert!(client.finished());
+}
+
+/// A token that can't read the user (a fine-grained one without that
+/// permission) answers 403 there: it works too.
+#[test]
+fn a_token_that_cant_read_its_user_still_works() {
+    let client = Recorded::new(vec![
+        (Method::Put, MERGE, json(401, UNAUTHORIZED)),
+        (
+            Method::Get,
+            WHO,
+            json(403, r#"{"message":"403 Forbidden"}"#),
+        ),
+    ]);
+    assert!(matches!(merge(&client), Error::Rejected(_)));
+    assert!(client.finished());
+}
+
+#[test]
+fn a_401_with_a_token_that_no_longer_works_is_an_expired_sign_in() {
+    let client = Recorded::new(vec![
+        (Method::Put, MERGE, json(401, UNAUTHORIZED)),
+        (Method::Get, WHO, json(401, UNAUTHORIZED)),
+    ]);
+    assert_eq!(merge(&client), Error::Unauthorized("gitlab.com".into()));
+    assert!(client.finished());
+}
+
+/// Whether the token works couldn't be asked: neither is claimed. The
+/// trouble asking is what's said, and asking again later may tell.
+#[test]
+fn a_401_that_cant_be_told_apart_says_what_stopped_the_asking() {
+    let client = Recorded::new(vec![
+        (Method::Put, MERGE, json(401, UNAUTHORIZED)),
+        (Method::Get, WHO, json(502, "")),
+    ]);
+    let error = merge(&client);
+    assert_eq!(
+        error,
+        Error::Status {
+            host: "gitlab.com".into(),
+            status: 502
+        }
+    );
+    assert!(error.is_no_answer());
+    assert!(client.finished());
+}
+
+/// What was refused is named for approving too, and in general terms
+/// for anything else; a read says it is a read.
+#[test]
+fn a_401_refusal_says_what_was_refused() {
+    let who = || {
+        (
+            Method::Get,
+            WHO,
+            json(200, r#"{"id":1,"username":"ada","name":"Ada"}"#),
+        )
+    };
+    let mr = "https://gitlab.com/api/v4/projects/ada%2Fengine/merge_requests/7";
+    let approve = format!("{mr}/approve");
+    let client = Recorded::new(vec![
+        (Method::Post, &approve, json(401, UNAUTHORIZED)),
+        who(),
+        (Method::Get, mr, json(401, UNAUTHORIZED)),
+        who(),
+    ]);
+    let gitlab = GitLab::new(&client);
+    let error = block_on(gitlab.review("t", "ada/engine", 7, Verdict::Approve, "")).unwrap_err();
+    assert!(
+        error.to_string().contains("approve this merge request"),
+        "{error}"
+    );
+    let error = block_on(gitlab.pull_request("t", "ada/engine", 7)).unwrap_err();
+    assert!(error.to_string().contains("to read this"), "{error}");
+    assert!(matches!(error, Error::Rejected(_)), "{error:?}");
+    assert!(client.finished());
+}
+
+/// The question of who the token belongs to is itself about the token:
+/// its 401 is asked once, not asked about.
+#[test]
+fn a_401_from_the_user_itself_is_the_sign_in() {
+    let client = Recorded::new(vec![(Method::Get, WHO, json(401, UNAUTHORIZED))]);
+    let error = block_on(GitLab::new(&client).current_user("t")).unwrap_err();
+    assert_eq!(error, Error::Unauthorized("gitlab.com".into()));
     assert!(client.finished());
 }
