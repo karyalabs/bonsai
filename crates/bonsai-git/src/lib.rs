@@ -221,7 +221,8 @@ pub use repo_settings::{ConfigValue, Hook, RepoSettings, RepoSettingsEdit, Signi
 pub use repository::Repository;
 pub use rerere_learn::{LEARN_FROM_MERGES, LearnProgress, LearnedResolutions};
 pub use runner::{
-    ASKPASS_MODE_ENV, CancelToken, CommandLog, CommandRecord, Git, GitCommand, Output, OutputStream,
+    ASKPASS_MODE_ENV, CancelToken, CommandLog, CommandRecord, Git, GitCommand, Output,
+    OutputStream, kill_group,
 };
 pub use scaffold::{IgnoreTemplate, License, NewRepository, is_empty_or_missing};
 pub use series::{CoverLetter, PreviousSeries, SeriesOptions, SeriesPlan};

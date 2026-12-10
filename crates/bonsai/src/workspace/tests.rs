@@ -8771,6 +8771,9 @@ fn runs_a_git_alias_from_the_palette_and_shows_its_output(cx: &mut TestAppContex
     run(&["config", "alias.last", "log -1 --format=%s"]);
     run(&["config", "alias.fail", "!echo broke >&2; exit 4"]);
     run(&["config", "alias.bad.name", "status"]);
+    // Git runs its own log, never this.
+    run(&["config", "alias.log", "log --oneline"]);
+    run(&["config", "alias.nap", "!sleep 30"]);
     let (workspace, cx) = setup(cx, Session::default(), None);
     workspace.update(cx, |workspace, cx| {
         workspace.open_paths(std::slice::from_ref(&root), cx);
@@ -8786,7 +8789,7 @@ fn runs_a_git_alias_from_the_palette_and_shows_its_output(cx: &mut TestAppContex
             .map(|(name, _)| name.clone())
             .collect()
     });
-    assert_eq!(names, ["fail", "last"]);
+    assert_eq!(names, ["fail", "last", "nap"]);
 
     let finished = |cx: &mut gpui_kit::VisualTestContext, name: &str| {
         workspace.update_in(cx, |workspace, window, cx| {
@@ -8812,4 +8815,26 @@ fn runs_a_git_alias_from_the_palette_and_shows_its_output(cx: &mut TestAppContex
     assert!(!fail.success);
     assert_eq!(fail.code, Some(4));
     assert!(fail.output.contains("broke"), "{fail:?}");
+
+    // Stop ends it, and what it started, right away.
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_run_alias("nap", window, cx);
+    });
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.run_alias_dialog().cloned().unwrap()
+    });
+    dialog.update(cx, super::RunAliasDialog::start);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    dialog.update(cx, super::RunAliasDialog::stop);
+    for _ in 0..300 {
+        cx.run_until_parked();
+        if !dialog.read_with(cx, |dialog, _| dialog.running()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let failed = dialog.read_with(cx, |dialog, _| dialog.failed().map(str::to_owned));
+    assert_eq!(failed.as_deref(), Some("Stopped \u{201c}git nap\u{201d}."));
 }

@@ -2913,6 +2913,8 @@ impl Workspace {
             .snapshot()
             .and_then(|snapshot| snapshot.aliases.get(name).cloned())
         else {
+            self.message = Some(format!("git {name} isn't one of your aliases any more.").into());
+            cx.notify();
             return;
         };
         let name = name.to_owned();

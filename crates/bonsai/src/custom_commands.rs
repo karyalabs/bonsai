@@ -94,7 +94,14 @@ pub fn run(command: &CustomCommand, subject: &CommandSubject, root: &Path) -> Re
             env.push(("BONSAI_FILE", path));
         }
     }
-    let ran = capture(&command.name, &command.command, &env, root, OUTPUT_BYTES)?;
+    let ran = capture(
+        &command.name,
+        &command.command,
+        &env,
+        root,
+        OUTPUT_BYTES,
+        None,
+    )?;
     if ran.success {
         return Ok(());
     }
@@ -120,6 +127,8 @@ pub struct Captured {
     pub code: Option<i32>,
     /// The end of what it printed, both streams in order.
     pub output: String,
+    /// Whether it printed more than `output` holds.
+    pub truncated: bool,
 }
 
 impl Captured {
@@ -135,16 +144,18 @@ impl Captured {
 
 /// Runs `text` with the person's shell (see [`shell`]) in `root`, with
 /// `env` added and the folder in `$BONSAI_REPOSITORY`, keeping the last
-/// `limit` bytes of its output. `name` names it in errors.
+/// `limit` bytes of its output. `name` names it in errors. A `cancel`
+/// stops it and everything it started.
 ///
 /// # Errors
-/// When the shell can't start.
+/// When the shell can't start, or it was cancelled.
 pub fn capture(
     name: &str,
     text: &str,
     env: &[(&str, String)],
     root: &Path,
     limit: u64,
+    cancel: Option<&bonsai_git::CancelToken>,
 ) -> Result<Captured, String> {
     let (shell, flags) = shell();
     // Output goes to a file rather than a pipe: a child the command leaves
@@ -187,10 +198,35 @@ pub fn capture(
     for (key, value) in env {
         process.env(key, value);
     }
-    let status = process.status();
-    let output = read_tail(&log_path, limit);
+    // Its own process group, so a cancel stops what it started too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut process, 0);
+    let status = process.spawn().and_then(|mut child| {
+        loop {
+            if cancel.is_some_and(bonsai_git::CancelToken::is_cancelled) {
+                bonsai_git::kill_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stopped",
+                ));
+            }
+            match child.try_wait()? {
+                Some(status) => return Ok(status),
+                None => std::thread::sleep(std::time::Duration::from_millis(40)),
+            }
+        }
+    });
+    let (output, truncated) = read_tail(&log_path, limit);
     let output = bonsai_git::plain_text(bonsai_git::without_shell_noise(&output));
     let _ = std::fs::remove_file(&log_path);
+    if status
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+    {
+        return Err(format!("Stopped \u{201c}{name}\u{201d}."));
+    }
     let status = status.map_err(|error| {
         format!(
             "Bonsai couldn't start {} to run \u{201c}{name}\u{201d}: {error}",
@@ -201,20 +237,29 @@ pub fn capture(
         success: status.success(),
         code: status.code(),
         output,
+        truncated,
     })
 }
 
-/// The last `limit` bytes of the file at `path`.
-fn read_tail(path: &Path, limit: u64) -> String {
+/// The last `limit` bytes of the file at `path`, from a line start, and
+/// whether that's less than all of it.
+fn read_tail(path: &Path, limit: u64) -> (String, bool) {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
+        return (String::new(), false);
     };
     let length = file.metadata().map_or(0, |m| m.len());
-    let _ = file.seek(SeekFrom::Start(length.saturating_sub(limit)));
+    let start = length.saturating_sub(limit);
+    let _ = file.seek(SeekFrom::Start(start));
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
+    let text = String::from_utf8_lossy(&bytes);
+    if start == 0 {
+        return (text.into_owned(), false);
+    }
+    // The first line was cut, maybe mid-character.
+    let rest = text.split_once('\n').map_or("", |(_, rest)| rest);
+    (rest.to_owned(), true)
 }
 
 /// Runs `command` on `subject` in `model`'s repository, beside its

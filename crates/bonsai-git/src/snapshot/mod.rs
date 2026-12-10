@@ -489,7 +489,13 @@ impl Repository {
             remotes: remote_list,
             descriptions: parse_descriptions(&remotes.stdout),
             push_default: parse_push_default(&remotes.stdout),
-            aliases: parse_aliases(&remotes.stdout),
+            aliases: {
+                // Git runs its own commands first, so those aliases never run.
+                let commands = git_commands(git);
+                let mut aliases = parse_aliases(&remotes.stdout);
+                aliases.retain(|name, _| !commands.contains(name));
+                aliases
+            },
             hidden: parse_hidden(&remotes.stdout),
             stashes: parse_stashes(&stashes?.stdout_lossy()),
             // Bonsai's own place for testing commits isn't the person's.
@@ -603,6 +609,17 @@ fn parse_push_default(bytes: &[u8]) -> Option<String> {
         })
         .next_back()
         .filter(|value| !value.is_empty())
+}
+
+/// Git's own commands and the `git-*` programs it finds, read once: an
+/// alias with one of their names never runs.
+fn git_commands(git: &crate::Git) -> &'static std::collections::HashSet<String> {
+    static COMMANDS: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    COMMANDS.get_or_init(|| {
+        git.run(&git.command(["--list-cmds=builtins,main,others"]))
+            .map_or_default(|output| output.stdout_lossy().lines().map(str::to_owned).collect())
+    })
 }
 
 /// Git aliases from `git config -z --get-regexp` output, leaving out names
