@@ -196,9 +196,16 @@ fn reads_the_conversation_and_line_comments_from_threads() {
             &api("/pullRequests/22/threads?api-version=7.1"),
             json(200, THREADS),
         ),
+        // The diff's threads are asked for where they are in the latest
+        // iteration.
         (
             Method::Get,
-            &api("/pullRequests/22/threads?api-version=7.1"),
+            &api("/pullRequests/22/iterations?api-version=7.1"),
+            json(200, ITERATIONS),
+        ),
+        (
+            Method::Get,
+            &api("/pullRequests/22/threads?$iteration=2&$baseIteration=0&api-version=7.1"),
             json(200, THREADS),
         ),
     ]);
@@ -223,6 +230,19 @@ fn reads_the_conversation_and_line_comments_from_threads() {
 fn comments_reviews_and_resolves() {
     let thread = r#"{"id":149,"publishedDate":"2026-11-02T10:00:00Z","comments":[{"id":1,"parentCommentId":0,"author":{"displayName":"Ada Lovelace","uniqueName":"ada@fabrikam.com"},"content":"Rename this?","publishedDate":"2026-11-02T10:00:00Z","commentType":"text"}],"status":"active","threadContext":{"filePath":"/src/a.rs","rightFileStart":{"line":7,"offset":1},"rightFileEnd":{"line":7,"offset":1}},"isDeleted":false}"#;
     let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &api("/pullRequests/22/iterations?api-version=7.1"),
+            json(200, ITERATIONS),
+        ),
+        (
+            Method::Get,
+            &api("/pullRequests/22/iterations/2/changes?$top=100&api-version=7.1"),
+            json(
+                200,
+                r#"{"changeEntries":[{"changeTrackingId":4,"changeId":1,"item":{"objectId":"e21e56d1","path":"/new_feature.cpp"},"changeType":"add"},{"changeTrackingId":5,"changeId":2,"item":{"objectId":"5ec0f71f","originalObjectId":"ff93e64a","path":"/src/a.rs"},"changeType":"edit"}]}"#,
+            ),
+        ),
         (
             Method::Post,
             &api("/pullRequests/22/threads?api-version=7.1"),
@@ -272,20 +292,34 @@ fn comments_reviews_and_resolves() {
         block_on(azure.add_line_comment("pat", FULL, 22, "abc", &target, "Rename this?")).unwrap();
     assert_eq!(added.thread, "149");
     assert_eq!(added.line, Some(7));
-    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[2].body).unwrap();
     assert_eq!(sent["threadContext"]["filePath"], "/src/a.rs");
     assert_eq!(sent["threadContext"]["rightFileStart"]["line"], 7);
     assert_eq!(sent["comments"][0]["commentType"], 1);
+    // Made on the diff of the latest iteration against the commit the
+    // branches share (an iteration compared with itself), on the change
+    // the file is in it: what Azure DevOps follows the thread by.
+    assert_eq!(
+        sent["pullRequestThreadContext"],
+        serde_json::json!({
+            "changeTrackingId": 5,
+            "iterationContext": {"firstComparingIteration": 2, "secondComparingIteration": 2},
+        })
+    );
 
     let reply = block_on(azure.reply_to_thread("pat", FULL, 22, "149", "Good idea")).unwrap();
     assert_eq!(reply.id, "149/2");
     block_on(azure.set_thread_resolved("pat", FULL, 22, "149", true)).unwrap();
-    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[2].body).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[4].body).unwrap();
     assert_eq!(sent["status"], "fixed");
 
     block_on(azure.review("pat", FULL, 22, Verdict::RequestChanges, "Needs tests")).unwrap();
-    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[4].body).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[6].body).unwrap();
     assert_eq!(sent["vote"], -5);
+    // A review's words are a thread on no file, and say nothing of a diff.
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[7].body).unwrap();
+    assert_eq!(sent.get("pullRequestThreadContext"), None);
+    assert_eq!(sent.get("threadContext"), None);
     assert!(client.finished());
 }
 
@@ -379,16 +413,17 @@ fn blob_url(id: &str) -> String {
     api(&format!("/blobs/{id}?$format=octetStream&api-version=7.1"))
 }
 
+/// Pull request 22's iterations: what was first pushed, and one push
+/// since.
+const ITERATIONS: &str = r#"{"value":[{"id":1,"sourceRefCommit":{"commitId":"aaa"}},{"id":2,"sourceRefCommit":{"commitId":"bbb"},"commonRefCommit":{"commitId":"000"}}],"count":2}"#;
+
 /// The iterations of pull request 22, and what its latest changes.
 fn iterations_and_changes(changes: &str) -> Vec<(Method, String, bonsai_providers::Response)> {
     vec![
         (
             Method::Get,
             api("/pullRequests/22/iterations?api-version=7.1"),
-            json(
-                200,
-                r#"{"value":[{"id":1,"sourceRefCommit":{"commitId":"aaa"}},{"id":2,"sourceRefCommit":{"commitId":"bbb"},"commonRefCommit":{"commitId":"000"}}],"count":2}"#,
-            ),
+            json(200, ITERATIONS),
         ),
         (
             Method::Get,
@@ -1992,4 +2027,256 @@ fn counts_changed_lines_that_start_like_a_file_header() {
         Some("@@ -1,2 +1,3 @@\n--- note\n+++ more\n+++i;\n select 1;")
     );
     assert_eq!((files[0].additions, files[0].deletions), (2, 1));
+}
+
+/// A thread on `/src/a.rs` as the list has it: `place` is its
+/// `threadContext`, and `tracking` its `pullRequestThreadContext`.
+fn line_thread(id: u64, place: &str, tracking: &str) -> String {
+    format!(
+        r#"{{"id":{id},"publishedDate":"2026-11-02T10:0{id}:00Z","comments":[{{"id":1,"parentCommentId":0,"author":{{"displayName":"Ada Lovelace","uniqueName":"ada@fabrikam.com"}},"content":"Thread {id}","publishedDate":"2026-11-02T10:0{id}:00Z","commentType":"text"}}],"status":"active","threadContext":{place},"pullRequestThreadContext":{tracking},"isDeleted":false}}"#
+    )
+}
+
+const TRACKED_THREADS: &str =
+    "/pullRequests/22/threads?$iteration=2&$baseIteration=0&api-version=7.1";
+const PLAIN_THREADS: &str = "/pullRequests/22/threads?api-version=7.1";
+
+/// A thread stays at the lines it was made on, in the diff that showed
+/// then. The diff that shows is the latest iteration's, so the threads
+/// are asked for as they are there: one made on line 5 before a push
+/// that put three lines above it shows on line 8. Before, it showed on
+/// line 5, beside other code.
+#[test]
+fn reads_line_threads_where_they_are_in_the_latest_iteration() {
+    let made_at = r#""iterationContext":{"firstComparingIteration":1,"secondComparingIteration":1},"changeTrackingId":1"#;
+    let threads = [
+        // Followed: its place is the one in iteration 2, and where it
+        // was made is beside it.
+        line_thread(
+            1,
+            r#"{"filePath":"/src/a.rs","rightFileStart":{"line":8,"offset":1},"rightFileEnd":{"line":8,"offset":4}}"#,
+            &format!(
+                r#"{{{made_at},"trackingCriteria":{{"firstComparingIteration":2,"secondComparingIteration":2,"origFilePath":"/src/a.rs","origRightFileStart":{{"line":5,"offset":1}},"origRightFileEnd":{{"line":5,"offset":4}}}}}}"#
+            ),
+        ),
+        // Made on iteration 2: nothing to follow.
+        line_thread(
+            2,
+            r#"{"filePath":"/src/a.rs","leftFileStart":{"line":3,"offset":1},"leftFileEnd":{"line":4,"offset":1}}"#,
+            r#"{"iterationContext":{"firstComparingIteration":2,"secondComparingIteration":2},"changeTrackingId":1}"#,
+        ),
+        // Followed to nowhere: it keeps the place it was made at, to
+        // stay on the diff.
+        line_thread(
+            3,
+            "null",
+            &format!(
+                r#"{{{made_at},"trackingCriteria":{{"firstComparingIteration":2,"secondComparingIteration":2,"origFilePath":"/src/a.rs","origRightFileStart":{{"line":6,"offset":1}},"origRightFileEnd":{{"line":7,"offset":1}}}}}}"#
+            ),
+        ),
+        // The same, with a place that names no line.
+        line_thread(
+            4,
+            r#"{"filePath":"/src/a.rs","rightFileStart":{"line":0,"offset":0},"rightFileEnd":{"line":-1,"offset":0}}"#,
+            &format!(
+                r#"{{{made_at},"trackingCriteria":{{"firstComparingIteration":2,"secondComparingIteration":2,"origFilePath":"/src/old.rs","origLeftFileStart":{{"line":2,"offset":1}},"origLeftFileEnd":{{"line":2,"offset":1}}}}}}"#
+            ),
+        ),
+    ];
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            &api("/pullRequests/22/iterations?api-version=7.1"),
+            json(200, ITERATIONS),
+        ),
+        (
+            Method::Get,
+            &api(TRACKED_THREADS),
+            json(
+                200,
+                &format!(r#"{{"value":[{}],"count":4}}"#, threads.join(",")),
+            ),
+        ),
+    ]);
+    let lines = block_on(AzureDevOps::new(&client, "dev.azure.com").line_comments("pat", FULL, 22))
+        .unwrap();
+    let places: Vec<_> = lines
+        .iter()
+        .map(|c| {
+            (
+                c.path.as_str(),
+                c.start_line,
+                c.line,
+                c.old_start_line,
+                c.old_line,
+            )
+        })
+        .collect();
+    assert_eq!(
+        places,
+        [
+            ("src/a.rs", None, Some(8), None, None),
+            ("src/a.rs", None, None, Some(3), Some(4)),
+            ("src/a.rs", Some(6), Some(7), None, None),
+            ("src/old.rs", None, None, None, Some(2)),
+        ]
+    );
+    assert!(client.finished());
+}
+
+/// Where there is no iteration to follow the threads to, or the server
+/// won't follow them, they are read as they are; a server that didn't
+/// answer fails the read.
+#[test]
+fn reads_line_threads_as_they_are_where_none_can_be_followed() {
+    let iterations = api("/pullRequests/22/iterations?api-version=7.1");
+    let threads = format!(
+        r#"{{"value":[{}],"count":1}}"#,
+        line_thread(
+            1,
+            r#"{"filePath":"/src/a.rs","rightFileStart":{"line":5,"offset":1},"rightFileEnd":{"line":5,"offset":4}}"#,
+            "null"
+        )
+    );
+    let refused = r#"{"message":"TF401180: The requested pull request iteration was not found."}"#;
+    let scripts = [
+        // A pull request from before Azure DevOps kept iterations.
+        vec![
+            (
+                Method::Get,
+                iterations.as_str(),
+                json(200, r#"{"value":[],"count":0}"#),
+            ),
+            (Method::Get, PLAIN_THREADS, json(200, &threads)),
+        ],
+        vec![
+            (Method::Get, iterations.as_str(), json(404, refused)),
+            (Method::Get, PLAIN_THREADS, json(200, &threads)),
+        ],
+        vec![
+            (Method::Get, iterations.as_str(), json(200, ITERATIONS)),
+            (Method::Get, TRACKED_THREADS, json(400, refused)),
+            (Method::Get, PLAIN_THREADS, json(200, &threads)),
+        ],
+    ];
+    for script in scripts {
+        let script: Vec<_> = script
+            .into_iter()
+            .map(|(method, url, response)| {
+                let url = if url.starts_with('/') {
+                    api(url)
+                } else {
+                    url.to_owned()
+                };
+                (method, url, response)
+            })
+            .collect();
+        let client = recorded(&script);
+        let lines =
+            block_on(AzureDevOps::new(&client, "dev.azure.com").line_comments("pat", FULL, 22))
+                .unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].line, Some(5));
+        assert!(client.finished());
+    }
+    for unanswered in [recorded::unreachable(), json(503, "{}")] {
+        let client = Recorded::new(vec![(Method::Get, iterations.as_str(), unanswered.clone())]);
+        let lines =
+            block_on(AzureDevOps::new(&client, "dev.azure.com").line_comments("pat", FULL, 22));
+        assert!(lines.is_err(), "{lines:?}");
+        let tracked = api(TRACKED_THREADS);
+        let client = Recorded::new(vec![
+            (Method::Get, iterations.as_str(), json(200, ITERATIONS)),
+            (Method::Get, tracked.as_str(), unanswered),
+        ]);
+        let lines =
+            block_on(AzureDevOps::new(&client, "dev.azure.com").line_comments("pat", FULL, 22));
+        assert!(lines.is_err(), "{lines:?}");
+        assert!(client.finished());
+    }
+}
+
+/// A new thread says which diff it was made on only when that is known
+/// whole: the latest iteration, and the file's change in it. A removed
+/// line of a renamed file is found by the name it had.
+#[test]
+fn a_new_line_thread_names_its_diff_when_the_files_change_is_known() {
+    let thread = r#"{"id":151,"publishedDate":"2026-11-02T10:00:00Z","comments":[{"id":1,"parentCommentId":0,"author":{"displayName":"Ada Lovelace","uniqueName":"ada@fabrikam.com"},"content":"Why?","publishedDate":"2026-11-02T10:00:00Z","commentType":"text"}],"status":"active","threadContext":{"filePath":"/src/a.rs","leftFileStart":{"line":3,"offset":1},"leftFileEnd":{"line":3,"offset":1}},"isDeleted":false}"#;
+    let renamed = r#"{"changeEntries":[{"changeTrackingId":9,"changeId":1,"item":{"objectId":"5ec0f71f","originalObjectId":"ff93e64a","path":"/src/b.rs"},"changeType":"edit, rename","originalPath":"/src/a.rs"}]}"#;
+    let target = LineTarget {
+        path: "src/b.rs".into(),
+        old_path: Some("src/a.rs".into()),
+        old_line: Some(3),
+        new_line: None,
+        start: None,
+    };
+    let post = (
+        Method::Post,
+        api("/pullRequests/22/threads?api-version=7.1"),
+        json(200, thread),
+    );
+    let sent = |script: &[(Method, String, bonsai_providers::Response)],
+                target: &LineTarget|
+     -> serde_json::Value {
+        let client = recorded(script);
+        block_on(
+            AzureDevOps::new(&client, "dev.azure.com")
+                .add_line_comment("pat", FULL, 22, "abc", target, "Why?"),
+        )
+        .unwrap();
+        assert!(client.finished());
+        let requests = client.requests();
+        serde_json::from_slice(&requests.last().unwrap().body).unwrap()
+    };
+
+    let mut script = iterations_and_changes(renamed);
+    script.push(post.clone());
+    let body = sent(&script, &target);
+    assert_eq!(body["threadContext"]["filePath"], "/src/a.rs");
+    assert_eq!(
+        body["pullRequestThreadContext"],
+        serde_json::json!({
+            "changeTrackingId": 9,
+            "iterationContext": {"firstComparingIteration": 2, "secondComparingIteration": 2},
+        })
+    );
+
+    // A file the list of changes doesn't have (it holds the first
+    // hundred), or has without a number to follow it by.
+    let other = LineTarget {
+        path: "src/z.rs".into(),
+        old_path: None,
+        old_line: None,
+        new_line: Some(1),
+        start: None,
+    };
+    let body = sent(&script, &other);
+    assert_eq!(body["threadContext"]["filePath"], "/src/z.rs");
+    assert_eq!(body.get("pullRequestThreadContext"), None);
+    let mut script = iterations_and_changes(
+        r#"{"changeEntries":[{"changeId":1,"item":{"objectId":"5ec0f71f","path":"/src/z.rs"},"changeType":"add"}]}"#,
+    );
+    script.push(post.clone());
+    assert_eq!(sent(&script, &other).get("pullRequestThreadContext"), None);
+
+    // No iterations, or none the server will list: made as before.
+    let iterations = api("/pullRequests/22/iterations?api-version=7.1");
+    for answer in [
+        json(200, r#"{"value":[],"count":0}"#),
+        json(404, r#"{"message":"TF401180: not found."}"#),
+    ] {
+        let script = vec![(Method::Get, iterations.clone(), answer), post.clone()];
+        assert_eq!(sent(&script, &other).get("pullRequestThreadContext"), None);
+    }
+    // The changes not listed: the same.
+    let script = vec![
+        (Method::Get, iterations.clone(), json(200, ITERATIONS)),
+        (
+            Method::Get,
+            api("/pullRequests/22/iterations/2/changes?$top=100&api-version=7.1"),
+            json(404, r#"{"message":"TF401180: not found."}"#),
+        ),
+        post,
+    ];
+    assert_eq!(sent(&script, &other).get("pullRequestThreadContext"), None);
 }

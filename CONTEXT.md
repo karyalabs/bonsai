@@ -379,7 +379,9 @@ change from all of them. Gitea and Forgejo take one line, since their API
 doesn't say how to send more. Azure DevOps lists a pull request's files
 without their lines, so Bonsai makes each file's diff from its two
 versions (the one at the commit the branches share, and the source
-branch's).
+branch's). Its threads are asked for where they are in the latest push,
+and a new one says which push's diff it was made on, so Azure DevOps
+follows it through later ones.
 _Avoid_: Inline comment, annotation (that's CI's)
 
 **Attachment**:

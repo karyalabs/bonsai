@@ -737,7 +737,7 @@ impl World {
                     ),
                 };
                 format!(
-                    r#"{{"id":{},"publishedDate":"{}","comments":[{comments}],"status":"{}","threadContext":{{"filePath":"/{}",{place}}},"isDeleted":false}}"#,
+                    r#"{{"id":{},"publishedDate":"{}","comments":[{comments}],"status":"{}","threadContext":{{"filePath":"/{}",{place}}},"pullRequestThreadContext":{{"iterationContext":{{"firstComparingIteration":1,"secondComparingIteration":1}},"changeTrackingId":1}},"isDeleted":false}}"#,
                     thread.id,
                     Self::written_at(thread.id),
                     if thread.resolved { "fixed" } else { "active" },
@@ -1814,6 +1814,28 @@ impl World {
                     let right = side("rightFileStart", "rightFileEnd", new_lines);
                     let left = side("leftFileStart", "leftFileEnd", old_lines);
                     let file = text("/threadContext/filePath");
+                    // And it says which diff it was made on, as a pull
+                    // request with iterations wants: the file's change,
+                    // by the number the iteration's changes give it, in
+                    // an iteration the pull request has, here its one
+                    // against the commit the branches share (the same
+                    // iteration on both sides).
+                    let diff = |name: &str| {
+                        sent.pointer(&format!("/pullRequestThreadContext/{name}"))
+                            .and_then(serde_json::Value::as_u64)
+                    };
+                    if (
+                        diff("changeTrackingId"),
+                        diff("iterationContext/firstComparingIteration"),
+                        diff("iterationContext/secondComparingIteration"),
+                    ) != (Some(1), Some(1), Some(1))
+                    {
+                        return Some(Write::Refused(
+                            400,
+                            r#"{"$id":"1","message":"The pull request thread context is not valid.","typeKey":"InvalidArgumentValueException","errorCode":0,"eventId":0}"#
+                                .to_owned(),
+                        ));
+                    }
                     let (Ok(right), Ok(left), true) = (right, left, file.starts_with('/')) else {
                         return Some(Write::Refused(
                             400,

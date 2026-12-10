@@ -191,11 +191,18 @@ fn azure_devops_keeps_the_newest_line_comments() {
         })
         .collect();
     let body = format!(r#"{{"value":[{}],"count":120}}"#, threads.join(","));
-    let client = Recorded::new(vec![(
-        Method::Get,
-        "https://dev.azure.com/fabrikam/Fiber/_apis/git/repositories/app/pullRequests/22/threads?api-version=7.1",
-        json(200, &body),
-    )]);
+    let client = Recorded::new(vec![
+        (
+            Method::Get,
+            "https://dev.azure.com/fabrikam/Fiber/_apis/git/repositories/app/pullRequests/22/iterations?api-version=7.1",
+            json(200, r#"{"value":[{"id":1}],"count":1}"#),
+        ),
+        (
+            Method::Get,
+            "https://dev.azure.com/fabrikam/Fiber/_apis/git/repositories/app/pullRequests/22/threads?$iteration=1&$baseIteration=0&api-version=7.1",
+            json(200, &body),
+        ),
+    ]);
     let azure = AzureDevOps::new(&client, "dev.azure.com");
     let lines = block_on(azure.line_comments("pat", "fabrikam/Fiber/app", 22)).unwrap();
     assert_eq!(lines.len(), 120);

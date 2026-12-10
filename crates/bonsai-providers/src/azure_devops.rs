@@ -721,10 +721,31 @@ impl<C: HttpClient> AzureDevOps<C> {
     }
 
     async fn threads(&self, token: &str, full_name: &str, number: u64) -> Result<Vec<Thread>> {
+        self.threads_at(token, full_name, number, None).await
+    }
+
+    /// The pull request's threads, each where it is in `iteration` when
+    /// one is given: Azure DevOps keeps a thread at the lines it was made
+    /// on, in the diff that was showing then, and follows it to the diff
+    /// of an iteration only when asked. The left side is the commit the
+    /// two branches share (`$baseIteration=0`), as in the files listed.
+    async fn threads_at(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+        iteration: Option<u64>,
+    ) -> Result<Vec<Thread>> {
+        let tracked = iteration.map_or_else(String::new, |iteration| {
+            format!("$iteration={iteration}&$baseIteration=0&")
+        });
         let list: List<Thread> = self
             .get(
                 token,
-                format!("{}/threads?{VERSION}", self.pull_api(full_name, number)?),
+                format!(
+                    "{}/threads?{tracked}{VERSION}",
+                    self.pull_api(full_name, number)?
+                ),
             )
             .await?;
         Ok(list
@@ -734,20 +755,95 @@ impl<C: HttpClient> AzureDevOps<C> {
             .collect())
     }
 
+    /// The pull request's latest iteration: what its source branch last
+    /// pushed, and what its files are listed for. `None` for a pull
+    /// request with none (an old one, from before Azure DevOps kept
+    /// them), or when the server wouldn't say; one that didn't answer
+    /// fails the read.
+    async fn last_iteration(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<Option<u64>> {
+        let url = format!("{}/iterations?{VERSION}", self.pull_api(full_name, number)?);
+        match self.get::<List<Iteration>>(token, url).await {
+            Ok(iterations) => Ok(iterations.value.iter().map(|i| i.id).max()),
+            Err(error) if error.is_no_answer() => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// What says which diff a new thread on `target`'s file was made on,
+    /// so Azure DevOps can follow it through later pushes: the latest
+    /// iteration against the commit the branches share (an iteration
+    /// compared with itself is that, in Azure's terms), which is the diff
+    /// the files are listed and shown for, and the number the file's
+    /// change goes by in it. `None` when either isn't to be had: the
+    /// thread is then made without, and stays on the lines it names.
+    async fn thread_tracking(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+        target: &LineTarget,
+    ) -> Result<Option<serde_json::Value>> {
+        let Some(last) = self.last_iteration(token, full_name, number).await? else {
+            return Ok(None);
+        };
+        // The same list the files are read from.
+        let url = format!(
+            "{}/iterations/{last}/changes?$top=100&{VERSION}",
+            self.pull_api(full_name, number)?
+        );
+        let changes = match self.get::<IterationChanges>(token, url).await {
+            Ok(changes) => changes,
+            Err(error) if error.is_no_answer() => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        let is = |path: Option<&str>, wanted: &str| {
+            path.is_some_and(|path| path.trim_start_matches('/') == wanted)
+        };
+        let old_path = target.old_path.as_deref();
+        let change = changes.change_entries.iter().find(|change| {
+            is(
+                change.item.as_ref().and_then(|item| item.path.as_deref()),
+                &target.path,
+            ) || old_path.is_some_and(|old| is(change.original_path.as_deref(), old))
+        });
+        let Some(id) = change
+            .and_then(|change| change.tracking_id)
+            .filter(|id| *id > 0)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(json!({
+            "changeTrackingId": id,
+            "iterationContext": {
+                "firstComparingIteration": last,
+                "secondComparingIteration": last,
+            },
+        })))
+    }
+
     async fn new_thread(
         &self,
         token: &str,
         full_name: &str,
         number: u64,
         body: &str,
-        context: Option<serde_json::Value>,
+        context: Option<(serde_json::Value, Option<serde_json::Value>)>,
     ) -> Result<Thread> {
         let mut thread = json!({
             "comments": [{ "parentCommentId": 0, "content": body, "commentType": 1 }],
             "status": 1,
         });
-        if let Some(context) = context {
+        // Where it is in the file and, when known, in which diff.
+        if let Some((context, tracking)) = context {
             thread["threadContext"] = context;
+            if let Some(tracking) = tracking {
+                thread["pullRequestThreadContext"] = tracking;
+            }
         }
         self.send_json(
             Request::post,
@@ -1257,9 +1353,18 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<LineComment>>> {
         Box::pin(async move {
-            let mut comments: Vec<LineComment> = self
-                .threads(token, full_name, number)
-                .await?
+            // Each where it is in the latest iteration, whose diff is the
+            // one that shows: a thread made before a push is otherwise
+            // still at the lines it was made on, which have since moved.
+            let last = self.last_iteration(token, full_name, number).await?;
+            let threads = match self.threads_at(token, full_name, number, last).await {
+                // A server that won't follow them still lists them.
+                Err(error) if last.is_some() && !error.is_no_answer() => {
+                    self.threads(token, full_name, number).await?
+                }
+                threads => threads?,
+            };
+            let mut comments: Vec<LineComment> = threads
                 .into_iter()
                 .flat_map(Thread::into_line_comments)
                 .collect();
@@ -1309,8 +1414,11 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                     return Err(Error::Rejected("Pick a line to comment on.".to_owned()));
                 }
             };
+            let tracking = self
+                .thread_tracking(token, full_name, number, target)
+                .await?;
             let thread = self
-                .new_thread(token, full_name, number, body, Some(context))
+                .new_thread(token, full_name, number, body, Some((context, tracking)))
                 .await?;
             thread
                 .into_line_comments()
@@ -2581,14 +2689,84 @@ struct Position {
     line: u32,
 }
 
+/// A position when it names a line of a file, counted from 1. Anything
+/// else is none: a thread followed to an iteration its line isn't in may
+/// come back with a place that is no line, and must not fail the list.
+fn position<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Position>, D::Error> {
+    #[derive(Deserialize)]
+    struct Loose {
+        line: Option<i64>,
+    }
+    let loose = Option::<Loose>::deserialize(deserializer)?;
+    Ok(loose
+        .and_then(|loose| loose.line)
+        .and_then(|line| u32::try_from(line).ok())
+        .filter(|line| *line > 0)
+        .map(|line| Position { line }))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ThreadContext {
     file_path: Option<String>,
+    #[serde(default, deserialize_with = "position")]
     left_file_start: Option<Position>,
+    #[serde(default, deserialize_with = "position")]
     left_file_end: Option<Position>,
+    #[serde(default, deserialize_with = "position")]
     right_file_start: Option<Position>,
+    #[serde(default, deserialize_with = "position")]
     right_file_end: Option<Position>,
+}
+
+impl ThreadContext {
+    /// Whether it says where in a file the thread is.
+    fn is_placed(&self) -> bool {
+        self.file_path.as_deref().is_some_and(|p| !p.is_empty())
+            && (self.left_file_start.is_some()
+                || self.left_file_end.is_some()
+                || self.right_file_start.is_some()
+                || self.right_file_end.is_some())
+    }
+}
+
+/// What a thread on a pull request's diff says of the diff.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullThreadContext {
+    /// Filled in when the thread was followed to the iteration asked
+    /// for: `threadContext` is then where it is there.
+    tracking_criteria: Option<TrackingCriteria>,
+}
+
+/// Where a thread that was followed to another iteration was made: its
+/// `origFilePath`, `origLeftFileStart` and so on.
+#[derive(Deserialize)]
+struct TrackingCriteria {
+    #[serde(rename = "origFilePath")]
+    file_path: Option<String>,
+    #[serde(rename = "origLeftFileStart", default, deserialize_with = "position")]
+    left_file_start: Option<Position>,
+    #[serde(rename = "origLeftFileEnd", default, deserialize_with = "position")]
+    left_file_end: Option<Position>,
+    #[serde(rename = "origRightFileStart", default, deserialize_with = "position")]
+    right_file_start: Option<Position>,
+    #[serde(rename = "origRightFileEnd", default, deserialize_with = "position")]
+    right_file_end: Option<Position>,
+}
+
+impl TrackingCriteria {
+    fn into_context(self) -> ThreadContext {
+        ThreadContext {
+            file_path: self.file_path,
+            left_file_start: self.left_file_start,
+            left_file_end: self.left_file_end,
+            right_file_start: self.right_file_start,
+            right_file_end: self.right_file_end,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -2639,6 +2817,8 @@ struct Thread {
     status: Option<String>,
     #[serde(rename = "threadContext")]
     context: Option<ThreadContext>,
+    #[serde(rename = "pullRequestThreadContext")]
+    pull_context: Option<PullThreadContext>,
     #[serde(default)]
     is_deleted: bool,
 }
@@ -2652,7 +2832,21 @@ impl Thread {
             .filter(|p| !p.is_empty())
     }
 
-    fn into_line_comments(self) -> Vec<LineComment> {
+    fn into_line_comments(mut self) -> Vec<LineComment> {
+        // Followed to an iteration, `threadContext` is where the thread
+        // is there, and that is what shows. One that came back with no
+        // place there still has the one it was made at, which keeps it
+        // on the diff rather than nowhere.
+        if !self.context.as_ref().is_some_and(ThreadContext::is_placed)
+            && let Some(made_at) = self
+                .pull_context
+                .take()
+                .and_then(|context| context.tracking_criteria)
+                .map(TrackingCriteria::into_context)
+                .filter(ThreadContext::is_placed)
+        {
+            self.context = Some(made_at);
+        }
         let Some(path) = self
             .file_path()
             .map(|p| p.trim_start_matches('/').to_owned())
@@ -2729,6 +2923,10 @@ struct Change {
     #[serde(rename = "changeType", default)]
     kind: String,
     original_path: Option<String>,
+    /// What the file's change goes by through the pull request's
+    /// iterations: a thread on it names this to be followed.
+    #[serde(rename = "changeTrackingId")]
+    tracking_id: Option<u64>,
 }
 
 impl Change {

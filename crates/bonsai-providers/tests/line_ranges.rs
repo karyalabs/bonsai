@@ -354,6 +354,18 @@ fn gitlab_sends_a_range_as_a_draft_note() {
 
 const AZURE_THREADS: &str = "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/git/repositories/app/pullRequests/22/threads?api-version=7.1";
 
+const AZURE_ITERATIONS: &str = "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/git/repositories/app/pullRequests/22/iterations?api-version=7.1";
+
+/// Pull request 22 as one from before Azure DevOps kept iterations, with
+/// no diff for a new thread to name: what is sent is the thread's place.
+fn azure_no_iterations() -> (Method, &'static str, Response) {
+    (
+        Method::Get,
+        AZURE_ITERATIONS,
+        json(200, r#"{"value":[],"count":0}"#),
+    )
+}
+
 fn azure_thread(context: &str) -> Response {
     json(
         200,
@@ -365,13 +377,16 @@ fn azure_thread(context: &str) -> Response {
 
 #[test]
 fn azure_devops_spans_a_range_on_its_last_lines_side() {
-    let client = Recorded::new(vec![(
-        Method::Post,
-        AZURE_THREADS,
-        azure_thread(
-            r#"{"filePath":"/src/sync.rs","rightFileStart":{"line":11,"offset":1},"rightFileEnd":{"line":12,"offset":1}}"#,
+    let client = Recorded::new(vec![
+        azure_no_iterations(),
+        (
+            Method::Post,
+            AZURE_THREADS,
+            azure_thread(
+                r#"{"filePath":"/src/sync.rs","rightFileStart":{"line":11,"offset":1},"rightFileEnd":{"line":12,"offset":1}}"#,
+            ),
         ),
-    )]);
+    ]);
     let azure = AzureDevOps::new(&client, "dev.azure.com");
     // The range starts on a removed line: on the right side it starts at
     // the new line after it.
@@ -385,7 +400,7 @@ fn azure_devops_spans_a_range_on_its_last_lines_side() {
     ))
     .unwrap();
     assert_eq!(
-        body(&client.requests()[0].body)["threadContext"],
+        body(&client.requests()[1].body)["threadContext"],
         serde_json::json!({
             "filePath": "/src/sync.rs",
             "rightFileStart": {"line": 11, "offset": 1},
@@ -398,13 +413,16 @@ fn azure_devops_spans_a_range_on_its_last_lines_side() {
 
 #[test]
 fn azure_devops_reads_a_range_of_removed_lines() {
-    let client = Recorded::new(vec![(
-        Method::Post,
-        AZURE_THREADS,
-        azure_thread(
-            r#"{"filePath":"/src/sync.rs","leftFileStart":{"line":3,"offset":1},"leftFileEnd":{"line":5,"offset":1}}"#,
+    let client = Recorded::new(vec![
+        azure_no_iterations(),
+        (
+            Method::Post,
+            AZURE_THREADS,
+            azure_thread(
+                r#"{"filePath":"/src/sync.rs","leftFileStart":{"line":3,"offset":1},"leftFileEnd":{"line":5,"offset":1}}"#,
+            ),
         ),
-    )]);
+    ]);
     let azure = AzureDevOps::new(&client, "dev.azure.com");
     let target = LineTarget {
         path: "src/sync.rs".into(),
@@ -427,7 +445,7 @@ fn azure_devops_reads_a_range_of_removed_lines() {
         "Merge these",
     ))
     .unwrap();
-    let sent = body(&client.requests()[0].body);
+    let sent = body(&client.requests()[1].body);
     assert_eq!(sent["threadContext"]["leftFileStart"]["line"], 3);
     assert_eq!(sent["threadContext"]["leftFileEnd"]["line"], 5);
     assert_eq!(
