@@ -26,11 +26,6 @@ use super::{
     rows::{Row, focused_of, hash_of},
 };
 
-/// How often the line comments would be read with all well: the first
-/// read again after one failed waits twice this (40 s), and each further
-/// failure doubles it (see [`super::watch::Watch::wait`]).
-const REVIEW_RETRY: std::time::Duration = std::time::Duration::from_secs(20);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Files {
     Loading,
@@ -126,8 +121,10 @@ impl HostedView {
 
     /// Reads the selected pull request's changed files when they show, or
     /// when its reviewer menu has opened and `CODEOWNERS` needs them to
-    /// say who should review; and, while they show, its line comments,
-    /// viewed files and your last review.
+    /// say who should review, or line comments held back for a review
+    /// wait to be put on the lines a push left them; while they show,
+    /// its viewed files and your last review; and its line comments,
+    /// with the conversation as well (see [`Self::load_threads`]).
     pub(super) fn load_files(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.selected() else {
             return;
@@ -165,7 +162,12 @@ impl HostedView {
         let owned = self.owners_wanted == Some(number)
             && self.code_owners.as_ref().is_some_and(|o| !o.is_empty());
         let showing = self.section == DetailSection::Files;
-        if !showing && !owned {
+        self.load_threads(number, &stamp, cx);
+        // Line comments held back on an older commit are put on the
+        // head's lines once its files are in (see
+        // [`Self::reanchor_drafts`]).
+        let anchoring = self.drafts_await_files(number);
+        if !showing && !owned && !anchoring {
             return;
         }
         if !(self.files.contains_key(&number)
@@ -229,7 +231,8 @@ impl HostedView {
                 if result.is_err() && matches!(this.files.get(&number), Some(Files::Loaded(_))) {
                     return;
                 }
-                if result.is_ok() {
+                let read = result.is_ok();
+                if read {
                     this.files_head.insert(number, head);
                 }
                 this.file_facts.insert(number, facts);
@@ -244,13 +247,16 @@ impl HostedView {
                     Err(error) => Files::Failed(error.to_string().into()),
                 };
                 this.files.insert(number, files);
+                if read {
+                    this.reanchor_drafts(number, cx);
+                }
                 cx.notify();
             });
         }));
     }
 
-    /// Reads what the Files tab shows beside the files, all at once: the
-    /// line comments, the host's viewed files and your last review.
+    /// Reads what the Files tab shows beside the files and their line
+    /// comments, at once: the host's viewed files and your last review.
     fn read_file_review(
         &mut self,
         number: u64,
@@ -262,7 +268,6 @@ impl HostedView {
             return;
         };
         self.reading(number, fresh::Part::Review, stamp.clone());
-        let edits = self.edits;
         self.tasks.push(cx.spawn(async move |this, cx| {
             let repo = target.full_name.as_str();
             let username = target.connected.account.username.as_str();
@@ -274,20 +279,10 @@ impl HostedView {
                     None
                 }
             };
-            let (comments, views, review) = futures::join!(
-                provider.line_comments(&api, repo, number),
-                views,
-                provider.last_review(&api, repo, number, username),
-            );
+            let (views, review) =
+                futures::join!(views, provider.last_review(&api, repo, number, username),);
             let _ = this.update(cx, |this, cx| {
                 if !this.is_fresh(number, fresh::Part::Review, &stamp) {
-                    return;
-                }
-                if this.edits != edits {
-                    // Asked before a line comment was sent or changed
-                    // here, so it may lack it: read again.
-                    this.invalidate(number, fresh::Part::Review);
-                    cx.notify();
                     return;
                 }
                 if let Some(views) = views {
@@ -303,73 +298,16 @@ impl HostedView {
                     this.progress.set_reviewed_at(number, reviewed_at);
                     this.load_since_review(number, review.map(|r| r.commit), head, cx);
                 }
-                match comments {
-                    Ok(comments) => {
-                        this.line_comments.insert(number, comments);
-                        this.review_stale.remove(&number);
-                        // Only this pull request's: another's read
-                        // again still waits for its own.
-                        this.review_watch.remove(&number);
-                        this.review_retry.remove(&number);
-                    }
-                    // The files still show, with the line comments as
-                    // they were last read and a line saying so. Before,
-                    // a read that failed took every thread off the
-                    // diff, as if none had been written.
-                    Err(error) => this.line_comments_failed(number, &error, cx),
-                }
                 cx.notify();
             });
         }));
-    }
-
-    /// Reading pull request `number`'s line comments failed with
-    /// `error`: says so over its files, and reads them again by itself
-    /// when that may work (the network's trouble, the host's, or a rate
-    /// limit), later each time: at once if its files show when the wait
-    /// is over, otherwise as they next show.
-    fn line_comments_failed(
-        &mut self,
-        number: u64,
-        error: &bonsai_providers::Error,
-        cx: &mut Context<Self>,
-    ) {
-        self.review_stale.insert(number, error.to_string().into());
-        let now = cx.background_executor().now();
-        let watch = self.review_watch.entry(number).or_default();
-        let again = watch.failed(error, REVIEW_RETRY, super::watch::epoch_now(), now);
-        if !again {
-            self.review_retry.remove(&number);
-            return;
-        }
-        let wait = watch.wait(REVIEW_RETRY);
-        let retry = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = this.update(cx, |this, cx| {
-                // Not if they were read since.
-                if !this.review_stale.contains_key(&number) {
-                    return;
-                }
-                // Read again as they next show, if they don't now: before,
-                // a pull request left meanwhile kept its line for good.
-                this.invalidate(number, fresh::Part::Review);
-                if this.shown
-                    && this.selected == Some(number)
-                    && this.section == DetailSection::Files
-                {
-                    this.load_files(cx);
-                }
-                cx.notify();
-            });
-        });
-        self.review_retry.insert(number, retry);
     }
 
     /// Why pull request `number`'s line comments are as they were last
     /// read, when reading them again failed.
     #[must_use]
     pub fn line_comments_stale(&self, number: u64) -> Option<&str> {
-        self.review_stale.get(&number).map(SharedString::as_ref)
+        self.thread_retries.stale(number)
     }
 
     /// A pull request's line comments, once its files have loaded.
@@ -385,7 +323,7 @@ impl HostedView {
         (!owners.is_empty()).then(|| owners.join(" "))
     }
 
-    fn viewed_key(&self, number: u64) -> Option<String> {
+    pub(super) fn viewed_key(&self, number: u64) -> Option<String> {
         match &self.availability {
             Availability::Ready(target) => Some(ReviewProgress::key(&target.full_name, number)),
             _ => None,
@@ -435,12 +373,27 @@ impl HostedView {
         viewed: bool,
         cx: &mut Context<Self>,
     ) {
+        self.mark_viewed(number, file, viewed, super::watch::epoch_now(), cx);
+    }
+
+    /// [`Self::set_viewed`] at `now`, in seconds since 1970: a thread
+    /// with a comment written after that shows under the folded file.
+    pub(crate) fn mark_viewed(
+        &mut self,
+        number: u64,
+        file: &ChangedFile,
+        viewed: bool,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) {
         let Some(key) = self.viewed_key(number) else {
             return;
         };
         if let Some(mark) = self.progress.set(&key, number, file, viewed) {
             self.send_viewed(number, mark, cx);
         }
+        self.progress
+            .set_viewed_at(&key, number, &file.path, viewed.then_some(now));
         cx.notify();
     }
 
@@ -568,6 +521,7 @@ impl HostedView {
             .flex_col()
             .gap(px(10.))
             .children(Self::render_review_bar(view, number, &theme, cx))
+            .children(Self::render_unresolved_nav(view, number, &theme, cx))
             // The line comments below are as they were last read.
             .when_some(this.line_comments_stale(number), |list, why| {
                 list.child(
@@ -702,6 +656,7 @@ impl HostedView {
             self.expanded_threads.len(),
             self.drafts(number).len(),
             self.picking_lines,
+            self.thread_focus.as_ref().filter(|(n, _)| *n == number),
         ));
         let inputs = self.file_inputs(number, files, facts, &parts, cx);
         let mut rows = Vec::with_capacity(parts.iter().sum());
@@ -936,6 +891,10 @@ impl HostedView {
                 )
         });
         if viewed {
+            // Its diff is folded away, but not what still waits on it:
+            // threads left unresolved, or written in since it was
+            // viewed.
+            let kept = this.threads_kept_when_viewed(number, &file.path);
             return Some(
                 div()
                     .id(("hosted.file", i))
@@ -943,8 +902,18 @@ impl HostedView {
                     .border_1()
                     .border_color(c.border)
                     .overflow_hidden()
-                    .opacity(0.7)
-                    .children(header)
+                    .child(div().opacity(0.7).children(header))
+                    .when(!kept.is_empty(), |file| {
+                        file.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .py(px(4.))
+                                .border_t_1()
+                                .border_color(c.border)
+                                .children(Self::render_threads(view, &kept, &theme, cx)),
+                        )
+                    })
                     .into_any_element(),
             );
         }

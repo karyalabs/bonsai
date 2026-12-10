@@ -173,9 +173,12 @@ pub(super) enum Part {
     Conversation,
     /// The changed files.
     Files,
-    /// What the Files tab shows beside them: the line comments, the
-    /// viewed files and your last review.
+    /// What the Files tab shows beside them: the viewed files and your
+    /// last review.
     Review,
+    /// The comments on the lines of its diff, which the conversation
+    /// lists the threads of and Files shows in full.
+    Threads,
     Commits,
     Checks,
 }

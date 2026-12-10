@@ -1641,6 +1641,7 @@ mod hosted {
     mod parity;
     mod polls;
     mod refusals;
+    mod review_flow;
     mod threads;
 
     /// Answers each request with the first body whose key the URL contains.
@@ -4589,6 +4590,7 @@ mod hosted {
                         let e = &events[i];
                         format!("{} {}", e.actor, e.describe())
                     }
+                    crate::hosted::EntryAt::Thread(_) => unreachable!("none were given"),
                 })
                 .collect();
             assert_eq!(
@@ -6370,7 +6372,9 @@ mod hosted {
             assert_eq!(view.selected_rows(7, "src/sync.rs"), None);
         });
         let before = client.sent.lock().unwrap().len();
-        view.update_in(cx, |view, window, cx| view.submit_review(None, window, cx));
+        view.update_in(cx, |view, window, cx| {
+            view.review_from_files(None, window, cx);
+        });
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.drafts(7).is_empty()));
         let sent = client.sent.lock().unwrap().clone();
@@ -7210,12 +7214,14 @@ mod hosted {
             "Half a thought"
         );
 
-        // Someone pushes: the draft stays, marked, and isn't sent.
+        // Someone pushes, and the file's diff changes: the draft stays,
+        // marked, and isn't sent.
         client.set(
             Method::Get,
             "/pulls?",
             format!("[{}]", pull_at("def7", "2026-11-13T09:00:00Z")),
         );
+        client.set(Method::Get, "/pulls/7/files", r#"[{"filename":"src/sync.rs","status":"modified","additions":3,"deletions":1,"patch":"@@ -1,2 +1,4 @@\n-old\n+new\n+more\n+still more"}]"#.into());
         reopened.update(cx, HostedView::reload);
         cx.run_until_parked();
         reopened.read_with(cx, |view, _| {
@@ -7223,10 +7229,15 @@ mod hosted {
             assert!(view.is_stale_draft(7, &view.drafts(7)[0]));
             assert_eq!(view.current_drafts(7), []);
         });
-        composer.update_in(cx, |input, window, cx| {
-            input.set_value("Looks good", window, cx);
+        reopened.update_in(cx, |view, window, cx| {
+            view.submit_review(
+                None,
+                "Looks good".into(),
+                crate::hosted::ReviewBox::Conversation,
+                window,
+                cx,
+            );
         });
-        reopened.update_in(cx, |view, window, cx| view.submit_review(None, window, cx));
         cx.run_until_parked();
         let sent = client.sent.lock().unwrap().clone();
         let review = &sent

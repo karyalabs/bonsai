@@ -29,7 +29,7 @@ use super::{
     merge::{MERGE_METHODS, behind_note, conflict_note},
     merge_blockers, merge_options,
     rows::{Row, focused_of},
-    timeline_order,
+    timeline_order_with,
 };
 
 /// The space around the detail pane's content.
@@ -51,6 +51,9 @@ pub(super) enum DetailRow {
     Comment(usize),
     /// The event at this index of the item's events.
     Event(usize),
+    /// The thread on the diff's lines at this index of the pull
+    /// request's threads: where it is and how it starts.
+    Thread(usize),
     /// The box a new comment is written in.
     Reply,
     Commits,
@@ -60,6 +63,9 @@ pub(super) enum DetailRow {
     /// A part of the changed file at this index: its header and first
     /// lines, then each next [`FILE_CHUNK`] lines of its diff.
     File(usize, usize),
+    /// The threads on files the pull request no longer changes, under
+    /// its files.
+    OrphanThreads,
 }
 
 impl DetailRow {
@@ -69,7 +75,9 @@ impl DetailRow {
             Self::Top => PANE_PADDING,
             // Comments, events and files sit closer to each other than
             // to what's above them.
-            Self::Comment(_) | Self::Event(_) | Self::File(_, 0) if index > 1 => 10.,
+            Self::Comment(_) | Self::Event(_) | Self::Thread(_) | Self::File(_, 0) if index > 1 => {
+                10.
+            }
             // A file's parts join up.
             Self::File(..) if index > 1 => 0.,
             _ => 14.,
@@ -172,6 +180,13 @@ impl HostedView {
         let state = this
             .detail_list
             .show_covered((number, section), &rows, covered);
+        // A thread asked for from the conversation, the merge box or
+        // Previous and Next is scrolled to once its row is listed.
+        if section == DetailSection::Files
+            && let Some((at, offset)) = this.take_thread_jump(number, &rows)
+        {
+            this.detail_list.scroll_to(at, offset);
+        }
         let rows: Rc<Vec<DetailRow>> = Rc::new(rows.into_iter().map(|row| row.row).collect());
         let last = rows.len().saturating_sub(1);
         let row_view = view.clone();
@@ -362,9 +377,14 @@ impl HostedView {
         ];
         match section {
             DetailSection::Conversation => {
+                // The threads on the diff's lines are part of what was
+                // said: each is listed where it started.
+                let threads = self.review_threads(number);
                 match self.conversation(number) {
                     Some(Conversation::Loaded(comments))
-                        if !(comments.is_empty() && self.events(number).is_empty()) =>
+                        if !(comments.is_empty()
+                            && self.events(number).is_empty()
+                            && threads.is_empty()) =>
                     {
                         if self.conversation_stale(number).is_some() {
                             rows.push(
@@ -375,8 +395,20 @@ impl HostedView {
                         let events = self.events(number);
                         let edited = self.comment_edit.as_ref().filter(|(n, ..)| *n == number);
                         let confirming = self.confirming_delete_comment();
-                        rows.extend(timeline_order(comments, events).into_iter().map(|at| {
+                        let started: Vec<&str> =
+                            threads.iter().map(|t| t.created_at.as_str()).collect();
+                        let order = timeline_order_with(comments, events, &started);
+                        rows.extend(order.into_iter().map(|at| {
                             match at {
+                                EntryAt::Thread(i) => {
+                                    let thread = &threads[i];
+                                    Row::new(DetailRow::Thread(i), ("thread", &thread.thread))
+                                        .stamped((
+                                            thread.replies,
+                                            thread.resolved,
+                                            thread.first.len(),
+                                        ))
+                                }
                                 EntryAt::Comment(i) => {
                                     let comment = &comments[i];
                                     let editor = edited
@@ -426,8 +458,13 @@ impl HostedView {
             }
             DetailSection::Commits => rows.push(Row::new(DetailRow::Commits, "commits").restless()),
             DetailSection::Files => {
-                rows.push(Row::new(DetailRow::FilesHead, "files").restless());
+                rows.push(
+                    Row::new(DetailRow::FilesHead, "files")
+                        .restless()
+                        .focusable(self.review_summary.as_ref().map(|s| s.focus_handle(cx))),
+                );
                 rows.extend(self.file_rows(number, window, cx));
+                rows.extend(self.orphan_row(number, window, cx));
             }
         }
         rows
@@ -480,6 +517,8 @@ impl HostedView {
                 Self::render_comment(view, this, number, i, comments.get(i)?, cx)
             }
             DetailRow::Event(i) => Self::render_event(this.events(number).get(i)?, cx),
+            DetailRow::Thread(i) => Self::render_thread_row(view, number, i, cx)?,
+            DetailRow::OrphanThreads => Self::render_orphans(view, number, cx)?,
             DetailRow::Commits => Self::render_commits(view, number, cx),
             DetailRow::FilesHead => Self::render_files_head(view, number, cx),
             DetailRow::File(i, part) => Self::render_file(view, number, i, part, cx)?,

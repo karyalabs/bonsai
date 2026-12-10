@@ -4,8 +4,8 @@
 use bonsai_providers::{DraftComment, Verdict};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement as _, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
     pending_comments::HeldComment,
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
+        textarea::{Textarea, TextareaState},
         theme::UiTheme,
     },
 };
@@ -42,10 +43,36 @@ impl HostedView {
     }
 
     /// Approves the selected pull request, or asks for changes, with the
-    /// composer's text as the review's message and the line comments held
-    /// back for it.
+    /// conversation's composer's text as the review's message and the
+    /// line comments held back for it.
     pub fn review(&mut self, verdict: Verdict, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit_review(Some(verdict), window, cx);
+        let Some(composer) = self.composer.clone() else {
+            return;
+        };
+        let body = composer.read(cx).value().trim().to_owned();
+        self.submit_review(Some(verdict), body, ReviewBox::Conversation, window, cx);
+    }
+
+    /// The review's summary, written over the files.
+    #[must_use]
+    pub fn review_summary(&self) -> Option<&Entity<TextareaState>> {
+        self.review_summary.as_ref()
+    }
+
+    /// Sends a review from the bar over the files: its summary and the
+    /// line comments held back, with `verdict`, or as a comment with
+    /// none. What is half-written under the conversation stays there.
+    pub fn review_from_files(
+        &mut self,
+        verdict: Option<Verdict>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(summary) = self.review_summary.clone() else {
+            return;
+        };
+        let body = summary.read(cx).value().trim().to_owned();
+        self.submit_review(verdict, body, ReviewBox::Files, window, cx);
     }
 
     /// Holds the line composer's text back to send with a review, instead
@@ -76,6 +103,8 @@ impl HostedView {
             if drafts.is_empty() {
                 self.drafts.remove(&number);
             }
+            // The places of the ones after it changed.
+            self.moving_draft = None;
             self.keep_unsent_now(number, cx);
             cx.notify();
         }
@@ -84,30 +113,65 @@ impl HostedView {
     /// Drops every line comment held back for pull request `number`.
     pub fn discard_drafts(&mut self, number: u64, cx: &mut Context<Self>) {
         self.drafts.remove(&number);
+        self.moving_draft = None;
         self.keep_unsent_now(number, cx);
         cx.notify();
     }
 
+    /// Puts the words of a held-back line comment on the clipboard, to
+    /// write them again elsewhere.
+    pub fn copy_draft(&self, number: u64, index: usize, cx: &mut Context<Self>) {
+        if let Some(held) = self.drafts(number).get(index) {
+            cx.write_to_clipboard(ClipboardItem::new_string(held.draft.body.clone()));
+        }
+    }
+
+    /// Has the next line picked in the selected pull request's diff
+    /// take held-back line comment `index`, or with `None` leaves it
+    /// where it is.
+    pub fn move_draft(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        self.moving_draft = self
+            .selected
+            .zip(index)
+            .filter(|(number, index)| *index < self.drafts(*number).len());
+        if self.moving_draft.is_some() {
+            self.line_target = None;
+            self.line_selection = None;
+            self.reply_thread = None;
+        }
+        cx.notify();
+    }
+
+    /// The held-back line comment the next line picked takes, by its
+    /// place among pull request `number`'s.
+    #[must_use]
+    pub fn moving_draft(&self, number: u64) -> Option<usize> {
+        self.moving_draft
+            .filter(|(moving, _)| *moving == number)
+            .map(|(_, index)| index)
+    }
+
     /// Sends a review of the selected pull request: the held-back line
-    /// comments, and the composer's text with `verdict`, or as a comment
-    /// when there is none.
+    /// comments, and `body` with `verdict`, or as a comment when there
+    /// is none. `from` is the box `body` was written in, emptied once
+    /// it is sent. Before, the body was always the conversation's
+    /// composer's, also from Files, where that box doesn't show.
     pub fn submit_review(
         &mut self,
         verdict: Option<Verdict>,
+        body: String,
+        from: ReviewBox,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(item) = self.selected().cloned() else {
             return;
         };
-        let Some(composer) = self.composer.clone() else {
-            return;
-        };
-        let body = composer.read(cx).value().trim().to_owned();
         if item.pull.is_none() || !item.state.is_open() || self.reviewing.is_some() {
             return;
         }
         let number = item.number;
+        let body = body.trim().to_owned();
         // Ones written on an older commit stay behind: their lines may hold
         // something else now.
         let sent: Vec<HeldComment> = self
@@ -117,15 +181,24 @@ impl HostedView {
             .cloned()
             .collect();
         let drafts: Vec<DraftComment> = sent.iter().map(|d| d.draft.clone()).collect();
-        if verdict == Some(Verdict::RequestChanges) && body.is_empty() {
-            return;
-        }
-        if verdict.is_none() && drafts.is_empty() && body.is_empty() {
-            return;
-        }
-        let Some(sha) = item.pull.as_ref().and_then(|p| p.head_sha.clone()) else {
-            return;
+        // Why nothing is sent is said: before, the button did nothing.
+        let refused = if verdict == Some(Verdict::RequestChanges) && body.is_empty() {
+            Some("Say what to change: Request Changes needs a message.")
+        } else if verdict.is_none() && drafts.is_empty() && body.is_empty() {
+            Some(if self.drafts(number).is_empty() {
+                "Nothing to send yet. Write a summary, or add a comment to a line."
+            } else {
+                "The line comments in your review were written on an older commit, so they weren't sent. Move them to a line, or remove them."
+            })
+        } else {
+            None
         };
+        if let Some(why) = refused {
+            self.action_error = Some((number, why.into()));
+            cx.notify();
+            return;
+        }
+        let known = item.pull.as_ref().and_then(|p| p.head_sha.clone());
         let (target, api, provider) = match self.session() {
             Ok(session) => session,
             Err(error) => {
@@ -137,21 +210,38 @@ impl HostedView {
         self.reviewing = Some(number);
         self.action_error = None;
         self.tasks.push(cx.spawn_in(window, async move |this, cx| {
-            let result = provider
-                .submit_review(
-                    &api,
-                    &target.full_name,
-                    number,
-                    &sha,
-                    verdict,
-                    &body,
-                    &drafts,
-                )
-                .await;
+            // A pull request listed without its head commit (a search's
+            // answer, say) is asked for it first. Before, Approve did
+            // nothing at all on one.
+            let sha = match known {
+                Some(sha) => Some(sha),
+                None => provider
+                    .pull_request(&api, &target.full_name, number)
+                    .await
+                    .ok()
+                    .and_then(|pull| super::Item::from(pull).pull?.head_sha),
+            };
+            let result = match &sha {
+                Some(sha) => Some(
+                    provider
+                        .submit_review(
+                            &api,
+                            &target.full_name,
+                            number,
+                            sha,
+                            verdict,
+                            &body,
+                            &drafts,
+                        )
+                        .await,
+                ),
+                None => None,
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.reviewing = None;
                 match result {
-                    Ok(()) => {
+                    None => this.action_error = Some((number, NO_HEAD.into())),
+                    Some(Ok(())) => {
                         if let Some(verdict) = verdict {
                             this.reviewed.insert(number, verdict);
                         }
@@ -162,13 +252,16 @@ impl HostedView {
                         if !body.is_empty() {
                             // The review's message joins the conversation.
                             this.invalidate(number, fresh::Part::Conversation);
-                            this.clear_sent(number, window, cx);
+                            match from {
+                                ReviewBox::Conversation => this.clear_sent(number, window, cx),
+                                ReviewBox::Files => this.clear_summary(number, window, cx),
+                            }
                         }
                     }
                     // Sent in parts, and stopped part-way: the comments
                     // that went leave the review, so sending the rest
                     // doesn't post them a second time.
-                    Err(bonsai_providers::Error::PartlySent { sent: count, error }) => {
+                    Some(Err(bonsai_providers::Error::PartlySent { sent: count, error })) => {
                         let gone = &sent[..count.min(sent.len())];
                         this.drop_sent(number, gone, cx);
                         this.action_error = Some((
@@ -176,12 +269,25 @@ impl HostedView {
                             partly_sent_note(gone.len(), sent.len(), &error.to_string()).into(),
                         ));
                     }
-                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                    Some(Err(error)) => {
+                        this.action_error = Some((number, error.to_string().into()));
+                    }
                 }
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    /// Empties the review summary just sent for pull request `number`.
+    fn clear_summary(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.summary_for == Some(number) {
+            if let Some(summary) = self.review_summary.clone() {
+                summary.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        } else {
+            self.summaries.remove(&number);
+        }
     }
 
     /// Takes the line comments `sent` out of the review held back for
@@ -199,6 +305,7 @@ impl HostedView {
             }
         }
         self.keep_unsent_now(number, cx);
+        self.invalidate(number, fresh::Part::Threads);
         self.invalidate(number, fresh::Part::Review);
         self.load_files(cx);
     }
@@ -285,8 +392,11 @@ impl HostedView {
             .collect()
     }
 
-    /// The review being written: how many line comments wait in it, and
-    /// buttons to send them or drop them.
+    /// The review being written, over the files of an open pull
+    /// request: how many line comments wait in it, its summary, and
+    /// Comment, Approve and Request Changes. Before, it showed only
+    /// once a line comment waited, and only to send or drop those:
+    /// approving meant going back to the end of the conversation.
     pub(super) fn render_review_bar(
         view: &Entity<Self>,
         number: u64,
@@ -295,7 +405,10 @@ impl HostedView {
     ) -> Option<AnyElement> {
         let this = view.read(cx);
         let held = this.drafts(number);
-        if held.is_empty() {
+        let reviewable = this
+            .item(number)
+            .is_some_and(|item| item.pull.is_some() && item.state.is_open());
+        if held.is_empty() && !reviewable {
             return None;
         }
         let count = this.current_drafts(number).len();
@@ -307,14 +420,18 @@ impl HostedView {
             .collect();
         let c = &theme.colors;
         let reviewing = this.reviewing == Some(number);
+        let moving = this.moving_draft(number);
         let discard = view.clone();
-        let submit = view.clone();
         let summary = match (count, stale.len()) {
+            (0, 0) => {
+                "No line comments in your review yet. Pick a line below to add one.".to_owned()
+            }
             (0, 1) => "1 comment written on an older commit".to_owned(),
             (0, n) => format!("{n} comments written on an older commit"),
             (1, _) => "1 comment waits in your review".to_owned(),
             (n, _) => format!("{n} comments wait in your review"),
         };
+        let tint = if held.is_empty() { c.border } else { c.warning };
         let bar = div()
             .flex()
             .items_center()
@@ -322,53 +439,162 @@ impl HostedView {
             .child(
                 lucide(LucideIcon::MessageSquareMore)
                     .size(px(14.))
-                    .text_color(c.warning),
-            )
-            .child(div().flex_1().text_sm().child(summary))
-            .child(
-                Button::new("hosted.review.discard")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Sm)
-                    .label("Discard")
-                    .disabled(reviewing)
-                    .on_click(move |_, _, cx| {
-                        discard.update(cx, |this, cx| this.discard_drafts(number, cx));
+                    .text_color(if held.is_empty() {
+                        c.muted_foreground
+                    } else {
+                        c.warning
                     }),
             )
-            .when(count > 0, |bar| {
+            .child(
+                div()
+                    .debug_selector(|| "hosted.review.pending".into())
+                    .flex_1()
+                    .text_sm()
+                    .child(summary),
+            )
+            .when(!held.is_empty(), |bar| {
                 bar.child(
-                    Button::new("hosted.review.submit")
+                    Button::new("hosted.review.discard")
+                        .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Sm)
-                        .label(if reviewing {
-                            "Sending…"
-                        } else {
-                            "Send Comments"
-                        })
+                        .label("Discard")
                         .disabled(reviewing)
-                        .on_click(move |_, window, cx| {
-                            submit.update(cx, |this, cx| this.submit_review(None, window, cx));
+                        .on_click(move |_, _, cx| {
+                            discard.update(cx, |this, cx| this.discard_drafts(number, cx));
                         }),
                 )
             });
+        // The summary and the three ways to send it.
+        let send = this
+            .review_summary
+            .clone()
+            .filter(|_| reviewable && this.summary_for == Some(number))
+            .map(|field| {
+                let empty = field.read(cx).value().trim().is_empty();
+                let (comment, approve, request) = (view.clone(), view.clone(), view.clone());
+                let reviewed = this.reviewed(number).map(|verdict| match verdict {
+                    Verdict::Approve => "You approved this pull request.",
+                    Verdict::RequestChanges => "You asked for changes.",
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(Textarea::new(&field).aria_label("Review summary"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .children(reviewed),
+                            )
+                            .when(this.can_request_changes(), |row| {
+                                row.child(
+                                    Button::new("hosted.review.request-changes")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm)
+                                        .label("Request Changes")
+                                        .disabled(empty || reviewing)
+                                        .on_click(move |_, window, cx| {
+                                            request.update(cx, |this, cx| {
+                                                this.review_from_files(
+                                                    Some(Verdict::RequestChanges),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("hosted.review.approve")
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm)
+                                    .child(
+                                        lucide(LucideIcon::Check)
+                                            .size(px(14.))
+                                            .text_color(c.success),
+                                    )
+                                    .label("Approve")
+                                    .disabled(reviewing)
+                                    .on_click(move |_, window, cx| {
+                                        approve.update(cx, |this, cx| {
+                                            this.review_from_files(
+                                                Some(Verdict::Approve),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("hosted.review.submit")
+                                    .size(ButtonSize::Sm)
+                                    .label(if reviewing { "Sending…" } else { "Comment" })
+                                    .disabled(reviewing || (empty && count == 0))
+                                    .on_click(move |_, window, cx| {
+                                        comment.update(cx, |this, cx| {
+                                            this.review_from_files(None, window, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+            });
+        // A comment being moved waits for a line.
+        let moving_note = moving.map(|_| {
+            let cancel = view.clone();
+            div()
+                .debug_selector(|| "hosted.review.moving".into())
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .pl(px(22.))
+                .text_xs()
+                .child(
+                    div()
+                        .flex_1()
+                        .child("Pick the line below that this comment belongs on."),
+                )
+                .child(
+                    Button::new("hosted.review.move.cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .label("Cancel")
+                        .on_click(move |_, _, cx| {
+                            cancel.update(cx, |this, cx| this.move_draft(None, cx));
+                        }),
+                )
+        });
         // Their lines may be gone from the diff, so they're listed here too,
-        // to read and remove.
+        // to read, copy, move to a line of the diff as it is, or remove.
         let older = (!stale.is_empty()).then(|| {
             div()
+                .debug_selector(|| "hosted.review.stale".into())
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .pl(px(22.))
                 .child(div().text_xs().text_color(c.muted_foreground).child(
-                    "Written on an older commit, so not sent: the lines may have changed. \
-                     Write them again on the current lines, or remove them.",
+                    "Written on an older commit, so not sent: their lines changed. \
+                     Move each to the line it belongs on now, or remove it.",
                 ))
                 .children(stale.into_iter().map(|(index, held)| {
-                    let remove = view.clone();
+                    let (remove, copy, relocate) = (view.clone(), view.clone(), view.clone());
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.))
                         .text_xs()
+                        .when(moving == Some(index), |row| {
+                            row.rounded(px(4.))
+                                .bg(gpui_kit::Hsla::from(c.primary).opacity(0.12))
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -385,6 +611,29 @@ impl HostedView {
                                 .min_w_0()
                                 .truncate()
                                 .child(held.draft.body.lines().next().unwrap_or("").to_owned()),
+                        )
+                        .child(
+                            Button::new(("hosted.review.stale.copy", index))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Copy Text")
+                                .on_click(move |_, _, cx| {
+                                    copy.update(cx, |this, cx| {
+                                        this.copy_draft(number, index, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(("hosted.review.stale.move", index))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Move to…")
+                                .disabled(reviewing)
+                                .on_click(move |_, _, cx| {
+                                    relocate.update(cx, |this, cx| {
+                                        this.move_draft(Some(index), cx);
+                                    });
+                                }),
                         )
                         .child(
                             Button::new(("hosted.review.stale.remove", index))
@@ -407,6 +656,7 @@ impl HostedView {
         });
         Some(
             div()
+                .debug_selector(|| "hosted.review.bar".into())
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -414,14 +664,32 @@ impl HostedView {
                 .py(px(8.))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(gpui_kit::Hsla::from(c.warning).opacity(0.6))
-                .bg(gpui_kit::Hsla::from(c.warning).opacity(0.08))
+                .border_color(gpui_kit::Hsla::from(tint).opacity(0.6))
+                .when(!held.is_empty(), |bar| {
+                    bar.bg(gpui_kit::Hsla::from(c.warning).opacity(0.08))
+                })
                 .child(bar)
+                .children(send)
+                .children(moving_note)
                 .children(older)
                 .into_any_element(),
         )
     }
 }
+
+/// Which box a review's message was written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewBox {
+    /// The composer under the conversation.
+    Conversation,
+    /// The summary over the files.
+    Files,
+}
+
+/// What says that nothing was sent to a pull request whose head commit
+/// the host doesn't say.
+pub(super) const NO_HEAD: &str =
+    "This pull request's head commit isn't known, so nothing was sent. Reload and try again.";
 
 /// Takes each of `sent` out of `held`, once: two comments alike on one
 /// line are two comments.
@@ -471,6 +739,8 @@ mod tests {
                 body: body.into(),
             },
             head: Some("abc7".into()),
+            mark: None,
+            line: None,
         }
     }
 

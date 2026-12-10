@@ -37,6 +37,16 @@ pub struct HeldComment {
     pub draft: DraftComment,
     #[serde(default)]
     pub head: Option<String>,
+    /// The file's viewed mark when it was written (its path and a hash
+    /// of its diff): while the file's diff is the same, a new head
+    /// commit leaves the comment's line where it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+    /// The line of the diff it is on, as the diff has it (with its `+`,
+    /// `-` or space): in a diff that changed, the comment follows that
+    /// line to where it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
 }
 
 impl HeldComment {
@@ -199,6 +209,30 @@ mod tests {
         scope,
     };
 
+    /// One kept before a comment's file mark and line were kept with it
+    /// has neither, and still loads: as one without them is written.
+    #[test]
+    fn loads_a_held_comment_kept_without_its_mark_and_line() {
+        let held = draft("Name this", Some("abc7"));
+        let written = serde_json::to_string(&held).unwrap();
+        assert!(
+            !written.contains("\"mark\"") && !written.contains("\"line\""),
+            "{written}"
+        );
+        assert_eq!(serde_json::from_str::<HeldComment>(&written).unwrap(), held);
+        // With them, they are kept.
+        let anchored = HeldComment {
+            mark: Some("src/sync.rs\u{0}00ff".into()),
+            line: Some("+let x = 1;".into()),
+            ..held
+        };
+        let written = serde_json::to_string(&anchored).unwrap();
+        assert_eq!(
+            serde_json::from_str::<HeldComment>(&written).unwrap(),
+            anchored
+        );
+    }
+
     fn draft(body: &str, head: Option<&str>) -> HeldComment {
         HeldComment {
             draft: DraftComment {
@@ -212,6 +246,8 @@ mod tests {
                 body: body.into(),
             },
             head: head.map(Into::into),
+            mark: None,
+            line: None,
         }
     }
 

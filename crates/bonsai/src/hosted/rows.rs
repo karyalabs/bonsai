@@ -302,7 +302,6 @@ impl<K: PartialEq> Rows<K> {
     }
 
     /// Scrolls to `offset` into row `row`.
-    #[cfg(test)]
     pub(crate) fn scroll_to(&self, row: usize, offset: f32) {
         self.state.scroll_to(ListOffset {
             item_ix: row,

@@ -101,7 +101,7 @@ fn held(world: &World) -> Vec<Shown> {
 }
 
 /// Opens pull request 1's Files on a fake of `kind`.
-fn open_files<'a>(
+pub(super) fn open_files<'a>(
     cx: &'a mut TestAppContext,
     kind: ProviderKind,
     fake: &Fake,
@@ -131,7 +131,7 @@ fn open_files<'a>(
 
 /// Opens the comment box under row `row` of [`FILE`]'s diff, as picking
 /// the line does, and types `words` into it.
-fn write_on_row(
+pub(super) fn write_on_row(
     view: &gpui_kit::Entity<HostedView>,
     cx: &mut VisualTestContext,
     kind: ProviderKind,
@@ -143,7 +143,7 @@ fn write_on_row(
 
 /// Opens the comment box under rows `first` to `last` of [`FILE`]'s
 /// diff, as dragging over the lines does, and types `words` into it.
-fn write_on_rows(
+pub(super) fn write_on_rows(
     view: &gpui_kit::Entity<HostedView>,
     cx: &mut VisualTestContext,
     kind: ProviderKind,
@@ -160,12 +160,12 @@ fn write_on_rows(
 }
 
 /// Sends what is written in the box under a line, with the send key.
-fn send_line_comment(cx: &mut VisualTestContext) {
+pub(super) fn send_line_comment(cx: &mut VisualTestContext) {
     cx.simulate_keystrokes(SEND);
 }
 
 /// Types `words` into the box that is open under a line or a thread.
-fn write(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext, words: &str) {
+pub(super) fn write(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext, words: &str) {
     let composer = view.read_with(cx, |view, _| view.line_composer().cloned().unwrap());
     cx.update(|window, cx| composer.update(cx, |input, cx| input.focus(window, cx)));
     settle(cx);
@@ -174,7 +174,7 @@ fn write(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext, words:
 }
 
 /// How many of `sent` changed something on the host.
-fn writes(sent: &[String]) -> usize {
+pub(super) fn writes(sent: &[String]) -> usize {
     sent.iter().filter(|s| s.starts_with("POST ")).count()
 }
 

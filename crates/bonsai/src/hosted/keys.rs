@@ -23,6 +23,8 @@ enum Focused {
     Comment,
     /// The box under a diff's line: a new line comment, or a reply.
     Line,
+    /// The review's summary, over the files.
+    Summary,
     /// A comment of the account's own being edited.
     CommentEdit,
     /// The title or description being edited.
@@ -75,6 +77,13 @@ impl HostedView {
             .is_some_and(|c| has(c.focus_handle(cx)))
         {
             return Some(Focused::Line);
+        }
+        if self
+            .review_summary
+            .as_ref()
+            .is_some_and(|c| has(c.focus_handle(cx)))
+        {
+            return Some(Focused::Summary);
         }
         if self
             .comment_edit
@@ -135,6 +144,9 @@ impl HostedView {
                     self.send_line_comment(window, cx);
                 }
             }
+            // As the bar's Comment does: the summary and the line
+            // comments waiting, with no verdict.
+            (Key::Send, Focused::Summary) => self.review_from_files(None, window, cx),
             (Key::Send, Focused::CommentEdit) => self.save_comment_edit(cx),
             (Key::Send, Focused::Edit) => self.save_edit(cx),
             // Nothing is sent, and nothing is committed either.

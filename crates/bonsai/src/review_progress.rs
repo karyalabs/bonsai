@@ -96,6 +96,43 @@ impl LocalViews {
     }
 }
 
+impl LocalViews {
+    /// What a file's viewed time is kept under, beside the marks: no
+    /// mark starts so, and a build from before the times leaves it be.
+    fn time_prefix(path: &str) -> String {
+        format!("\u{1}{path}\u{0}")
+    }
+
+    /// When the file at `path` was marked viewed here, in seconds since
+    /// 1970: not known for one marked on the host's website.
+    fn viewed_at(&self, key: &str, path: &str) -> Option<u64> {
+        let prefix = Self::time_prefix(path);
+        self.marks
+            .get(key)?
+            .iter()
+            .find_map(|mark| mark.strip_prefix(&prefix)?.parse().ok())
+    }
+
+    fn set_viewed_at(&mut self, key: &str, path: &str, at: Option<u64>) {
+        let prefix = Self::time_prefix(path);
+        let had = self.viewed_at(key, path);
+        if had == at {
+            return;
+        }
+        let marks = self.marks.entry(key.to_owned()).or_default();
+        marks.retain(|mark| !mark.starts_with(&prefix));
+        if let Some(at) = at {
+            marks.insert(format!("{prefix}{at}"));
+        }
+        if marks.is_empty() {
+            self.marks.remove(key);
+        }
+        if let Ok(json) = serde_json::to_vec(&self.marks) {
+            let _ = std::fs::write(&self.path, json);
+        }
+    }
+}
+
 /// One pull request's viewed files as the host keeps them, with the marks
 /// sent from here since.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -133,6 +170,9 @@ pub struct ReviewProgress {
     /// and whether each read as changed since viewed before it. A file's
     /// marks go one at a time, so they can't arrive out of order.
     sending: HashMap<(u64, String), bool>,
+    /// When each file whose mark the host keeps was marked viewed from
+    /// here, by pull request and path, in seconds since 1970.
+    host_viewed_at: HashMap<(u64, String), u64>,
 }
 
 impl ReviewProgress {
@@ -191,6 +231,31 @@ impl ReviewProgress {
     #[must_use]
     pub fn changed_since_viewed(&self, key: &str, number: u64, file: &ChangedFile) -> bool {
         self.changed_since_viewed_at(key, number, &file.path, &Self::mark(file))
+    }
+
+    /// When the file at `path` of the pull request `key` names was marked
+    /// viewed from here, in seconds since 1970.
+    #[must_use]
+    pub fn viewed_at(&self, key: &str, number: u64, path: &str) -> Option<u64> {
+        if self.host.contains_key(&number) {
+            self.host_viewed_at.get(&(number, path.to_owned())).copied()
+        } else {
+            self.local.viewed_at(key, path)
+        }
+    }
+
+    /// Keeps when the file at `path` was marked viewed from here; `None`
+    /// forgets it. Beside the mark where this Mac keeps that; only while
+    /// the app runs where the host does, which keeps nothing here.
+    pub fn set_viewed_at(&mut self, key: &str, number: u64, path: &str, at: Option<u64>) {
+        if self.host.contains_key(&number) {
+            match at {
+                Some(at) => self.host_viewed_at.insert((number, path.to_owned()), at),
+                None => self.host_viewed_at.remove(&(number, path.to_owned())),
+            };
+        } else {
+            self.local.set_viewed_at(key, path, at);
+        }
     }
 
     /// A file's local viewed mark: its path and a hash of its diff. Hashing

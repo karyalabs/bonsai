@@ -634,6 +634,8 @@ fn opening_a_github_pull_request(cx: &mut TestAppContext) {
             "GET /commits/abc2/status",
             "GET /issues/2/comments",
             "GET /issues/2/events",
+            // The threads on its diff, which the conversation lists.
+            "GET /pulls/2/comments",
             "GET /pulls/2/requested_reviewers",
             "GET /pulls/2/reviews",
             "POST https://api.github.com/graphql",
@@ -644,7 +646,8 @@ fn opening_a_github_pull_request(cx: &mut TestAppContext) {
     // Eleven at first: the line comments, viewed files and your last
     // review (the reviews a second time) were read for the Files tab,
     // which isn't showing; then eight, with the files for the reviewer
-    // menu.
+    // menu. The line comments are read again now, once, for the threads
+    // the conversation lists: not the viewed files or your last review.
     assert_eq!(
         asked(&host.take(), api),
         [
@@ -652,6 +655,7 @@ fn opening_a_github_pull_request(cx: &mut TestAppContext) {
             "GET /commits/abc1/status",
             "GET /issues/1/comments",
             "GET /issues/1/events",
+            "GET /pulls/1/comments",
             "GET /pulls/1/requested_reviewers",
             "GET /pulls/1/reviews",
             "POST https://api.github.com/graphql",
@@ -668,6 +672,8 @@ fn opening_a_github_pull_request(cx: &mut TestAppContext) {
             "GET /issues/1/comments 304",
             "GET /issues/1/events 304",
             "GET /pulls 304",
+            // The threads the conversation lists.
+            "GET /pulls/1/comments 304",
             // The reviews' messages, which show in the conversation.
             "GET /pulls/1/reviews 304",
         ]
@@ -700,12 +706,12 @@ fn opening_a_github_pull_request(cx: &mut TestAppContext) {
     settle(cx);
     assert_eq!(asked(&host.take(), api), ["GET /milestones"]);
     // The Files tab reads what it shows beside the files, which are in.
+    // Not the line comments again: they came with the conversation.
     view.update(cx, |view, cx| view.show_files(true, cx));
     settle(cx);
     assert_eq!(
         asked(&host.take(), api),
         [
-            "GET /pulls/1/comments",
             "GET /pulls/1/reviews 304",
             "POST https://api.github.com/graphql",
         ]
@@ -757,6 +763,8 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
             "GET ",
             "GET /merge_requests/5",
             "GET /merge_requests/5/approvals",
+            // The threads on its diff, which the conversation lists.
+            "GET /merge_requests/5/discussions",
             "GET /merge_requests/5/notes",
             "GET /merge_requests/5/resource_label_events",
             "GET /merge_requests/5/resource_milestone_events",
@@ -769,7 +777,8 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
     settle(cx);
     // Eleven at first: the merge request was read twice (for its merge
     // and its branch setting) and the discussions for the Files tab;
-    // then nine, with the diffs for the reviewer menu.
+    // then nine, with the diffs for the reviewer menu. The discussions
+    // are read now, once, for the threads the conversation lists.
     // Both have the same head, so its statuses haven't changed; nor has
     // the project, read for its merge trains.
     assert_eq!(
@@ -778,6 +787,7 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
             "GET  304",
             "GET /merge_requests/4",
             "GET /merge_requests/4/approvals",
+            "GET /merge_requests/4/discussions",
             "GET /merge_requests/4/notes",
             "GET /merge_requests/4/resource_label_events",
             "GET /merge_requests/4/resource_milestone_events",
@@ -789,7 +799,8 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
     view.update(cx, HostedView::reload);
     settle(cx);
     let reloaded = host.take();
-    assert_eq!(reloaded.len(), 6);
+    // With the discussions, for the threads the conversation lists.
+    assert_eq!(reloaded.len(), 7);
     assert!(reloaded.iter().all(|s| s.not_modified), "{reloaded:?}");
     // The reviewer menu reads the members and the diffs as it opens.
     view.update(cx, HostedView::load_reviewer_choices);

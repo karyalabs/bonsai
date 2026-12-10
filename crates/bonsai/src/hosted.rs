@@ -53,6 +53,7 @@ mod review;
 mod reviewers;
 pub(crate) mod rows;
 mod search;
+mod threads;
 mod unsent;
 pub(crate) mod watch;
 
@@ -60,8 +61,10 @@ pub use actions::LeftoverBranch;
 pub use checks::Checks;
 pub(crate) use checks::{RERUN_AGAIN, check_color, check_icon, checks_summary};
 pub use commits::Commits;
+#[cfg(test)]
+pub(crate) use conversation::timeline_order;
 pub use conversation::{Conversation, count_reaction};
-pub(crate) use conversation::{EntryAt, timeline_order};
+pub(crate) use conversation::{EntryAt, timeline_order_with};
 pub use detail::DetailSection;
 pub use display::{due_text, parse_time, pull_state_color, pull_state_icon, pull_state_label};
 pub(crate) use display::{label_color, not_updated, stale_note};
@@ -73,8 +76,10 @@ pub use list::{Involves, matches_query};
 pub use menus::{Candidates, Milestones};
 pub use merge::MergeKey;
 pub use merge_options::{MergeMessage, MergedHere};
+pub use review::ReviewBox;
 pub use reviewers::ReviewerStates;
 pub use search::SearchStatus;
+pub use threads::ThreadSummary;
 
 use actions::ForkState;
 use composer::{SavedReplies, reply_items};
@@ -545,14 +550,24 @@ pub struct HostedView {
     /// Why the checks shown for a pull request couldn't be read again,
     /// by number, when they couldn't: they stay, as last read.
     checks_stale: std::collections::HashMap<u64, SharedString>,
-    /// Why a pull request's line comments couldn't be read again, by
-    /// number, when they couldn't: the ones shown stay, as last read.
-    review_stale: std::collections::HashMap<u64, SharedString>,
-    /// When they are read again after a read that failed, by number: a
-    /// read of one pull request's that works leaves another's waits.
-    review_watch: std::collections::HashMap<u64, watch::Watch>,
-    /// Reads them again once that wait is over, by number.
-    review_retry: std::collections::HashMap<u64, Task<()>>,
+    /// The pull requests whose line comments couldn't be read, and when
+    /// each is read again: the ones shown stay, as last read.
+    thread_retries: fresh::Retries,
+    /// The thread last jumped to, with its pull request: it is marked
+    /// in Files, shows even in a viewed file, and is where Previous and
+    /// Next go on from.
+    thread_focus: Option<(u64, String)>,
+    /// The thread Files scrolls to as it next draws with it.
+    thread_jump: std::cell::RefCell<Option<(u64, String)>>,
+    /// The editor for a review's summary, over the files, the pull
+    /// request it holds the summary of, and the summaries written for
+    /// others meanwhile.
+    review_summary: Option<Entity<TextareaState>>,
+    summary_for: Option<u64>,
+    summaries: std::collections::HashMap<u64, String>,
+    /// The held-back line comment that the next line picked takes: its
+    /// pull request and its place among the held ones.
+    moving_draft: Option<(u64, usize)>,
     /// The conversations that couldn't be read, and when each is read
     /// again.
     conversation_retries: fresh::Retries,
@@ -965,9 +980,13 @@ impl HostedView {
             opening_commit: 0,
             checks: std::collections::HashMap::new(),
             checks_stale: std::collections::HashMap::new(),
-            review_stale: std::collections::HashMap::new(),
-            review_watch: std::collections::HashMap::new(),
-            review_retry: std::collections::HashMap::new(),
+            thread_retries: fresh::Retries::default(),
+            thread_focus: None,
+            thread_jump: std::cell::RefCell::new(None),
+            review_summary: None,
+            summary_for: None,
+            summaries: std::collections::HashMap::new(),
+            moving_draft: None,
             conversation_retries: fresh::Retries::default(),
             reviewer_retries: fresh::Retries::default(),
             readiness: std::collections::HashMap::new(),
@@ -1200,6 +1219,11 @@ impl HostedView {
             self.conversations.clear();
             self.conversation_retries.clear();
             self.reviewer_retries.clear();
+            self.thread_retries.clear();
+            self.thread_focus = None;
+            self.thread_jump.take();
+            self.summaries.clear();
+            self.moving_draft = None;
             self.events.clear();
             self.files.clear();
             self.files_head.clear();

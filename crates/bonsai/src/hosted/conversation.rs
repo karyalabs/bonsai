@@ -1020,11 +1020,24 @@ impl HostedView {
 pub(crate) enum EntryAt {
     Comment(usize),
     Event(usize),
+    /// The thread on the diff's lines at this index of those given.
+    Thread(usize),
 }
 
 /// Comments and events together, oldest first. Comments keep their index
 /// for editing; at the same moment a comment comes first.
+#[cfg(test)]
 pub(crate) fn timeline_order(comments: &[Comment], events: &[TimelineEvent]) -> Vec<EntryAt> {
+    timeline_order_with(comments, events, &[])
+}
+
+/// [`timeline_order`] with the threads on the diff's lines among them,
+/// each where its first comment was written, at one of `threads`.
+pub(crate) fn timeline_order_with(
+    comments: &[Comment],
+    events: &[TimelineEvent],
+    threads: &[&str],
+) -> Vec<EntryAt> {
     let mut entries: Vec<(&str, EntryAt)> = comments
         .iter()
         .enumerate()
@@ -1034,6 +1047,12 @@ pub(crate) fn timeline_order(comments: &[Comment], events: &[TimelineEvent]) -> 
                 .iter()
                 .enumerate()
                 .map(|(i, e)| (e.created_at.as_str(), EntryAt::Event(i))),
+        )
+        .chain(
+            threads
+                .iter()
+                .enumerate()
+                .map(|(i, at)| (*at, EntryAt::Thread(i))),
         )
         .collect();
     // Hosts write times in different shapes, so compare moments; unreadable
