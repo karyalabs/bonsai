@@ -422,3 +422,55 @@ fn what_is_done_to_a_pull_request_here_shows_without_a_reload(cx: &mut TestAppCo
     );
     assert_eq!(view.read_with(cx, |view, _| view.events(1).len()), 3);
 }
+
+#[gpui_kit::test]
+fn why_something_failed_shows_wherever_the_pane_is_scrolled_to(cx: &mut TestAppContext) {
+    use std::fmt::Write as _;
+
+    let host = host();
+    // A conversation long enough that the reply box is far below the
+    // top, where the merge box is.
+    let mut comments = String::from("[");
+    for id in 1..=40 {
+        let _ = write!(
+            comments,
+            r#"{}{{"id":{id},"user":{{"login":"grace"}},"body":"Comment {id}.","created_at":"2026-11-11T09:{id:02}:00Z"}}"#,
+            if id == 1 { "" } else { "," }
+        );
+    }
+    comments.push(']');
+    host.set("/issues/1/comments", comments);
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    let composer = view.read_with(cx, |view, _| view.composer().cloned().unwrap());
+    cx.update(|window, cx| composer.update(cx, |input, cx| input.focus(window, cx)));
+    settle(cx);
+    cx.simulate_input("Looks good");
+    settle(cx);
+    assert!(view.read_with(cx, |view, _| view.detail_scroll().0 > 0));
+    assert!(cx.debug_bounds("hosted.action-error").is_none());
+    // The host fails the comment.
+    host.fail_once("/issues/1/comments");
+    cx.simulate_keystrokes(SEND);
+    settle(cx);
+    assert!(view.read_with(cx, |view, _| view.action_error(1).is_some()));
+    // The words stay in the box, which is still what's on screen, and
+    // why they weren't sent is on screen too. Before, that was said
+    // under the merge box only, 40 comments up: nothing seemed to happen.
+    assert_eq!(
+        composer.read_with(cx, |input, _| input.value().to_string()),
+        "Looks good"
+    );
+    assert!(view.read_with(cx, |view, _| view.detail_scroll().0 > 0));
+    let window = cx.update(|window, _| window.viewport_size());
+    let error = cx
+        .debug_bounds("hosted.action-error")
+        .expect("why it failed is drawn");
+    assert!(
+        error.top() >= gpui_kit::px(0.) && error.bottom() <= window.height,
+        "{error:?}"
+    );
+    // Dismissed, it's gone.
+    view.update(cx, HostedView::dismiss_action_error);
+    settle(cx);
+    assert!(cx.debug_bounds("hosted.action-error").is_none());
+}

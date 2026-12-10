@@ -592,6 +592,12 @@ impl HostedView {
             .map(|(_, error)| error.as_ref())
     }
 
+    /// Stops saying why the last action failed.
+    pub fn dismiss_action_error(&mut self, cx: &mut Context<Self>) {
+        self.action_error = None;
+        cx.notify();
+    }
+
     /// Whether the selected pull request's base is being changed.
     #[must_use]
     pub fn setting_base(&self) -> bool {

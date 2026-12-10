@@ -716,13 +716,6 @@ impl HostedView {
         let empty = composer.read(cx).value().trim().is_empty();
         let posting = this.posting_line.is_some();
         let replying = this.reply_thread.is_some();
-        let error = this
-            .line_target
-            .as_ref()
-            .map(|(n, _)| *n)
-            .or(this.reply_thread.as_ref().map(|(n, _)| *n))
-            .and_then(|n| this.action_error.as_ref().filter(|(e, _)| *e == n))
-            .map(|(_, e)| e.clone());
         let c = &theme.colors;
         let cancel = view.clone();
         let send = view.clone();
@@ -768,9 +761,6 @@ impl HostedView {
                             )
                         })
                         .child(Textarea::new(&composer).aria_label("Line comment"))
-                        .when_some(error, |this, error| {
-                            this.child(div().text_xs().text_color(c.destructive).child(error))
-                        })
                         .child(
                             div()
                                 .flex()
