@@ -2,7 +2,10 @@
 //! main branch, and which would conflict with each other, from trial
 //! merges that move no branch and touch no file.
 
-use crate::{CancelToken, Error, Repository, Result, scratch_objects::ScratchObjects};
+use crate::{
+    CancelToken, Error, Repository, Result, merge_preview::TrialMerge,
+    scratch_objects::ScratchObjects,
+};
 
 /// The first Git whose `merge-tree` can merge without a work tree.
 pub const FORECAST_SINCE: crate::GitVersion = crate::GitVersion::new(2, 38, 0);
@@ -13,24 +16,25 @@ pub enum Forecast {
     Clean,
     /// The files it would conflict in.
     Conflicts(Vec<String>),
-    /// Git couldn't tell, such as for unrelated histories or a commit a
-    /// partial clone doesn't have.
-    Unknown,
+    /// Git couldn't tell, such as for unrelated histories or a file a
+    /// partial clone doesn't have; why, in Git's words.
+    Unknown(String),
 }
 
 /// A branch not yet merged into the main branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForecastBranch {
     pub name: String,
-    /// Commits it has that the main branch doesn't, and the other way.
-    pub ahead: usize,
-    pub behind: usize,
+    /// Commits it has that the main branch doesn't, and the other way,
+    /// when Git could count them.
+    pub ahead: Option<usize>,
+    pub behind: Option<usize>,
     /// Merging it into the main branch.
     pub onto_trunk: Forecast,
 }
 
-/// Two branches whose trial merge conflicts: landing both means resolving
-/// these files.
+/// Two branches that each merge cleanly into the main branch, but conflict
+/// once both have: landing the second means resolving these files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForecastPair {
     /// Indices into [`ConflictForecast::branches`].
@@ -46,43 +50,66 @@ pub struct ConflictForecast {
     /// The most recently changed branches, first first.
     pub branches: Vec<ForecastBranch>,
     pub pairs: Vec<ForecastPair>,
+    /// Pairs Git couldn't check.
+    pub pairs_unknown: usize,
     /// Unmerged branches left out past the limit.
     pub more: usize,
 }
 
+/// How far a forecast has got: trial merges done, of how many so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForecastProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Git's reason a command failed: the first line it printed.
+fn reason(record: &crate::CommandRecord) -> String {
+    record
+        .stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Git couldn't merge these.")
+        .trim_start_matches("fatal: ")
+        .to_owned()
+}
+
 impl Repository {
     /// Trial-merges each of the `limit` most recently changed local
-    /// branches not yet in `trunk` into it, and each two of them into
-    /// each other. `skip` is the main branch's own name, left out when
-    /// `trunk` is its upstream. Nothing is written to the repository.
+    /// branches not yet in `trunk` into it. Then, for each two that merge
+    /// cleanly and change some of the same files, merges the second into
+    /// `trunk` with the first merged, which is what landing both would
+    /// meet. `skip` is the main branch's own name, left out when `trunk`
+    /// is its upstream. Nothing is written to the repository.
     ///
     /// # Errors
     /// With Git older than 2.38, when `trunk` isn't a commit, when
-    /// cancelled, or when Git fails to list the branches.
+    /// cancelled, or when Git can't run.
     pub fn conflict_forecast(
         &self,
         trunk: &str,
         skip: &str,
         limit: usize,
+        progress: &dyn Fn(ForecastProgress),
         cancel: &CancelToken,
     ) -> Result<ConflictForecast> {
-        let git = self.git();
+        let git = self.git().without_log();
         if git.version() < FORECAST_SINCE {
             return Err(Error::GitTooOld {
                 found: git.version(),
                 required: FORECAST_SINCE,
             });
         }
-        let trunk_commit = format!("{trunk}^{{commit}}");
-        let resolved = git.run_unchecked(
-            &git.command(["rev-parse", "--verify", "--quiet", &trunk_commit])
-                .cwd(self.root()),
+        let resolved = git.run(
+            &git.command([
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{trunk}^{{commit}}"),
+            ])
+            .cwd(self.root()),
         )?;
-        if !resolved.status.success() {
-            return Err(Error::Failed {
-                record: Box::new(resolved.record),
-            });
-        }
         let trunk_oid = resolved.stdout_lossy().trim().to_owned();
         let listed = git.run(
             &git.command([
@@ -102,7 +129,8 @@ impl Repository {
             .map(str::to_owned)
             .collect();
         let more = names.len().saturating_sub(limit);
-        let scratch = ScratchObjects::new(self, git)?;
+        let names: Vec<String> = names.into_iter().take(limit).collect();
+        let scratch = ScratchObjects::new(self, &git)?;
         let check = || {
             if cancel.is_cancelled() {
                 Err(Error::Cancelled)
@@ -110,55 +138,134 @@ impl Repository {
                 Ok(())
             }
         };
-        let trial = |base: &str, head: &str| match self.trial_conflicts(&scratch, base, head) {
-            Ok(files) if files.is_empty() => Forecast::Clean,
-            Ok(files) => Forecast::Conflicts(files),
-            Err(_) => Forecast::Unknown,
-        };
+        let mut done = 0;
+        let mut total = names.len();
+        progress(ForecastProgress { done, total });
         let mut branches = Vec::new();
-        for name in names.into_iter().take(limit) {
+        // Each branch's merged tree, when it merges cleanly, and the files
+        // it changes (`None` when Git couldn't list them).
+        let mut merged: Vec<Option<String>> = Vec::new();
+        let mut changed: Vec<Option<std::collections::HashSet<String>>> = Vec::new();
+        for name in names {
             check()?;
             let head = format!("refs/heads/{name}");
-            let onto_trunk = trial(&trunk_oid, &head);
+            let onto_trunk = match self.trial_merge(&scratch, &trunk_oid, &head, Some(cancel))? {
+                TrialMerge::Clean(tree) => {
+                    merged.push(Some(tree));
+                    Forecast::Clean
+                }
+                TrialMerge::Conflicts(files) => {
+                    merged.push(None);
+                    Forecast::Conflicts(files)
+                }
+                TrialMerge::Failed(record) => {
+                    merged.push(None);
+                    Forecast::Unknown(reason(&record))
+                }
+            };
+            let range = format!("{trunk_oid}...{head}");
             let counts = git.run_unchecked(
-                &git.command([
-                    "rev-list",
-                    "--left-right",
-                    "--count",
-                    &format!("{trunk_oid}...{head}"),
-                ])
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .cwd(self.root()),
+                &git.command(["rev-list", "--left-right", "--count", &range])
+                    .cancel(cancel.clone())
+                    .cwd(self.root()),
             )?;
-            let counts = counts.stdout_lossy();
-            let mut counts = counts.split_whitespace().map(|n| n.parse().unwrap_or(0));
+            let counts: Vec<usize> = if counts.status.success() {
+                counts
+                    .stdout_lossy()
+                    .split_whitespace()
+                    .filter_map(|n| n.parse().ok())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let paths = git.run_unchecked(
+                &git.command(["diff", "--name-only", "--no-renames", "-z", &range])
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .cancel(cancel.clone())
+                    .cwd(self.root()),
+            )?;
+            changed.push(paths.status.success().then(|| {
+                paths
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|path| !path.is_empty())
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
+                    .collect()
+            }));
             branches.push(ForecastBranch {
                 name,
-                behind: counts.next().unwrap_or(0),
-                ahead: counts.next().unwrap_or(0),
+                behind: counts.first().copied(),
+                ahead: counts.get(1).copied(),
                 onto_trunk,
             });
+            done += 1;
+            progress(ForecastProgress { done, total });
         }
-        let mut pairs = Vec::new();
+        // Pairs that both merge cleanly and touch a file in common.
+        let mut candidates = Vec::new();
         for first in 0..branches.len() {
             for second in first + 1..branches.len() {
-                check()?;
-                if let Forecast::Conflicts(files) = trial(
-                    &format!("refs/heads/{}", branches[first].name),
-                    &format!("refs/heads/{}", branches[second].name),
-                ) {
-                    pairs.push(ForecastPair {
-                        first,
-                        second,
-                        files,
-                    });
+                let overlap = match (&changed[first], &changed[second]) {
+                    (Some(a), Some(b)) => a.iter().any(|path| b.contains(path)),
+                    _ => true,
+                };
+                if merged[first].is_some() && merged[second].is_some() && overlap {
+                    candidates.push((first, second));
                 }
             }
+        }
+        total += candidates.len();
+        progress(ForecastProgress { done, total });
+        // Main with the first branch merged, as a commit in the scratch
+        // store, made on first use.
+        let mut landed: Vec<Option<String>> = vec![None; branches.len()];
+        let mut pairs = Vec::new();
+        let mut pairs_unknown = 0;
+        for (first, second) in candidates {
+            check()?;
+            if landed[first].is_none() {
+                let tree = merged[first].clone().unwrap_or_default();
+                let commit = git.run(
+                    &scratch
+                        .apply(git.command([
+                            "commit-tree",
+                            "--no-gpg-sign",
+                            &tree,
+                            "-p",
+                            &trunk_oid,
+                            "-p",
+                            &format!("refs/heads/{}", branches[first].name),
+                            "-m",
+                            "Conflict Forecast",
+                        ]))
+                        .env("GIT_AUTHOR_NAME", "Bonsai")
+                        .env("GIT_AUTHOR_EMAIL", "bonsai@localhost")
+                        .env("GIT_COMMITTER_NAME", "Bonsai")
+                        .env("GIT_COMMITTER_EMAIL", "bonsai@localhost")
+                        .cancel(cancel.clone())
+                        .cwd(self.root()),
+                )?;
+                landed[first] = Some(commit.stdout_lossy().trim().to_owned());
+            }
+            let base = landed[first].clone().unwrap_or_default();
+            let head = format!("refs/heads/{}", branches[second].name);
+            match self.trial_merge(&scratch, &base, &head, Some(cancel))? {
+                TrialMerge::Clean(_) => {}
+                TrialMerge::Conflicts(files) => pairs.push(ForecastPair {
+                    first,
+                    second,
+                    files,
+                }),
+                TrialMerge::Failed(_) => pairs_unknown += 1,
+            }
+            done += 1;
+            progress(ForecastProgress { done, total });
         }
         Ok(ConflictForecast {
             trunk: trunk.to_owned(),
             branches,
             pairs,
+            pairs_unknown,
             more,
         })
     }

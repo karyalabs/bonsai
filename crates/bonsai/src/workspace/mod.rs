@@ -2609,6 +2609,11 @@ impl Workspace {
                     this.conflict_forecast = None;
                     cx.notify();
                 }
+                ConflictForecastEvent::Compare { base, head } => {
+                    this.conflict_forecast_handle.close(window, cx);
+                    this.conflict_forecast = None;
+                    this.compare(base.clone(), head.clone(), cx);
+                }
             },
         );
         self.conflict_forecast = Some((dialog, events));

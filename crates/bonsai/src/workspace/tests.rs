@@ -8170,7 +8170,7 @@ fn forecasts_which_branches_conflict(cx: &mut TestAppContext) {
     });
     dialog.read_with(cx, |dialog, _| {
         let forecast = dialog.forecast().unwrap();
-        assert_eq!(forecast.trunk, "main");
+        assert_eq!(forecast.trunk, "refs/heads/main");
         assert_eq!(forecast.branches.len(), 2);
         assert!(
             forecast
@@ -8180,5 +8180,16 @@ fn forecasts_which_branches_conflict(cx: &mut TestAppContext) {
         );
         assert_eq!(forecast.pairs.len(), 1);
         assert_eq!(forecast.pairs[0].files, vec!["a.txt".to_owned()]);
+    });
+    // Compare closes the forecast and opens the two branches.
+    dialog.update(cx, |_, cx| {
+        cx.emit(super::ConflictForecastEvent::Compare {
+            base: "main".into(),
+            head: "left".into(),
+        });
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, _| {
+        assert!(workspace.conflict_forecast_dialog().is_none());
     });
 }

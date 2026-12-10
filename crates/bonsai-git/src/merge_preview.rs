@@ -497,31 +497,51 @@ impl Repository {
         base: &str,
         head: &str,
     ) -> Result<Vec<String>> {
+        match self.trial_merge(scratch, base, head, None)? {
+            TrialMerge::Clean(_) => Ok(Vec::new()),
+            TrialMerge::Conflicts(files) => Ok(files),
+            TrialMerge::Failed(record) => Err(Error::Failed { record }),
+        }
+    }
+
+    /// A trial merge of `head` into `base` (commits) with `git merge-tree`,
+    /// its objects going to `scratch`. An error only when Git couldn't run
+    /// or was cancelled; a merge Git couldn't do is [`TrialMerge::Failed`].
+    pub(crate) fn trial_merge(
+        &self,
+        scratch: &ScratchObjects,
+        base: &str,
+        head: &str,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<TrialMerge> {
         let git = self.git();
-        let merge = git.run_unchecked(
-            &scratch.apply(
-                git.command([
-                    "merge-tree",
-                    "--write-tree",
-                    "-z",
-                    "--name-only",
-                    "--no-messages",
-                    base,
-                    head,
-                ])
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .cwd(self.root()),
-            ),
-        )?;
+        let mut command = scratch.apply(
+            git.command([
+                "merge-tree",
+                "--write-tree",
+                "-z",
+                "--name-only",
+                "--no-messages",
+                base,
+                head,
+            ])
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .cwd(self.root()),
+        );
+        if let Some(cancel) = cancel {
+            command = command.cancel(cancel.clone());
+        }
+        let merge = git.run_unchecked(&command)?;
         // 0 is a clean merge and 1 one with conflicts, after the tree it
         // wrote; anything else, or a 1 without that, is a failure.
         let fields: Vec<&[u8]> = merge.stdout.split(|&b| b == 0).collect();
-        let wrote_tree = fields
+        let tree = fields
             .first()
-            .is_some_and(|tree| tree.len() >= 40 && tree.iter().all(u8::is_ascii_hexdigit));
-        match merge.status.code() {
-            Some(0) if wrote_tree => Ok(Vec::new()),
-            Some(1) if wrote_tree => {
+            .filter(|tree| tree.len() >= 40 && tree.iter().all(u8::is_ascii_hexdigit))
+            .map(|tree| String::from_utf8_lossy(tree).into_owned());
+        Ok(match (merge.status.code(), tree) {
+            (Some(0), Some(tree)) => TrialMerge::Clean(tree),
+            (Some(1), Some(_)) => {
                 let mut files: Vec<String> = Vec::new();
                 for file in fields[1..].iter().take_while(|f| !f.is_empty()) {
                     let file = String::from_utf8_lossy(file).into_owned();
@@ -530,16 +550,23 @@ impl Repository {
                     }
                 }
                 if files.is_empty() {
-                    Err(Error::Failed {
-                        record: Box::new(merge.record),
-                    })
+                    TrialMerge::Failed(Box::new(merge.record))
                 } else {
-                    Ok(files)
+                    TrialMerge::Conflicts(files)
                 }
             }
-            _ => Err(Error::Failed {
-                record: Box::new(merge.record),
-            }),
-        }
+            _ => TrialMerge::Failed(Box::new(merge.record)),
+        })
     }
+}
+
+/// How a trial merge went.
+pub(crate) enum TrialMerge {
+    /// The merged tree.
+    Clean(String),
+    /// The files it conflicts in.
+    Conflicts(Vec<String>),
+    /// Git couldn't merge, such as for unrelated histories or an object a
+    /// partial clone doesn't have.
+    Failed(Box<crate::CommandRecord>),
 }

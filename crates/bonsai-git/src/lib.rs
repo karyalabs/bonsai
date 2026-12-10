@@ -110,7 +110,7 @@ pub use compare::Comparison;
 pub use config_list::{ConfigEntry, ConfigScope, NewSettingScope};
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};
 pub use conflict_forecast::{
-    ConflictForecast, FORECAST_SINCE, Forecast, ForecastBranch, ForecastPair,
+    ConflictForecast, FORECAST_SINCE, Forecast, ForecastBranch, ForecastPair, ForecastProgress,
 };
 pub use deleted::{DeletedFile, parse_deleted};
 pub use diagnose::{ConnectionProblem, ConnectionReport, ConnectionSetting, Transport};
