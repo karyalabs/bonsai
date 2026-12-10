@@ -5491,7 +5491,7 @@ index 0000000..2222222
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| {
             assert!(pane.converted.is_empty(), "{:?}", pane.converted);
-            assert!(!pane.line_actions().is_empty());
+            assert_ne!(pane.line_actions().len(), 0);
         });
 
         // A driver that fails: the diff shows as stored, and says why.
