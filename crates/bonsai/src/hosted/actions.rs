@@ -78,7 +78,8 @@ impl HostedView {
                                 item.title = title;
                             }
                         }
-                        this.refresh_readiness(number, cx);
+                        this.changed_here(number, cx);
+                        cx.emit(HostedEvent::PullsChanged);
                     }
                     Err(error) => {
                         let what = if draft {
@@ -258,6 +259,7 @@ impl HostedView {
                             item.state = ItemState::Closed;
                             item.not_planned = true;
                         }
+                        this.changed_here(number, cx);
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
                 }
@@ -303,6 +305,10 @@ impl HostedView {
                                 ItemState::Closed
                             };
                             item.not_planned = false;
+                        }
+                        this.changed_here(number, cx);
+                        if kind == bonsai_providers::ItemKind::PullRequest {
+                            cx.emit(HostedEvent::PullsChanged);
                         }
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),

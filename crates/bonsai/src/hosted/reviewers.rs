@@ -399,8 +399,7 @@ impl HostedView {
                 match result {
                     Ok(()) => {
                         done(this, number);
-                        this.fetch_reviewer_states(number, cx);
-                        this.refresh_readiness(number, cx);
+                        this.changed_here(number, cx);
                     }
                     Err(error) => {
                         this.action_error =
@@ -544,8 +543,7 @@ impl HostedView {
                 match result {
                     Ok(()) => {
                         this.dismissing = None;
-                        this.fetch_reviewer_states(number, cx);
-                        this.refresh_readiness(number, cx);
+                        this.changed_here(number, cx);
                     }
                     Err(error) => {
                         if let Some(dismissing) = this.dismissing.as_mut() {

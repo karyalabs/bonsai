@@ -155,7 +155,9 @@ impl HostedView {
                         if let Some(verdict) = verdict {
                             this.reviewed.insert(number, verdict);
                         }
-                        this.refresh_readiness(number, cx);
+                        // The reviewers' row says where your review
+                        // stands now, as the merge box does.
+                        this.changed_here(number, cx);
                         if !drafts.is_empty() {
                             // Only the ones sent go: one added meanwhile
                             // stays, whatever the head is by now.

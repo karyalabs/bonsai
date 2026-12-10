@@ -3208,12 +3208,15 @@ impl Workspace {
                     this.create_pull = None;
                     cx.notify();
                 }
-                CreatePullEvent::Created(number) => {
-                    let number = *number;
-                    let _ = list.update(cx, |list, cx| {
-                        list.select(number, cx);
-                        list.reload(cx);
-                    });
+                CreatePullEvent::Created(pull) => {
+                    let item = crate::hosted::Item::from((**pull).clone());
+                    let _ = list.update(cx, |list, cx| list.show_created(item, cx));
+                    // The branch has a pull request now: its badge and
+                    // the sync bar say so without waiting for a fetch.
+                    if let Some(tab) = this.tabs.get(this.active) {
+                        tab.branch_pull
+                            .update(cx, |pulls, cx| pulls.refresh(true, cx));
+                    }
                 }
             },
         );
@@ -3296,12 +3299,9 @@ impl Workspace {
                     this.new_issue = None;
                     cx.notify();
                 }
-                NewIssueEvent::Created(number) => {
-                    let number = *number;
-                    let _ = list.update(cx, |list, cx| {
-                        list.select(number, cx);
-                        list.reload(cx);
-                    });
+                NewIssueEvent::Created(issue) => {
+                    let item = crate::hosted::Item::from((**issue).clone());
+                    let _ = list.update(cx, |list, cx| list.show_created(item, cx));
                 }
             },
         );
@@ -3906,6 +3906,16 @@ impl Workspace {
             HostedEvent::CleanUpBranches => {
                 this.sheet_request = Some(SheetRequest::CleanUp);
                 cx.notify();
+            }
+            HostedEvent::PullsChanged => {
+                if let Some(tab) = this
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.pulls.as_ref().is_some_and(|(view, _)| *view == source))
+                {
+                    tab.branch_pull
+                        .update(cx, |pulls, cx| pulls.refresh(true, cx));
+                }
             }
             HostedEvent::OpenRepository(path) => {
                 if let Err(error) = this.open_path(path, true, cx) {

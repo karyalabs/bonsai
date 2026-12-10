@@ -105,6 +105,10 @@ pub struct HostedEnv {
 }
 
 pub enum HostedEvent {
+    /// A pull request was closed, reopened, or made a draft or ready from
+    /// here: the branches' badges, which list the open ones, are out of
+    /// date.
+    PullsChanged,
     ManageAccounts,
     CreatePullRequest,
     CreateIssue,

@@ -28,7 +28,8 @@ use crate::{
 
 pub enum NewIssueEvent {
     Dismissed,
-    Created(u64),
+    /// The issue is open: as the host answered.
+    Created(Box<Issue>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,8 +268,9 @@ impl NewIssueSheet {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(issue) => {
-                        cx.emit(NewIssueEvent::Created(issue.number));
-                        this.phase = Phase::Done(Box::new(issue));
+                        let issue = Box::new(issue);
+                        cx.emit(NewIssueEvent::Created(issue.clone()));
+                        this.phase = Phase::Done(issue);
                     }
                     Err(error) => {
                         this.error = Some(error.to_string().into());

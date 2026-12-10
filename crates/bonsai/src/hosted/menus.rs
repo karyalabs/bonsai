@@ -343,6 +343,7 @@ impl HostedView {
                         if let Some(item) = this.item_mut(number) {
                             item.assignees = assignees;
                         }
+                        this.reread_events(number, cx);
                     }
                     Err(error) => {
                         this.action_error =
@@ -504,6 +505,7 @@ impl HostedView {
                         if let Some(item) = this.item_mut(number) {
                             item.milestone = milestone;
                         }
+                        this.reread_events(number, cx);
                     }
                     Err(error) => {
                         this.action_error = Some((
@@ -557,8 +559,7 @@ impl HostedView {
                         {
                             pull.reviewers.push(reviewer.clone());
                         }
-                        this.fetch_reviewer_states(number, cx);
-                        this.refresh_readiness(number, cx);
+                        this.changed_here(number, cx);
                     }
                     Err(error) => {
                         this.action_error = Some((

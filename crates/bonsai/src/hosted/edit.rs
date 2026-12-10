@@ -340,6 +340,7 @@ impl HostedView {
                 this.saving_edit = None;
                 match result {
                     Ok(()) => {
+                        this.reread_events(number, cx);
                         if let Some(item) = this.item_mut(number) {
                             if let Some(title) = edit.title {
                                 item.title = title;

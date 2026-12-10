@@ -166,3 +166,259 @@ fn the_send_key_sends_a_line_comment_and_escape_closes_an_empty_box(cx: &mut Tes
     assert!(!view.read_with(cx, |view, _| view.has_line_box()));
     assert_eq!(view.read_with(cx, |view, _| view.line_comments(1).len()), 1);
 }
+
+/// A repository on the branch `feature/new`, pushed to a remote that
+/// stands in for [`REMOTE`], with `host` answering as the app sends
+/// requests; Pull Requests shows.
+fn open_on_a_pushed_branch<'a>(
+    cx: &'a mut TestAppContext,
+    host: &std::sync::Arc<Host>,
+) -> (
+    gpui_kit::Entity<crate::workspace::Workspace>,
+    gpui_kit::Entity<HostedView>,
+    &'a mut VisualTestContext,
+    tempfile::TempDir,
+) {
+    use bonsai_git::{Git, Repository};
+    use bonsai_keychain::{MemoryStore, TokenStore};
+    use bonsai_providers::{ConditionalClient, HttpClient, RateGate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let upstream = root.join("upstream.git");
+    std::fs::create_dir(&upstream).unwrap();
+    super::git(&upstream, &["init", "-q", "--bare", "-b", "main"]);
+    let local = root.join("engine");
+    Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+    super::git(&local, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+    super::git(&local, &["remote", "add", "origin", REMOTE]);
+    super::git(
+        &local,
+        &[
+            "config",
+            &format!("url.{}.insteadOf", upstream.display()),
+            REMOTE,
+        ],
+    );
+    super::git(&local, &["push", "-q", "-u", "origin", "main"]);
+    super::git(&local, &["switch", "-q", "-c", "feature/new"]);
+    super::git(
+        &local,
+        &["commit", "-q", "--allow-empty", "-m", "New thing"],
+    );
+    super::git(&local, &["push", "-q", "-u", "origin", "feature/new"]);
+    let store: std::sync::Arc<dyn TokenStore> = std::sync::Arc::new(MemoryStore::default());
+    super::ada(&root, &store);
+    let (workspace, cx) = super::setup(cx, crate::session::Session::default(), None);
+    let clock = cx.executor();
+    let client: std::sync::Arc<dyn HttpClient> = std::sync::Arc::new(RateGate::with_clock(
+        ConditionalClient::new(host.clone()),
+        move || clock.now(),
+    ));
+    workspace.update(cx, |workspace, cx| {
+        workspace.set_hosted_env(
+            crate::hosted::HostedEnv {
+                accounts_path: crate::accounts::accounts_path(&root),
+                store,
+                client,
+            },
+            cx,
+        );
+        workspace.open_path(&local, true, cx).unwrap();
+    });
+    settle(cx);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    host.take();
+    (workspace, view, cx, dir)
+}
+
+#[gpui_kit::test]
+fn a_pull_request_opened_here_shows_under_the_filter_chosen(cx: &mut TestAppContext) {
+    use bonsai_providers::StateFilter;
+
+    let host = host();
+    let created = pull(8, "feature/new", "ada/engine", false);
+    host.answer_writes("/repos/ada/engine/pulls", created.clone());
+    let (workspace, view, cx, _dir) = open_on_a_pushed_branch(cx, &host);
+    let badge = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, cx| {
+            w.tabs[w.active]
+                .branch_pull
+                .read(cx)
+                .badge("feature/new")
+                .map(|badge| badge.number)
+        })
+    };
+    assert_eq!(badge(cx), None);
+    cx.dispatch_action(commands::CreatePullRequest);
+    settle(cx);
+    let sheet = workspace
+        .read_with(cx, |w, _| w.create_pull_sheet().cloned())
+        .expect("the sheet opens");
+    // The host lists it from the moment it's open.
+    host.set(
+        "/repos/ada/engine/pulls?",
+        format!(
+            "[{created},{},{}]",
+            pull(1, "feature", "ada/engine", false),
+            pull(2, "other", "ada/engine", false)
+        ),
+    );
+    host.set("/pulls/8", created);
+    sheet.update(cx, |sheet, cx| {
+        assert!(sheet.can_submit(cx));
+        sheet.submit(cx);
+    });
+    settle(cx);
+    sheet.read_with(cx, |sheet, _| assert_eq!(sheet.error(), None));
+    // It is selected and listed first, with the others, still under
+    // Open: before, the filter went to All to find it.
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.filter(), StateFilter::Open);
+        assert_eq!(view.selected().map(|item| item.number), Some(8));
+        assert_eq!(
+            view.shown()
+                .iter()
+                .map(|item| item.number)
+                .collect::<Vec<_>>(),
+            [8, 1, 2]
+        );
+    });
+    // The branch's badge shows it without waiting for a fetch.
+    assert_eq!(badge(cx), Some(8));
+}
+
+#[gpui_kit::test]
+fn something_opened_under_closed_shows_under_open(cx: &mut TestAppContext) {
+    use bonsai_providers::StateFilter;
+
+    let host = host();
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    view.update(cx, |view, cx| view.set_filter(StateFilter::Closed, cx));
+    settle(cx);
+    let created = view.read_with(cx, |view, _| {
+        let mut one = view.selected().cloned().unwrap();
+        one.number = 8;
+        one.title = "New thing".to_owned();
+        one
+    });
+    view.update(cx, |view, cx| view.show_created(created, cx));
+    // Listed at once, before the host answers.
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.filter(), StateFilter::Open);
+        assert_eq!(view.selected().map(|item| item.number), Some(8));
+    });
+    settle(cx);
+    // The host's list doesn't hold it yet: it stays, with what is open.
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.filter(), StateFilter::Open);
+        assert_eq!(view.selected().map(|item| item.number), Some(8));
+        let mut shown: Vec<u64> = view.shown().iter().map(|item| item.number).collect();
+        shown.sort_unstable();
+        assert_eq!(shown, [1, 2, 8]);
+    });
+}
+
+/// What was asked of the REST API since the last look (the GraphQL ask
+/// about the merge, which follows by its own clock, left out).
+fn read_again(cx: &mut VisualTestContext, host: &Host) -> Vec<String> {
+    seen(cx, host)
+        .into_iter()
+        .filter(|asked| asked.starts_with("GET "))
+        .collect()
+}
+
+#[gpui_kit::test]
+fn what_is_done_to_a_pull_request_here_shows_without_a_reload(cx: &mut TestAppContext) {
+    use bonsai_providers::{ItemState, ReviewState, Verdict};
+
+    let host = host();
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    let reviews = |cx: &mut VisualTestContext| -> Vec<(String, ReviewState)> {
+        view.read_with(cx, |view, _| {
+            let item = view.selected().cloned().unwrap();
+            view.shown_reviewers(&item)
+                .into_iter()
+                .map(|status| (status.reviewer.name().to_owned(), status.state))
+                .collect()
+        })
+    };
+    assert_eq!(reviews(cx), []);
+
+    // Approve: the host has the review from then on. The reviewers' row
+    // is read again and says so; before, only Reload did.
+    host.set(
+        "/pulls/1/reviews",
+        r#"[{"id":5,"user":{"login":"ada"},"state":"APPROVED","submitted_at":"2026-11-12T10:00:00Z"}]"#
+            .to_owned(),
+    );
+    view.update_in(cx, |view, window, cx| {
+        view.review(Verdict::Approve, window, cx);
+    });
+    assert_eq!(
+        read_again(cx, &host),
+        [
+            "GET /issues/1/events 304",
+            "GET /pulls/1/requested_reviewers 304",
+            "GET /pulls/1/reviews"
+        ]
+    );
+    assert_eq!(reviews(cx), [("ada".to_owned(), ReviewState::Approved)]);
+
+    // Close: the timeline says who closed it, and the branches' badges,
+    // which list the open pull requests, are read again.
+    host.set(
+        "/issues/1/events",
+        r#"[{"event":"closed","actor":{"login":"ada"},"created_at":"2026-11-12T11:00:00Z"}]"#
+            .to_owned(),
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.events(1).len()), 0);
+    view.update(cx, HostedView::toggle_open);
+    let asked = read_again(cx, &host);
+    assert!(
+        asked.contains(&"GET /issues/1/events".to_owned()),
+        "{asked:?}"
+    );
+    assert!(
+        asked
+            .iter()
+            .any(|a| a == "GET /pulls" || a == "GET /pulls 304"),
+        "{asked:?}"
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.events(1).len()), 1);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected().map(|item| item.state)),
+        Some(ItemState::Closed)
+    );
+
+    // Reopen, then merge: the timeline is read again each time.
+    host.set(
+        "/issues/1/events",
+        r#"[{"event":"closed","actor":{"login":"ada"},"created_at":"2026-11-12T11:00:00Z"},
+            {"event":"reopened","actor":{"login":"ada"},"created_at":"2026-11-12T11:05:00Z"}]"#
+            .to_owned(),
+    );
+    view.update(cx, HostedView::toggle_open);
+    read_again(cx, &host);
+    assert_eq!(view.read_with(cx, |view, _| view.events(1).len()), 2);
+    host.set(
+        "/issues/1/events",
+        r#"[{"event":"closed","actor":{"login":"ada"},"created_at":"2026-11-12T11:00:00Z"},
+            {"event":"reopened","actor":{"login":"ada"},"created_at":"2026-11-12T11:05:00Z"},
+            {"event":"merged","actor":{"login":"ada"},"created_at":"2026-11-12T11:10:00Z"}]"#
+            .to_owned(),
+    );
+    host.answer_writes(
+        "/pulls/1/merge",
+        r#"{"merged":true,"sha":"fff"}"#.to_owned(),
+    );
+    view.update(cx, HostedView::merge);
+    read_again(cx, &host);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected().map(|item| item.state)),
+        Some(ItemState::Merged)
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.events(1).len()), 3);
+}

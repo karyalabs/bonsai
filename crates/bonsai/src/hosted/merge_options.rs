@@ -568,6 +568,7 @@ impl HostedView {
                         if let Some(pull) = this.item_mut(number).and_then(|i| i.pull.as_mut()) {
                             pull.base = base;
                         }
+                        this.reread_events(number, cx);
                         // Another base: other rules, checks and commits.
                         this.merge_preview = None;
                         this.refresh_pull(number, cx);

@@ -40,7 +40,9 @@ use crate::{
 pub enum CreatePullEvent {
     Dismissed,
     /// Created; the list shows it.
-    Created(u64),
+    /// The pull request is open: as the host answered. Sent again once
+    /// what didn't apply at first has been set again.
+    Created(Box<PullRequest>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1354,8 +1356,9 @@ impl CreatePullSheet {
                     .into_iter()
                     .map(|(part, error)| (part, error.into()))
                     .collect();
-                cx.emit(CreatePullEvent::Created(pull.number));
-                this.phase = Phase::Done(Box::new(pull));
+                let pull = Box::new(pull);
+                cx.emit(CreatePullEvent::Created(pull.clone()));
+                this.phase = Phase::Done(pull);
                 cx.notify();
             });
         }));
@@ -1374,6 +1377,7 @@ impl CreatePullSheet {
             return;
         };
         let number = pull.number;
+        let created = pull.clone();
         let parts: Vec<Extra> = self.unapplied.iter().map(|(part, _)| *part).collect();
         let extras = self.extras.only(&parts);
         let full_name = self.target.full_name.clone();
@@ -1387,7 +1391,7 @@ impl CreatePullSheet {
                     .into_iter()
                     .map(|(part, error)| (part, error.into()))
                     .collect();
-                cx.emit(CreatePullEvent::Created(number));
+                cx.emit(CreatePullEvent::Created(created));
                 cx.notify();
             });
         }));

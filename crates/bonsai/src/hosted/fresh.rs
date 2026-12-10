@@ -63,6 +63,29 @@ impl HostedView {
         self.read_for.remove(&(number, part));
     }
 
+    /// Something done from here shows on item `number`'s timeline (it was
+    /// closed, merged, labelled, assigned): its events are read again as
+    /// it next draws, the ones shown staying until then. An item's
+    /// events were read again only once the list said it had changed,
+    /// which the list isn't asked after each thing done.
+    pub(super) fn reread_events(&mut self, number: u64, cx: &mut Context<Self>) {
+        if let Some((read_for, _)) = self.events.get_mut(&number) {
+            read_for.clear();
+        }
+        cx.notify();
+    }
+
+    /// Item `number` was closed, reopened, merged, made a draft or ready,
+    /// or reviewed from here: its events are read again, and for a pull
+    /// request where its reviews stand and what its merge waits for.
+    pub(super) fn changed_here(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.reread_events(number, cx);
+        if self.item(number).is_some_and(|item| item.pull.is_some()) {
+            self.fetch_reviewer_states(number, cx);
+            self.refresh_readiness(number, cx);
+        }
+    }
+
     /// The window came to the front: reads the list again, and with it the
     /// item shown, once the last read is a while old.
     pub fn window_activated(&mut self, cx: &mut Context<Self>) {

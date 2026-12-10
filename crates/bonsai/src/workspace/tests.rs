@@ -4994,6 +4994,9 @@ mod hosted {
         let after: Vec<(Method, String, serde_json::Value)> = sent
             .into_iter()
             .skip_while(|(_, url, _)| !url.ends_with("/pulls"))
+            // The pull request shows behind the sheet as soon as it's
+            // open, and the host is asked about its merge.
+            .filter(|(_, url, _)| !url.ends_with("/graphql"))
             .map(|(method, url, body)| {
                 let path = url.split("/repos/ada/engine").nth(1).unwrap().to_owned();
                 (method, path, body)
@@ -5047,6 +5050,7 @@ mod hosted {
             .lock()
             .unwrap()
             .iter()
+            .filter(|(_, url, _)| !url.ends_with("/graphql"))
             .map(|(_, url, body)| format!("{url} {body}"))
             .collect();
         assert_eq!(
