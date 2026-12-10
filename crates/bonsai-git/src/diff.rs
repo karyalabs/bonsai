@@ -118,6 +118,12 @@ pub struct DiffOptions {
     /// Changes as words within lines (`--word-diff=porcelain`): read it
     /// with [`crate::parse_word_diff`], not as a patch.
     pub word_diff: bool,
+    /// Also finds files copied from any file in the commit, changed or not
+    /// (`--find-copies-harder`). Slower on big changes.
+    pub find_copies: bool,
+    /// Finds renames however many files changed (`-l0`), where Git would
+    /// otherwise give up past `diff.renameLimit` files.
+    pub unlimited_renames: bool,
 }
 
 impl DiffOptions {
@@ -144,6 +150,8 @@ impl Default for DiffOptions {
             max_bytes: Some(4 * 1024 * 1024),
             no_textconv: false,
             word_diff: false,
+            find_copies: false,
+            unlimited_renames: false,
         }
     }
 }
@@ -306,7 +314,21 @@ impl Repository {
 
     /// Builds the patch for `target`. With `function_context`, a patch
     /// too large to show falls back to the usual few lines of context.
-    pub fn diff(&self, target: &DiffTarget, mut options: DiffOptions) -> Result<DiffOutput> {
+    pub fn diff(&self, target: &DiffTarget, options: DiffOptions) -> Result<DiffOutput> {
+        self.diff_noting(target, options).map(|(output, _)| output)
+    }
+
+    /// [`Self::diff`], and whether Git skipped looking for renames (and
+    /// copies) because too many files changed: load again with
+    /// `unlimited_renames` to find them anyway.
+    ///
+    /// # Errors
+    /// When Git can't make the diff.
+    pub fn diff_noting(
+        &self,
+        target: &DiffTarget,
+        mut options: DiffOptions,
+    ) -> Result<(DiffOutput, bool)> {
         // Only a merge of two parents has resolutions to show: Git skips
         // octopus merges, and needs a temporary object folder even for
         // other commits, which a read-only repository can't make.
@@ -316,9 +338,9 @@ impl Repository {
                 _ => false,
             };
         }
-        let mut output = self.diff_once(target, &options)?;
+        let (mut output, mut skipped) = self.diff_once(target, &options)?;
         if options.function_context && matches!(output, DiffOutput::TooLarge { .. }) {
-            output = self.diff_once(
+            (output, skipped) = self.diff_once(
                 target,
                 &DiffOptions {
                     function_context: false,
@@ -333,7 +355,7 @@ impl Repository {
         {
             *patch = without_empty_sections(patch);
         }
-        Ok(output)
+        Ok((output, skipped))
     }
 
     /// Checks `pattern` is a regular expression Git's `-I` takes (POSIX
@@ -402,7 +424,7 @@ impl Repository {
         )
     }
 
-    fn diff_once(&self, target: &DiffTarget, options: &DiffOptions) -> Result<DiffOutput> {
+    fn diff_once(&self, target: &DiffTarget, options: &DiffOptions) -> Result<(DiffOutput, bool)> {
         let mut args: Vec<OsString> = Vec::new();
         if options.function_context
             && let Some(attributes) = self.function_attributes()
@@ -418,6 +440,10 @@ impl Repository {
         // The prefixes and submodule format are fixed so the patch parsers
         // read the same shape whatever `diff.noprefix`,
         // `diff.mnemonicPrefix` or `diff.submodule` say.
+        // A pathspec limits copy sources too, so copies only show in the
+        // diffs of whole commits and ranges.
+        let find_copies = options.find_copies
+            && matches!(target, DiffTarget::Commit(_) | DiffTarget::Range { .. });
         let common = |args: &mut Vec<OsString>| {
             push(
                 args,
@@ -453,6 +479,12 @@ impl Repository {
             }
             if options.ignore_blank_lines {
                 push(args, &["--ignore-blank-lines"]);
+            }
+            if find_copies {
+                push(args, &["--find-copies-harder"]);
+            }
+            if options.unlimited_renames {
+                push(args, &["-l0"]);
             }
             if let Some(pattern) = &options.ignore_matching {
                 args.push(format!("--ignore-matching-lines={pattern}").into());
@@ -515,18 +547,23 @@ impl Repository {
                 record: Box::new(output.record),
             });
         }
+        // Git's warning when it gave up on renames (`diff.renameLimit`).
+        let skipped = String::from_utf8_lossy(&output.stderr).contains("diff.renameLimit");
         if let Some(limit) = options.max_bytes
             && output.stdout.len() > limit
         {
-            return Ok(DiffOutput::TooLarge {
-                bytes: output.stdout.len(),
-            });
+            return Ok((
+                DiffOutput::TooLarge {
+                    bytes: output.stdout.len(),
+                },
+                skipped,
+            ));
         }
         let mut patch = String::from_utf8_lossy(&output.stdout).into_owned();
         if patch.contains("\nremerge ") || patch.starts_with("remerge ") {
             patch = without_remerge_headers(&patch);
         }
-        Ok(DiffOutput::Patch(patch))
+        Ok((DiffOutput::Patch(patch), skipped))
     }
 }
 
