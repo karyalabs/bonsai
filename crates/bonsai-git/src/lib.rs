@@ -37,6 +37,7 @@ mod join;
 mod last_change;
 mod lfs;
 mod line_endings;
+mod local_history;
 mod log;
 mod lost_files;
 mod mailmap;
@@ -139,6 +140,9 @@ pub use lfs::{
 };
 pub use line_endings::{
     LineEndings, convert_line_endings, line_ending_only_change, line_endings_of_file,
+};
+pub use local_history::{
+    HISTORY_REFS, LocalSnapshot, SCRATCH_PREFIX, SnapshotChange, SnapshotFile,
 };
 pub use log::{
     CommitDetails, CommitInfo, FunctionAt, FunctionLines, LineRange, LogFilter, LogReader,

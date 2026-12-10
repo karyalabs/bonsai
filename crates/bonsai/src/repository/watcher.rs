@@ -75,9 +75,12 @@ fn is_relevant(path: &Path, git_dir: &Path) -> bool {
         let Some(first) = first.to_str() else {
             return true;
         };
-        // Bonsai's own function-context attributes change no snapshot.
+        // Bonsai's own function-context attributes and local history
+        // change no snapshot.
         return !matches!(first, "objects" | "logs" | "lfs")
-            && !first.starts_with("bonsai-function-context.");
+            && !first.starts_with("bonsai-function-context.")
+            && !first.starts_with(bonsai_git::SCRATCH_PREFIX)
+            && !inside.starts_with(bonsai_git::HISTORY_REFS);
     }
     true
 }
@@ -98,6 +101,14 @@ mod tests {
         assert!(!is_relevant(Path::new("/r/.git/index.lock"), git_dir));
         assert!(!is_relevant(
             Path::new("/r/.git/bonsai-function-context.gitattributes"),
+            git_dir
+        ));
+        assert!(!is_relevant(
+            Path::new("/r/.git/refs/bonsai/history/main/000000001000"),
+            git_dir
+        ));
+        assert!(!is_relevant(
+            Path::new("/r/.git/bonsai-history-42.index"),
             git_dir
         ));
     }
