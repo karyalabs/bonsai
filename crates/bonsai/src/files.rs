@@ -377,8 +377,10 @@ pub fn byte_size(bytes: u64) -> String {
         format!("{bytes} bytes")
     } else if value < 1024. * 1024. {
         format!("{:.1} KB", value / 1024.)
-    } else {
+    } else if value < 1024. * 1024. * 1024. {
         format!("{:.1} MB", value / 1024. / 1024.)
+    } else {
+        format!("{:.1} GB", value / 1024. / 1024. / 1024.)
     }
 }
 
@@ -2318,6 +2320,7 @@ mod tests {
         assert!(matches!(read_content(&root.join("gone")), Content::Missing));
         assert_eq!(byte_size(512), "512 bytes");
         assert_eq!(byte_size(1536), "1.5 KB");
+        assert_eq!(byte_size(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
     }
 
     mod app {

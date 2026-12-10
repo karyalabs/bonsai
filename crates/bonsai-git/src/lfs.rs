@@ -225,12 +225,42 @@ fn parse_lfs_size(text: &str) -> Option<u64> {
     Some((number * scale).round() as u64)
 }
 
-/// Where a prune's pins keep commits only reflogs name, so Git LFS counts
-/// them as unpushed and keeps their files: Git LFS ignores reflogs, and
-/// Bonsai's undo can bring those commits back. One folder for the dry
-/// run and one for the prune, so neither clears the other's pins.
-const CHECK_PINS: &str = "refs/bonsai/lfs-keep-check/";
-const PRUNE_PINS: &str = "refs/bonsai/lfs-keep/";
+/// Where files only reflogs still reach wait, next to Git LFS's
+/// `objects` folder, while Git LFS prunes: it ignores reflogs, and
+/// Bonsai's undo can bring those commits back.
+const SET_ASIDE: &str = "bonsai-kept";
+
+fn set_aside_dir(media: &Path) -> PathBuf {
+    media.parent().unwrap_or(media).join(SET_ASIDE)
+}
+
+/// Moves files set aside back where Git LFS looks for them.
+fn restore_set_aside(media: &Path) -> Result<()> {
+    let aside = set_aside_dir(media);
+    let Ok(entries) = std::fs::read_dir(&aside) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(oid) = name.to_str().filter(|oid| oid.len() == 64) else {
+            continue;
+        };
+        let dir = media.join(&oid[..2]).join(&oid[2..4]);
+        let target = dir.join(oid);
+        let io = |source| Error::Io {
+            path: target.clone(),
+            source,
+        };
+        if target.exists() {
+            std::fs::remove_file(entry.path()).map_err(io)?;
+        } else {
+            std::fs::create_dir_all(&dir).map_err(io)?;
+            std::fs::rename(entry.path(), &target).map_err(io)?;
+        }
+    }
+    let _ = std::fs::remove_dir(&aside);
+    Ok(())
+}
 
 /// How many files a folder holds, at any depth, and their total size.
 fn dir_size(dir: &Path) -> (usize, u64) {
@@ -614,19 +644,12 @@ impl Repository {
     /// # Errors
     /// When Git LFS can't work out what to keep.
     pub fn lfs_storage(&self, cancel: Option<crate::CancelToken>) -> Result<Option<LfsStorage>> {
-        if self.lfs_version().is_none() {
-            return Ok(None);
-        }
-        let env = self.lfs_git(["lfs", "env"])?;
-        let Some(dir) = env
-            .stdout_lossy()
-            .lines()
-            .find_map(|line| line.strip_prefix("LocalMediaDir="))
-            .map(|dir| std::path::PathBuf::from(dir.trim()))
-        else {
+        let Some(media) = self.lfs_media_dir()? else {
             return Ok(None);
         };
-        let (files, bytes) = dir_size(&dir);
+        // Files a run that stopped half way left aside go back first.
+        restore_set_aside(&media)?;
+        let (files, bytes) = dir_size(&media);
         if files == 0 {
             return Ok(None);
         }
@@ -636,7 +659,7 @@ impl Repository {
         } else {
             // Only this computer: no asking the server, even when
             // lfs.pruneVerifyRemoteAlways is set.
-            let dry = self.with_reflog_pins(CHECK_PINS, || {
+            let dry = self.with_reflog_files_aside(&media, || {
                 let mut command = self
                     .git()
                     .command(["lfs", "prune", "--dry-run", "--no-verify-remote"])
@@ -659,6 +682,101 @@ impl Repository {
         }))
     }
 
+    /// Where Git LFS keeps file contents here; `None` without Git LFS.
+    fn lfs_media_dir(&self) -> Result<Option<PathBuf>> {
+        if self.lfs_version().is_none() {
+            return Ok(None);
+        }
+        let env = self.lfs_git(["lfs", "env"])?;
+        Ok(env
+            .stdout_lossy()
+            .lines()
+            .find_map(|line| line.strip_prefix("LocalMediaDir="))
+            .map(|dir| PathBuf::from(dir.trim()))
+            .filter(|dir| !dir.as_os_str().is_empty()))
+    }
+
+    /// The LFS files that commits only reflogs reach use, and no branch,
+    /// tag or remote-tracking ref does (more, at worst, never fewer).
+    fn reflog_only_lfs_oids(&self) -> Result<Vec<String>> {
+        let objects = self.lfs_git([
+            "rev-list",
+            "--objects",
+            "--no-object-names",
+            "--reflog",
+            "--not",
+            "--exclude=refs/bonsai/*",
+            "--all",
+        ])?;
+        let objects = objects.stdout_lossy();
+        if objects.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let check = self.git().run(
+            &self
+                .git()
+                .command([
+                    "cat-file",
+                    "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+                ])
+                .cwd(self.root())
+                .stdin(objects.into_bytes()),
+        )?;
+        let check = check.stdout_lossy();
+        // Pointers are small blobs: read only those.
+        let small: Vec<&str> = check
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split(' ');
+                let (oid, kind, size) = (parts.next()?, parts.next()?, parts.next()?);
+                (kind == "blob" && size.parse::<u64>().ok()? <= 1024).then_some(oid)
+            })
+            .collect();
+        let mut oids: Vec<String> = self
+            .blobs_lfs_pointers(&small)
+            .into_iter()
+            .filter_map(|blob| blob?.1)
+            .map(|pointer| pointer.oid)
+            .filter(|oid| oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        oids.sort_unstable();
+        oids.dedup();
+        Ok(oids)
+    }
+
+    /// Runs `work` with the files only reflogs reach moved out of Git LFS's
+    /// sight, then puts them back, whatever `work` returned.
+    fn with_reflog_files_aside<T>(
+        &self,
+        media: &Path,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        restore_set_aside(media)?;
+        let oids = self.reflog_only_lfs_oids()?;
+        let aside = set_aside_dir(media);
+        let moved = (|| -> std::io::Result<()> {
+            for oid in &oids {
+                let path = media.join(&oid[..2]).join(&oid[2..4]).join(oid);
+                if path.is_file() {
+                    std::fs::create_dir_all(&aside)?;
+                    std::fs::rename(&path, aside.join(oid))?;
+                }
+            }
+            Ok(())
+        })();
+        let result = match moved {
+            Ok(()) => work(),
+            Err(source) => Err(Error::Io {
+                path: aside.clone(),
+                source,
+            }),
+        };
+        let restored = restore_set_aside(media);
+        let value = result?;
+        restored?;
+        Ok(value)
+    }
+
     fn lfs_config(&self, key: &str) -> Result<Option<String>> {
         let git = self.git();
         let output = git.run_unchecked(&git.command(["config", "--get", key]).cwd(self.root()))?;
@@ -679,65 +797,6 @@ impl Repository {
             return Ok(Some(LfsPruneBlocker::NoRemote(remote)));
         }
         Ok(None)
-    }
-
-    /// Runs `work` with every commit that only reflogs reach pinned under
-    /// `prefix`, then drops the pins, whatever `work` returned.
-    fn with_reflog_pins<T>(&self, prefix: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.drop_pins(prefix)?;
-        // Pinning the reflog entries among them is enough: each keeps its
-        // history.
-        let orphans = self.lfs_git(["rev-list", "--reflog", "--not", "--all"])?;
-        let orphans = orphans.stdout_lossy();
-        let orphans: std::collections::HashSet<&str> = orphans.lines().collect();
-        let mut input = String::new();
-        if !orphans.is_empty() {
-            let entries = self.lfs_git(["log", "-g", "--all", "--format=%H"])?;
-            let entries = entries.stdout_lossy();
-            let mut tips: Vec<&str> = entries
-                .lines()
-                .filter(|oid| orphans.contains(oid))
-                .collect();
-            tips.sort_unstable();
-            tips.dedup();
-            for (n, oid) in tips.into_iter().enumerate() {
-                let _ = writeln!(input, "update {prefix}{n} {oid}");
-            }
-        }
-        if !input.is_empty() {
-            self.git().run(
-                &self
-                    .git()
-                    .command(["update-ref", "--stdin"])
-                    .cwd(self.root())
-                    .stdin(input),
-            )?;
-        }
-        let result = work();
-        let dropped = self.drop_pins(prefix);
-        let value = result?;
-        dropped?;
-        Ok(value)
-    }
-
-    fn drop_pins(&self, prefix: &str) -> Result<()> {
-        let names = self.lfs_git(["for-each-ref", "--format=%(refname)", prefix])?;
-        let mut input = String::new();
-        for name in names.stdout_lossy().lines() {
-            let _ = writeln!(input, "delete {name}");
-        }
-        if input.is_empty() {
-            return Ok(());
-        }
-        self.git()
-            .run(
-                &self
-                    .git()
-                    .command(["update-ref", "--stdin"])
-                    .cwd(self.root())
-                    .stdin(input),
-            )
-            .map(drop)
     }
 
     /// Deletes local copies of LFS files that only old, pushed commits
@@ -764,7 +823,10 @@ impl Repository {
             }
             None => {}
         }
-        self.with_reflog_pins(PRUNE_PINS, || {
+        let Some(media) = self.lfs_media_dir()? else {
+            return Ok(());
+        };
+        self.with_reflog_files_aside(&media, || {
             self.network(
                 ["lfs", "prune", "--verify-remote"]
                     .map(std::ffi::OsString::from)

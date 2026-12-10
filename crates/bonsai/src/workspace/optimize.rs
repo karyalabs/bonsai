@@ -282,6 +282,7 @@ impl OptimizeDialog {
                 self.status,
                 OptimizeStatus::Measuring | OptimizeStatus::Optimizing(_)
             )
+            && self.lfs_cancel.is_none()
             && self
                 .lfs
                 .as_ref()
@@ -573,6 +574,17 @@ impl Render for OptimizeDialog {
                 .when_some(self.lfs.clone(), |this, lfs| {
                     this.child(self.lfs_row(&lfs, cx))
                 })
+                .when_some(
+                    self.lfs_error.clone().filter(|_| self.lfs.is_none()),
+                    |this, error| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(c.destructive)
+                                .child(format!("Couldn't read Git LFS files: {error}")),
+                        )
+                    },
+                )
                 .when(self.made_full, |this| {
                     this.child(stat(
                         "Left on the server",

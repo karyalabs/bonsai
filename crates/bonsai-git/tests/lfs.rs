@@ -218,17 +218,34 @@ fn frees_room_taken_by_old_pushed_lfs_files() {
     run(&root, &["commit", "-qam", "Model 4"]);
     std::fs::write(root.join("model.bin"), "weights 5\n".repeat(1000)).unwrap();
     run(&root, &["commit", "-q", "--amend", "-am", "Model 5"]);
+    // And two old commits a reset dropped: only the reflog has them.
+    for version in 6..=7 {
+        std::fs::write(
+            root.join("model.bin"),
+            format!("weights {version}\n").repeat(1000),
+        )
+        .unwrap();
+        git()
+            .run(
+                &git()
+                    .command(["commit", "-qam", &format!("Model {version}")])
+                    .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+                    .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+                    .cwd(&root),
+            )
+            .unwrap();
+    }
+    run(&root, &["reset", "-q", "--hard", "HEAD~2"]);
 
     let storage = repository.lfs_storage(None).unwrap().unwrap();
-    assert_eq!(storage.files, 5);
+    assert_eq!(storage.files, 7);
     assert_eq!(storage.blocker, None);
     assert_eq!(storage.prunable, 2, "{storage:?}");
     assert_eq!(storage.prunable_bytes, 20_000, "{storage:?}");
     repository.lfs_prune(None).unwrap();
     let storage = repository.lfs_storage(None).unwrap().unwrap();
-    assert_eq!((storage.files, storage.prunable), (3, 0));
-    let pins = run(&root, &["for-each-ref", "refs/bonsai/"]);
-    assert_eq!(pins, "");
+    assert_eq!((storage.files, storage.prunable), (5, 0));
+    assert!(!root.join(".git/lfs/bonsai-kept").exists());
     // The pushed versions can still be had again.
     run(&root, &["lfs", "fetch", "origin", "HEAD~3"]);
 
