@@ -797,7 +797,8 @@ impl Repository {
         let mut signature = SignatureStatus::parse(signature);
         // Git says N for an SSH signature it has no allowed signers list
         // for: it is signed, just not checked.
-        if signature == SignatureStatus::Unsigned && self.has_signature_header(oid)? {
+        if signature == SignatureStatus::Unsigned && self.has_signature_header(oid).unwrap_or(false)
+        {
             signature = SignatureStatus::Unknown;
         }
         Ok(CommitDetails {
@@ -820,14 +821,18 @@ impl Repository {
         let raw = self.git().run(
             &self
                 .git()
-                .command(["cat-file", "commit", oid.as_str()])
+                .command(["cat-file", "commit", "--end-of-options", oid.as_str()])
                 .cwd(self.root()),
         )?;
         let raw = raw.stdout_lossy();
         let headers = raw.split("\n\n").next().unwrap_or_default();
-        Ok(headers
-            .lines()
-            .any(|line| line.starts_with("gpgsig ") || line.starts_with("gpgsig-sha256 ")))
+        // The header for the repository's own hash: SHA-1 IDs are 40 digits.
+        let header = if oid.as_str().len() == 40 {
+            "gpgsig "
+        } else {
+            "gpgsig-sha256 "
+        };
+        Ok(headers.lines().any(|line| line.starts_with(header)))
     }
 
     /// Sets the note on a commit (`git notes`), replacing any it has. An

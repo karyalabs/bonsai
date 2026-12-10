@@ -350,11 +350,18 @@ impl Repository {
     ///
     /// # Errors
     /// When the commit can't be read.
-    pub fn check_commit_signature(&self, oid: &str) -> Result<CommitSignatureCheck> {
+    pub fn check_commit_signature(&self, oid: &crate::Oid) -> Result<CommitSignatureCheck> {
         let committer = self.git().run(
             &self
                 .git()
-                .command(["show", "-s", "--format=%cN%x00%cE", oid, "--"])
+                .command([
+                    "show",
+                    "-s",
+                    "--format=%cN%x00%cE",
+                    "--end-of-options",
+                    oid.as_str(),
+                    "--",
+                ])
                 .cwd(self.root()),
         )?;
         let committer = committer.stdout_lossy();
@@ -368,7 +375,7 @@ impl Repository {
         };
         // `verify-commit` says nothing at all about an unsigned commit, and
         // `%G?` says N for an SSH signature it can't check: read the header.
-        let signed = self.has_signature_header(&crate::Oid::new(oid))?;
+        let signed = self.has_signature_header(oid)?;
         if !signed {
             return Ok(CommitSignatureCheck {
                 signature: TagSignature::classify_for("no signature found", false, "commit"),
@@ -379,7 +386,7 @@ impl Repository {
         let verify = self.git().run_unchecked(
             &self
                 .git()
-                .command(["verify-commit", "--raw", oid])
+                .command(["verify-commit", "--raw", "--end-of-options", oid.as_str()])
                 .env("LC_ALL", "C")
                 .env("LANGUAGE", "C")
                 .cwd(self.root()),
@@ -387,14 +394,26 @@ impl Repository {
         let printed = format!("{}\n{}", verify.record.stderr, verify.record.stdout);
         let signature = TagSignature::classify_for(&printed, verify.status.success(), "commit");
         let mut notes = Vec::new();
+        // A key vouched for someone other than the committer: the commit
+        // could have been made by anyone holding that key.
         if signature.status == SignatureStatus::Good
-            && ssh_signer(&printed).is_some()
+            && !email.is_empty()
             && let Some(signer) = &signature.signer
-            && !principal_fits(signer, &email)
         {
-            notes.push(format!(
-                "The key is trusted for {signer}, but the commit says it's from {email}."
-            ));
+            let fits = if ssh_signer(&printed).is_some() {
+                principal_fits(signer, &email)
+            } else {
+                // GPG names the key's main identity, `Name <email>`.
+                signer
+                    .rsplit_once('<')
+                    .and_then(|(_, rest)| rest.split_once('>'))
+                    .is_none_or(|(address, _)| address.eq_ignore_ascii_case(&email))
+            };
+            if !fits {
+                notes.push(format!(
+                    "The key is trusted for {signer}, but the committer is {email}."
+                ));
+            }
         }
         Ok(CommitSignatureCheck {
             signature,

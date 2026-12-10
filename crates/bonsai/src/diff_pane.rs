@@ -1390,6 +1390,15 @@ impl DiffPane {
     /// Reads which release and branches contain `oid`, apart from the
     /// diff since `--contains` walks every ref.
     fn load_reach(&mut self, oid: Oid, generation: u64, cx: &mut Context<Self>) {
+        // A check of another commit is stale by the time it comes back
+        // into view: keys may have been added since.
+        if self
+            .signature_check
+            .as_ref()
+            .is_some_and(|(shown, _, _)| *shown != oid)
+        {
+            self.signature_check = None;
+        }
         if self.reach.as_ref().is_some_and(|(shown, _)| *shown == oid) {
             return;
         }
@@ -1416,14 +1425,14 @@ impl DiffPane {
     /// Checks the shown commit's signature, which runs GPG or ssh-keygen,
     /// or closes the check when it is already shown.
     fn check_signature(&mut self, oid: Oid, cx: &mut Context<Self>) {
-        if self
-            .signature_check
-            .as_ref()
-            .is_some_and(|(shown, result, _)| *shown == oid && result.is_some())
-        {
-            self.signature_check = None;
-            cx.notify();
-            return;
+        match &self.signature_check {
+            Some((shown, None, _)) if *shown == oid => return,
+            Some((shown, Some(_), _)) if *shown == oid => {
+                self.signature_check = None;
+                cx.notify();
+                return;
+            }
+            _ => {}
         }
         self.signature_check = Some((oid.clone(), None, false));
         cx.notify();
@@ -1432,16 +1441,18 @@ impl DiffPane {
             let oid = oid.clone();
             async move {
                 repository
-                    .check_commit_signature(oid.as_str())
+                    .check_commit_signature(&oid)
                     .map_err(|error| SharedString::from(error.to_string()))
             }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if let Some((shown, slot, _)) = &mut this.signature_check
+                if let Some((shown, slot, open)) = &mut this.signature_check
                     && *shown == oid
                 {
+                    // When Git couldn't check it, its own words are the reason.
+                    *open = matches!(&result, Ok(check) if check.signature.status == SignatureStatus::Unknown);
                     *slot = Some(result);
                     cx.notify();
                 }
@@ -1486,9 +1497,9 @@ impl DiffPane {
         let signature = &check.signature;
         let (title, color) = match signature.status {
             SignatureStatus::Good => ("Verified signature", c.success),
-            SignatureStatus::GoodUntrusted => ("Intact signature, key not trusted", c.warning),
+            SignatureStatus::GoodUntrusted => ("Intact signature, not trusted", c.warning),
             SignatureStatus::Bad => ("Bad signature", c.destructive),
-            SignatureStatus::Unknown => ("Signature not checked", c.muted_foreground),
+            SignatureStatus::Unknown => ("Unverified signature", c.muted_foreground),
             SignatureStatus::Unsigned => ("Not signed", c.muted_foreground),
         };
         let open = *open;
@@ -1532,7 +1543,7 @@ impl DiffPane {
             )
             .when_some(signature.signer.clone(), |card, signer| {
                 card.child(format!(
-                    "Key belongs to {signer} · committed by {}",
+                    "Key trusted for {signer} · committed by {}",
                     check.committer
                 ))
             })
@@ -2741,19 +2752,29 @@ impl DiffPane {
                 .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
                 .map_or_default(crate::activity_panel::ago)
         };
-        let (signature, signature_color, signature_icon) = match details.signature {
-            SignatureStatus::Unsigned => (None, c.muted_foreground, LucideIcon::Shield),
-            SignatureStatus::Good => (Some("Verified"), c.success, LucideIcon::ShieldCheck),
-            SignatureStatus::GoodUntrusted => (
-                Some("Untrusted key"),
-                c.warning,
-                LucideIcon::ShieldExclamationPoint,
-            ),
-            SignatureStatus::Bad => (Some("Bad signature"), c.destructive, LucideIcon::ShieldX),
-            SignatureStatus::Unknown => {
-                (Some("Unverified"), c.muted_foreground, LucideIcon::Shield)
-            }
+        // A check just made is newer than what History read.
+        let checked = match &self.signature_check {
+            Some((oid, Some(Ok(check)), _)) if *oid == details.oid => Some(check.signature.status),
+            _ => None,
         };
+        let card_shown = self
+            .signature_check
+            .as_ref()
+            .is_some_and(|(oid, result, _)| *oid == details.oid && result.is_some());
+        let (signature, signature_color, signature_icon) =
+            match checked.unwrap_or(details.signature) {
+                SignatureStatus::Unsigned => (None, c.muted_foreground, LucideIcon::Shield),
+                SignatureStatus::Good => (Some("Verified"), c.success, LucideIcon::ShieldCheck),
+                SignatureStatus::GoodUntrusted => (
+                    Some("Untrusted key"),
+                    c.warning,
+                    LucideIcon::ShieldExclamationPoint,
+                ),
+                SignatureStatus::Bad => (Some("Bad signature"), c.destructive, LucideIcon::ShieldX),
+                SignatureStatus::Unknown => {
+                    (Some("Unverified"), c.muted_foreground, LucideIcon::Shield)
+                }
+            };
         let (summary, body) = details
             .message
             .split_once('\n')
@@ -3067,7 +3088,17 @@ impl DiffPane {
                                 .px(px(4.))
                                 .rounded(px(4.))
                                 .hover(|this| this.bg(c.muted))
-                                .tooltip(|_, cx| text_tooltip("Check Signature".into(), cx))
+                                .tooltip(move |_, cx| {
+                                    text_tooltip(
+                                        if card_shown {
+                                            "Hide Signature Check"
+                                        } else {
+                                            "Check Signature"
+                                        }
+                                        .into(),
+                                        cx,
+                                    )
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.check_signature(oid.clone(), cx);
                                 }))
