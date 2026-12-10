@@ -737,7 +737,15 @@ fn read_tail(path: &Path) -> String {
     let text = if start > 0 {
         text.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
-        &text
+        // An interactive bash with no terminal says so first, every time.
+        let mut text: &str = &text;
+        for noise in [
+            "bash: cannot set terminal process group (-1): Inappropriate ioctl for device\n",
+            "bash: no job control in this shell\n",
+        ] {
+            text = text.strip_prefix(noise).unwrap_or(text);
+        }
+        text
     };
     plain_text(text)
 }
