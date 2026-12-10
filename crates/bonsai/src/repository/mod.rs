@@ -208,6 +208,18 @@ impl RepositoryModel {
         self.queue.len()
     }
 
+    /// Whether an operation named `name` is running or waiting to run.
+    #[must_use]
+    pub fn is_pending(&self, name: &str) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.as_ref() == name)
+            || self
+                .queue
+                .iter()
+                .any(|operation| operation.name.as_ref() == name)
+    }
+
     /// Reads a fresh snapshot in the background. A result that a newer
     /// refresh or an operation has overtaken is dropped.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {

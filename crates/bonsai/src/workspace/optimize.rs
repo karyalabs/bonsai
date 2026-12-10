@@ -1,7 +1,7 @@
 //! Optimize Repository: how much room the repository's objects take, and
 //! packing them tighter with `git gc`.
 
-use bonsai_git::StorageStats;
+use bonsai_git::{CancelToken, StorageStats};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
@@ -20,6 +20,19 @@ use crate::{
 
 /// The operation's name, which the dialog watches for.
 pub const OPTIMIZE: &str = "Optimize repository";
+/// Downloading what a partial clone left on the server.
+pub const DOWNLOAD: &str = "Download missing files";
+
+/// What a partial clone left on the server: file versions missing from
+/// the current branch's history, and from all of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeftOnServer {
+    pub branch: usize,
+    pub all: usize,
+    /// False when folders were left on the server too, so their contents
+    /// aren't counted yet.
+    pub complete: bool,
+}
 
 pub enum OptimizeEvent {
     Done,
@@ -39,17 +52,46 @@ pub struct OptimizeDialog {
     model: Entity<RepositoryModel>,
     status: OptimizeStatus,
     thorough: bool,
+    /// For a partial clone, what it left on the server.
+    left: Option<LeftOnServer>,
+    /// While downloading, whether it is everything (or this branch's).
+    downloading: Option<bool>,
+    download_error: Option<SharedString>,
+    /// Set once a download made the partial clone a full one.
+    made_full: bool,
+    /// Stops counting what is left when the dialog closes: on a big
+    /// history it can take a while.
+    left_cancel: Option<CancelToken>,
     _events: Subscription,
 }
 
 impl EventEmitter<OptimizeEvent> for OptimizeDialog {}
 
+impl Drop for OptimizeDialog {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.left_cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
 impl OptimizeDialog {
     pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
         let events = cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
-            if let RepositoryEvent::OperationFinished { name, error, .. } = event
-                && name.as_ref() == OPTIMIZE
-            {
+            let RepositoryEvent::OperationFinished { name, error, .. } = event else {
+                return;
+            };
+            if name.as_ref() == DOWNLOAD {
+                // Stays "downloading" until the new count is in.
+                this.download_error = error
+                    .clone()
+                    .filter(|error| error.as_ref() != bonsai_git::Error::Cancelled.to_string());
+                if matches!(this.status, OptimizeStatus::Ready(_)) {
+                    this.measure(cx);
+                }
+                this.measure_left(cx);
+                cx.notify();
+            } else if name.as_ref() == OPTIMIZE {
                 match error {
                     Some(error) => {
                         this.status = OptimizeStatus::Failed(error.clone());
@@ -63,9 +105,15 @@ impl OptimizeDialog {
             model,
             status: OptimizeStatus::Measuring,
             thorough: false,
+            left: None,
+            downloading: None,
+            download_error: None,
+            made_full: false,
+            left_cancel: None,
             _events: events,
         };
         this.measure(cx);
+        this.measure_left(cx);
         this
     }
 
@@ -98,11 +146,83 @@ impl OptimizeDialog {
         .detach();
     }
 
+    /// Counts what a partial clone left on the server, after the sizes so
+    /// a long count doesn't hold them up.
+    fn measure_left(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.left_cancel.take() {
+            cancel.cancel();
+        }
+        let cancel = CancelToken::new();
+        self.left_cancel = Some(cancel.clone());
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn({
+            let cancel = cancel.clone();
+            async move { left_on_server(&repository, &cancel) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            // A newer count replaced this one, or the dialog closed.
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.made_full |= this.downloading == Some(true)
+                    && this.download_error.is_none()
+                    && this.left.is_some()
+                    && matches!(result, Ok(None));
+                this.left = result.ok().flatten();
+                this.downloading = None;
+                this.left_cancel = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[must_use]
+    pub fn left_on_server(&self) -> Option<LeftOnServer> {
+        self.left
+    }
+
+    /// Whether a download is under way, also one started before the
+    /// dialog was last closed.
+    fn busy(&self, cx: &Context<Self>) -> bool {
+        self.downloading.is_some() || self.model.read(cx).is_pending(DOWNLOAD)
+    }
+
+    /// Downloads the file versions a partial clone left on the server: for
+    /// the current branch's history, or all of them, making it a full
+    /// clone. Measures again after.
+    pub fn download(&mut self, everything: bool, cx: &mut Context<Self>) {
+        if self.busy(cx) || !matches!(self.status, OptimizeStatus::Ready(_)) {
+            return;
+        }
+        self.downloading = Some(everything);
+        self.download_error = None;
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                DOWNLOAD,
+                move |repository, progress, cancel| {
+                    if everything {
+                        return repository.make_full_clone(Some(progress), Some(cancel));
+                    }
+                    repository.download_history(&["HEAD".to_owned()], Some(progress), Some(cancel))
+                },
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
     /// Packs the repository with `git gc`, then measures it again.
     pub fn optimize(&mut self, cx: &mut Context<Self>) {
         let OptimizeStatus::Ready(before) = self.status else {
             return;
         };
+        // Packing while files arrive would measure before it ran.
+        if self.busy(cx) {
+            return;
+        }
         self.status = OptimizeStatus::Optimizing(before);
         let thorough = self.thorough;
         self.model.update(cx, |model, cx| {
@@ -114,6 +234,28 @@ impl OptimizeDialog {
         });
         cx.notify();
     }
+}
+
+/// What a partial clone left on the server; `None` for a full clone.
+fn left_on_server(
+    repository: &bonsai_git::Repository,
+    cancel: &CancelToken,
+) -> bonsai_git::Result<Option<LeftOnServer>> {
+    let Some(all) = repository.missing_files(&[], Some(cancel.clone()))? else {
+        return Ok(None);
+    };
+    // A new repository has no branch history yet.
+    let branch = repository
+        .missing_files(&["HEAD".to_owned()], Some(cancel.clone()))
+        .map_or(0, |branch| branch.map_or(0, |branch| branch.objects.len()));
+    if cancel.is_cancelled() {
+        return Err(bonsai_git::Error::Cancelled);
+    }
+    Ok(Some(LeftOnServer {
+        branch,
+        all: all.objects.len(),
+        complete: all.complete,
+    }))
 }
 
 /// Whether Git has the changed-path index that speeds up file history.
@@ -139,6 +281,85 @@ fn objects_line(stats: &StorageStats) -> String {
         format!(", {loose} loose")
     };
     format!("{} objects in {packs}{loose}", stats.packed_objects)
+}
+
+impl OptimizeDialog {
+    /// A partial clone's file versions still on the server, with buttons
+    /// to download them before going offline.
+    fn left_on_server_row(&self, left: LeftOnServer, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let ready = matches!(self.status, OptimizeStatus::Ready(_)) && !self.busy(cx);
+        let versions = |n: usize| match (n, left.complete) {
+            (1, true) => "1 file version".to_owned(),
+            (n, true) => format!("{n} file versions"),
+            (n, false) => format!("At least {n} files and folders"),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_sm()
+                    .child(
+                        div()
+                            .text_color(c.muted_foreground)
+                            .child("Left on the server"),
+                    )
+                    .child(if left.all == 0 {
+                        "None".to_owned()
+                    } else {
+                        versions(left.all)
+                    }),
+            )
+            .child(div().text_xs().text_color(c.muted_foreground).child(
+                if left.all == 0 {
+                    "This partial clone has everything now."
+                } else {
+                    "This is a partial clone: Git downloads older file versions when you look at them. Download them now to work offline. Submodules aren't included."
+                },
+            ))
+            .when_some(self.download_error.clone(), |this, error| {
+                this.child(div().text_xs().text_color(c.destructive).child(error))
+            })
+            .when(left.all > 0, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .when(left.branch > 0, |this| {
+                            this.child(
+                                Button::new("optimize.download.branch")
+                                    .variant(ButtonVariant::Outline)
+                                    .label(if self.downloading == Some(false) {
+                                        "Downloading…".to_owned()
+                                    } else {
+                                        format!("Download This Branch's ({})", left.branch)
+                                    })
+                                    .disabled(!ready)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.download(false, cx)),
+                                    ),
+                            )
+                        })
+                        .child(
+                            Button::new("optimize.download.all")
+                                .variant(ButtonVariant::Outline)
+                                .label(if self.downloading == Some(true) {
+                                    "Downloading…"
+                                } else {
+                                    "Download All and Make Full"
+                                })
+                                .disabled(!ready)
+                                .on_click(cx.listener(|this, _, _, cx| this.download(true, cx))),
+                        ),
+                )
+            })
+    }
 }
 
 impl Render for OptimizeDialog {
@@ -169,6 +390,15 @@ impl Render for OptimizeDialog {
                 .child(stat("Size", byte_size(stats.total_bytes())))
                 .child(stat("Objects", objects_line(stats)))
                 .child(stat("File history index", index_line(stats)))
+                .when_some(self.left, |this, left| {
+                    this.child(self.left_on_server_row(left, cx))
+                })
+                .when(self.made_full, |this| {
+                    this.child(stat(
+                        "Left on the server",
+                        "None, it's a full clone now".to_owned(),
+                    ))
+                })
                 .when(
                     matches!(self.status, OptimizeStatus::Ready(_)) && !stats.worth_optimizing(),
                     |this| {
@@ -212,7 +442,7 @@ impl Render for OptimizeDialog {
                     )
             }
         };
-        let ready = matches!(self.status, OptimizeStatus::Ready(_));
+        let ready = matches!(self.status, OptimizeStatus::Ready(_)) && !self.busy(cx);
         let optimizing = matches!(self.status, OptimizeStatus::Optimizing(_));
         let finished = matches!(
             self.status,
