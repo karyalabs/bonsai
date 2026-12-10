@@ -57,7 +57,7 @@ pub(crate) mod watch;
 
 pub use actions::LeftoverBranch;
 pub use checks::Checks;
-pub(crate) use checks::{check_color, check_icon, checks_summary};
+pub(crate) use checks::{RERUN_AGAIN, check_color, check_icon, checks_summary};
 pub use commits::Commits;
 pub use conversation::{Conversation, count_reaction};
 pub(crate) use conversation::{EntryAt, timeline_order};
