@@ -5740,6 +5740,8 @@ pub fn past_tense(operation: &str) -> String {
         ("Push", "Pushed"),
         ("Publish", "Published"),
         ("Force push", "Force pushed"),
+        ("Get", "Got"),
+        ("Send", "Sent"),
     ];
     // Applying without committing leaves work to do, so say what's next.
     if let Some(what) = operation.strip_prefix("Apply the changes of ") {
