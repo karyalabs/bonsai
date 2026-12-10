@@ -106,6 +106,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::FileClock,
             ),
             tool(
+                "repository.local-history",
+                "Local History",
+                "Get back uncommitted work from the snapshots Bonsai keeps while a repository is open.",
+                LucideIcon::FileClock,
+            ),
+            tool(
                 "repository.lost-files",
                 "Recover Lost Files",
                 "Staged changes a reset or discard threw away before they were committed.",

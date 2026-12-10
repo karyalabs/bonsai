@@ -555,6 +555,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.remove-ignored",
         "repository.restore-deleted",
         "repository.lost-files",
+        "repository.local-history",
         "repository.branch-versions",
         "repository.optimize",
         "repository.check",
@@ -7959,4 +7960,67 @@ fn reviews_a_conflict_resolution_against_gits_merge(cx: &mut TestAppContext) {
     workspace.read_with(cx, |w, cx| {
         assert_eq!(w.tabs[w.active].diff.read(cx).target(), None);
     });
+}
+
+#[gpui_kit::test]
+fn brings_back_work_a_reset_threw_away_from_local_history(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    let run = |args: &[&str]| {
+        git.run(&git.command(args.iter().copied()).cwd(&root))
+            .unwrap();
+    };
+    std::fs::write(root.join("notes.md"), "first\n").unwrap();
+    run(&["add", "."]);
+    run(&[
+        "-c",
+        "user.name=Ada",
+        "-c",
+        "user.email=ada@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "Start",
+    ]);
+    std::fs::write(root.join("notes.md"), "an hour of work\n").unwrap();
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::LocalHistory);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.local_history_dialog().cloned().unwrap()
+    });
+    assert!(dialog.read_with(cx, |dialog, _| dialog.snapshots().is_empty()));
+    dialog.update(cx, super::LocalHistoryDialog::snapshot_now);
+    cx.run_until_parked();
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.snapshots().len(), 1);
+        assert_eq!(dialog.files().len(), 1);
+        assert_eq!(dialog.files()[0].path, "notes.md");
+    });
+
+    // Gone in Terminal, back from local history.
+    run(&["reset", "-q", "--hard"]);
+    dialog.update(cx, |dialog, cx| dialog.restore(vec!["notes.md".into()], cx));
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.md")).unwrap(),
+        "an hour of work\n"
+    );
+    // Undo puts back what was there before the restore.
+    let model = workspace.read_with(cx, |workspace, _| {
+        workspace.active_model().cloned().unwrap()
+    });
+    model.update(cx, crate::repository::RepositoryModel::undo);
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.md")).unwrap(),
+        "first\n"
+    );
 }

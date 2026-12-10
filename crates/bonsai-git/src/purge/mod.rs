@@ -691,6 +691,9 @@ impl Repository {
             &dropped,
         )
         .map_err(failed)?;
+        // A purged file left in the work tree mustn't go back into a
+        // snapshot.
+        self.forget_local_history(targets).map_err(failed)?;
 
         progress(PurgeStep::Verify);
         let (blobs_removed, blobs_shared) = self
@@ -787,6 +790,8 @@ impl Repository {
             .collect();
         // Saved patch series keep old commits alive, the purged file too.
         self.forget_series(None)?;
+        // So do local history snapshots.
+        self.forget_local_history(&[])?;
         self.git_out([
             "reflog",
             "expire",

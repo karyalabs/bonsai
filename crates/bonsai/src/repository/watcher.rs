@@ -25,7 +25,7 @@ impl Watcher {
         debounce: Duration,
         cx: &mut Context<RepositoryModel>,
     ) -> Option<Self> {
-        let (sender, mut receiver) = mpsc::unbounded::<()>();
+        let (sender, mut receiver) = mpsc::unbounded::<Vec<PathBuf>>();
         let git_dir = repository.git_dir().to_path_buf();
         let filter_dir = git_dir.clone();
         let mut watcher =
@@ -36,7 +36,14 @@ impl Watcher {
                         .iter()
                         .any(|path| is_relevant(path, &filter_dir))
                 {
-                    let _ = sender.unbounded_send(());
+                    // Work tree files that changed, for local history.
+                    let work_tree: Vec<PathBuf> = event
+                        .paths
+                        .iter()
+                        .filter(|path| !path.starts_with(&filter_dir))
+                        .cloned()
+                        .collect();
+                    let _ = sender.unbounded_send(work_tree);
                 }
             })
             .ok()?;
@@ -49,10 +56,20 @@ impl Watcher {
         }
 
         let task = cx.spawn(async move |this, cx| {
-            while receiver.next().await.is_some() {
+            while let Some(first) = receiver.next().await {
                 cx.background_executor().timer(debounce).await;
-                while receiver.try_recv().is_ok() {}
-                if this.update(cx, RepositoryModel::refresh).is_err() {
+                let mut work_tree = first;
+                while let Ok(more) = receiver.try_recv() {
+                    // A build can write thousands; a sample is enough.
+                    if work_tree.len() < TOUCHED_SAMPLE {
+                        work_tree.extend(more);
+                    }
+                }
+                let refreshed = this.update(cx, |model, cx| {
+                    model.note_work_tree_paths(&work_tree, cx);
+                    model.refresh(cx);
+                });
+                if refreshed.is_err() {
                     break;
                 }
             }
@@ -63,6 +80,9 @@ impl Watcher {
         })
     }
 }
+
+/// How many changed paths a batch keeps for local history.
+const TOUCHED_SAMPLE: usize = 512;
 
 /// Object writes and lock files never change what a snapshot shows by
 /// themselves; the ref or index update that follows does.
@@ -75,9 +95,12 @@ fn is_relevant(path: &Path, git_dir: &Path) -> bool {
         let Some(first) = first.to_str() else {
             return true;
         };
-        // Bonsai's own function-context attributes change no snapshot.
+        // Bonsai's own function-context attributes and local history
+        // change no snapshot.
         return !matches!(first, "objects" | "logs" | "lfs")
-            && !first.starts_with("bonsai-function-context.");
+            && !first.starts_with("bonsai-function-context.")
+            && !first.starts_with(bonsai_git::SCRATCH_PREFIX)
+            && !inside.starts_with(bonsai_git::HISTORY_REFS);
     }
     true
 }
@@ -98,6 +121,14 @@ mod tests {
         assert!(!is_relevant(Path::new("/r/.git/index.lock"), git_dir));
         assert!(!is_relevant(
             Path::new("/r/.git/bonsai-function-context.gitattributes"),
+            git_dir
+        ));
+        assert!(!is_relevant(
+            Path::new("/r/.git/refs/bonsai/history/main/000000001000"),
+            git_dir
+        ));
+        assert!(!is_relevant(
+            Path::new("/r/.git/bonsai-history-42.index"),
             git_dir
         ));
     }

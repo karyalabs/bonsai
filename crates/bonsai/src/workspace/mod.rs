@@ -14,6 +14,7 @@ mod clone;
 mod fetch_all;
 mod file_picker;
 mod git_flow;
+mod local_history;
 mod lost_files;
 mod new_repo;
 mod only_here;
@@ -39,6 +40,7 @@ use gpui_kit::{
     PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled,
     StyledImage as _, Subscription, Task, Window, div, img, prelude::FluentBuilder as _, px,
 };
+pub use local_history::{LocalHistoryDialog, LocalHistoryEvent};
 pub use lost_files::{LostFilesDialog, LostFilesEvent, matches_lost_filter, suggested_name};
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
 pub use only_here::{OnlyHereDialog, OnlyHereEvent, RepositoryCheck};
@@ -260,6 +262,8 @@ pub struct Workspace {
     restore_deleted: Option<(Entity<RestoreDeletedDialog>, Subscription)>,
     lost_files_handle: DialogHandle,
     lost_files: Option<(Entity<LostFilesDialog>, Subscription)>,
+    local_history_handle: DialogHandle,
+    local_history: Option<(Entity<LocalHistoryDialog>, Subscription)>,
     only_here_handle: DialogHandle,
     only_here: Option<(Entity<OnlyHereDialog>, Subscription)>,
     branch_versions_handle: DialogHandle,
@@ -431,6 +435,8 @@ impl Workspace {
             only_here_handle: DialogHandle::new(false),
             only_here: None,
             lost_files: None,
+            local_history_handle: DialogHandle::new(false),
+            local_history: None,
             branch_versions_handle: DialogHandle::new(false),
             branch_versions: None,
             optimize_handle: DialogHandle::new(false),
@@ -2428,6 +2434,72 @@ impl Workspace {
         .on_cancel(move |_, _, cx| {
             let _ = this.update(cx, |workspace, cx| {
                 workspace.restore_deleted = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Opens Local History for the active repository.
+    pub fn show_local_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| LocalHistoryDialog::new(model, window, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &LocalHistoryEvent, window, cx| match event {
+                LocalHistoryEvent::Done => {
+                    this.local_history_handle.close(window, cx);
+                    this.local_history = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.local_history = Some((dialog, events));
+        self.local_history_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn local_history_dialog(&self) -> Option<&Entity<LocalHistoryDialog>> {
+        self.local_history.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_local_history(
+        &mut self,
+        _: &commands::LocalHistory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_local_history(window, cx);
+    }
+
+    fn render_local_history(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.local-history.popup", "Local History", cx)
+            .max_w(px(780.))
+            .when_some(
+                self.local_history
+                    .as_ref()
+                    .map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.local-history",
+            &self.local_history_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.local_history = None;
                 cx.notify();
             });
             true
@@ -7203,6 +7275,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_remove_ignored))
             .on_action(cx.listener(Self::on_restore_deleted))
             .on_action(cx.listener(Self::on_lost_files))
+            .on_action(cx.listener(Self::on_local_history))
             .on_action(cx.listener(Self::on_only_here))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
@@ -7291,6 +7364,7 @@ impl Render for Workspace {
             .child(self.render_remove_ignored(window, cx))
             .child(self.render_restore_deleted(window, cx))
             .child(self.render_lost_files(window, cx))
+            .child(self.render_local_history(window, cx))
             .child(self.render_only_here(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))

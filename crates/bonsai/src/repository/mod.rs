@@ -1,6 +1,7 @@
 //! The app-side state for one open repository (ADR 5).
 
 mod activity;
+mod local_history;
 mod watcher;
 
 use std::{
@@ -19,6 +20,7 @@ use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 
 pub use activity::Activity;
 use activity::ActivitySink;
+pub use local_history::changed_paths;
 
 /// How long the watcher waits for file events to settle before refreshing.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -118,6 +120,7 @@ pub struct RepositoryModel {
     progress_task: Option<Task<()>>,
     undo: Vec<Undo>,
     redo: Vec<Undo>,
+    history: local_history::HistoryState,
     _watcher: Option<watcher::Watcher>,
 }
 
@@ -148,6 +151,7 @@ impl RepositoryModel {
             progress_task: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            history: local_history::HistoryState::new(watch),
             _watcher: watcher,
         };
         this.refresh(cx);
@@ -638,8 +642,14 @@ impl RepositoryModel {
             Ok(snapshot) => {
                 self.snapshot_error = None;
                 if self.snapshot.as_ref() != Some(&snapshot) {
+                    let status_changed = !snapshot.changes.is_empty()
+                        && self
+                            .snapshot
+                            .as_ref()
+                            .is_none_or(|before| before.changes != snapshot.changes);
                     self.snapshot = Some(snapshot);
                     cx.emit(RepositoryEvent::SnapshotChanged);
+                    self.note_status_changed(status_changed, cx);
                 }
             }
             Err(error) => self.snapshot_error = Some(error.to_string().into()),
