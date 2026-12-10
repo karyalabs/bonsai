@@ -1041,7 +1041,10 @@ impl AuthorsSheet {
         let c = &theme.colors;
         let step = self.step.lock().ok().and_then(|s| *s);
         let order = [
-            (AuthorStep::Backup, "Save a backup of every branch and tag"),
+            (
+                AuthorStep::Backup,
+                "Save a backup of every branch, tag and lost commit",
+            ),
             (AuthorStep::Rewrite, "Rewrite history"),
             (AuthorStep::Cleanup, "Expire reflogs and remove old objects"),
         ];

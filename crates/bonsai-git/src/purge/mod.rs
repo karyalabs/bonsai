@@ -1,6 +1,7 @@
 //! Purging paths from all history (ADR 4, CONTEXT.md: Purge, Safety backup).
 //!
-//! A purge scans history for the paths, writes a safety backup bundle,
+//! A purge scans history for the paths, writes a safety backup bundle
+//! (with the commits only a reflog keeps, which the clean-up removes),
 //! rewrites every local branch and tag through `git fast-export`, a Rust
 //! stream filter and `git fast-import`, then expires reflogs, runs `git gc`
 //! and verifies nothing reachable still has the paths. It never pushes. The
@@ -12,6 +13,7 @@ mod scan;
 mod split;
 mod stream;
 
+use std::fmt::Write as _;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
@@ -167,6 +169,10 @@ pub struct PurgeReport {
 }
 
 const STASH_BACKUP: &str = "refs/bonsai/purge-stash/";
+/// Commits only a reflog or nothing points to (amended or reset away,
+/// deleted branches, dropped stashes), kept in the backup because the
+/// purge's clean-up removes them for good.
+const LOST_BACKUP: &str = "refs/bonsai/purge-lost/";
 
 fn pathspecs(targets: &[PurgeTarget]) -> Vec<OsString> {
     targets.iter().flat_map(PurgeTarget::pathspecs).collect()
@@ -411,6 +417,8 @@ impl Repository {
             n += 1;
         }
 
+        // Left behind by a backup that was cut short.
+        self.delete_stash_backup_refs()?;
         // Stash entries live in a reflog, which bundles skip; give them refs
         // for the length of the bundle.
         for (index, oid) in stashes {
@@ -420,25 +428,144 @@ impl Repository {
                 oid.as_str(),
             ])?;
         }
-        let bundled = self.git_out([
-            OsString::from("bundle"),
-            "create".into(),
-            "--quiet".into(),
-            path.as_os_str().to_owned(),
-            "--all".into(),
-        ]);
+        let lost = self.lost_commits(stashes);
+        let named = lost.and_then(|lost| {
+            let mut input = String::new();
+            for (n, oid) in lost.iter().enumerate() {
+                let _ = writeln!(input, "update {LOST_BACKUP}{n} {oid}");
+            }
+            if input.is_empty() {
+                return Ok(());
+            }
+            self.git()
+                .run(
+                    &self
+                        .git()
+                        .command(["update-ref", "--stdin"])
+                        .cwd(self.root())
+                        .stdin(input),
+                )
+                .map(drop)
+        });
+        let bundled = named.and_then(|()| {
+            self.git_out([
+                OsString::from("bundle"),
+                "create".into(),
+                "--quiet".into(),
+                path.as_os_str().to_owned(),
+                "--all".into(),
+            ])
+        });
         let cleaned = self.delete_stash_backup_refs();
         bundled?;
         cleaned?;
         Ok(path)
     }
 
-    fn delete_stash_backup_refs(&self) -> Result<()> {
-        let output = self.git_out(["for-each-ref", "--format=%(refname)", STASH_BACKUP])?;
-        for name in String::from_utf8_lossy(&output).lines() {
-            self.git_out(["update-ref", "-d", name])?;
+    /// Tips of the commits no branch, tag or remote ref reaches: the ones
+    /// only a reflog keeps, and the dangling ones. Stash entries are left
+    /// out; `stashes` already have refs of their own.
+    fn lost_commits(&self, stashes: &[(usize, Oid)]) -> Result<Vec<String>> {
+        let fsck = self.git().run_unchecked(
+            &self
+                .git()
+                .command([
+                    "fsck",
+                    "--no-reflogs",
+                    "--no-progress",
+                    "--connectivity-only",
+                ])
+                .cwd(self.root())
+                .env("LC_ALL", "C")
+                .env("LANGUAGE", "C"),
+        )?;
+        if !fsck.status.success() && fsck.stdout.is_empty() {
+            return Err(Error::Refused(format!(
+                "Git couldn't list the commits only a reflog keeps: {}",
+                String::from_utf8_lossy(&fsck.stderr).trim()
+            )));
         }
-        Ok(())
+        let listed: Vec<String> = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["log", "-g", "--format=%H", "refs/stash", "--"])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // A deleted annotated tag leaves the tag dangling, not its commit.
+        let tips: Vec<String> = fsck
+            .stdout_lossy()
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("dangling commit ")
+                    .or_else(|| line.strip_prefix("dangling tag "))
+            })
+            .map(|oid| oid.trim().to_owned())
+            .filter(|oid| !listed.contains(oid) && !stashes.iter().any(|(_, s)| s.as_str() == oid))
+            .collect();
+        // A bundle can't hold history with objects missing, so damaged
+        // loose ends are left out rather than stopping the backup.
+        let complete = |tips: &[String]| -> Result<bool> {
+            let mut input = tips.join("\n");
+            input.push('\n');
+            Ok(self
+                .git()
+                .run_unchecked(
+                    &self
+                        .git()
+                        .command([
+                            "rev-list",
+                            "--objects",
+                            "--quiet",
+                            "--stdin",
+                            "--not",
+                            "--all",
+                        ])
+                        .cwd(self.root())
+                        .stdin(input),
+                )?
+                .status
+                .success())
+        };
+        if tips.is_empty() || complete(&tips)? {
+            return Ok(tips);
+        }
+        let mut whole = Vec::new();
+        for tip in tips {
+            if complete(std::slice::from_ref(&tip))? {
+                whole.push(tip);
+            }
+        }
+        Ok(whole)
+    }
+
+    fn delete_stash_backup_refs(&self) -> Result<()> {
+        let mut input = String::new();
+        for prefix in [STASH_BACKUP, LOST_BACKUP] {
+            let output = self.git_out(["for-each-ref", "--format=%(refname)", prefix])?;
+            for name in String::from_utf8_lossy(&output).lines() {
+                input.push_str("delete ");
+                input.push_str(name);
+                input.push('\n');
+            }
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        self.git()
+            .run(
+                &self
+                    .git()
+                    .command(["update-ref", "--stdin"])
+                    .cwd(self.root())
+                    .stdin(input),
+            )
+            .map(drop)
     }
 
     /// Removes the targets from every commit reachable from a local branch,

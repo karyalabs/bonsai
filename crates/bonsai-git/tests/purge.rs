@@ -468,3 +468,45 @@ fn scans_history_for_secrets_and_large_files() {
     };
     assert!(!repository.scan_history(&budget).unwrap().contents_complete);
 }
+
+#[test]
+fn the_backup_keeps_commits_only_a_reflog_knows() {
+    let (dir, repository) = fixture();
+    let root = dir.path();
+    let backups = tempfile::tempdir().unwrap();
+    // Work amended away, and a branch deleted: only reflogs remember them.
+    write(root, "draft.txt", "first try\n");
+    commit(root, "first try");
+    let amended = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    write(root, "draft.txt", "second try\n");
+    run(root, &["add", "--all"]);
+    run(root, &["commit", "--amend", "-qm", "second try"]);
+    run(root, &["switch", "-qc", "spike"]);
+    write(root, "spike.txt", "spike\n");
+    commit(root, "spike");
+    let spike = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    // An annotated tag on it, deleted too: the tag is what dangles.
+    run(root, &["tag", "-a", "spike-done", "-m", "spike done"]);
+    run(root, &["switch", "-q", "main"]);
+    run(root, &["branch", "-qD", "spike"]);
+    run(root, &["tag", "-d", "spike-done"]);
+    let original = refs(root);
+
+    let report = repository
+        .purge(&[PurgeTarget::Path(".env".into())], backups.path(), &|_| {})
+        .unwrap();
+    let exists = |oid: &str| {
+        git()
+            .run(&git().command(["cat-file", "-e", oid]).cwd(root))
+            .is_ok()
+    };
+    assert!(
+        !exists(&amended) && !exists(&spike),
+        "clean-up removed them"
+    );
+
+    repository.restore_backup(&report.backup).unwrap();
+    assert!(exists(&amended) && exists(&spike), "back from the backup");
+    // Back as loose ends, as they were, with no refs left behind.
+    assert_eq!(refs(root), original);
+}
