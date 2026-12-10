@@ -11,7 +11,7 @@ use std::{
 
 use bonsai_providers::{
     BoxFuture, ConditionalClient, FileBody, HttpClient, Method, RateGate, Request, Response,
-    form_file_name,
+    TOO_LARGE, form_file_name,
 };
 use futures::channel::oneshot;
 
@@ -314,6 +314,10 @@ fn download_config(request: &Request, dest: &Path) -> Result<String, String> {
 /// of the most its body may be.
 const HEADERS_ALLOWANCE: u64 = 256 * 1024;
 
+/// What curl exits with when an answer is longer than `max-filesize`
+/// (`CURLE_FILESIZE_EXCEEDED`).
+const CURL_FILESIZE_EXCEEDED: i32 = 63;
+
 /// The most of a refused download's body that is kept as the error.
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 
@@ -455,7 +459,7 @@ impl CurlClient {
                 let _ = child.wait();
                 return Err(match result {
                     Err(error) => error.to_string(),
-                    Ok(_) => "The response is too large.".to_owned(),
+                    Ok(_) => TOO_LARGE.to_owned(),
                 });
             }
             let output = child.wait_with_output().map_err(|e| e.to_string())?;
@@ -468,6 +472,12 @@ impl CurlClient {
 
     /// What curl printed, or its error when it failed.
     fn printed(output: &std::process::Output, stdout: Vec<u8>) -> Result<Vec<u8>, String> {
+        // An answer longer than was wanted (`max-filesize`), by its
+        // headers or as it came: told to the provider in the one way it
+        // knows it by, not in curl's words.
+        if output.status.code() == Some(CURL_FILESIZE_EXCEEDED) {
+            return Err(TOO_LARGE.to_owned());
+        }
         if !output.status.success() {
             let message = String::from_utf8_lossy(&output.stderr)
                 .trim()
@@ -841,7 +851,9 @@ mod tests {
             let request = Request::get(format!("http://127.0.0.1:{port}/big.png")).at_most(1000);
             let error =
                 futures::executor::block_on(CurlClient::default().send(request)).unwrap_err();
-            assert!(error.to_lowercase().contains("large") || error.contains("size"));
+            // In the one way a provider knows it by, whichever way curl
+            // came to it.
+            assert_eq!(error, bonsai_providers::TOO_LARGE);
         }
         // One within the limit is read whole.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

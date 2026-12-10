@@ -1690,7 +1690,7 @@ impl bonsai_providers::HttpClient for TooLarge<'_> {
     ) -> bonsai_providers::BoxFuture<'_, Result<bonsai_providers::Response, String>> {
         if request.url.contains("/blobs/b1g00001") {
             assert_eq!(request.max_response, Some(1024 * 1024));
-            return Box::pin(async { Err("The response is too large.".to_owned()) });
+            return Box::pin(async { Err(bonsai_providers::TOO_LARGE.to_owned()) });
         }
         bonsai_providers::HttpClient::send(&self.0, request)
     }
@@ -1715,4 +1715,281 @@ fn lists_a_file_too_large_to_show_without_lines() {
     assert_eq!(files[0].patch, None);
     assert_eq!(files[1].patch.as_deref(), Some("@@ -1,1 +1,1 @@\n-a\n+b"));
     assert!(script.finished());
+}
+
+/// A host that answers each request by the first route its URL contains,
+/// in any order and as often as asked, and keeps what it was asked.
+struct Routes {
+    routes: Vec<(String, Result<bonsai_providers::Response, String>)>,
+    seen: std::sync::Mutex<Vec<bonsai_providers::Request>>,
+}
+
+impl Routes {
+    fn new(routes: Vec<(String, Result<bonsai_providers::Response, String>)>) -> Self {
+        Self {
+            routes,
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The iterations of pull request 22, its latest's `changes`, and
+    /// `blobs` by id.
+    fn of_files(
+        changes: &str,
+        blobs: Vec<(&str, Result<bonsai_providers::Response, String>)>,
+    ) -> Self {
+        let mut routes: Vec<_> = iterations_and_changes(changes)
+            .into_iter()
+            .rev()
+            .map(|(_, url, response)| (url, Ok(response)))
+            .collect();
+        routes.extend(
+            blobs
+                .into_iter()
+                .map(|(id, answer)| (format!("/blobs/{id}?"), answer)),
+        );
+        Self::new(routes)
+    }
+
+    /// How many times a URL containing `part` was asked for.
+    fn asked(&self, part: &str) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().filter(|r| r.url.contains(part)).count()
+    }
+}
+
+impl bonsai_providers::HttpClient for &Routes {
+    fn send(
+        &self,
+        request: bonsai_providers::Request,
+    ) -> bonsai_providers::BoxFuture<'_, Result<bonsai_providers::Response, String>> {
+        let answer = self
+            .routes
+            .iter()
+            .find(|(part, _)| request.url.contains(part.as_str()))
+            .map_or_else(
+                || panic!("nothing answers {}", request.url),
+                |(_, answer)| answer.clone(),
+            );
+        self.seen.lock().unwrap().push(request);
+        Box::pin(async move { answer })
+    }
+}
+
+/// One edited file, `/src/a.rs`, between blobs `old` and `new`.
+fn one_edit(old: &str, new: &str) -> String {
+    format!(
+        r#"{{"changeEntries":[{{"changeTrackingId":1,"changeId":1,"item":{{"objectId":"{new}","originalObjectId":"{old}","path":"/src/a.rs"}},"changeType":"edit"}}]}}"#
+    )
+}
+
+/// A blob that couldn't be read fails the files, and ends the reading:
+/// before, every other file's blobs were still asked for, to be thrown
+/// away.
+#[test]
+fn a_blob_that_wasnt_answered_stops_the_other_reads() {
+    let entries: Vec<String> = (0..20)
+        .map(|n| {
+            format!(
+                r#"{{"changeTrackingId":{n},"changeId":{n},"item":{{"objectId":"st0p{n:02}0b","originalObjectId":"st0p{n:02}0a","path":"/src/f{n}.rs"}},"changeType":"edit"}}"#
+            )
+        })
+        .collect();
+    let changes = format!(r#"{{"changeEntries":[{}]}}"#, entries.join(","));
+    let host = Routes::of_files(
+        &changes,
+        vec![
+            ("st0p000a", Err("connection refused".to_owned())),
+            ("st0p", Ok(blob("a\n"))),
+        ],
+    );
+    let files = block_on(AzureDevOps::new(&host, "dev.azure.com").changed_files("pat", FULL, 22));
+    assert!(matches!(files, Err(Error::Network { .. })), "{files:?}");
+    // Six files are read at once: no more than their two blobs each.
+    let asked = host.asked("/blobs/");
+    assert!(asked <= 12, "{asked} blobs were asked for");
+}
+
+/// A blob too large to show always will be, its id being its content's
+/// hash: it is asked for once. Before, on every refresh.
+#[test]
+fn asks_for_a_blob_too_large_to_show_once() {
+    let host = Routes::of_files(
+        &one_edit("b1g10001", "b1g10002"),
+        vec![
+            ("b1g10001", Ok(blob("a\n"))),
+            ("b1g10002", Err(bonsai_providers::TOO_LARGE.to_owned())),
+        ],
+    );
+    for _ in 0..2 {
+        let files =
+            block_on(AzureDevOps::new(&host, "dev.azure.com").changed_files("pat", FULL, 22))
+                .unwrap();
+        assert_eq!(files[0].patch, None);
+    }
+    assert_eq!(host.asked("/blobs/b1g10002"), 1);
+    assert_eq!(host.asked("/blobs/"), 2);
+
+    // One the client read whole though it is longer than was asked for.
+    let long = "a\n".repeat(600 * 1024);
+    let host = Routes::of_files(
+        &one_edit("b1g20001", "b1g20002"),
+        vec![("b1g20001", Ok(blob("a\n"))), ("b1g20002", Ok(blob(&long)))],
+    );
+    for _ in 0..2 {
+        let files =
+            block_on(AzureDevOps::new(&host, "dev.azure.com").changed_files("pat", FULL, 22))
+                .unwrap();
+        assert_eq!(files[0].patch, None);
+    }
+    assert_eq!(host.asked("/blobs/"), 2);
+}
+
+/// A blob the server won't give this account (403), or says it hasn't
+/// got (404), may be given another time: it is asked for again.
+#[test]
+fn asks_again_for_a_blob_the_server_would_not_give() {
+    for (status, old, new) in [(403, "den10001", "den10002"), (404, "den20001", "den20002")] {
+        let refused = json(status, r#"{"message":"TF401019: no."}"#);
+        let host = Routes::of_files(
+            &one_edit(old, new),
+            vec![(old, Ok(blob("a\n"))), (new, Ok(refused))],
+        );
+        for _ in 0..2 {
+            let files =
+                block_on(AzureDevOps::new(&host, "dev.azure.com").changed_files("pat", FULL, 22))
+                    .unwrap();
+            assert_eq!(files[0].patch, None, "{status}");
+        }
+        assert_eq!(host.asked(&format!("/blobs/{new}")), 2, "{status}");
+    }
+}
+
+/// Only the client's own word for it is an answer too long. Before, any
+/// error that said "too large" or "file size" was taken for one, and a
+/// request that never got an answer listed the file as having no lines.
+#[test]
+fn only_the_clients_own_word_is_a_blob_too_large() {
+    for words in [
+        "The requested URL returned error: 431 Request Header Fields Too Large",
+        "Failed writing received data to disk: file size limit",
+        "the response is too large.",
+    ] {
+        let host = Routes::of_files(
+            &one_edit("w0rd0001", "w0rd0002"),
+            vec![
+                ("w0rd0001", Ok(blob("a\n"))),
+                ("w0rd0002", Err(words.to_owned())),
+            ],
+        );
+        let files =
+            block_on(AzureDevOps::new(&host, "dev.azure.com").changed_files("pat", FULL, 22));
+        assert!(
+            matches!(files, Err(Error::Network { .. })),
+            "{words}: {files:?}"
+        );
+    }
+    assert!(
+        Error::Network {
+            host: "dev.azure.com".into(),
+            message: bonsai_providers::TOO_LARGE.into()
+        }
+        .is_too_large()
+    );
+}
+
+/// A blob answered with a sign-in page (203) or 401 is a token that is
+/// no longer taken, and one answered 429 a host that said to wait: the
+/// read fails saying so, and the file isn't taken to have no lines.
+#[test]
+fn a_blob_refused_for_the_token_or_the_rate_fails_the_files() {
+    let sign_in = bonsai_providers::Response {
+        status: 203,
+        headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+        body: b"<html>Sign in</html>".to_vec(),
+    };
+    let wait = recorded::with_header(json(429, "{}"), "Retry-After", "30");
+    for (answer, old, new) in [
+        (sign_in, "s1gn0001", "s1gn0002"),
+        (json(401, "{}"), "s1gn0003", "s1gn0004"),
+        (wait, "s1gn0005", "s1gn0006"),
+    ] {
+        let status = answer.status;
+        let host = Routes::of_files(
+            &one_edit(old, new),
+            vec![(old, Ok(blob("a\n"))), (new, Ok(answer))],
+        );
+        let files =
+            block_on(AzureDevOps::new(&host, "dev.azure.com").changed_files("pat", FULL, 22));
+        let expected = if status == 429 {
+            matches!(&files, Err(Error::RateLimited(host, _)) if host == "dev.azure.com")
+        } else {
+            files == Err(Error::Unauthorized("dev.azure.com".to_owned()))
+        };
+        assert!(expected, "{status}: {files:?}");
+        // Nothing was remembered of it: the lines show once it answers.
+        let host = Routes::of_files(
+            &one_edit(old, new),
+            vec![(old, Ok(blob("a\n"))), (new, Ok(blob("b\n")))],
+        );
+        let files =
+            block_on(AzureDevOps::new(&host, "dev.azure.com").changed_files("pat", FULL, 22))
+                .unwrap();
+        assert_eq!(
+            files[0].patch.as_deref(),
+            Some("@@ -1,1 +1,1 @@\n-a\n+b"),
+            "{status}"
+        );
+    }
+}
+
+/// A file's blobs aren't kept by the client that asks again about what
+/// it has: the hunks made of them are remembered instead. Before, they
+/// were kept where the images of comments are, up to a megabyte each,
+/// and pushed those out.
+#[test]
+fn a_blob_is_not_kept_where_images_are() {
+    let validated = |text: &str, etag: &str| recorded::with_header(blob(text), "ETag", etag);
+    let host = Routes::of_files(
+        &one_edit("k3pt0001", "k3pt0002"),
+        vec![
+            ("k3pt0001", Ok(validated(&"a\n".repeat(2000), "\"1\""))),
+            ("k3pt0002", Ok(validated(&"b\n".repeat(2000), "\"2\""))),
+        ],
+    );
+    let client = std::sync::Arc::new(bonsai_providers::ConditionalClient::new(&host));
+    let files =
+        block_on(AzureDevOps::new(client.clone(), "dev.azure.com").changed_files("pat", FULL, 22))
+            .unwrap();
+    assert_eq!((files[0].additions, files[0].deletions), (2000, 2000));
+    assert_eq!(client.kept_image_bytes(), 0);
+    assert_eq!(client.kept_bytes(), 0);
+    let seen = host.seen.lock().unwrap();
+    let blobs: Vec<_> = seen.iter().filter(|r| r.url.contains("/blobs/")).collect();
+    assert_eq!(blobs.len(), 2);
+    for request in blobs {
+        assert_eq!(header(request, "Cache-Control"), Some("no-store"));
+        assert_eq!(request.max_response, Some(1024 * 1024));
+    }
+}
+
+/// The hunks Azure DevOps's files get have no file header, so a line
+/// that starts `--` or `++` is counted. Before, an SQL comment taken
+/// away (`--- note` in the hunk) wasn't.
+#[test]
+fn counts_changed_lines_that_start_like_a_file_header() {
+    let host = Routes::of_files(
+        &one_edit("c0un0001", "c0un0002"),
+        vec![
+            ("c0un0001", Ok(blob("-- note\nselect 1;\n"))),
+            ("c0un0002", Ok(blob("++ more\n++i;\nselect 1;\n"))),
+        ],
+    );
+    let files =
+        block_on(AzureDevOps::new(&host, "dev.azure.com").changed_files("pat", FULL, 22)).unwrap();
+    assert_eq!(
+        files[0].patch.as_deref(),
+        Some("@@ -1,2 +1,3 @@\n--- note\n+++ more\n+++i;\n select 1;")
+    );
+    assert_eq!((files[0].additions, files[0].deletions), (2, 1));
 }

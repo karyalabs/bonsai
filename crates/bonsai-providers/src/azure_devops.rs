@@ -29,7 +29,7 @@ use crate::{
     NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page, PendingApproval,
     Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery,
     Request, Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow,
-    attachment_markdown, commit_title, count_lines, path_on_host, percent_encode, remote_url,
+    attachment_markdown, commit_title, path_on_host, percent_encode, remote_url,
     types::{image_bytes, image_request},
 };
 
@@ -1399,13 +1399,14 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 .filter_map(Change::into_changed_file)
                 .unzip();
             // The list has no hunks: they are made from each file's two
-            // blobs.
+            // blobs, and counted as they are made. They have no file
+            // header to tell from a line such as `-- note` taken away.
             let hunks = self.file_hunks(token, full_name, sides).await?;
             for (file, hunks) in files.iter_mut().zip(hunks) {
-                if let Some(hunks) = &hunks {
-                    (file.additions, file.deletions) = count_lines(hunks);
+                if let Some(hunks) = hunks {
+                    (file.additions, file.deletions) = (hunks.additions, hunks.deletions);
+                    file.patch = Some(hunks.text);
                 }
-                file.patch = hunks;
             }
             Ok(files)
         })

@@ -18,7 +18,9 @@
 //! Kept in memory only, and keyed by the URL and every header sent, which
 //! hold the account's credential: one account never gets another's
 //! answer. The bodies kept are bounded by bytes, least recently used out
-//! first. A request with a body, or its own conditions, isn't kept.
+//! first. A request with a body, or its own conditions, isn't kept; nor
+//! is one that says `Cache-Control: no-store`, as one for a file's blob
+//! does, which would only take the room of what is asked about again.
 //!
 //! Answers are kept in two lots, each with its own bound: those to
 //! requests that say the most they'll read ([`Request::at_most`]: the
@@ -805,6 +807,30 @@ mod tests {
         assert_eq!(
             host.seen()[1].header_value("If-None-Match"),
             Some("\"1-x\"")
+        );
+    }
+
+    /// A request that says not to keep its answer, as one for a file's
+    /// blob does, takes no room: not the answers', and not the images'
+    /// though it says the most it will read.
+    #[test]
+    fn keeps_no_answer_to_a_request_that_says_not_to() {
+        let host = Arc::new(Host::default());
+        host.set("https://h/blob", "blob");
+        let client = ConditionalClient::new(host.clone());
+        let request = || {
+            get("https://h/blob", "a")
+                .at_most(1024)
+                .header("Cache-Control", "no-store")
+        };
+        for _ in 0..2 {
+            assert_eq!(block_on(client.send(request())).unwrap().body, b"blob");
+        }
+        assert_eq!((client.kept_bytes(), client.kept_image_bytes()), (0, 0));
+        assert!(
+            host.seen()
+                .iter()
+                .all(|r| r.header_value("If-None-Match").is_none())
         );
     }
 
