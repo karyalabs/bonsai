@@ -24,6 +24,50 @@ use crate::{
     workspace::title_bar::ghost_trigger,
 };
 
+/// An operation that may leave a line for its notice once it finishes,
+/// such as a submodule whose checkout was left as it was.
+#[derive(Clone)]
+pub struct NoteAfter {
+    pub operation: SharedString,
+    pub slot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl NoteAfter {
+    #[must_use]
+    pub fn new(operation: &str) -> Self {
+        Self {
+            operation: operation.to_owned().into(),
+            slot: std::sync::Arc::default(),
+        }
+    }
+
+    /// Sets the line, when there is one.
+    fn set(&self, line: Option<String>) {
+        if let Some(line) = line
+            && let Ok(mut slot) = self.slot.lock()
+        {
+            *slot = Some(line);
+        }
+    }
+}
+
+impl std::fmt::Debug for NoteAfter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("NoteAfter").field(&self.operation).finish()
+    }
+}
+
+/// The same operation's slot.
+impl PartialEq for NoteAfter {
+    fn eq(&self, other: &Self) -> bool {
+        self.operation == other.operation && std::sync::Arc::ptr_eq(&self.slot, &other.slot)
+    }
+}
+
+impl Eq for NoteAfter {}
+
+impl gpui_kit::EventEmitter<NoteAfter> for ConflictView {}
+
 /// Unchanged lines shown on each side of a conflict before the rest fold.
 const CONTEXT: usize = 3;
 
@@ -411,22 +455,39 @@ impl ConflictView {
         let Some(path) = self.path.clone() else {
             return;
         };
-        let cloned = matches!(&self.status, Status::Submodule(conflict) if conflict.cloned);
         let name = format!("Use {} for {}", short(&commit), path.display());
+        let note = NoteAfter::new(&name);
+        cx.emit(note.clone());
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
                 move |repository| {
-                    if repository.resolve_submodule(&path, &commit)? || !cloned {
-                        return Ok(());
-                    }
-                    // Recorded, but its checkout still has the old commit,
-                    // which staging the submodule would record again.
-                    Err(bonsai_git::Error::Refused(format!(
-                        "{} is recorded for {}, but the submodule stays on the commit it has checked out: it has changes of its own, or doesn't have that commit yet. Check it out there before staging the submodule again.",
-                        short(&commit),
-                        path.display()
-                    )))
+                    // Recorded either way; a checkout left on the old commit
+                    // gets a line, since staging it would record that again.
+                    let checkout = repository.resolve_submodule(&path, &commit)?;
+                    note.set(checkout.note(&path, &commit));
+                    Ok(())
+                },
+                cx,
+            );
+        });
+    }
+
+    /// Settles the submodule in conflict by removing it, as one side did.
+    fn remove_submodule(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let name = format!("Remove the submodule {}", path.display());
+        let note = NoteAfter::new(&name);
+        cx.emit(note.clone());
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    let folder = repository.remove_conflicted_submodule(&path)?;
+                    note.set(folder.note(&path));
+                    Ok(())
                 },
                 cx,
             );
@@ -442,10 +503,16 @@ impl ConflictView {
             if side == Side::Ours { "our" } else { "their" },
             path.display()
         );
+        let note = NoteAfter::new(&name);
+        cx.emit(note.clone());
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
-                move |repository| repository.resolve_with(&[path], side),
+                move |repository| {
+                    let notes = repository.resolve_with_notes(&[path], side)?;
+                    note.set((!notes.is_empty()).then(|| notes.join(" ")));
+                    Ok(())
+                },
                 cx,
             );
         });
@@ -1282,16 +1349,20 @@ impl ConflictView {
             (Some(_), Some(_)) => format!(
                 "{ours} and {theirs} each moved this submodule to another commit. Choose the commit to keep; Bonsai checks it out in the submodule too, unless the submodule has changes of its own."
             ),
-            (None, _) => format!("{ours} deleted this submodule; {theirs} moved it."),
-            (_, None) => format!("{theirs} deleted this submodule; {ours} moved it."),
+            (None, _) => format!(
+                "{ours} deleted this submodule; {theirs} moved it. Use This keeps it at that commit; Remove Submodule removes it, and its folder unless it has files or history of its own."
+            ),
+            (_, None) => format!(
+                "{theirs} deleted this submodule; {ours} moved it. Use This keeps it at that commit; Remove Submodule removes it, and its folder unless it has files or history of its own."
+            ),
         };
         let missing = [(ours, &conflict.ours), (theirs, &conflict.theirs)]
             .into_iter()
             .find(|(_, commit)| commit.as_ref().is_some_and(|c| !c.present))
             .map(|(side, _)| side);
         let note = match (&conflict.ours, &conflict.theirs) {
-            _ if conflict.cloned && missing.is_some() => Some(format!(
-                "The submodule doesn't have {}'s commit yet. Fetch in the submodule, then come back to find a commit that has both.",
+            (Some(_), Some(_)) if conflict.cloned && missing.is_some() => Some(format!(
+                "The submodule doesn't have the commit {} uses yet. Fetch in the submodule, then come back to find a commit that has both.",
                 missing.unwrap_or_default()
             )),
             (Some(_), Some(_)) if conflict.containing.is_empty() && conflict.cloned => Some(
@@ -1449,18 +1520,13 @@ impl ConflictView {
                 )
             })
             .when(deleted, |this| {
-                let side = if conflict.ours.is_none() {
-                    Side::Ours
-                } else {
-                    Side::Theirs
-                };
                 this.child(
                     Button::new("conflict.submodule.delete")
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
                         .label("Remove Submodule")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.take_side(side, cx);
+                            this.remove_submodule(cx);
                         })),
                 )
             })

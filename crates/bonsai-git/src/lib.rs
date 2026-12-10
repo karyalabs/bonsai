@@ -189,7 +189,7 @@ pub use snapshot::{
 };
 pub use sparse::{SPARSE_INDEX_SINCE, SparseCheckout, parse_sparse_list, without_nested};
 pub use stash::{StashContents, StashOptions, stash_diff, stash_prefix, stash_title};
-pub use submodule_conflict::{PinnedCommit, SubmoduleConflict};
+pub use submodule_conflict::{PinnedCommit, SubmoduleCheckout, SubmoduleConflict, SubmoduleFolder};
 pub use submodules::{
     Submodule, SubmoduleCommit, SubmoduleMove, SubmoduleState, parse_submodule_patch,
     parse_submodule_status,

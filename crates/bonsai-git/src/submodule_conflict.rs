@@ -40,6 +40,57 @@ pub struct PinnedCommit {
     pub present: bool,
 }
 
+/// What settling a submodule's conflict did to its checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubmoduleCheckout {
+    /// It's on the chosen commit now.
+    Moved,
+    /// It isn't cloned here, so there's nothing to check out.
+    NotCloned,
+    /// It doesn't have the commit: a fetch there brings it.
+    Missing,
+    /// It has changes of its own, which a checkout could take away.
+    HasChanges,
+    /// It's in the middle of a rebase, merge or bisect.
+    Busy,
+    /// Git wouldn't check the commit out, with its reason, such as an
+    /// untracked file in the way.
+    Refused(String),
+}
+
+/// What removing a submodule in conflict did with its folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmoduleFolder {
+    Removed,
+    /// Left: it has changes, untracked or ignored files of its own.
+    KeptChanges,
+    /// Left: its history, or a nested submodule's, is inside it.
+    KeptHistory,
+}
+
+/// How much counts as a submodule's own changes.
+#[derive(Clone, Copy)]
+enum Clean {
+    /// Changes to tracked files.
+    Tracked,
+    /// Untracked and ignored files too.
+    Everything,
+}
+
+/// Whether a `.git` folder is anywhere below `dir`: a history that would
+/// go with it.
+fn holds_git_folder(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    entries.flatten().any(|entry| {
+        let Ok(kind) = entry.file_type() else {
+            return true;
+        };
+        kind.is_dir() && (entry.file_name() == ".git" || holds_git_folder(&entry.path()))
+    })
+}
+
 impl Repository {
     /// The conflict at `path` when it's a submodule both sides moved, as
     /// a merge, rebase or cherry-pick leaves it: `None` for any other
@@ -156,13 +207,12 @@ impl Repository {
 
     /// Settles a submodule's conflict at `path` on `commit`, and checks it
     /// out in the submodule when that can be done without losing anything
-    /// there. `false` when the checkout was left as it was, such as for
-    /// a submodule with changes of its own or one that isn't cloned.
+    /// there: what happened to the checkout.
     ///
     /// # Errors
     /// When Git can't record the commit.
-    pub fn resolve_submodule(&self, path: &Path, commit: &Oid) -> Result<bool> {
-        if !commit.as_str().chars().all(|c| c.is_ascii_hexdigit()) {
+    pub fn resolve_submodule(&self, path: &Path, commit: &Oid) -> Result<SubmoduleCheckout> {
+        if commit.as_str().len() < 40 || !commit.as_str().chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(Error::Refused(format!("{commit} isn't a commit.")));
         }
         let mut cacheinfo = OsString::from("160000,");
@@ -174,6 +224,9 @@ impl Repository {
                 .git()
                 .command([
                     OsString::from("update-index"),
+                    // Settled on a side that deleted it, the path may be
+                    // gone from the index.
+                    "--add".into(),
                     "--cacheinfo".into(),
                     cacheinfo,
                 ])
@@ -181,13 +234,36 @@ impl Repository {
         )?;
         let dir = self.root().join(path);
         if !dir.join(".git").exists() {
-            return Ok(false);
+            return Ok(SubmoduleCheckout::NotCloned);
+        }
+        let sub = |args: &[&str]| {
+            self.git()
+                .run_unchecked(&self.git().command(args).cwd(&dir))
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| out.stdout_lossy().trim().to_owned())
+        };
+        if sub(&["rev-parse", "--verify", "-q", "HEAD"]).as_deref() == Some(commit.as_str()) {
+            return Ok(SubmoduleCheckout::Moved);
+        }
+        if sub(&["cat-file", "-e", &format!("{}^{{commit}}", commit.as_str())]).is_none() {
+            return Ok(SubmoduleCheckout::Missing);
+        }
+        // Mid-rebase or bisect, its checkout is someone's work in progress.
+        let busy = ["rebase-merge", "rebase-apply", "BISECT_LOG", "MERGE_HEAD"]
+            .iter()
+            .any(|name| {
+                sub(&["rev-parse", "--path-format=absolute", "--git-path", name])
+                    .is_some_and(|path| Path::new(&path).exists())
+            });
+        if busy {
+            return Ok(SubmoduleCheckout::Busy);
         }
         // Only a submodule with nothing of its own changed moves: its
         // checkout is someone's work too. Untracked files, such as build
         // output, are fine: checkout refuses to overwrite them.
-        if !self.submodule_clean(&dir, false) {
-            return Ok(false);
+        if !self.submodule_clean(&dir, Clean::Tracked) {
+            return Ok(SubmoduleCheckout::HasChanges);
         }
         let moved = self.git().run_unchecked(
             &self
@@ -195,40 +271,40 @@ impl Repository {
                 .command(["checkout", "-q", "--detach", commit.as_str()])
                 .cwd(&dir),
         )?;
-        Ok(moved.status.success())
+        Ok(if moved.status.success() {
+            SubmoduleCheckout::Moved
+        } else {
+            SubmoduleCheckout::Refused(
+                String::from_utf8_lossy(&moved.stderr)
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+            )
+        })
     }
 
     /// Whether the submodule checked out at `dir` has no changes of its
-    /// own, counting untracked files when `untracked`.
-    fn submodule_clean(&self, dir: &Path, untracked: bool) -> bool {
-        let untracked = if untracked {
-            "--untracked-files=all"
-        } else {
-            "--untracked-files=no"
-        };
+    /// own, as far as `clean` looks.
+    fn submodule_clean(&self, dir: &Path, clean: Clean) -> bool {
+        let mut args = vec!["status", "--porcelain", "--ignore-submodules=none"];
+        match clean {
+            Clean::Tracked => args.push("--untracked-files=no"),
+            Clean::Everything => args.extend(["--untracked-files=all", "--ignored"]),
+        }
         self.git()
-            .run_unchecked(
-                &self
-                    .git()
-                    .command([
-                        "status",
-                        "--porcelain",
-                        "--ignore-submodules=none",
-                        untracked,
-                    ])
-                    .cwd(dir),
-            )
+            .run_unchecked(&self.git().command(args).cwd(dir))
             .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
     }
 
     /// Settles a submodule's conflict at `path` by removing it, as the side
     /// that deleted it did. Its folder goes too when nothing there would
     /// be lost: its history stays in the repository's own Git folder.
-    /// `false` when the folder was left.
     ///
     /// # Errors
     /// When Git can't remove it from the index.
-    pub fn remove_conflicted_submodule(&self, path: &Path) -> Result<bool> {
+    pub fn remove_conflicted_submodule(&self, path: &Path) -> Result<SubmoduleFolder> {
         self.git().run(
             &self
                 .git()
@@ -242,16 +318,22 @@ impl Repository {
         )?;
         let dir = self.root().join(path);
         if !dir.exists() {
-            return Ok(true);
+            return Ok(SubmoduleFolder::Removed);
         }
         // An absorbed submodule's folder only holds a `.git` file pointing
-        // into the repository's own Git folder; one with its history inside
-        // stays, as does one with changes.
-        let absorbed = dir.join(".git").is_file();
-        if !absorbed || !self.submodule_clean(&dir, true) {
-            return Ok(false);
+        // into the repository's own Git folder. One with its history
+        // inside, or a submodule of its own that has, stays.
+        if !dir.join(".git").is_file() || holds_git_folder(&dir) {
+            return Ok(SubmoduleFolder::KeptHistory);
         }
-        Ok(std::fs::remove_dir_all(&dir).is_ok())
+        if !self.submodule_clean(&dir, Clean::Everything) {
+            return Ok(SubmoduleFolder::KeptChanges);
+        }
+        Ok(if std::fs::remove_dir_all(&dir).is_ok() {
+            SubmoduleFolder::Removed
+        } else {
+            SubmoduleFolder::KeptChanges
+        })
     }
 
     /// The index entries at `path` while it's in conflict: mode, object
@@ -296,5 +378,52 @@ impl Repository {
             .into_iter()
             .find(|(mode, _, s)| *s == stage && mode == "160000")
             .map(|(_, oid, _)| Oid::new(oid)))
+    }
+}
+
+impl SubmoduleCheckout {
+    /// A line telling the person what to do when the submodule at `path`
+    /// was left off `commit`, which staging it would undo.
+    #[must_use]
+    pub fn note(&self, path: &Path, commit: &Oid) -> Option<String> {
+        let short = commit.as_str().get(..7).unwrap_or(commit.as_str());
+        let path = path.display();
+        let why = match self {
+            Self::Moved => return None,
+            Self::NotCloned => {
+                return Some(format!(
+                    "{short} is recorded for {path}. The submodule isn't cloned here; update it to check that commit out."
+                ));
+            }
+            Self::Missing => "it doesn't have that commit yet. Fetch in the submodule, then check it out there".to_owned(),
+            Self::HasChanges => "it has changes of its own. Check the commit out there when they're safe".to_owned(),
+            Self::Busy => "it's in the middle of a rebase, merge or bisect. Check the commit out there once that's done".to_owned(),
+            Self::Refused(reason) if reason.is_empty() => {
+                "Git wouldn't check the commit out there. Check it out by hand".to_owned()
+            }
+            Self::Refused(reason) => format!(
+                "Git wouldn't check the commit out there ({reason}). Check it out by hand"
+            ),
+        };
+        Some(format!(
+            "{short} is recorded for {path}, but the submodule stays where it was: {why}, before staging the submodule again."
+        ))
+    }
+}
+
+impl SubmoduleFolder {
+    /// A line about a folder that was left at `path`, if one was.
+    #[must_use]
+    pub fn note(self, path: &Path) -> Option<String> {
+        let path = path.display();
+        match self {
+            Self::Removed => None,
+            Self::KeptChanges => Some(format!(
+                "{path} is out of the repository, but its folder stays: it has files of its own. Delete it once nothing there is needed."
+            )),
+            Self::KeptHistory => Some(format!(
+                "{path} is out of the repository, but its folder stays: it holds a Git history. Delete it once nothing there is needed."
+            )),
+        }
     }
 }

@@ -190,6 +190,7 @@ struct RepositoryTab {
     _events: Subscription,
     _history_events: Subscription,
     _changes_events: Subscription,
+    _conflict_notes: Subscription,
     _refs_events: Subscription,
     _diff_events: Subscription,
     _files_events: Subscription,
@@ -762,6 +763,14 @@ impl Workspace {
             let conflict = cx.new(|_| ConflictView::new(model.clone()));
             let conflict_target = conflict.downgrade();
             let stash_target = refs.downgrade();
+            let model_id = model.entity_id();
+            let conflict_notes = cx.subscribe(
+                &conflict,
+                move |this, _, note: &crate::conflict_view::NoteAfter, _| {
+                    this.note_after
+                        .push((model_id, note.operation.clone(), note.slot.clone()));
+                },
+            );
             let changes_events = cx.subscribe(
                 &changes,
                 move |this, _, event: &ChangesEvent, cx| match event {
@@ -786,6 +795,10 @@ impl Workspace {
                     ChangesEvent::Purge(path) => {
                         this.purge_requested = Some(path.clone());
                         cx.notify();
+                    }
+                    ChangesEvent::NoteAfter(note) => {
+                        this.note_after
+                            .push((model_id, note.operation.clone(), note.slot.clone()));
                     }
                     ChangesEvent::SearchHistory(search) => {
                         if let Some(history) =
@@ -1110,6 +1123,7 @@ impl Workspace {
                 inbox,
                 _inbox_events: inbox_events,
                 _changes_events: changes_events,
+                _conflict_notes: conflict_notes,
                 _history_events: history_events,
                 _refs_events: refs_events,
                 _diff_events: diff_events,

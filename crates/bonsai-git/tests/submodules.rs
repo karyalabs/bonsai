@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use bonsai_git::{Git, Oid, Repository, SubmoduleState};
+use bonsai_git::{Git, Oid, Repository, SubmoduleCheckout, SubmoduleState};
 
 /// Git that may clone submodules from a local folder, which Git refuses by
 /// default since 2.38.
@@ -328,20 +328,22 @@ fn settles_a_submodule_both_sides_moved() {
             .unwrap(),
         None
     );
-    assert!(
+    assert_eq!(
         repository
             .resolve_submodule(Path::new("vendor/lib"), &Oid::new(&both))
-            .unwrap()
+            .unwrap(),
+        SubmoduleCheckout::Moved
     );
     assert_eq!(run(&app, &["rev-parse", ":vendor/lib"]), both);
     assert_eq!(run(&sub, &["rev-parse", "HEAD"]), both);
 
     // A submodule with its own changes keeps its checkout.
     std::fs::write(sub.join("lib.txt"), "mine\n").unwrap();
-    assert!(
-        !repository
+    assert_eq!(
+        repository
             .resolve_submodule(Path::new("vendor/lib"), &Oid::new(&safe))
-            .unwrap()
+            .unwrap(),
+        SubmoduleCheckout::HasChanges
     );
     assert_eq!(run(&app, &["rev-parse", ":vendor/lib"]), safe);
     assert_eq!(run(&sub, &["rev-parse", "HEAD"]), both);
@@ -392,7 +394,7 @@ fn removes_a_submodule_one_side_deleted_without_losing_its_changes() {
         .unwrap();
     assert_eq!(conflict.ours.unwrap().oid, Oid::new(&newer));
     assert_eq!(conflict.theirs, None);
-    assert!(conflict.containing.is_empty());
+    assert_eq!(conflict.containing, []);
 
     // Their side deleted it; its folder has work of its own, so it stays.
     std::fs::write(sub.join("notes.txt"), "mine\n").unwrap();
@@ -401,4 +403,28 @@ fn removes_a_submodule_one_side_deleted_without_losing_its_changes() {
         .unwrap();
     assert_eq!(run(&app, &["ls-files", "--stage", "--", "vendor/lib"]), "");
     assert!(sub.join("notes.txt").exists());
+
+    // Clean and absorbed, the folder goes; its history stays in the
+    // repository's own Git folder.
+    std::fs::remove_file(sub.join("notes.txt")).unwrap();
+    assert_eq!(
+        repository
+            .remove_conflicted_submodule(Path::new("vendor/lib"))
+            .unwrap(),
+        bonsai_git::SubmoduleFolder::Removed
+    );
+    assert!(!sub.exists());
+
+    // Recording a commit for a submodule that isn't cloned here says so.
+    let other = Oid::new("1".repeat(40));
+    let checkout = repository
+        .resolve_submodule(Path::new("vendor/lib"), &other)
+        .unwrap();
+    assert_eq!(checkout, SubmoduleCheckout::NotCloned);
+    assert!(
+        checkout
+            .note(Path::new("vendor/lib"), &other)
+            .unwrap()
+            .contains("isn't cloned here")
+    );
 }

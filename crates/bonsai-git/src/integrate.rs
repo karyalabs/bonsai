@@ -957,18 +957,30 @@ impl Repository {
     /// Resolves conflicted paths with one side's version and marks them
     /// resolved. A path the side deleted is removed.
     pub fn resolve_with(&self, paths: &[PathBuf], side: Side) -> Result<()> {
+        self.resolve_with_notes(paths, side).map(|_| ())
+    }
+
+    /// [`Self::resolve_with`], with a line for each submodule whose
+    /// checkout or folder was left as it was, to tell the person.
+    ///
+    /// # Errors
+    /// When Git fails resolving a path.
+    pub fn resolve_with_notes(&self, paths: &[PathBuf], side: Side) -> Result<Vec<String>> {
+        let mut notes = Vec::new();
         for path in paths {
             // `checkout --ours` leaves a submodule as it is, and adding it
             // then records whatever its checkout is on.
             let stage = if side == Side::Ours { 2 } else { 3 };
             if let Some(commit) = self.submodule_side(path, stage)? {
-                self.resolve_submodule(path, &commit)?;
+                let checkout = self.resolve_submodule(path, &commit)?;
+                notes.extend(checkout.note(path, &commit));
                 continue;
             }
             // That side deleted a submodule: `git rm` would delete its
             // folder unchecked.
             if self.submodule_conflict(path)?.is_some() {
-                self.remove_conflicted_submodule(path)?;
+                let folder = self.remove_conflicted_submodule(path)?;
+                notes.extend(folder.note(path));
                 continue;
             }
             let checkout = self.git().run_unchecked(
@@ -994,7 +1006,7 @@ impl Repository {
             };
             self.git().run(&self.git().command(args).cwd(self.root()))?;
         }
-        Ok(())
+        Ok(notes)
     }
 
     /// Paths whose conflict in the step now stopped was marked resolved:
