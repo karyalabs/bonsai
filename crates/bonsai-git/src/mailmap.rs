@@ -14,9 +14,12 @@ struct Entry {
 }
 
 /// Reads a `.mailmap` line the way Git does: up to two `Name <email>`
-/// pairs, the last one being what commits have. Comments start with `#`.
+/// pairs, the last one being what commits have. A line starting with `#`
+/// is a comment; a `#` anywhere else is part of a name or email.
 fn parse_line(line: &str) -> Option<Entry> {
-    let line = line.split_once('#').map_or(line, |(before, _)| before);
+    if line.starts_with('#') {
+        return None;
+    }
     let mut pairs = Vec::new();
     let mut rest = line;
     while let Some(open) = rest.find('<') {
@@ -24,7 +27,7 @@ fn parse_line(line: &str) -> Option<Entry> {
         let name = rest[..open].trim();
         pairs.push((
             (!name.is_empty()).then(|| name.to_owned()),
-            rest[open + 1..close].trim().to_owned(),
+            rest[open + 1..close].to_owned(),
         ));
         rest = &rest[close + 1..];
     }
@@ -57,14 +60,25 @@ impl Entry {
     }
 }
 
+/// An empty name would make a line for every name with that email.
 fn check(identity: &Identity) -> Result<()> {
-    let bad = |text: &str| text.contains(['<', '>', '\n', '\r', '#']) || text.trim().is_empty();
+    let bad = |text: &str| text.contains(['<', '>', '\n', '\r']) || text.trim().is_empty();
     if bad(&identity.name) || bad(&identity.email) {
         return Err(Error::Refused(format!(
-            "\u{201c}{identity}\u{201d} can't go in .mailmap: names and emails there can't be empty or contain <, >, # or line breaks."
+            "\u{201c}{identity}\u{201d} can't go in .mailmap: names and emails there can't be empty or contain <, > or line breaks."
         )));
     }
     Ok(())
+}
+
+/// What taking identities out of `.mailmap` did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MailmapSeparated {
+    /// Lines taken out.
+    pub removed: usize,
+    /// How many of them were for a whole email, so they also covered
+    /// other names with it.
+    pub whole_emails: usize,
 }
 
 impl Repository {
@@ -72,9 +86,40 @@ impl Repository {
         self.root().join(".mailmap")
     }
 
+    /// The `.mailmap` Git reads, if Bonsai can safely change it.
     fn read_mailmap(&self) -> Result<String> {
-        match std::fs::read(self.mailmap_path()) {
-            Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        let refuse = |why: &str| {
+            Err(Error::Refused(format!(
+                "Bonsai can't change .mailmap: {why}"
+            )))
+        };
+        if self.is_bare() {
+            return refuse("a bare repository reads it from the checked-out commit, not a file.");
+        }
+        let path = self.mailmap_path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.file_type().is_file()
+        {
+            return refuse("it's a link or not a plain file, and Git doesn't read links there.");
+        }
+        let flags = self
+            .git()
+            .run(
+                &self
+                    .git()
+                    .command(["ls-files", "-t", "--", ".mailmap"])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy();
+        if flags.starts_with("S ") {
+            return refuse(
+                "it's left out of the working tree (sparse checkout or skip-worktree), so the committed one would look replaced.",
+            );
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => String::from_utf8(bytes).or_else(|_| {
+                refuse("it isn't UTF-8, and rewriting it would damage the names in it.")
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             Err(source) => Err(Error::Io {
                 path: self.mailmap_path(),
@@ -89,9 +134,17 @@ impl Repository {
         if !text.is_empty() {
             text.push_str(ending);
         }
-        std::fs::write(self.mailmap_path(), text).map_err(|source| Error::Io {
-            path: self.mailmap_path(),
+        // Written aside and moved over, so it's never half written.
+        let path = self.mailmap_path();
+        let aside = self.root().join(".mailmap.bonsai-new");
+        let io = |source| Error::Io {
+            path: path.clone(),
             source,
+        };
+        std::fs::write(&aside, text).map_err(io)?;
+        std::fs::rename(&aside, &path).map_err(|source| {
+            let _ = std::fs::remove_file(&aside);
+            io(source)
         })?;
         Ok(())
     }
@@ -112,13 +165,13 @@ impl Repository {
                 ));
             }
             for (line, asked) in lines.into_iter().zip(chunk) {
-                shown.push(
-                    line.rsplit_once(" <")
-                        .and_then(|(name, email)| {
-                            Some(Identity::new(name, email.strip_suffix('>')?))
-                        })
-                        .unwrap_or_else(|| asked.clone()),
-                );
+                // `Name <email>`, or `<email>` alone for no name.
+                let parsed = line.strip_suffix('>').and_then(|line| {
+                    let open = line.rfind('<')?;
+                    let name = line[..open].strip_suffix(' ').unwrap_or(&line[..open]);
+                    Some(Identity::new(name, &line[open + 1..]))
+                });
+                shown.push(parsed.unwrap_or_else(|| asked.clone()));
             }
         }
         Ok(shown)
@@ -130,6 +183,11 @@ impl Repository {
     /// how many lines it wrote.
     pub fn combine_in_mailmap(&self, to: &Identity, from: &[Identity]) -> Result<usize> {
         check(to)?;
+        if to.name.starts_with('#') {
+            return Err(Error::Refused(
+                "A name starting with # can't lead a .mailmap line: Git would read it as a comment.".to_owned(),
+            ));
+        }
         for identity in from {
             check(identity)?;
         }
@@ -158,23 +216,31 @@ impl Repository {
     /// Takes out every `.mailmap` line that matches one of `identities`,
     /// so history shows them as recorded again. Lines for a whole email
     /// cover every name with that email. Returns how many lines went.
-    pub fn separate_in_mailmap(&self, identities: &[Identity]) -> Result<usize> {
+    pub fn separate_in_mailmap(&self, identities: &[Identity]) -> Result<MailmapSeparated> {
         let text = self.read_mailmap()?;
         let crlf = text.contains("\r\n");
         let mut lines: Vec<String> = text
             .lines()
             .map(|line| line.trim_end_matches('\r').to_owned())
             .collect();
-        let before = lines.len();
+        let mut separated = MailmapSeparated::default();
         lines.retain(|line| {
-            parse_line(line)
-                .is_none_or(|entry| !identities.iter().any(|identity| entry.applies_to(identity)))
+            let Some(entry) = parse_line(line) else {
+                return true;
+            };
+            if identities.iter().any(|identity| entry.applies_to(identity)) {
+                separated.removed += 1;
+                if entry.commit_name.is_none() {
+                    separated.whole_emails += 1;
+                }
+                return false;
+            }
+            true
         });
-        let removed = before - lines.len();
-        if removed > 0 {
+        if separated.removed > 0 {
             self.write_mailmap(&lines, crlf)?;
         }
-        Ok(removed)
+        Ok(separated)
     }
 }
 
@@ -194,7 +260,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_line("<ada@x.io> <old@x.io> # moved"),
+            parse_line("<ada@x.io> <old@x.io>"),
             Some(Entry {
                 proper_name: None,
                 proper_email: Some("ada@x.io".into()),
@@ -206,13 +272,17 @@ mod tests {
         assert!(full.applies_to(&Identity::new("ADA", "old@x.io")));
         assert!(!full.applies_to(&Identity::new("Bo", "old@x.io")));
         assert_eq!(parse_line("# just a comment"), None);
+        // Only a leading `#` starts a comment.
+        let hash = parse_line("Proper <p@x> Foo #1 <foo@x>").unwrap();
+        assert!(hash.applies_to(&Identity::new("Foo #1", "foo@x")));
         assert_eq!(parse_line(""), None);
     }
 
     #[test]
     fn refuses_what_mailmap_cant_hold() {
         assert!(check(&Identity::new("A <b>", "a@x")).is_err());
-        assert!(check(&Identity::new("A", "a@x # no")).is_err());
+        assert!(check(&Identity::new("A", "a#b@x")).is_ok());
+        assert!(check(&Identity::new("", "a@x")).is_err());
         assert!(check(&Identity::new("A", "a@x")).is_ok());
     }
 }

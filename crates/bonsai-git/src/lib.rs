@@ -129,6 +129,7 @@ pub use log::{
     CommitDetails, CommitInfo, FunctionAt, FunctionLines, LineRange, LogFilter, LogReader,
     LogScope, SignatureStatus,
 };
+pub use mailmap::MailmapSeparated;
 pub use maintenance::{ObjectCheck, PathIndex, StorageStats, parse_count_objects, parse_fsck};
 pub use merge_preview::{MergePreview, REBASE_PREVIEW_SINCE, RebasePreview, RebaseStop};
 pub use merge_rules::{MergeRule, MergeSetting};

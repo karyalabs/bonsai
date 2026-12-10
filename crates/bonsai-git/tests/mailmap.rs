@@ -72,7 +72,8 @@ fn combines_and_separates_identities() {
     assert_eq!(
         repository
             .separate_in_mailmap(std::slice::from_ref(&work))
-            .unwrap(),
+            .unwrap()
+            .removed,
         1
     );
     assert_eq!(
@@ -85,4 +86,32 @@ fn combines_and_separates_identities() {
         std::fs::read_to_string(root.join(".mailmap")).unwrap(),
         "# Team\r\nBo <bo@x.io>\r\n"
     );
+}
+
+#[test]
+fn refuses_a_mailmap_it_cant_safely_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("odd");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    let ada = Identity::new("Ada", "ada@x.io");
+    let old = Identity::new("Ada", "old@x.io");
+    std::fs::write(root.join(".mailmap"), b"Jos\xe9 <j@x.io>\n").unwrap();
+    assert!(
+        repository
+            .combine_in_mailmap(&ada, std::slice::from_ref(&old))
+            .is_err(),
+        "not UTF-8"
+    );
+    std::fs::remove_file(root.join(".mailmap")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), root.join(".mailmap")).unwrap();
+        assert!(
+            repository
+                .combine_in_mailmap(&ada, std::slice::from_ref(&old))
+                .is_err(),
+            "a link"
+        );
+        assert!(!dir.path().join("elsewhere").exists());
+    }
 }
