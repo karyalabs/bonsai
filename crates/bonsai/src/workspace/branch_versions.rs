@@ -44,11 +44,10 @@ pub struct BranchVersionsDialog {
     /// Set when reviewing a remote branch (`branch` is then its name,
     /// such as `origin/feature`) rather than the current branch.
     remote: bool,
-    /// The remote branch's tip when its versions were read: what they're
-    /// compared with, and what Done remembers as looked at.
-    remote_tip: Option<bonsai_git::Oid>,
-    /// You last looked at the remote branch where it is now.
-    nothing_new: bool,
+    /// What reading the remote branch's versions found.
+    seen: Option<Seen>,
+    /// A comparison has been shown, so Done can remember it as reviewed.
+    shown: bool,
     /// Where both versions branched off, such as `origin/main`.
     onto: Option<String>,
     versions: Status<Vec<BranchVersion>>,
@@ -58,6 +57,17 @@ pub struct BranchVersionsDialog {
     expanded: Option<usize>,
     menu: Entity<MenuState>,
     load: Option<Task<()>>,
+}
+
+/// What reading a remote branch's versions found.
+struct Seen {
+    /// Its tip then: what the versions are compared with, and what Done
+    /// remembers as looked at.
+    tip: bonsai_git::Oid,
+    /// You last looked at it where it is now.
+    nothing_new: bool,
+    /// You looked at it before, wherever it was.
+    looked_before: bool,
 }
 
 impl EventEmitter<BranchVersionsEvent> for BranchVersionsDialog {}
@@ -108,8 +118,8 @@ impl BranchVersionsDialog {
             model,
             branch,
             remote: false,
-            remote_tip: None,
-            nothing_new: false,
+            seen: None,
+            shown: false,
             onto,
             versions: Status::Loading,
             chosen: 0,
@@ -130,17 +140,20 @@ impl BranchVersionsDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let onto = model.read(cx).snapshot().and_then(|snapshot| {
-            let found = snapshot
+            let (remote, name) = snapshot
                 .remote_branches
                 .iter()
-                .find(|r| format!("{}/{}", r.remote, r.name) == remote_branch)?;
+                .find(|r| format!("{}/{}", r.remote, r.name) == remote_branch)
+                .map(|r| (r.remote.as_str(), r.name.as_str()))
+                // Not in the snapshot yet: just fetched.
+                .or_else(|| remote_branch.split_once('/'))?;
             // Without a local main, the remote's default branch.
-            main_base(snapshot, &found.name)
+            main_base(snapshot, name)
                 .or_else(|| {
                     snapshot
                         .remote_heads
-                        .get(&found.remote)
-                        .map(|head| format!("{}/{head}", found.remote))
+                        .get(remote)
+                        .map(|head| format!("{remote}/{head}"))
                 })
                 .filter(|base| *base != remote_branch)
         });
@@ -148,8 +161,8 @@ impl BranchVersionsDialog {
             model,
             branch: Some(remote_branch),
             remote: true,
-            remote_tip: None,
-            nothing_new: false,
+            seen: None,
+            shown: false,
             onto,
             versions: Status::Loading,
             chosen: 0,
@@ -171,14 +184,14 @@ impl BranchVersionsDialog {
     /// Whether you last looked at the remote branch where it is now.
     #[must_use]
     pub fn nothing_new(&self) -> bool {
-        self.nothing_new
+        self.seen.as_ref().is_some_and(|seen| seen.nothing_new)
     }
 
     /// The branch being compared, as a full ref.
     fn full_ref(&self) -> Option<String> {
         let branch = self.branch.as_ref()?;
         Some(if self.remote {
-            self.remote_tip.as_ref().map_or_else(
+            self.seen.as_ref().map(|seen| &seen.tip).map_or_else(
                 || format!("refs/remotes/{branch}"),
                 |tip| tip.as_str().to_owned(),
             )
@@ -192,12 +205,14 @@ impl BranchVersionsDialog {
     pub fn done(&mut self, cx: &mut Context<Self>) {
         // Only what was actually shown counts as looked at.
         let shown = match &self.versions {
-            Status::Ready(versions) => {
-                versions.is_empty() || self.nothing_new || matches!(self.commits, Status::Ready(_))
-            }
+            Status::Ready(versions) => versions.is_empty() || self.nothing_new() || self.shown,
             _ => false,
         };
-        if shown && let (Some(branch), Some(tip)) = (self.remote_branch(), self.remote_tip.clone())
+        if shown
+            && let (Some(branch), Some(tip)) = (
+                self.remote_branch(),
+                self.seen.as_ref().map(|seen| seen.tip.clone()),
+            )
         {
             let branch = branch.to_owned();
             let repository = self.model.read(cx).repository().clone();
@@ -221,7 +236,11 @@ impl BranchVersionsDialog {
         let task = cx.background_spawn(async move {
             if remote {
                 repository.remote_branch_versions(&branch).map(|found| {
-                    let seen = (found.tip, found.nothing_new);
+                    let seen = Seen {
+                        tip: found.tip,
+                        nothing_new: found.nothing_new,
+                        looked_before: found.looked_before,
+                    };
                     (found.versions, Some(seen))
                 })
             } else {
@@ -235,13 +254,12 @@ impl BranchVersionsDialog {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok((versions, seen)) => {
-                        if let Some((tip, nothing_new)) = seen {
-                            this.remote_tip = Some(tip);
-                            this.nothing_new = nothing_new;
+                        if seen.is_some() {
+                            this.seen = seen;
                         }
                         this.versions = Status::Ready(versions);
                         this.rebuild_menu(cx);
-                        if !this.nothing_new {
+                        if !this.nothing_new() {
                             this.choose(0, cx);
                         }
                     }
@@ -292,6 +310,7 @@ impl BranchVersionsDialog {
             let _ = this.update(cx, |this, cx| {
                 this.commits = match result {
                     Ok(commits) => {
+                        this.shown = true;
                         // Open the first changed commit.
                         this.expanded = commits
                             .iter()
@@ -494,9 +513,16 @@ impl Render for BranchVersionsDialog {
                 .child(error.clone())
                 .into_any_element(),
             (Status::Loading, _) => muted("Reading the branch's reflog…".into()),
-            (Status::Ready(_), _) if self.nothing_new => muted(
+            (Status::Ready(_), _) if self.nothing_new() => muted(
                 format!(
                     "Nothing new on {} since you last looked.",
+                    self.branch.as_deref().unwrap_or_default()
+                )
+                .into(),
+            ),
+            (Status::Ready(versions), _) if versions.is_empty() && self.seen.as_ref().is_some_and(|seen| seen.looked_before) => muted(
+                format!(
+                    "{} was rewritten or cleaned up since you last looked, so there's nothing left to compare with. Choose Done to start from here.",
                     self.branch.as_deref().unwrap_or_default()
                 )
                 .into(),
@@ -543,7 +569,7 @@ impl Render for BranchVersionsDialog {
         let version = self
             .versions()
             .get(self.chosen)
-            .filter(|_| !self.nothing_new);
+            .filter(|_| !self.nothing_new());
         let picker = version.map(|version| {
             let style = theme.clone();
             div()

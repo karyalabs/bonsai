@@ -258,6 +258,8 @@ impl Repository {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(io)?;
         }
+        // Read before locking, so the lock is held only for the write.
+        let existing = self.remote_branch_names();
         // Other windows and worktrees share the note: one writer at a time.
         let lock = path.with_extension("lock");
         let mut tries = 0;
@@ -276,8 +278,10 @@ impl Repository {
                         .ok()
                         .and_then(|t| t.elapsed().ok())
                         .is_some_and(|age| age > std::time::Duration::from_secs(10));
-                    if stale {
-                        let _ = std::fs::remove_file(&lock);
+                    // Only the one waiter whose rename wins removes it.
+                    let claimed = lock.with_extension(format!("lock.{}", std::process::id()));
+                    if stale && std::fs::rename(&lock, &claimed).is_ok() {
+                        let _ = std::fs::remove_file(&claimed);
                         continue;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -290,8 +294,7 @@ impl Repository {
             .lines()
             .filter(|line| {
                 looked_line(line).is_some_and(|(_, _, name)| {
-                    name != remote_branch
-                        && self.resolve_commit(&format!("refs/remotes/{name}")).is_ok()
+                    name != remote_branch && existing.as_ref().is_none_or(|e| e.contains(name))
                 })
             })
             .map(str::to_owned)
@@ -300,6 +303,25 @@ impl Repository {
         let temporary = path.with_extension("new");
         std::fs::write(&temporary, lines.join("\n") + "\n").map_err(io)?;
         std::fs::rename(&temporary, &path).map_err(io)
+    }
+
+    /// Every remote branch, such as `origin/feature`; `None` when Git
+    /// can't say (then nothing is forgotten).
+    fn remote_branch_names(&self) -> Option<std::collections::HashSet<String>> {
+        let output = self
+            .git()
+            .run(
+                &self
+                    .git()
+                    .command([
+                        "for-each-ref",
+                        "--format=%(refname:strip=2)",
+                        "refs/remotes",
+                    ])
+                    .cwd(self.root()),
+            )
+            .ok()?;
+        Some(output.stdout_lossy().lines().map(str::to_owned).collect())
     }
 
     /// Where a remote branch was when you last looked, and when.
