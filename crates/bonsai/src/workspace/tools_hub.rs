@@ -112,6 +112,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::Crosshair,
             ),
             tool(
+                "repository.check-connection",
+                "Check Connection",
+                "Why fetch or push can't reach a remote: its name, the network, a proxy, a certificate or your sign-in.",
+                LucideIcon::Globe,
+            ),
+            tool(
                 "repository.check",
                 "Check for Damage",
                 "Find missing or corrupt objects, as after a disk error or an interrupted copy.",

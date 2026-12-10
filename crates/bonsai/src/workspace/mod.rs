@@ -55,6 +55,7 @@ use crate::{
     commit_pulls::CommitPulls,
     compare_view::{CompareEvent, CompareView, SinceReview},
     conflict_view::ConflictView,
+    connection_sheet::{ConnectionEvent, ConnectionSheet},
     create_pull_sheet::{CreatePullEvent, CreatePullSheet},
     diff_pane::{DiffPane, DiffPaneEvent},
     files::{FilesEvent, FilesView, Revision},
@@ -116,12 +117,14 @@ pub enum Section {
 }
 
 /// A sheet a view asked the workspace to open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SheetRequest {
     Accounts,
     CleanUp,
     CreatePull,
     NewIssue,
+    /// Check Connection, to this remote or the usual one.
+    Connection(Option<String>),
 }
 
 impl Section {
@@ -235,6 +238,7 @@ pub struct Workspace {
     settings: Option<(Entity<SettingsSheet>, Subscription)>,
     repo_settings_handle: DialogHandle,
     git_settings_handle: DialogHandle,
+    connection_handle: DialogHandle,
     clean_up_handle: DialogHandle,
     clean_up: Option<(Entity<CleanUpDialog>, Subscription)>,
     remove_ignored_handle: DialogHandle,
@@ -251,6 +255,7 @@ pub struct Workspace {
     git_flow: Option<(Entity<GitFlowDialog>, Subscription)>,
     repo_settings: Option<(Entity<RepoSettingsSheet>, Subscription)>,
     git_settings: Option<(Entity<GitSettingsSheet>, Subscription)>,
+    connection: Option<(Entity<ConnectionSheet>, Subscription)>,
     /// Fetches open repositories every few minutes, as Settings says.
     auto_fetch: Option<Task<()>>,
     publish_handle: DialogHandle,
@@ -386,6 +391,7 @@ impl Workspace {
             settings_handle: DialogHandle::new(false),
             repo_settings_handle: DialogHandle::new(false),
             git_settings_handle: DialogHandle::new(false),
+            connection_handle: DialogHandle::new(false),
             clean_up_handle: DialogHandle::new(false),
             clean_up: None,
             remove_ignored_handle: DialogHandle::new(false),
@@ -402,6 +408,7 @@ impl Workspace {
             git_flow: None,
             repo_settings: None,
             git_settings: None,
+            connection: None,
             settings: None,
             auto_fetch: None,
             publish_handle: DialogHandle::new(false),
@@ -878,6 +885,10 @@ impl Workspace {
                         RefsEvent::CreatePullRequest { branch, title } => {
                             this.create_pull_request_for = Some((branch.clone(), title.clone()));
                             this.sheet_request = Some(SheetRequest::CreatePull);
+                        }
+                        RefsEvent::CheckConnection(remote) => {
+                            this.sheet_request =
+                                Some(SheetRequest::Connection(Some(remote.clone())));
                         }
                     }
                     cx.notify();
@@ -1734,6 +1745,35 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens Check Connection for `remote` (or the usual one) of the active
+    /// repository.
+    pub fn show_connection(
+        &mut self,
+        remote: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let sheet = cx.new(|cx| ConnectionSheet::new(model, remote, cx));
+        let events = cx.subscribe_in(
+            &sheet,
+            window,
+            |this, _, event: &ConnectionEvent, window, cx| {
+                this.connection_handle.close(window, cx);
+                this.connection = None;
+                if matches!(event, ConnectionEvent::ShowGitSettings) {
+                    this.show_git_settings(window, cx);
+                }
+                cx.notify();
+            },
+        );
+        self.connection = Some((sheet, events));
+        self.connection_handle.open(window, cx);
+        cx.notify();
+    }
+
     /// Opens Repository Settings for the active repository.
     pub fn show_repo_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
@@ -2518,6 +2558,43 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.show_git_settings(window, cx);
+    }
+
+    fn on_check_connection(
+        &mut self,
+        _: &commands::CheckConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_connection(None, window, cx);
+    }
+
+    fn render_connection(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.connection.popup", "Check Connection", cx)
+            .max_w(px(620.))
+            .when_some(
+                self.connection.as_ref().map(|(sheet, _)| sheet.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.connection",
+            &self.connection_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.connection = None;
+                cx.notify();
+            });
+            true
+        })
     }
 
     fn render_git_settings(
@@ -4811,6 +4888,29 @@ impl Workspace {
                 let lock = lock.clone();
                 let _ = this.update(cx, |this, cx| this.remove_lock(lock, false, cx));
             });
+        } else if [
+            bonsai_git::RemoteFailure::Network,
+            bonsai_git::RemoteFailure::NotFound,
+        ]
+        .iter()
+        .any(|failure| message.starts_with(failure.message()))
+            || [
+                "SSL certificate problem",
+                "Could not resolve proxy",
+                "Received HTTP code 407",
+                "server certificate verification failed",
+            ]
+            .iter()
+            .any(|text| message.contains(text))
+        {
+            // Can't reach the remote: find out why.
+            let this = this.clone();
+            notice = notice.action("Check Connection", move |_, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.sheet_request = Some(SheetRequest::Connection(None));
+                    cx.notify();
+                });
+            });
         } else if self.message_details.as_ref() == Some(&message) {
             let this = this.clone();
             notice = notice.action("Show Details", move |_, cx| {
@@ -6127,6 +6227,7 @@ impl Render for Workspace {
             Some(SheetRequest::CleanUp) => self.show_clean_up(window, cx),
             Some(SheetRequest::CreatePull) => self.show_create_pull(window, cx),
             Some(SheetRequest::NewIssue) => self.show_new_issue(window, cx),
+            Some(SheetRequest::Connection(remote)) => self.show_connection(remote, window, cx),
             None => {}
         }
         self.sync_hosted_shown(cx);
@@ -6299,6 +6400,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_repo_settings))
             .on_action(cx.listener(Self::on_git_settings))
+            .on_action(cx.listener(Self::on_check_connection))
             .on_action(cx.listener(Self::on_clean_up))
             .on_action(cx.listener(Self::on_remove_ignored))
             .on_action(cx.listener(Self::on_restore_deleted))
@@ -6377,6 +6479,7 @@ impl Render for Workspace {
             .child(self.render_settings(window, cx))
             .child(self.render_repo_settings(window, cx))
             .child(self.render_git_settings(window, cx))
+            .child(self.render_connection(window, cx))
             .child(self.render_clean_up(window, cx))
             .child(self.render_remove_ignored(window, cx))
             .child(self.render_restore_deleted(window, cx))

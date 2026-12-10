@@ -237,6 +237,19 @@ impl Git {
         self
     }
 
+    /// An environment variable as Git will see it: one set with
+    /// [`Self::with_env`], else Bonsai's own.
+    #[must_use]
+    pub fn env_var(&self, key: &str) -> Option<String> {
+        self.env
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.to_string_lossy().into_owned())
+            .or_else(|| std::env::var(key).ok())
+            .filter(|value| !value.is_empty())
+    }
+
     /// Sets an environment variable for every command, such as the accounts
     /// askpass may answer for. Values are not recorded in the activity log.
     #[must_use]

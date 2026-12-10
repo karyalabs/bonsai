@@ -483,6 +483,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "edit.undo",
         "repository.settings",
         "repository.git-settings",
+        "repository.check-connection",
         "repository.clean-up-branches",
         "repository.remove-ignored",
         "repository.restore-deleted",

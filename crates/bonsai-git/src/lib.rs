@@ -17,6 +17,7 @@ mod compare;
 mod config_list;
 mod conflict;
 mod deleted;
+mod diagnose;
 mod diff;
 mod dropped;
 mod error;
@@ -91,6 +92,7 @@ pub use compare::Comparison;
 pub use config_list::{ConfigEntry, ConfigScope, NewSettingScope};
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};
 pub use deleted::{DeletedFile, parse_deleted};
+pub use diagnose::{ConnectionProblem, ConnectionReport, ConnectionSetting, Transport};
 pub use diff::{
     DiffAlgorithm, DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts,
     REMERGE_DIFF_SINCE, Whitespace, parse_numstat,
