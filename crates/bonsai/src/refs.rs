@@ -152,11 +152,11 @@ pub enum RefDialog {
         path: PathBuf,
         dirty: bool,
     },
-    /// Clone a repository into a folder of this one.
     /// Which of a remote's branches Fetch brings in.
     FetchBranches {
         remote: String,
     },
+    /// Clone a repository into a folder of this one.
     AddSubmodule,
     RemoveSubmodule {
         path: PathBuf,
@@ -796,6 +796,7 @@ pub struct RefsPanel {
     fetch_all: bool,
     fetch_chosen: Vec<String>,
     fetch_remove_others: bool,
+    fetch_scope_load: u64,
     copy_plan_load: u64,
     /// What Join Histories would change, once worked out.
     join_plan: Option<Result<bonsai_git::JoinPlan, String>>,
@@ -989,7 +990,8 @@ impl RefsPanel {
             fetch_scope: None,
             fetch_all: true,
             fetch_chosen: Vec::new(),
-            fetch_remove_others: true,
+            fetch_remove_others: false,
+            fetch_scope_load: 0,
             copy_plan_load: 0,
             remote_tag: None,
             unrelated: Arc::default(),
@@ -1045,6 +1047,7 @@ impl RefsPanel {
         self.merge_options_open = false;
         self.copy_remote_only = true;
         self.copy_tags = true;
+        self.fetch_remove_others = false;
         self.dialog = Some(dialog);
         self.open_requested = true;
         self.new_history = NewHistory::Continue;
@@ -1099,6 +1102,8 @@ impl RefsPanel {
             return;
         };
         self.fetch_scope = None;
+        self.fetch_scope_load += 1;
+        let load = self.fetch_scope_load;
         let repository = self.model.read(cx).repository().clone();
         cx.spawn(async move |this, cx| {
             let found = cx
@@ -1112,11 +1117,18 @@ impl RefsPanel {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if matches!(&this.dialog, Some(RefDialog::FetchBranches { remote: r }) if *r == remote)
+                if this.fetch_scope_load == load
+                    && matches!(&this.dialog, Some(RefDialog::FetchBranches { remote: r }) if *r == remote)
                 {
                     if let Ok(scope) = &found {
                         this.fetch_all = scope.all;
-                        this.fetch_chosen.clone_from(&scope.chosen);
+                        // Fetching a branch the remote deleted fails.
+                        this.fetch_chosen = scope
+                            .chosen
+                            .iter()
+                            .filter(|branch| !scope.gone.contains(branch))
+                            .cloned()
+                            .collect();
                     }
                     this.fetch_scope = Some(found);
                     cx.notify();
@@ -1143,10 +1155,8 @@ impl RefsPanel {
         if self.fetch_all {
             return !scope.all;
         }
-        let mut chosen = self.fetch_chosen.clone();
-        let mut now = scope.chosen.clone();
-        chosen.sort();
-        now.sort();
+        let chosen: std::collections::HashSet<&String> = self.fetch_chosen.iter().collect();
+        let now: std::collections::HashSet<&String> = scope.chosen.iter().collect();
         !chosen.is_empty() && (scope.all || chosen != now)
     }
 
@@ -3072,15 +3082,16 @@ impl RefsPanel {
                     return;
                 };
                 // In the remote's order.
+                let chosen: std::collections::HashSet<&String> = self.fetch_chosen.iter().collect();
                 let branches: Option<Vec<String>> = (!self.fetch_all).then(|| {
                     scope
                         .available
                         .iter()
-                        .filter(|branch| self.fetch_chosen.contains(branch))
+                        .filter(|branch| chosen.contains(branch))
                         .cloned()
                         .collect()
                 });
-                let remove_others = self.fetch_remove_others;
+                let remove_others = self.fetch_remove_others && scope.listed_by_remote;
                 self.model.update(cx, |model, cx| {
                     model.run_network(
                         format!("Change the branches fetched from {remote}"),
@@ -5119,11 +5130,12 @@ impl RefsPanel {
                     Some(Err(error)) => error.clone(),
                     Some(Ok(scope)) => {
                         let mut text = format!(
-                            "Fetch brings in {}. Leaving branches out keeps a big repository fast; they stay on {remote}.",
-                            match scope.summary().as_str() {
-                                "All branches" => "every branch".to_owned(),
-                                _ if scope.chosen.len() == 1 => scope.chosen[0].clone(),
-                                _ => format!("{} of its branches", scope.chosen.len()),
+                            "Fetch brings in {} now. Leaving branches out keeps a big repository fast; they stay on {remote}.",
+                            match scope.chosen.as_slice() {
+                                _ if scope.all => "every branch".to_owned(),
+                                [] => "no branches".to_owned(),
+                                [one] => one.clone(),
+                                chosen => format!("{} of its branches", chosen.len()),
                             }
                         );
                         if !scope.listed_by_remote {
@@ -5643,8 +5655,23 @@ impl RefsPanel {
                 },
                 |this, available| {
                     let all = self.fetch_all;
+                    let (gone, followed, listed) = match &self.fetch_scope {
+                        Some(Ok(scope)) => (
+                            scope.gone.clone(),
+                            scope.followed.len(),
+                            scope.listed_by_remote,
+                        ),
+                        _ => (Vec::new(), 0, false),
+                    };
+                    let chosen: std::collections::HashSet<String> =
+                        self.fetch_chosen.iter().cloned().collect();
+                    let remote = match &open {
+                        RefDialog::FetchBranches { remote } => remote.clone(),
+                        _ => String::new(),
+                    };
                     let rows = available.into_iter().enumerate().map(|(i, branch)| {
-                        let checked = all || self.fetch_chosen.contains(&branch);
+                        let checked = all || chosen.contains(&branch);
+                        let deleted = gone.contains(&branch);
                         div()
                             .flex()
                             .items_center()
@@ -5671,6 +5698,14 @@ impl RefsPanel {
                                     .font_family(theme.fonts.mono.clone())
                                     .child(branch),
                             )
+                            .when(deleted, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.muted_foreground)
+                                        .child("deleted on the remote"),
+                                )
+                            })
                     });
                     this.child(
                         div()
@@ -5700,7 +5735,7 @@ impl RefsPanel {
                             .py(px(4.))
                             .children(rows),
                     )
-                    .when(!all, |this| {
+                    .when(!all && listed, |this| {
                         this.child(
                             div()
                                 .flex()
@@ -5710,13 +5745,23 @@ impl RefsPanel {
                                 .child(
                                     Checkbox::new("refs.dialog.fetch.remove")
                                         .checked(self.fetch_remove_others)
-                                        .aria_label("Remove the others")
+                                        .aria_label(format!(
+                                            "Also remove {remote}/ branches you leave out"
+                                        ))
                                         .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                             this.fetch_remove_others = *checked;
                                             cx.notify();
                                         })),
                                 )
-                                .child("Remove your copies of the others"),
+                                .child(format!("Also remove {remote}/ branches you leave out"))
+                                .when(followed > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c.muted_foreground)
+                                            .child("except ones your branches follow"),
+                                    )
+                                }),
                         )
                     })
                 },

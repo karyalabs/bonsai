@@ -90,12 +90,20 @@ fn chooses_which_branches_fetch_brings_in() {
     assert!(scope.all);
     assert_eq!(scope.other, ["+refs/pull/*/head:refs/pull/*"]);
 
-    // Narrow again, removing the copies left out (and HEAD with main).
+    // Narrow again, removing the copies left out, except main, which
+    // the local main follows.
     let chosen = ["feature".to_owned()];
     repository
         .set_fetch_branches("origin", Some(&chosen), true)
         .unwrap();
-    assert_eq!(tracking(&clone), ["refs/remotes/origin/feature"]);
+    assert_eq!(
+        tracking(&clone),
+        [
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/feature",
+            "refs/remotes/origin/main"
+        ]
+    );
     assert_eq!(
         repository.fetch_scope("origin").unwrap().summary(),
         "Only feature"
@@ -110,5 +118,77 @@ fn chooses_which_branches_fetch_brings_in() {
     run(&clone, &["remote", "set-url", "origin", "/nowhere"]);
     let scope = repository.fetch_scope("origin").unwrap();
     assert!(!scope.listed_by_remote);
-    assert_eq!(scope.available, ["feature"]);
+    assert_eq!(scope.available, ["feature", "main"]);
+}
+
+#[test]
+fn handles_deleted_branches_followed_copies_and_odd_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let origin = base.join("origin");
+    run(base, &["init", "-q", "-b", "main", "origin"]);
+    run(&origin, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    for branch in ["feature", "old"] {
+        run(&origin, &["branch", branch]);
+    }
+    run(base, &["clone", "-q", origin.to_str().unwrap(), "clone"]);
+    let clone = base.join("clone");
+    let git = Git::locate(None).unwrap();
+    let repository = Repository::open(&git, &clone).unwrap();
+    // A remote whose name starts with this one's keeps its copies.
+    run(
+        &clone,
+        &["remote", "add", "origin/fork", origin.to_str().unwrap()],
+    );
+    run(&clone, &["fetch", "-q", "origin/fork"]);
+
+    // A line without "+" is still the standard one.
+    run(
+        &clone,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    assert!(repository.fetch_scope("origin").unwrap().all);
+
+    // Narrow to main and old; main's copy is followed, so it stays.
+    let chosen = ["old".to_owned()];
+    repository
+        .set_fetch_branches("origin", Some(&chosen), true)
+        .unwrap();
+    let copies = tracking(&clone);
+    assert!(
+        copies.contains(&"refs/remotes/origin/main".to_owned()),
+        "{copies:?}"
+    );
+    assert!(copies.contains(&"refs/remotes/origin/old".to_owned()));
+    assert!(!copies.contains(&"refs/remotes/origin/feature".to_owned()));
+    assert!(
+        run(
+            &clone,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/remotes/origin/fork/"
+            ]
+        )
+        .contains("refs/remotes/origin/fork/feature")
+    );
+
+    // The remote deletes old: it is reported, so it can be left out.
+    run(&origin, &["branch", "-D", "old"]);
+    let scope = repository.fetch_scope("origin").unwrap();
+    assert_eq!(scope.gone, ["old"]);
+    assert_eq!(scope.followed, ["main"]);
+
+    // Mirrors are refused.
+    run(&clone, &["config", "remote.origin/fork.mirror", "true"]);
+    assert!(repository.fetch_scope("origin/fork").is_err());
+    assert!(
+        repository
+            .set_fetch_branches("origin/fork", None, false)
+            .is_err()
+    );
 }
