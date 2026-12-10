@@ -49,6 +49,7 @@ mod range_diff;
 mod reach;
 mod rebase;
 mod rebase_plan;
+mod recovery;
 mod redact;
 mod reflog;
 mod release;
@@ -146,6 +147,7 @@ pub use rebase::{
     rebase_todo_running,
 };
 pub use rebase_plan::RebasePlan;
+pub use recovery::{dubious_ownership, lock_age, lock_file_in, remove_stale_lock, trust_folder};
 pub use reflog::{LastPull, ReflogAction, ReflogEntry};
 pub use release::ReleaseDraft;
 pub use remote::RemoteFailure;

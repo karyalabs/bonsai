@@ -23,9 +23,15 @@ impl Repository {
                 "--git-dir",
                 "--is-bare-repository",
             ])
-            .cwd(path),
+            .cwd(path)
+            .env("LC_ALL", "C"),
         )?;
         if !output.status.success() {
+            if let Some(folder) =
+                crate::recovery::dubious_ownership(&String::from_utf8_lossy(&output.stderr))
+            {
+                return Err(Error::DubiousOwnership(folder));
+            }
             return Err(Error::NotARepository(path.to_path_buf()));
         }
         let stdout = output.stdout_lossy();
