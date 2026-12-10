@@ -8735,4 +8735,15 @@ fn reviews_the_upstream_since_you_last_looked(cx: &mut TestAppContext) {
     assert!(workspace.read_with(cx, |workspace, _| {
         workspace.branch_versions_dialog().is_none()
     }));
+
+    // Nothing new until the next fetch changes it.
+    cx.dispatch_action(commands::ReviewSinceLastLook);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.branch_versions_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        assert!(dialog.nothing_new());
+        assert_eq!(dialog.commits(), []);
+    });
 }

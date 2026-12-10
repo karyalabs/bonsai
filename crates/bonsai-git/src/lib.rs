@@ -197,7 +197,9 @@ pub use purge::{
     PurgeScan, PurgeStep, PurgeTarget, RefChange, ScanFinding, ScanOptions, ScanReason,
     SplitReport, credentials_in, format_bytes, is_extension_pattern, sensitive_name,
 };
-pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
+pub use range_diff::{
+    BranchVersion, RemoteVersions, VersionChange, VersionCommit, parse_range_diff,
+};
 pub use reach::{CommitReach, MergedIn};
 pub use readable_diffs::{
     READABLE_KINDS, ReadableKind, ReadableState, readable_kind_for, tool_available,

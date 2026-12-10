@@ -52,10 +52,9 @@ fn reviews_a_force_pushed_branch_since_you_last_looked() {
     let git = Git::locate(None).unwrap();
     let repository = Repository::open(&git, &mine).unwrap();
     // Nothing earlier to compare with yet.
-    assert_eq!(
-        repository.remote_branch_versions("origin/feature").unwrap(),
-        []
-    );
+    let first = repository.remote_branch_versions("origin/feature").unwrap();
+    assert_eq!(first.versions, []);
+    assert!(!first.nothing_new && !first.looked_before);
     let seen = bonsai_git::Oid::new(run(&mine, &["rev-parse", "origin/feature"]));
     repository.mark_looked("origin/feature", &seen).unwrap();
     assert_eq!(
@@ -76,10 +75,11 @@ fn reviews_a_force_pushed_branch_since_you_last_looked() {
     run(&mine, &["fetch", "-q"]);
 
     let versions = repository.remote_branch_versions("origin/feature").unwrap();
-    let labels: Vec<&str> = versions.iter().map(|v| v.label.as_str()).collect();
+    let labels: Vec<&str> = versions.versions.iter().map(|v| v.label.as_str()).collect();
     // The fetch moved it from where I last looked: shown once.
     assert_eq!(labels, ["When you last looked"]);
-    assert_eq!(versions[0].oid, seen);
+    assert_eq!(versions.versions[0].oid, seen);
+    assert!(!versions.nothing_new);
 
     let commits = repository
         .compare_versions(
@@ -107,14 +107,27 @@ fn reviews_a_force_pushed_branch_since_you_last_looked() {
     run(&mine, &["fetch", "-q"]);
     let after = bonsai_git::Oid::new(run(&mine, &["rev-parse", "origin/feature"]));
     repository.mark_looked("origin/feature", &after).unwrap();
-    let labels: Vec<String> = repository
-        .remote_branch_versions("origin/feature")
-        .unwrap()
-        .into_iter()
-        .map(|v| v.label)
-        .collect();
+    let found = repository.remote_branch_versions("origin/feature").unwrap();
+    let labels: Vec<&str> = found.versions.iter().map(|v| v.label.as_str()).collect();
     assert_eq!(labels, ["Before the fetch", "Before the fetch"]);
+    // Looked at where it is now: nothing new, earlier fetches aside.
+    assert!(found.nothing_new);
+    assert_eq!(found.tip, after);
     // One note per branch.
     let note = std::fs::read_to_string(mine.join(".git/bonsai/last-looked")).unwrap();
     assert_eq!(note.lines().count(), 1, "{note}");
+
+    // A deleted branch is named, and forgotten at the next look.
+    run(&theirs, &["push", "-q", "origin", "--delete", "feature"]);
+    run(&mine, &["fetch", "-q", "--prune"]);
+    let error = repository
+        .remote_branch_versions("origin/feature")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("origin/feature no longer exists"), "{error}");
+    let main = bonsai_git::Oid::new(run(&mine, &["rev-parse", "origin/main"]));
+    repository.mark_looked("origin/main", &main).unwrap();
+    let note = std::fs::read_to_string(mine.join(".git/bonsai/last-looked")).unwrap();
+    assert!(!note.contains("origin/feature"), "{note}");
+    assert!(!mine.join(".git/bonsai/last-looked.lock").exists());
 }

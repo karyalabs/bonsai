@@ -3200,6 +3200,13 @@ impl Workspace {
                 .upstream
                 .as_ref()
                 .filter(|u| !u.gone)
+                // Not a local branch as upstream.
+                .filter(|u| {
+                    snapshot
+                        .remote_branches
+                        .iter()
+                        .any(|r| format!("{}/{}", r.remote, r.name) == u.name)
+                })
                 .map(|u| u.name.clone())
         });
         let Some(remote_branch) = remote_branch else {

@@ -104,6 +104,7 @@ const CREATION_FACTOR: &str = "--creation-factor=95";
 
 /// How many reflog entries to look through for earlier versions.
 const REFLOG_DEPTH: &str = "-n50";
+const REFLOG_ENTRIES: usize = 50;
 
 impl Repository {
     /// Earlier versions of `branch`, newest first: its upstream when the
@@ -182,17 +183,31 @@ impl Repository {
     /// Earlier versions of a remote branch such as `origin/feature`,
     /// newest first: where it was when you last looked (see
     /// [`Self::mark_looked`]), then where each fetch or push moved it from.
+    /// Versions Git has cleaned up, or that share no history with the
+    /// branch now, are left out.
     ///
     /// # Errors
-    /// When Git can't read the remote branch.
-    pub fn remote_branch_versions(&self, remote_branch: &str) -> Result<Vec<BranchVersion>> {
+    /// When the remote branch doesn't exist.
+    pub fn remote_branch_versions(&self, remote_branch: &str) -> Result<RemoteVersions> {
         let full = format!("refs/remotes/{remote_branch}");
-        let tip = self.resolve_commit(&full)?;
+        let tip = self.resolve_commit(&full).map_err(|_| {
+            Error::Refused(format!(
+                "{remote_branch} no longer exists. Fetch, or choose another branch."
+            ))
+        })?;
+        let looked = self.last_looked(remote_branch);
+        let nothing_new = looked.as_ref().is_some_and(|(oid, _)| *oid == tip);
+        let looked_before = looked.is_some();
         let mut versions: Vec<BranchVersion> = Vec::new();
-        if let Some((oid, time)) = self.last_looked(remote_branch)
+        let related = |old: &Oid| {
+            self.merge_base(old.as_str(), tip.as_str())
+                .ok()
+                .flatten()
+                .is_some()
+        };
+        if let Some((oid, time)) = looked
             && oid != tip
-            // Git may have cleaned it up since.
-            && self.resolve_commit(oid.as_str()).is_ok()
+            && related(&oid)
         {
             versions.push(BranchVersion {
                 oid,
@@ -201,7 +216,7 @@ impl Repository {
             });
         }
         for (old, time, message) in self.ref_moves(&full)? {
-            if old == tip || versions.iter().any(|v| v.oid == old) {
+            if old == tip || versions.iter().any(|v| v.oid == old) || !related(&old) {
                 continue;
             }
             let label = if message.starts_with("update by push") {
@@ -217,11 +232,17 @@ impl Repository {
                 time: Some(time),
             });
         }
-        Ok(versions)
+        Ok(RemoteVersions {
+            tip,
+            versions,
+            nothing_new,
+            looked_before,
+        })
     }
 
     /// Remembers `tip` as the version of a remote branch such as
-    /// `origin/feature` you last looked at.
+    /// `origin/feature` you last looked at, and forgets remote branches
+    /// that no longer exist.
     ///
     /// # Errors
     /// When the note can't be written.
@@ -230,13 +251,6 @@ impl Repository {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let path = self.common_dir().join(LOOKED);
-        let mut lines: Vec<String> = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| looked_line(line).is_none_or(|(_, _, name)| name != remote_branch))
-            .map(str::to_owned)
-            .collect();
-        lines.push(format!("{} {now} {remote_branch}", tip.as_str()));
         let io = |source| Error::Io {
             path: path.clone(),
             source,
@@ -244,6 +258,45 @@ impl Repository {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(io)?;
         }
+        // Other windows and worktrees share the note: one writer at a time.
+        let lock = path.with_extension("lock");
+        let mut tries = 0;
+        let _held = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock)
+            {
+                Ok(_) => break RemoveOnDrop(lock.clone()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 50 => {
+                    tries += 1;
+                    // One left by a crash: writers hold it for milliseconds.
+                    let stale = std::fs::metadata(&lock)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(10));
+                    if stale {
+                        let _ = std::fs::remove_file(&lock);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(io(error)),
+            }
+        };
+        let mut lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| {
+                looked_line(line).is_some_and(|(_, _, name)| {
+                    name != remote_branch
+                        && self.resolve_commit(&format!("refs/remotes/{name}")).is_ok()
+                })
+            })
+            .map(str::to_owned)
+            .collect();
+        lines.push(format!("{} {now} {remote_branch}", tip.as_str()));
         let temporary = path.with_extension("new");
         std::fs::write(&temporary, lines.join("\n") + "\n").map_err(io)?;
         std::fs::rename(&temporary, &path).map_err(io)
@@ -281,7 +334,7 @@ impl Repository {
                 })
                 .collect();
             moves.reverse();
-            moves.truncate(50);
+            moves.truncate(REFLOG_ENTRIES);
             return Ok(moves);
         }
         let output = self.git().run_unchecked(
@@ -410,6 +463,28 @@ impl Repository {
 /// Where Bonsai keeps the remote branch tips you last looked at, in the
 /// Git folder (not as refs, which a mirror push would send).
 const LOOKED: &str = "bonsai/last-looked";
+
+/// A remote branch's earlier versions, from
+/// [`Repository::remote_branch_versions`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteVersions {
+    /// Where the branch is now: what the versions compare with.
+    pub tip: Oid,
+    pub versions: Vec<BranchVersion>,
+    /// You last looked at it where it is now.
+    pub nothing_new: bool,
+    /// You've looked at it before.
+    pub looked_before: bool,
+}
+
+/// Deletes a lock file when dropped.
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 /// `<oid> <time> <remote branch>`.
 fn looked_line(line: &str) -> Option<(&str, i64, &str)> {
