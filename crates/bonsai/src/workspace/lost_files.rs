@@ -85,7 +85,7 @@ fn guessed_extension(file: &LostFile) -> &'static str {
     let start = file.preview.as_deref().unwrap_or_default().trim_start();
     if file.binary {
         "bin"
-    } else if start.starts_with('{') || start.starts_with('[') {
+    } else if start.starts_with('{') {
         "json"
     } else if start.starts_with("<?xml") {
         "xml"
@@ -376,8 +376,13 @@ impl Render for LostFilesDialog {
                                     .text_xs()
                                     .text_color(c.muted_foreground)
                                     .child(format!(
-                                        "Showing the newest {}; {unlisted} older ones aren't listed.",
-                                        found.files.len()
+                                        "Showing the newest {}; {unlisted} older {} listed.",
+                                        found.files.len(),
+                                        if unlisted == 1 {
+                                            "one isn't"
+                                        } else {
+                                            "ones aren't"
+                                        }
                                     )),
                             )
                         })

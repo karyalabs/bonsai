@@ -12,7 +12,7 @@ use crate::{CancelToken, Error, Oid, Repository, Result};
 const LISTED: usize = 500;
 
 /// Files up to this size get a preview.
-const PREVIEW_UP_TO: u64 = 256 * 1024;
+const PREVIEW_UP_TO: u64 = 64 * 1024;
 
 /// How many lines a preview keeps, and how many characters of each.
 const PREVIEW_LINES: usize = 8;
@@ -56,6 +56,13 @@ fn name_blob(names: &mut HashMap<String, String>, oid: &str, path: &str) {
     if path.len() > entry.len() {
         path.clone_into(entry);
     }
+}
+
+/// Whether `text` has a merge's conflict markers, as the result Git
+/// writes for a conflicted merge, rebase or cherry-pick does.
+fn has_conflict_markers(text: &str) -> bool {
+    let mut lines = text.lines();
+    lines.any(|line| line.starts_with("<<<<<<< ")) && lines.any(|line| line.starts_with(">>>>>>> "))
 }
 
 fn preview_of(content: &[u8]) -> (Option<String>, bool) {
@@ -266,8 +273,15 @@ impl Repository {
                 })
             })
             .collect();
-        files.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.name.cmp(&b.name)));
-        let total = files.len();
+        // Files only staged or saved first, then lost commits' files, which
+        // a pruned remote branch can bring in numbers.
+        files.sort_by(|a, b| {
+            a.from_commit
+                .cmp(&b.from_commit)
+                .then_with(|| b.time.cmp(&a.time))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let mut total = files.len();
         files.truncate(LISTED);
         if cancelled() {
             return Err(Error::Cancelled);
@@ -282,6 +296,9 @@ impl Repository {
             let output =
                 git.run(&command(&["cat-file", "--batch"]).stdin(previewed.join("\n") + "\n"))?;
             let mut contents: HashMap<String, (Option<String>, bool)> = HashMap::new();
+            // A conflicted merge, rebase or cherry-pick's own result isn't
+            // lost work, nor is a merge Bonsai tried out.
+            let mut conflicted: HashSet<String> = HashSet::new();
             let mut rest: &[u8] = &output.stdout;
             while let Some(end) = rest.iter().position(|&b| b == b'\n') {
                 let header = String::from_utf8_lossy(&rest[..end]).into_owned();
@@ -298,7 +315,11 @@ impl Repository {
                 let Some(content) = rest.get(..size) else {
                     break;
                 };
-                contents.insert(oid.to_owned(), preview_of(content));
+                if has_conflict_markers(&String::from_utf8_lossy(content)) {
+                    conflicted.insert(oid.to_owned());
+                } else {
+                    contents.insert(oid.to_owned(), preview_of(content));
+                }
                 rest = rest.get(size + 1..).unwrap_or_default();
             }
             for file in &mut files {
@@ -307,6 +328,8 @@ impl Repository {
                     file.binary = binary;
                 }
             }
+            total -= conflicted.len();
+            files.retain(|file| !conflicted.contains(file.oid.as_str()));
         }
         Ok(LostFiles { files, total })
     }
@@ -356,5 +379,19 @@ impl Repository {
             let _ = std::fs::remove_file(&temporary);
         }
         written.map_err(io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_conflict_markers;
+
+    #[test]
+    fn tells_conflict_markers() {
+        assert!(has_conflict_markers(
+            "a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> other\n"
+        ));
+        assert!(!has_conflict_markers(">>>>>>> other\n<<<<<<< HEAD\n"));
+        assert!(!has_conflict_markers("<<<<<<<< not one\n"));
     }
 }

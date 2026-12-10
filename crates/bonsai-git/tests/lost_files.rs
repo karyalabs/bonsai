@@ -127,6 +127,19 @@ fn leaves_out_a_conflicted_merges_own_result() {
         .output();
     assert!(root.join(".git/AUTO_MERGE").exists());
     assert_eq!(repository.lost_files(None).unwrap().files, []);
+    // Once it's gone, its conflict markers still give it away.
+    git(root, &["merge", "--abort"]);
+    assert!(!root.join(".git/AUTO_MERGE").exists());
+    let found = repository.lost_files(None).unwrap();
+    assert_eq!((found.files, found.total), (vec![], 0));
+    // Nor does a merge preview leave its trial merge behind.
+    git(root, &["checkout", "-q", "other"]);
+    std::fs::write(root.join("a.txt"), "theirs again\n").unwrap();
+    git(root, &["commit", "-qam", "Again"]);
+    git(root, &["checkout", "-q", "main"]);
+    if repository.merge_preview("main", "other").is_ok() {
+        assert_eq!(repository.lost_files(None).unwrap().files, []);
+    }
 }
 
 #[test]

@@ -430,7 +430,7 @@ impl Repository {
         }
         let index = self
             .git_dir()
-            .join(format!("bonsai-backup-index-{}", std::process::id()));
+            .join(crate::rebase::scratch_name("bonsai-backup-index"));
         let mut info = Vec::new();
         for (path, blob) in paths.iter().zip(blobs) {
             info.extend_from_slice(format!("100644 {blob}\t").as_bytes());
@@ -439,7 +439,9 @@ impl Repository {
         }
         let git = self.git().without_log();
         let with_index = |args: &[&str]| {
-            git.command(args)
+            let mut full = vec!["-c", "core.splitIndex=false"];
+            full.extend_from_slice(args);
+            git.command(full)
                 .cwd(self.root())
                 .env("GIT_INDEX_FILE", index.as_os_str())
         };
