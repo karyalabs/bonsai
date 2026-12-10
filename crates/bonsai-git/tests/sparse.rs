@@ -78,7 +78,10 @@ fn checks_out_nested_folders_with_a_sparse_index() {
         repository.subfolders("libs/net/").unwrap(),
         ["libs/net/tls"]
     );
-    assert!(repository.subfolders("libs/core").unwrap().is_empty());
+    assert_eq!(
+        repository.subfolders("libs/core").unwrap(),
+        Vec::<String>::new()
+    );
 
     repository
         .set_sparse_folders(

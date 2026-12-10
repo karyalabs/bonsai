@@ -115,7 +115,12 @@ impl Repository {
         if version >= SET_OPTIONS_SINCE {
             args.push("--cone".to_owned());
             args.extend(index_flag);
-        } else {
+        } else if !(current.enabled
+            && current.cone
+            && sparse_index.is_none_or(|on| on == current.sparse_index))
+        {
+            // Older Git: `init` chooses cone mode and the index. With a
+            // cone checkout already there, it keeps its folders.
             let mut init = vec![
                 "sparse-checkout".to_owned(),
                 "init".to_owned(),
@@ -127,9 +132,14 @@ impl Repository {
         args.push("--".to_owned());
         args.extend(without_nested(folders));
         // Git's own words, so the kept files can be read from them.
-        let output = self
-            .git()
-            .run(&self.git().command(args).cwd(self.root()).env("LC_ALL", "C"))?;
+        let output = self.git().run(
+            &self
+                .git()
+                .command(args)
+                .cwd(self.root())
+                .env("LC_ALL", "C")
+                .env("LANGUAGE", "C"),
+        )?;
         let kept = kept_paths(&String::from_utf8_lossy(&output.stderr));
         if !kept.is_empty() {
             let shown: Vec<&str> = kept.iter().take(3).map(String::as_str).collect();
@@ -222,7 +232,7 @@ fn kept_paths(stderr: &str) -> Vec<String> {
     lines
         .map(str::trim)
         .take_while(|line| !line.is_empty())
-        .map(crate::patch::unquote)
+        .map(str::to_owned)
         .collect()
 }
 
@@ -244,12 +254,12 @@ mod tests {
 
     #[test]
     fn reads_kept_paths_and_quoted_names() {
-        let stderr = "warning: The following paths are not up to date and were left despite sparse patterns:\n\tlibs/net/lib.rs\n\t\"libs/a\\tb.rs\"\n\nAfter fixing the above paths, you may want to run `git sparse-checkout reapply`.\n";
+        let stderr = "warning: The following paths are not up to date and were left despite sparse patterns:\n\tlibs/net/lib.rs\n\tlibs/a b.rs\n\nAfter fixing the above paths, you may want to run `git sparse-checkout reapply`.\n";
         assert_eq!(
             super::kept_paths(stderr),
-            ["libs/net/lib.rs", "libs/a\tb.rs"]
+            ["libs/net/lib.rs", "libs/a b.rs"]
         );
-        assert!(super::kept_paths("").is_empty());
+        assert_eq!(super::kept_paths(""), Vec::<String>::new());
         assert_eq!(
             parse_sparse_list("\"q\\\"uote\"\nmy dir\n"),
             ["q\"uote", "my dir"]
