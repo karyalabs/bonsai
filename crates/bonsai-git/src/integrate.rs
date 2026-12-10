@@ -156,7 +156,7 @@ impl Repository {
 
     /// [`Self::integrate_with`], with Git's messages in English when
     /// `english`, for a caller that reads them.
-    fn integrate_in(
+    pub(crate) fn integrate_in(
         &self,
         args: Vec<OsString>,
         sequence_editor: &str,
