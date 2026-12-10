@@ -29,6 +29,10 @@ pub struct Submodule {
     pub url: Option<String>,
     /// The branch `.gitmodules` asks updates to follow, if any.
     pub branch: Option<String>,
+    /// The URL this clone uses (`submodule.<name>.url` in its settings),
+    /// once initialized. It differs from `url` after a pull moved the
+    /// submodule, until the new one is taken up.
+    pub local_url: Option<String>,
     /// The commit checked out, or the one recorded when not initialized.
     pub oid: Oid,
     /// `git describe`'s name for the checked-out commit, such as a tag.
@@ -157,6 +161,22 @@ impl Repository {
             )?
             .stdout_lossy();
         let config = parse_gitmodules(&config);
+        let local = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["config", "--local", "--get-regexp", r"^submodule\..*\.url$"])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy();
+        let local_url = |name: &str| {
+            // A name may hold spaces, so match the whole key.
+            let key = format!("submodule.{name}.url ");
+            local
+                .lines()
+                .find_map(|line| line.strip_prefix(key.as_str()).map(str::to_owned))
+        };
         let field = |name: &str, key: &str| {
             config
                 .iter()
@@ -174,6 +194,7 @@ impl Repository {
                 Submodule {
                     url: field(&name, "url"),
                     branch: field(&name, "branch"),
+                    local_url: local_url(&name),
                     name,
                     path,
                     oid,
@@ -275,6 +296,85 @@ impl Repository {
             url.as_ref(),
             path.as_os_str(),
         ])?;
+        Ok(())
+    }
+
+    /// The name `.gitmodules` gives the submodule at `path`.
+    fn submodule_name(&self, path: &Path) -> Result<String> {
+        let listed = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["config", "-f", ".gitmodules", "--list"])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy();
+        let text = path.to_string_lossy();
+        parse_gitmodules(&listed)
+            .into_iter()
+            .find(|(_, key, value)| key == "path" && *value == text)
+            .map(|(name, _, _)| name)
+            .ok_or_else(|| crate::Error::Refused(format!("{} is not a submodule.", path.display())))
+    }
+
+    /// Sets `key` of the submodule at `path` in `.gitmodules`, or removes
+    /// it when `value` is `None`. Written by the submodule's name, which
+    /// can differ from its path.
+    fn set_gitmodules(&self, path: &Path, key: &str, value: Option<&str>) -> Result<()> {
+        let name = self.submodule_name(path)?;
+        let key = format!("submodule.{name}.{key}");
+        let git = self.git();
+        let command = match value {
+            Some(value) => git.command([
+                "config",
+                "-f",
+                ".gitmodules",
+                "--replace-all",
+                key.as_str(),
+                value,
+            ]),
+            None => git.command(["config", "-f", ".gitmodules", "--unset-all", key.as_str()]),
+        };
+        let output = git.run_unchecked(&command.cwd(self.root()))?;
+        // 5: there was nothing to remove.
+        if output.status.success() || value.is_none() && output.status.code() == Some(5) {
+            Ok(())
+        } else {
+            Err(crate::Error::Failed {
+                record: Box::new(output.record),
+            })
+        }
+    }
+
+    /// Changes where the submodule at `path` is cloned from, in
+    /// `.gitmodules` (a change to commit, so others get it too) and, once
+    /// it is cloned, in this clone's settings and its own remote.
+    ///
+    /// If the sync fails, `.gitmodules` keeps the new URL and Use URL from
+    /// .gitmodules finishes the job.
+    pub fn set_submodule_url(&self, path: &Path, url: &str) -> Result<()> {
+        self.set_gitmodules(path, "url", Some(url))?;
+        self.sync_submodule_urls(&[path.to_path_buf()])
+    }
+
+    /// Sets the branch Update to Latest from Remote follows for the
+    /// submodule at `path`, or the remote's default branch when `None`,
+    /// in `.gitmodules`.
+    pub fn set_submodule_branch(&self, path: &Path, branch: Option<&str>) -> Result<()> {
+        self.set_gitmodules(path, "branch", branch)
+    }
+
+    /// Points this clone's copies of the submodules among `paths` (all
+    /// when empty) at the URLs `.gitmodules` names now, as after pulling a
+    /// change to them. Nested submodules keep theirs.
+    pub fn sync_submodule_urls(&self, paths: &[PathBuf]) -> Result<()> {
+        let mut args: Vec<std::ffi::OsString> = ["submodule", "sync", "--quiet", "--"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
+        self.submodule_git(args)?;
         Ok(())
     }
 

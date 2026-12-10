@@ -157,6 +157,13 @@ pub enum RefDialog {
     RemoveSubmodule {
         path: PathBuf,
     },
+    /// Where a submodule is cloned from and the branch it follows, as
+    /// `.gitmodules` has them.
+    EditSubmodule {
+        path: PathBuf,
+        url: String,
+        branch: Option<String>,
+    },
     /// Push the tags only here to `remote` and fetch the ones only there.
     SyncTags {
         remote: String,
@@ -2459,6 +2466,15 @@ impl RefsPanel {
             .map_or_default(|i| i.name.read(cx).value().trim().to_owned())
     }
 
+    /// Edit Submodule's branch; `None` when left empty, to follow the
+    /// remote's default branch.
+    fn submodule_branch_value(&self, cx: &gpui_kit::App) -> Option<String> {
+        self.inputs
+            .as_ref()
+            .map(|i| i.subtree_branch.read(cx).value().trim().to_owned())
+            .filter(|branch| !branch.is_empty())
+    }
+
     fn url_value(&self, cx: &gpui_kit::App) -> String {
         self.inputs
             .as_ref()
@@ -2520,6 +2536,17 @@ impl RefsPanel {
                 matches!(self.subtrees, Some(Ok(_))) && self.subtree_problem(cx).is_none()
             }
             Some(RefDialog::AddSubmodule) => self.submodule_problem(cx).is_none(),
+            Some(RefDialog::EditSubmodule { url, branch, .. }) => {
+                let new = self.url_value(cx);
+                let new_branch = self.submodule_branch_value(cx);
+                // "." follows the branch of the same name as this one's.
+                let branch_ok = new_branch
+                    .as_deref()
+                    .is_none_or(|b| b == "." || is_valid_ref_name(b));
+                (new == *url || !new.is_empty() && !new.starts_with('-'))
+                    && branch_ok
+                    && (new != *url || new_branch != *branch)
+            }
             Some(RefDialog::CheckTag { .. }) => {
                 matches!(&self.tag_check, Some(Ok(check)) if check.commit.is_some())
             }
@@ -2647,6 +2674,46 @@ impl RefsPanel {
                 MenuItem::new("refs.submodule.reveal", "Show in Finder")
                     .icon(LucideIcon::FolderOpen)
                     .on_click(move |_, _, cx| cx.reveal_path(&absolute)),
+            );
+        }
+        items.push(
+            MenuItem::new("refs.submodule.edit", "Edit URL and Branch…")
+                .icon(LucideIcon::Link)
+                .on_click(show(
+                    &this,
+                    RefDialog::EditSubmodule {
+                        path: path.clone(),
+                        url: submodule.url.clone().unwrap_or_default(),
+                        branch: submodule.branch.clone(),
+                    },
+                )),
+        );
+        // Only when it differs, or can't be compared here: a relative URL
+        // is resolved against this repository's remote.
+        let moved = submodule.url.as_deref().is_some_and(|url| {
+            url.starts_with("./")
+                || url.starts_with("../")
+                || submodule.local_url.as_deref() != Some(url)
+        });
+        // Set up (`submodule init`) is enough, cloned or not: a clone
+        // would use the old URL.
+        if submodule.local_url.is_some() && moved {
+            items.push(
+                MenuItem::new("refs.submodule.sync", "Use URL from .gitmodules")
+                    .icon(LucideIcon::RefreshCcw)
+                    .description("After a pull changed where it is cloned from")
+                    .on_click(with(&this, {
+                        let path = path.clone();
+                        let label = label.clone();
+                        move |view, _, cx| {
+                            let path = path.clone();
+                            view.run(
+                                format!("Sync the URL of submodule {label}"),
+                                move |repository| repository.sync_submodule_urls(&[path]),
+                                cx,
+                            );
+                        }
+                    })),
             );
         }
         if let Some(url) = submodule.url.clone() {
@@ -3046,6 +3113,29 @@ impl RefsPanel {
                 move |repository| repository.remove_submodule(&path),
                 cx,
             ),
+            RefDialog::EditSubmodule {
+                path,
+                url: old_url,
+                branch: old_branch,
+            } => {
+                let url = self.url_value(cx);
+                let branch = self.submodule_branch_value(cx);
+                let url = (url != old_url).then_some(url);
+                let branch = (branch != old_branch).then_some(branch);
+                self.run(
+                    format!("Change submodule {}", path.display()),
+                    move |repository| {
+                        if let Some(url) = url {
+                            repository.set_submodule_url(&path, &url)?;
+                        }
+                        if let Some(branch) = branch {
+                            repository.set_submodule_branch(&path, branch.as_deref())?;
+                        }
+                        Ok(())
+                    },
+                    cx,
+                );
+            }
             RefDialog::SyncTags { remote } => {
                 if let Some(Ok(sync)) = self.loaded_tag_sync(&remote).cloned() {
                     self.model.update(cx, |model, cx| {
@@ -3121,7 +3211,9 @@ impl RefsPanel {
             Some(RefDialog::RenameBranch { name } | RefDialog::RenameRemote { name }) => {
                 (name.clone(), String::new())
             }
-            Some(RefDialog::EditRemoteUrl { url, .. }) => (String::new(), url.clone()),
+            Some(RefDialog::EditRemoteUrl { url, .. } | RefDialog::EditSubmodule { url, .. }) => {
+                (String::new(), url.clone())
+            }
             Some(RefDialog::MovePath { from }) => {
                 (from.to_string_lossy().into_owned(), String::new())
             }
@@ -3144,9 +3236,23 @@ impl RefsPanel {
         ] {
             input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
         }
+        if let Some(RefDialog::EditSubmodule {
+            branch: Some(branch),
+            ..
+        }) = &self.dialog
+        {
+            let branch = branch.clone();
+            inputs
+                .subtree_branch
+                .update(cx, |input, cx| input.set_value(branch, window, cx));
+        }
         let edit_url = matches!(
             self.dialog,
-            Some(RefDialog::EditRemoteUrl { .. } | RefDialog::AddSubmodule)
+            Some(
+                RefDialog::EditRemoteUrl { .. }
+                    | RefDialog::AddSubmodule
+                    | RefDialog::EditSubmodule { .. }
+            )
         );
         let (name, url, message) = (
             inputs.name.clone(),
@@ -4881,6 +4987,13 @@ impl RefsPanel {
                 "Sync",
                 false,
             ),
+            RefDialog::EditSubmodule { path, .. } => (
+                format!("Edit Submodule {}", path.display()),
+                "Changes .gitmodules, a change to commit so others get it too. This clone uses the new URL right away. Update to Latest from Remote follows the branch, or the remote's default one when it is empty."
+                    .to_owned(),
+                "Save",
+                false,
+            ),
             RefDialog::RemoveSubmodule { path } => (
                 format!("Remove {}?", path.display()),
                 "Its folder and its entry in .gitmodules are removed, staged for you to commit. The other repository is untouched."
@@ -5008,7 +5121,10 @@ impl RefsPanel {
         );
         let with_url = matches!(
             open,
-            RefDialog::AddRemote | RefDialog::EditRemoteUrl { .. } | RefDialog::AddSubmodule
+            RefDialog::AddRemote
+                | RefDialog::EditRemoteUrl { .. }
+                | RefDialog::AddSubmodule
+                | RefDialog::EditSubmodule { .. }
         );
         let name_value = self.name_value(cx);
         let moving = matches!(open, RefDialog::MovePath { .. });
@@ -5027,6 +5143,12 @@ impl RefsPanel {
             .map(|i| i.url.clone())
             .filter(|_| with_url);
         let editing_urls = matches!(open, RefDialog::EditRemoteUrl { .. });
+        let editing_submodule = matches!(open, RefDialog::EditSubmodule { .. });
+        let submodule_branch_input = self
+            .inputs
+            .as_ref()
+            .map(|i| i.subtree_branch.clone())
+            .filter(|_| editing_submodule);
         let push_url_input = self
             .inputs
             .as_ref()
@@ -5261,9 +5383,18 @@ impl RefsPanel {
                 let input = Input::new(&url).aria_label("Remote URL");
                 if editing_urls {
                     this.child(labelled_field("Fetch from", input, c.muted_foreground))
+                } else if editing_submodule {
+                    this.child(labelled_field("Clone from", input, c.muted_foreground))
                 } else {
                     this.child(input)
                 }
+            })
+            .when_some(submodule_branch_input, |this, branch| {
+                this.child(labelled_field(
+                    "Follow branch (optional)",
+                    Input::new(&branch).aria_label("Branch"),
+                    c.muted_foreground,
+                ))
             })
             .when_some(push_url_input, |this, url| {
                 this.child(labelled_field(
