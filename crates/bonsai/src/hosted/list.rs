@@ -121,6 +121,11 @@ pub(super) enum ItemRow {
     LoadMore,
 }
 
+/// How long after a read of the list that failed it is read again, the
+/// first time: twice as long after each failure that follows, as what's
+/// read every 20 seconds is (see [`super::watch::Watch`]).
+const LIST_RETRY: Duration = Duration::from_secs(20);
+
 const FILTERS: [(StateFilter, &str); 3] = [
     (StateFilter::Open, "Open"),
     (StateFilter::Closed, "Closed"),
@@ -231,6 +236,7 @@ impl HostedView {
         }
         self.items.clear();
         self.kept_shown = None;
+        self.list_stale = None;
         self.relist();
         self.next = None;
         self.fetch(None, cx);
@@ -377,18 +383,40 @@ impl HostedView {
         cx.notify();
     }
 
-    /// Reads the list again in `after`, when the host's wait for it is
-    /// over, if it still shows and still couldn't be read.
+    /// Reads the list again in `after`, when the wait after a read that
+    /// failed is over, if it still shows and still couldn't be read:
+    /// later each time, not before a host that limits requests says to,
+    /// and not once the window has long been behind others (see
+    /// [`super::watch::Watch`]).
     pub(super) fn retry_list(&mut self, after: Duration, cx: &mut Context<Self>) {
         self.list_retry = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(after).await;
             let _ = this.update(cx, |this, cx| {
                 this.list_retry = None;
-                if this.shown && this.error.is_some() && !this.loading {
-                    this.refresh(false, cx);
+                // Long behind other windows: read as it comes back.
+                if this.shown && !this.loading && this.list_watch.due(after) {
+                    this.read_unread_list(cx);
                 }
             });
         }));
+    }
+
+    /// Reads a list that couldn't be read, or couldn't be read again, now:
+    /// keeping the rows shown, with why they weren't updated, should it
+    /// fail again.
+    pub(super) fn read_unread_list(&mut self, cx: &mut Context<Self>) {
+        if self.error.is_some() {
+            self.refresh(false, cx);
+        } else if self.list_stale.is_some() {
+            self.refresh(true, cx);
+        }
+    }
+
+    /// Why the rows listed couldn't be read again, when they couldn't:
+    /// they stay, as they were last read.
+    #[must_use]
+    pub fn list_stale(&self) -> Option<&str> {
+        self.list_stale.as_deref()
     }
 
     /// The first page of the open pull requests as the branch badges read
@@ -437,14 +465,27 @@ impl HostedView {
         if first {
             self.listed(read_at);
         }
-        // The host said when to ask again. Anything else holds nothing
-        // up: an older rate limit's wait is over with it.
-        if let Err(error @ bonsai_providers::Error::RateLimited(..)) = &result {
+        // A read that failed is tried again by itself where that can
+        // help (the network's or the host's trouble, a rate limit): later
+        // each time, and not before the host says to. Not a sign-in that
+        // expired, which is read again as soon as it's mended.
+        // A later page that comes in says nothing of the first: the wait
+        // for that, and the line over the rows, stay as they are.
+        let later = !first && result.is_ok();
+        let again = if let Err(error) = &result {
             let at = cx.background_executor().now();
             self.list_watch
-                .failed(error, Duration::ZERO, super::watch::epoch_now(), at);
+                .failed(error, LIST_RETRY, super::watch::epoch_now(), at)
         } else {
-            self.list_watch.succeeded();
+            if first {
+                self.list_watch.succeeded();
+            }
+            false
+        };
+        if !later {
+            self.list_retry = None;
+            // Said again below, if this read failed quietly too.
+            self.list_stale = None;
         }
         match result {
             Ok((items, next)) => {
@@ -485,16 +526,24 @@ impl HostedView {
             Err(bonsai_providers::Error::NotFound) if self.kind == HostedKind::Issues => {
                 self.error = Some("This repository has no issue tracker.".into());
             }
-            // A sign-in that expired is said even then: the rows would
-            // stay as they were, with nothing to say why or what to do.
+            // The rows stay as they were, under a line that says they
+            // weren't updated and why. A sign-in that expired is said in
+            // their place, with what to do about it.
             Err(error)
                 if quiet
                     && !self.items.is_empty()
-                    && !matches!(error, bonsai_providers::Error::Unauthorized(_)) => {}
+                    && !matches!(error, bonsai_providers::Error::Unauthorized(_)) =>
+            {
+                self.list_stale = Some(error.to_string().into());
+            }
             Err(error) => {
                 self.sign_in_expired = matches!(error, bonsai_providers::Error::Unauthorized(_));
                 self.error = Some(error.to_string().into());
             }
+        }
+        if again && self.shown && (self.error.is_some() || self.list_stale.is_some()) {
+            let wait = self.list_watch.wait(LIST_RETRY);
+            self.retry_list(wait, cx);
         }
         cx.notify();
     }
@@ -1029,13 +1078,38 @@ impl Render for HostedView {
         })
         .size_full();
         let list = div().id("hosted.list").flex_1().min_h_0().child(rows);
+        let listed = !(status.is_some() && (self.items.is_empty() || self.error.is_some()));
         div()
             .size_full()
             .flex()
             .flex_col()
             .when(ready, |this| this.child(header))
+            // The rows below are as they were last read.
+            .when_some(self.list_stale.clone().filter(|_| listed), |this, why| {
+                this.child(
+                    div()
+                        .id("hosted.list.stale")
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .border_b_1()
+                        .border_color(c.border)
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(
+                            div().pt(px(1.)).child(
+                                lucide(LucideIcon::TriangleExclamationPoint)
+                                    .size(px(12.))
+                                    .text_color(c.warning),
+                            ),
+                        )
+                        .child(div().min_w_0().child(format!("Not updated. {why}"))),
+                )
+            })
             .child(match status {
-                Some(status) if self.items.is_empty() || self.error.is_some() => status,
+                Some(status) if !listed => status,
                 _ => list.into_any_element(),
             })
     }

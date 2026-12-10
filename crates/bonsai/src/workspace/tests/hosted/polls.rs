@@ -690,11 +690,8 @@ fn a_limit_one_screen_ran_into_holds_the_others_back(cx: &mut TestAppContext) {
     // Nor is anything else for those ten minutes: 79 requests, before,
     // most of them this pull request's checks every 20 seconds.
     assert_eq!(requests(cx, &host, 25), 0);
-    // Once they're over, Reload reads the list.
-    after(cx, &host, 21);
-    view.update(cx, crate::hosted::HostedView::reload);
-    settle(cx);
-    assert_eq!(list_reads(&asked(&host.take(), API)), 1);
+    // Once they're over, the list is read by itself.
+    assert_eq!(list_reads(&after(cx, &host, 21)), 1);
     assert!(view.read_with(cx, |view, _| view.error().is_none()));
 }
 
@@ -964,4 +961,139 @@ fn a_pull_requests_merge_is_asked_about_when_its_checks_change(cx: &mut TestAppC
     ));
     // Nothing runs: nothing more is read.
     assert_eq!(requests(cx, &host, 15), 0);
+}
+
+#[gpui_kit::test]
+fn a_list_that_could_not_be_read_again_says_so_and_is_read_again(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (view, cx, _dir, _) = open_list(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    after(cx, &host, 5);
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            (
+                view.items().len(),
+                view.error().map(ToString::to_string),
+                view.list_stale().map(str::to_owned),
+            )
+        })
+    };
+    let later = std::time::Instant::now() + Duration::from_secs(61);
+    // Back at the window after a while, the host is having trouble.
+    // Before, the rows stayed with nothing to say they were old, until
+    // the window was left and come back to again.
+    host.fail("/pulls", 1, 502, &[]);
+    view.update(cx, |view, cx| view.window_activated_at(later, cx));
+    settle(cx);
+    assert_eq!(list_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(
+        shown(cx),
+        (
+            2,
+            None,
+            Some("github.com answered with HTTP 502.".to_owned())
+        )
+    );
+    // Read again after 40 seconds, and the line goes.
+    assert_eq!(list_reads(&after(cx, &host, 39)), 0);
+    assert_eq!(list_reads(&after(cx, &host, 2)), 1);
+    assert_eq!(shown(cx), (2, None, None));
+    assert_eq!(list_reads(&after(cx, &host, 600)), 0);
+    // Offline for half an hour: 9 reads, the rows kept throughout.
+    host.fail("/pulls", usize::MAX, 0, &[]);
+    view.update(cx, |view, cx| {
+        view.window_activated_at(later + Duration::from_secs(700), cx);
+    });
+    settle(cx);
+    let mut reads = list_reads(&asked(&host.take(), API));
+    for _ in 0..86 {
+        reads += list_reads(&after(cx, &host, 21));
+    }
+    assert_eq!(reads, 9);
+    assert_eq!(shown(cx).0, 2);
+    assert!(shown(cx).2.unwrap().starts_with("Could not reach"));
+    // On another screen it isn't read; shown again, once what's left of
+    // the wait is over.
+    cx.dispatch_action(commands::ShowChanges);
+    settle(cx);
+    host.recover();
+    assert_eq!(list_reads(&after(cx, &host, 200)), 0);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    assert_eq!(list_reads(&asked(&host.take(), API)), 0);
+    assert_eq!(list_reads(&after(cx, &host, 301)), 1);
+    assert_eq!(shown(cx), (2, None, None));
+    // A host that limits requests is asked again when it says.
+    host.fail("/pulls", 1, 429, &[("Retry-After", "600")]);
+    view.update(cx, |view, cx| {
+        view.window_activated_at(later + Duration::from_secs(4_000), cx);
+    });
+    settle(cx);
+    assert_eq!(list_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(
+        shown(cx).2.as_deref(),
+        Some("GitHub is rate limiting requests. Try again in 10 minutes.")
+    );
+    assert_eq!(requests(cx, &host, 28), 0);
+    assert_eq!(list_reads(&after(cx, &host, 21)), 1);
+    assert_eq!(shown(cx), (2, None, None));
+    // Something reading again can't mend (the repository is gone) is
+    // said, and not asked about again until the view is shown again.
+    host.fail("/pulls", 1, 404, &[]);
+    view.update(cx, |view, cx| {
+        view.window_activated_at(later + Duration::from_secs(8_000), cx);
+    });
+    settle(cx);
+    assert_eq!(list_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(
+        shown(cx),
+        (
+            2,
+            None,
+            Some("Not found, or this account can't see it.".to_owned())
+        )
+    );
+    assert_eq!(list_reads(&after(cx, &host, 900)), 0);
+    view.update(cx, crate::hosted::HostedView::activate);
+    settle(cx);
+    assert_eq!(list_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(shown(cx), (2, None, None));
+}
+
+#[gpui_kit::test]
+fn a_list_that_could_not_be_read_at_first_is_read_again(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (view, cx, _dir, _) = open_list(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    after(cx, &host, 5);
+    // The closed ones are asked for, and the host is down: there's
+    // nothing to show.
+    host.fail("/pulls", usize::MAX, 503, &[]);
+    view.update(cx, |view, cx| {
+        view.set_filter(bonsai_providers::StateFilter::Closed, cx);
+    });
+    settle(cx);
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            (view.items().len(), view.error().map(ToString::to_string))
+        })
+    };
+    assert_eq!(list_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(
+        shown(cx),
+        (0, Some("github.com answered with HTTP 503.".to_owned()))
+    );
+    // Before, that page stayed until Reload. Now the list is read again
+    // after 40 seconds, 80, 160, then every five minutes.
+    let reads: Vec<usize> = [41, 80, 160, 300, 300]
+        .into_iter()
+        .map(|wait| list_reads(&after(cx, &host, wait)))
+        .collect();
+    assert_eq!(reads, [1, 1, 1, 1, 1]);
+    assert_eq!(shown(cx).0, 0);
+    // The host is back: the next read fills the list.
+    host.recover();
+    assert_eq!(list_reads(&after(cx, &host, 300)), 1);
+    assert_eq!(shown(cx), (2, None));
+    assert_eq!(list_reads(&after(cx, &host, 900)), 0);
 }

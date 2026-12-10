@@ -279,6 +279,8 @@ impl HostedView {
         } else {
             self.checks_poll = None;
             self.checks_watched = None;
+            // A list that couldn't be read is read as it shows again.
+            self.list_retry = None;
         }
     }
 
@@ -287,6 +289,11 @@ impl HostedView {
     pub fn set_in_front(&mut self, in_front: bool, cx: &mut Context<Self>) {
         if self.checks_watch.set_in_front(in_front) {
             cx.notify();
+        }
+        // A list that couldn't be read while long behind is read as the
+        // window comes back.
+        if self.list_watch.set_in_front(in_front) && self.shown && !self.loading {
+            self.read_unread_list(cx);
         }
     }
 
