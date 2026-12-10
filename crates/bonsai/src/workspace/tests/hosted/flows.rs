@@ -1292,3 +1292,122 @@ fn the_send_key_in_a_deployments_comment_does_nothing(cx: &mut TestAppContext) {
     assert_eq!(section(&workspace, cx), Section::Runs);
     assert_eq!(commits(&local), ["Start"]);
 }
+
+/// The number of the item selected in the list.
+fn selected(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext) -> Option<u64> {
+    view.read_with(cx, |view, _| view.selected().map(|item| item.number))
+}
+
+#[gpui_kit::test]
+fn the_arrow_keys_move_through_the_list(cx: &mut TestAppContext) {
+    let host = host();
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    // A click on a row gives the list the keyboard.
+    let row = cx.debug_bounds("hosted.row.1").unwrap();
+    cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+    settle(cx);
+    assert_eq!(selected(&view, cx), Some(1));
+    // Before, no key moved the selection: only clicks did.
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    assert_eq!(selected(&view, cx), Some(2));
+    // The last row: it stays.
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    assert_eq!(selected(&view, cx), Some(2));
+    cx.simulate_keystrokes("up");
+    settle(cx);
+    assert_eq!(selected(&view, cx), Some(1));
+    cx.simulate_keystrokes("end");
+    settle(cx);
+    assert_eq!(selected(&view, cx), Some(2));
+    cx.simulate_keystrokes("home");
+    settle(cx);
+    assert_eq!(selected(&view, cx), Some(1));
+}
+
+#[gpui_kit::test]
+fn a_held_arrow_key_reads_only_where_it_stops(cx: &mut TestAppContext) {
+    use crate::list_keys::{ListMove, SETTLE};
+    let host = host();
+    host.set(
+        "/repos/ada/engine/pulls?",
+        format!(
+            "[{},{},{}]",
+            pull(1, "feature", "ada/engine", false),
+            pull(2, "other", "ada/engine", false),
+            pull(3, "third", "ada/engine", false)
+        ),
+    );
+    host.set("/pulls/3", pull(3, "third", "ada/engine", false));
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    view.update(cx, HostedView::reload);
+    seen(cx, &host);
+    assert_eq!(selected(&view, cx), Some(1));
+    // ↓ held down passes #2 and stops on #3: nothing is asked about
+    // either while the key repeats,
+    view.update(cx, |view, cx| {
+        view.move_selection(ListMove::Down, true, cx);
+    });
+    assert_eq!(seen(cx, &host), Vec::<String>::new());
+    view.update(cx, |view, cx| {
+        view.move_selection(ListMove::Down, true, cx);
+    });
+    assert_eq!(seen(cx, &host), Vec::<String>::new());
+    assert_eq!(selected(&view, cx), Some(3));
+    // and once it rests, only about #3.
+    cx.executor().advance_clock(SETTLE);
+    let asked = seen(cx, &host);
+    assert!(
+        asked
+            .iter()
+            .any(|asked| asked.contains("/issues/3/comments")),
+        "{asked:?}"
+    );
+    assert!(
+        !asked.iter().any(|asked| asked.contains("/issues/2/")),
+        "{asked:?}"
+    );
+    // A key pressed once reads at once.
+    view.update(cx, |view, cx| {
+        view.move_selection(ListMove::Up, false, cx);
+    });
+    let asked = seen(cx, &host);
+    assert!(
+        asked
+            .iter()
+            .any(|asked| asked.contains("/issues/2/comments")),
+        "{asked:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_command_that_shows_the_list_gives_it_the_keyboard(cx: &mut TestAppContext) {
+    let host = host();
+    let (workspace, view, cx, _dir) = open(cx, &host);
+    assert_eq!(selected(&view, cx), Some(1));
+    // ⌘4, then ↓: no click needed.
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    assert_eq!(selected(&view, cx), Some(2));
+    // The keys are the list's only while it shows: on another screen
+    // they move nothing here.
+    cx.dispatch_action(commands::ShowHistory);
+    settle(cx);
+    cx.simulate_keystrokes("up");
+    settle(cx);
+    assert_eq!(selected(&view, cx), Some(2));
+    assert_eq!(
+        workspace.read_with(cx, |w, _| w.section()),
+        Section::History
+    );
+    // Writing a comment, the arrows are the text's.
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let composer = view.read_with(cx, |view, _| view.composer().cloned().unwrap());
+    cx.update(|window, cx| composer.update(cx, |input, cx| input.focus(window, cx)));
+    settle(cx);
+    cx.simulate_keystrokes("up");
+    settle(cx);
+    assert_eq!(selected(&view, cx), Some(2));
+}

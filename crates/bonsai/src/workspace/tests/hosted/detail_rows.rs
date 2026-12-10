@@ -373,3 +373,62 @@ fn a_comment_box_is_held_by_the_part_of_the_file_it_is_under(cx: &mut TestAppCon
     draw(cx);
     assert_eq!(held(cx), Vec::<usize>::new());
 }
+
+#[gpui_kit::test]
+fn the_row_a_key_selects_scrolls_into_view(cx: &mut TestAppContext) {
+    use crate::list_keys::ListMove;
+    let all: Vec<String> = (1..=60)
+        .rev()
+        .map(|n| pull(n, &format!("branch-{n}"), "ada/engine", false))
+        .collect();
+    let host = host();
+    host.set("/repos/ada/engine/pulls?", format!("[{}]", all.join(",")));
+    let (view, cx, _dir, _) = open_list(cx, "https://github.com/ada/engine.git", false, &host);
+    draw(cx);
+    // Row `row` is #(60 - row). Down through the list: each row selected
+    // shows, so the list scrolls once the selection passes its bottom.
+    for row in 1..=40_usize {
+        view.update(cx, |view, cx| {
+            view.move_selection(ListMove::Down, false, cx);
+        });
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected_number()),
+            Some(60 - row as u64)
+        );
+        assert!(
+            view.read_with(cx, |view, _| view.list_shows(row)),
+            "row {row} is out of view"
+        );
+    }
+    assert!(view.read_with(cx, |view, _| view.list_scroll().0) > 0);
+    // And back up, and to both ends.
+    for row in (30..40).rev() {
+        view.update(cx, |view, cx| {
+            view.move_selection(ListMove::Up, false, cx);
+        });
+        draw(cx);
+        assert!(
+            view.read_with(cx, |view, _| view.list_shows(row)),
+            "row {row} is out of view"
+        );
+    }
+    view.update(cx, |view, cx| {
+        view.move_selection(ListMove::Last, false, cx);
+    });
+    draw(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected_number()),
+        Some(1)
+    );
+    assert!(view.read_with(cx, |view, _| view.list_shows(59)));
+    view.update(cx, |view, cx| {
+        view.move_selection(ListMove::First, false, cx);
+    });
+    draw(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected_number()),
+        Some(60)
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.list_scroll().0), 0);
+}

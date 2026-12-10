@@ -580,6 +580,8 @@ pub struct HostedView {
     item_rows: rows::Rows<()>,
     /// The selected item whose row the list last scrolled into view.
     revealed: std::cell::Cell<Option<u64>>,
+    /// The keyboard in the list: see [`crate::list_keys`].
+    list_keys: crate::list_keys::ListKeys,
     /// The rows of the detail pane, for the item and section it shows.
     detail_list: rows::Rows<(u64, DetailSection)>,
     /// Comments on the lines picked, from a right click on them.
@@ -916,6 +918,7 @@ impl HostedView {
             picking_lines: false,
             item_rows: rows::Rows::new(),
             revealed: std::cell::Cell::new(None),
+            list_keys: crate::list_keys::ListKeys::default(),
             detail_list: rows::Rows::new(),
             line_menu,
             reply_thread: None,

@@ -189,6 +189,7 @@ pub(crate) fn not_updated(
     let c = &UiTheme::read(cx).colors;
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .flex()
         .items_start()
         .gap(px(6.))

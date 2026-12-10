@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use crate::list_keys::{ListKeys, ListMove};
 use bonsai_git::{Head, Repository};
 use bonsai_providers::{
     AnnotationLevel, BITBUCKET_CUSTOM, Check, CheckState, CiAnnotation, CiArtifact, CiRun,
@@ -160,6 +161,8 @@ pub struct RunsView {
     runs: Vec<CiRun>,
     status: Status,
     selected: Option<u64>,
+    /// The keyboard in the list of runs.
+    list_keys: ListKeys,
     /// The selected run's jobs, by its id.
     jobs: Option<(u64, Result<Vec<Check>, SharedString>)>,
     /// Shows only the current branch's runs.
@@ -278,6 +281,7 @@ impl RunsView {
             runs: Vec::new(),
             status: Status::Loading,
             selected: None,
+            list_keys: ListKeys::default(),
             jobs: None,
             only_branch: false,
             active: false,
@@ -855,10 +859,56 @@ impl RunsView {
         }));
     }
 
+    /// Moves the selection through the runs as a key in the list asks,
+    /// and scrolls its row into view. While the key is `held` the runs
+    /// passed aren't read from the host: only the one it rests on.
+    pub(crate) fn move_selection(&mut self, to: ListMove, held: bool, cx: &mut Context<Self>) {
+        let current = self
+            .selected
+            .and_then(|id| self.runs.iter().position(|run| run.id == id));
+        let Some(at) = to.from(current, self.runs.len()) else {
+            return;
+        };
+        let id = self.runs[at].id;
+        self.list_keys.reveal(at);
+        if !held {
+            self.select(id, cx);
+        } else if self.selected != Some(id) {
+            self.selected = Some(id);
+            self.notice = None;
+            self.approval_comment = None;
+            self.list_keys.settle(cx, |this, cx| {
+                this.list_keys.settled();
+                this.load_jobs(cx);
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
+    /// How far the list of runs is scrolled down.
+    #[cfg(test)]
+    pub(crate) fn list_scrolled(&self) -> f32 {
+        self.list_keys.scrolled()
+    }
+
+    /// Whether the keyboard is on the list.
+    pub(crate) fn list_focused(&self, window: &Window) -> bool {
+        self.list_keys.is_focused(window)
+    }
+
+    /// Gives the list of runs the keyboard, so the arrow keys move
+    /// through it.
+    pub fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_keys.focus(window, cx);
+    }
+
     pub fn select(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.selected == Some(id) {
+        // One a held key stopped on still waits to be read.
+        if self.selected == Some(id) && !self.list_keys.settling() {
             return;
         }
+        self.list_keys.settled();
         self.selected = Some(id);
         self.notice = None;
         // A comment written for another run's deployment isn't this one's.
@@ -2395,13 +2445,15 @@ impl Render for RunsView {
                 cx,
             ),
             _ => {
-                let mut list = div()
-                    .id("runs.list")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .py(px(4.));
+                let mut list = self.list_keys.scrolls(
+                    div()
+                        .id("runs.list")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .py(px(4.)),
+                );
                 for run in &self.runs {
                     let id = run.id;
                     let is_selected = self.selected == Some(id);
@@ -2592,7 +2644,12 @@ impl Render for RunsView {
                     .filter(|_| self.status == Status::Ready && !self.runs.is_empty()),
                 |this, why| this.child(crate::hosted::not_updated("runs.stale", &why, cx)),
             )
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                // The list's pane takes the keyboard: see `list_keys`.
+                self.list_keys
+                    .pane(div().flex_1().min_h_0(), cx, Self::move_selection)
+                    .child(body),
+            )
             .child(self.render_inputs(window, cx))
     }
 }

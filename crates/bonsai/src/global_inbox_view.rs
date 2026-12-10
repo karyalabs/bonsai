@@ -5,6 +5,7 @@
 
 use std::{collections::HashMap, path::PathBuf};
 
+use crate::list_keys::{ListKeys, ListMove};
 use bonsai_providers::{Notification, NotificationSubject};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -43,6 +44,8 @@ pub enum GlobalInboxEvent {
 pub struct GlobalInboxView {
     inbox: Entity<GlobalInbox>,
     selected: Option<ItemId>,
+    /// The keyboard in the list.
+    list_keys: ListKeys,
     /// Local clones by `host/path`.
     local: HashMap<String, PathBuf>,
     /// The paths `local` was read from.
@@ -67,6 +70,7 @@ impl GlobalInboxView {
         let mut this = Self {
             inbox,
             selected: None,
+            list_keys: ListKeys::default(),
             local: HashMap::new(),
             scanned: Vec::new(),
             notice: None,
@@ -129,6 +133,48 @@ impl GlobalInboxView {
 
     fn selected(&self) -> Option<&ItemId> {
         self.selected.as_ref()
+    }
+
+    /// Moves the selection through the notifications of every
+    /// repository as a key in the list asks, and scrolls its row into
+    /// view.
+    pub(crate) fn move_selection(&mut self, to: ListMove, _held: bool, cx: &mut Context<Self>) {
+        let inbox = self.inbox.read(cx);
+        // The list's children: what couldn't be read, then each
+        // repository's heading and its notifications.
+        let mut child = inbox.errors().len();
+        let mut rows: Vec<(usize, ItemId)> = Vec::new();
+        for group in inbox.groups() {
+            child += 1;
+            for notification in &group.notifications {
+                rows.push((child, (group.account.clone(), notification.id.clone())));
+                child += 1;
+            }
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|selected| rows.iter().position(|(_, item)| item == selected));
+        let Some((child, item)) = to
+            .from(current, rows.len())
+            .and_then(|at| rows.into_iter().nth(at))
+        else {
+            return;
+        };
+        // The first row's heading shows with it.
+        self.list_keys
+            .reveal(if to == ListMove::First { 0 } else { child });
+        self.select(item, cx);
+    }
+
+    /// Whether the keyboard is on the list.
+    pub(crate) fn list_focused(&self, window: &Window) -> bool {
+        self.list_keys.is_focused(window)
+    }
+
+    /// Gives the list the keyboard, so the arrow keys move through it.
+    pub fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_keys.focus(window, cx);
     }
 
     pub fn select(&mut self, item: ItemId, cx: &mut Context<Self>) {
@@ -465,6 +511,10 @@ impl GlobalInboxView {
             .flex_col()
             .py(px(4.))
             .when(!compact, |this| this.size_full().overflow_y_scroll());
+        // On Welcome the rows aren't selected: nothing for keys to move.
+        if !compact {
+            list = self.list_keys.scrolls(list);
+        }
         for error in &errors {
             list = list.child(
                 div()
@@ -645,7 +695,11 @@ impl GlobalInboxView {
 impl Render for GlobalInboxView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.compact {
-            return div().size_full().child(self.render_list(cx));
+            // The list's pane takes the keyboard: see `list_keys`.
+            return self
+                .list_keys
+                .pane(div().size_full(), cx, Self::move_selection)
+                .child(self.render_list(cx));
         }
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;

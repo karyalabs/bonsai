@@ -1253,6 +1253,7 @@ mod hosted {
 
     mod detail_rows;
     mod flows;
+    mod list_keys;
     mod open_requests;
     mod open_screens;
     mod polls;

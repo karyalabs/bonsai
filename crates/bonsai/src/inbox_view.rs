@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::list_keys::{ListKeys, ListMove};
 use bonsai_providers::{Notification, NotificationSubject};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -69,9 +70,19 @@ pub struct InboxView {
     status: Status,
     /// The selected notification, by its id.
     selected: Option<String>,
+    /// The keyboard in the list of notifications.
+    list_keys: ListKeys,
     /// Ids being marked read.
     marking: Vec<String>,
+    /// The notifications marked read here, by id and when each was last
+    /// updated: they stay off the list while the host still lists them
+    /// unchanged, as a read asked before they were marked does, or a host
+    /// slow to catch up.
+    dismissed: std::collections::HashSet<(String, String)>,
     notice: Option<(bool, SharedString)>,
+    /// Why the notifications shown couldn't be read again, when they
+    /// couldn't: they stay, as they were last read.
+    stale: Option<SharedString>,
     /// When the list was last read, to read it again when stale.
     read_at: Option<Instant>,
     /// Which account read the list, and for which repository (`host/user`
@@ -106,6 +117,9 @@ impl InboxView {
             notifications: Vec::new(),
             status: Status::Loading,
             selected: None,
+            list_keys: ListKeys::default(),
+            dismissed: std::collections::HashSet::new(),
+            stale: None,
             marking: Vec::new(),
             notice: None,
             read_at: None,
@@ -214,6 +228,8 @@ impl InboxView {
         let reading = same && self.task.is_some();
         let read = same
             && self.status == Status::Ready
+            // One that couldn't be read again is, as it shows.
+            && self.stale.is_none()
             && self
                 .read_at
                 .is_some_and(|at| now.saturating_duration_since(at) < SHOWN_STALE);
@@ -249,6 +265,13 @@ impl InboxView {
         self.notifications.iter().find(|n| n.id == id)
     }
 
+    /// Why the notifications shown couldn't be read again, when they
+    /// couldn't.
+    #[must_use]
+    pub fn stale(&self) -> Option<&str> {
+        self.stale.as_deref()
+    }
+
     #[must_use]
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_ref().map(|(_, text)| text.as_ref())
@@ -279,6 +302,8 @@ impl InboxView {
             // Another account's, or another repository's, list isn't shown
             // while this one is read.
             self.notifications.clear();
+            self.dismissed.clear();
+            self.stale = None;
             self.selected = None;
             self.read_for = read_for;
         }
@@ -306,18 +331,46 @@ impl InboxView {
                 this.task = None;
                 match result {
                     Ok(notifications) => {
-                        this.notifications = match &local {
+                        let mut notifications = match &local {
                             Some((account, path)) => {
                                 InboxReads::load(path).unread(account, notifications)
                             }
                             None => notifications,
                         };
+                        // Ones marked read here stay off the list while
+                        // the host still lists them unchanged, and are
+                        // forgotten once it doesn't.
+                        let mut still = std::collections::HashSet::new();
+                        notifications.retain(|n| {
+                            let key = (n.id.clone(), n.updated_at.clone());
+                            if this.dismissed.contains(&key) {
+                                still.insert(key);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        this.dismissed = still;
+                        this.notifications = notifications;
+                        this.stale = None;
                         this.status = Status::Ready;
                         if this.selected().is_none() {
                             this.selected = this.notifications.first().map(|n| n.id.clone());
                         }
                     }
-                    Err(error) => this.status = Status::Failed(error.to_string().into()),
+                    Err(error) => {
+                        let why: SharedString = error.to_string().into();
+                        // The notifications shown stay when reading them
+                        // again fails, and say they weren't updated.
+                        // (Before, the list gave way to the error until a
+                        // read worked: after any fetch, with the host in
+                        // trouble for a moment.)
+                        if this.status == Status::Ready && !this.notifications.is_empty() {
+                            this.stale = Some(why);
+                        } else {
+                            this.status = Status::Failed(why);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -347,6 +400,41 @@ impl InboxView {
         if self.status != status {
             self.status = status;
             cx.notify();
+        }
+    }
+
+    /// Moves the selection through the notifications as a key in the
+    /// list asks, and scrolls its row into view.
+    pub(crate) fn move_selection(&mut self, to: ListMove, _held: bool, cx: &mut Context<Self>) {
+        let current = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.notifications.iter().position(|n| n.id == id));
+        let Some(at) = to.from(current, self.notifications.len()) else {
+            return;
+        };
+        let id = self.notifications[at].id.clone();
+        self.list_keys.reveal(at);
+        self.select(&id, cx);
+    }
+
+    /// Whether the keyboard is on the list.
+    pub(crate) fn list_focused(&self, window: &Window, cx: &App) -> bool {
+        self.list_keys.is_focused(window)
+            || self
+                .everywhere()
+                .is_some_and(|view| view.read(cx).list_focused(window))
+    }
+
+    /// Gives the list of notifications the keyboard, so the arrow keys
+    /// move through it.
+    pub fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scope() == InboxScope::Everywhere
+            && let Some(everywhere) = self.everywhere().cloned()
+        {
+            everywhere.update(cx, |view, cx| view.focus_list(window, cx));
+        } else {
+            self.list_keys.focus(window, cx);
         }
     }
 
@@ -421,7 +509,14 @@ impl InboxView {
             .selected
             .as_deref()
             .and_then(|id| self.notifications.iter().position(|n| n.id == id));
-        self.notifications.retain(|n| !done.contains(&n.id));
+        let dismissed = &mut self.dismissed;
+        self.notifications.retain(|n| {
+            let gone = done.contains(&n.id);
+            if gone {
+                dismissed.insert((n.id.clone(), n.updated_at.clone()));
+            }
+            !gone
+        });
         if self.selected().is_none() {
             // The next one down, so reading the inbox moves forward.
             self.selected = index
@@ -704,13 +799,16 @@ impl Render for InboxView {
                 cx,
             ),
             _ => {
-                let mut list = div()
-                    .id("inbox.list")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .py(px(4.));
+                let mut list = self.list_keys.scrolls(
+                    div()
+                        .id("inbox.list")
+                        .debug_selector(|| "inbox.list".into())
+                        .size_full()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .py(px(4.)),
+                );
                 for (index, notification) in self.notifications.iter().enumerate() {
                     let id = notification.id.clone();
                     let is_selected = self.selected.as_deref() == Some(notification.id.as_str());
@@ -895,6 +993,20 @@ impl Render for InboxView {
                         .child(toggle),
                 )
             })
-            .child(div().flex_1().min_h_0().child(body))
+            // The notifications below are as they were last read.
+            .when_some(
+                self.stale.clone().filter(|_| {
+                    scope == InboxScope::Repository
+                        && self.status == Status::Ready
+                        && !self.notifications.is_empty()
+                }),
+                |this, why| this.child(crate::hosted::not_updated("inbox.stale", &why, cx)),
+            )
+            .child(
+                // The list's pane takes the keyboard: see `list_keys`.
+                self.list_keys
+                    .pane(div().flex_1().min_h_0(), cx, Self::move_selection)
+                    .child(body),
+            )
     }
 }
