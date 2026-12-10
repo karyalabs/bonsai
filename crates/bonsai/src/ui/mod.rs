@@ -124,8 +124,9 @@ mod code_text_tests {
     /// box the resolved text is typed in), a CI job's log, a file's
     /// preview and the lines a search finds, a commit's word diff, a
     /// suggested change, a lost file's first lines, the lines Check finds
-    /// and a branch version's diff of diffs. Diffs set it on their frame
-    /// (`ui::diff`) and a pull request's on each line (`hosted::files`).
+    /// a branch version's diff of diffs and the path over a pull
+    /// request's file. Diffs set it on their frame (`ui::diff`) and a
+    /// pull request's on each line (`hosted::files`).
     #[test]
     fn every_code_view_draws_code_without_ligatures() {
         let views = [
@@ -139,6 +140,8 @@ mod code_text_tests {
                 include_str!("../hosted/line_comments.rs"),
                 1,
             ),
+            // The path over a pull request's file.
+            ("hosted/files.rs", include_str!("../hosted/files.rs"), 1),
             (
                 "workspace/lost_files.rs",
                 include_str!("../workspace/lost_files.rs"),

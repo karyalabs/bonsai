@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use crate::{
     review_progress::{HostMark, ReviewProgress},
-    ui::{checkbox::Checkbox, theme::UiTheme},
+    ui::{CodeText as _, checkbox::Checkbox, theme::UiTheme},
 };
 
 use super::{
@@ -810,7 +810,7 @@ impl HostedView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_family(theme.fonts.mono.clone())
+                        .code_font(&theme.fonts.mono)
                         .child(shown_path),
                 )
                 .when_some(this.file_owners(&file.path), |header, owners| {
