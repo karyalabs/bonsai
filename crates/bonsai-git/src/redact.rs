@@ -23,6 +23,44 @@ pub(crate) fn redact(text: &str) -> String {
     out
 }
 
+/// Leaves out the userinfo of any `scheme://user:secret@host` URL, for
+/// text people share.
+pub(crate) fn strip_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_end) = rest.find("://") {
+        let (head, tail) = rest.split_at(scheme_end + 3);
+        out.push_str(head);
+        let authority_end = tail
+            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"')
+            .unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        let scheme = head[..head.len() - 3]
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-')
+            .next()
+            .unwrap_or_default();
+        match authority.rfind('@') {
+            // Over HTTP the user name is often a token too.
+            Some(at)
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+            {
+                out.push_str(&authority[at + 1..]);
+            }
+            // An SSH user such as git@ is part of the address: keep it,
+            // without a password.
+            Some(at) => {
+                let user = &authority[..at];
+                out.push_str(user.split(':').next().unwrap_or_default());
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Headers whose values are safe to show in a trace.
 const SAFE_HEADERS: &[&str] = &[
     "host",
@@ -129,7 +167,31 @@ pub(crate) fn redact_trace(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{redact, strip_userinfo};
+
+    #[test]
+    fn leaves_credentials_out_of_shared_text() {
+        assert_eq!(
+            strip_userinfo("  https://ada:token@example.com/team/app.git feature"),
+            "  https://example.com/team/app.git feature"
+        );
+        assert_eq!(
+            strip_userinfo("git@example.com:team/app.git"),
+            "git@example.com:team/app.git"
+        );
+        assert_eq!(
+            strip_userinfo("ssh://git@example.com/team/app.git"),
+            "ssh://git@example.com/team/app.git"
+        );
+        assert_eq!(
+            strip_userinfo("ssh://ada:secret@example.com/app.git"),
+            "ssh://ada@example.com/app.git"
+        );
+        assert_eq!(
+            strip_userinfo("http://ghp_token@example.com/app.git"),
+            "http://example.com/app.git"
+        );
+    }
 
     #[test]
     fn hides_url_credentials() {

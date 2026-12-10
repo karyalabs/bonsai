@@ -287,6 +287,9 @@ pub struct Workspace {
     /// A line to add to the done notice of the named operation in the
     /// given tab's repository, filled in as it runs.
     note_after: Vec<(gpui_kit::EntityId, SharedString, NoteSlot)>,
+    /// Text to copy once the named operation in the given tab's
+    /// repository succeeds, filled in as it runs.
+    copy_after: Vec<(gpui_kit::EntityId, SharedString, NoteSlot)>,
     /// A tag a release was asked for, opened on the next render.
     release_requested: Option<String>,
     /// A release the Releases view asked to edit.
@@ -435,6 +438,7 @@ impl Workspace {
             purge_requested: None,
             open_after: Vec::new(),
             note_after: Vec::new(),
+            copy_after: Vec::new(),
             release_requested: None,
             release_edit_requested: None,
             release_handle: DialogHandle::new(false),
@@ -617,6 +621,14 @@ impl Workspace {
                             .retain(|(waiting, operation, _)| *waiting != id || operation != name);
                         this.note_after
                             .retain(|(waiting, operation, _)| *waiting != id || operation != name);
+                        // Only this run's: another may be queued.
+                        if let Some(index) = this
+                            .copy_after
+                            .iter()
+                            .position(|(waiting, operation, _)| *waiting == id && operation == name)
+                        {
+                            this.copy_after.remove(index);
+                        }
                         this.message = Some(error.clone());
                         this.message_details = Some(error.clone());
                     }
@@ -645,6 +657,23 @@ impl Workspace {
                                         .unwrap_or_else(|| Notice::new(past_tense(name)))
                                         .description(line)
                                         .timeout(std::time::Duration::from_secs(12)),
+                                );
+                            }
+                        }
+                        if let Some(index) = this
+                            .copy_after
+                            .iter()
+                            .position(|(waiting, operation, _)| *waiting == id && operation == name)
+                        {
+                            let (_, _, slot) = this.copy_after.remove(index);
+                            if let Some(text) = slot.lock().ok().and_then(|mut text| text.take()) {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                                notice = Some(
+                                    Notice::new("Copied the pull request summary")
+                                        .description(
+                                            "Paste it into an email to the maintainers: it says where to pull from, what changed and who wrote it.",
+                                        )
+                                        .timeout(std::time::Duration::from_secs(8)),
                                 );
                             }
                         }
@@ -905,6 +934,16 @@ impl Workspace {
                         RefsEvent::CheckConnection(remote) => {
                             this.sheet_request =
                                 Some(SheetRequest::Connection(Some(remote.clone())));
+                        }
+                        RefsEvent::RequestPull(branch) => {
+                            if let Some(model) = this
+                                .tabs
+                                .iter()
+                                .find(|tab| tab.refs == refs_entity)
+                                .map(|tab| tab.model.clone())
+                            {
+                                this.request_pull(&model, branch.clone(), cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -2325,6 +2364,55 @@ impl Workspace {
 
     /// Saves a copy of the history with everything in it replaced, for a
     /// bug report about Bonsai or Git that needs the history's shape.
+    /// Copies the `git request-pull` summary for the current branch.
+    fn on_request_pull(
+        &mut self,
+        _: &commands::RequestPull,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let Some(bonsai_git::Head::Branch { name, .. }) =
+            model.read(cx).snapshot().map(|snapshot| &snapshot.head)
+        else {
+            self.message = Some("Switch to a branch first.".into());
+            cx.notify();
+            return;
+        };
+        let branch = name.clone();
+        self.request_pull(&model, branch, cx);
+    }
+
+    /// Asks the remote for the summary of `branch` as pushed, then copies
+    /// it.
+    fn request_pull(
+        &mut self,
+        model: &Entity<RepositoryModel>,
+        branch: String,
+        cx: &mut Context<Self>,
+    ) {
+        let operation: SharedString = format!("Copy the pull request summary of {branch}").into();
+        let slot = NoteSlot::default();
+        let text = slot.clone();
+        self.copy_after
+            .push((model.entity_id(), operation.clone(), slot));
+        model.update(cx, |model, cx| {
+            model.run_network(
+                operation,
+                move |repository, _, cancel| {
+                    let summary = repository.request_pull(&branch, None, Some(cancel))?;
+                    if let Ok(mut slot) = text.lock() {
+                        *slot = Some(summary);
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+        });
+    }
+
     fn on_anonymized_copy(
         &mut self,
         _: &commands::AnonymizedCopy,
@@ -6631,6 +6719,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_save_bundle))
             .on_action(cx.listener(Self::on_save_bundle_since))
             .on_action(cx.listener(Self::on_anonymized_copy))
+            .on_action(cx.listener(Self::on_request_pull))
             .on_action(cx.listener(Self::on_fetch_bundle))
             .on_action(cx.listener(Self::on_split_folder))
             .on_action(cx.listener(Self::on_show_last_pull))

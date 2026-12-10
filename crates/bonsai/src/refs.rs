@@ -294,6 +294,8 @@ pub enum RefsEvent {
     CreatePullRequest { branch: String, title: String },
     /// Find out why this remote can't be reached.
     CheckConnection(String),
+    /// Copy the `git request-pull` summary for this pushed branch.
+    RequestPull(String),
 }
 
 /// Something to switch to.
@@ -3724,6 +3726,16 @@ impl RefsPanel {
                                 cx,
                             );
                         }
+                    })),
+            );
+        }
+        if !snapshot.remotes.is_empty() {
+            items.push(
+                MenuItem::new("refs.request-pull", "Copy Pull Request Summary")
+                    .icon(LucideIcon::Mail)
+                    .on_click(with(&this, {
+                        let name = name.clone();
+                        move |_, _, cx| cx.emit(RefsEvent::RequestPull(name.clone()))
                     })),
             );
         }
