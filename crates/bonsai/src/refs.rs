@@ -1951,6 +1951,41 @@ impl RefsPanel {
         });
     }
 
+    /// Merges `remote`'s commit notes into yours.
+    pub fn get_notes(&mut self, remote: String, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("Get notes from {remote}"),
+                move |repository, progress, cancel| match repository.get_notes(
+                    &remote,
+                    Some(progress),
+                    Some(cancel),
+                )? {
+                    bonsai_git::NotesGot::NoneThere => Err(bonsai_git::Error::Refused(format!(
+                        "{remote} has no commit notes yet."
+                    ))),
+                    _ => Ok(()),
+                },
+                cx,
+            );
+        });
+    }
+
+    /// Sends your commit notes to `remote`, with its own merged in first.
+    pub fn send_notes(&mut self, remote: String, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("Send notes to {remote}"),
+                move |repository, progress, cancel| {
+                    repository
+                        .send_notes(&remote, Some(progress), Some(cancel))
+                        .map(|_| ())
+                },
+                cx,
+            );
+        });
+    }
+
     /// Deletes the stashes sent to `remote`; each computer keeps its own.
     pub fn remove_sent_stashes(&mut self, remote: String, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
@@ -3732,6 +3767,20 @@ impl RefsPanel {
                     remote: name.clone(),
                 },
             )),
+            MenuItem::new("refs.remote.get-notes", format!("Get Notes from {name}"))
+                .icon(LucideIcon::StickyNote)
+                .description("Commit notes, merged into yours")
+                .on_click(with(&this, {
+                    let name = name.clone();
+                    move |view, _, cx| view.get_notes(name.clone(), cx)
+                })),
+            MenuItem::new("refs.remote.send-notes", format!("Send Notes to {name}"))
+                .icon(LucideIcon::StickyNote)
+                .description("Your commit notes, after getting theirs")
+                .on_click(with(&this, {
+                    let name = name.clone();
+                    move |view, _, cx| view.send_notes(name.clone(), cx)
+                })),
             MenuItem::separator(),
             MenuItem::new("refs.remote.edit-url", "Edit URLs…")
                 .icon(LucideIcon::Link)

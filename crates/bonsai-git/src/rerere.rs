@@ -18,7 +18,7 @@ fn with_path(args: &[&str], path: &Path) -> Vec<OsString> {
 impl Repository {
     /// Where Git keeps something under its directory, shared between
     /// worktrees where Git shares it (`git rev-parse --git-path`).
-    fn git_path(&self, name: &str) -> Result<PathBuf> {
+    pub(crate) fn git_path(&self, name: &str) -> Result<PathBuf> {
         let output = self.git().run(
             &self
                 .git()
