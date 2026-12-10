@@ -16,6 +16,7 @@ mod file_picker;
 mod git_flow;
 mod lost_files;
 mod new_repo;
+mod only_here;
 mod optimize;
 mod palette;
 mod remove_ignored;
@@ -40,6 +41,7 @@ use gpui_kit::{
 };
 pub use lost_files::{LostFilesDialog, LostFilesEvent, matches_lost_filter, suggested_name};
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
+pub use only_here::{OnlyHereDialog, OnlyHereEvent, RepositoryCheck};
 pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
 pub use remove_ignored::{RemoveIgnoredDialog, RemoveIgnoredEvent};
 pub use restore_deleted::{RestoreDeletedDialog, RestoreDeletedEvent, matches_filter};
@@ -254,6 +256,8 @@ pub struct Workspace {
     restore_deleted_handle: DialogHandle,
     restore_deleted: Option<(Entity<RestoreDeletedDialog>, Subscription)>,
     lost_files_handle: DialogHandle,
+    only_here_handle: DialogHandle,
+    only_here: Option<(Entity<OnlyHereDialog>, Subscription)>,
     lost_files: Option<(Entity<LostFilesDialog>, Subscription)>,
     branch_versions_handle: DialogHandle,
     branch_versions: Option<(Entity<BranchVersionsDialog>, Subscription)>,
@@ -419,6 +423,8 @@ impl Workspace {
             restore_deleted_handle: DialogHandle::new(false),
             restore_deleted: None,
             lost_files_handle: DialogHandle::new(false),
+            only_here_handle: DialogHandle::new(false),
+            only_here: None,
             lost_files: None,
             branch_versions_handle: DialogHandle::new(false),
             branch_versions: None,
@@ -2443,6 +2449,86 @@ impl Workspace {
         .on_cancel(move |_, _, cx| {
             let _ = this.update(cx, |workspace, cx| {
                 workspace.lost_files = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Opens What's Only on This Mac, over every open, pinned and recent
+    /// repository.
+    pub fn show_only_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(git) = self.git.clone() else {
+            self.message = Some("Bonsai can't find Git, so it can't check repositories.".into());
+            cx.notify();
+            return;
+        };
+        let paths: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.model.read(cx).repository().root().to_path_buf())
+            .chain(self.session.pinned.iter().cloned())
+            .chain(self.session.unpinned_recents().cloned())
+            .collect();
+        let dialog = cx.new(|cx| OnlyHereDialog::new(git, paths, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &OnlyHereEvent, window, cx| match event {
+                OnlyHereEvent::Done => {
+                    this.only_here_handle.close(window, cx);
+                    this.only_here = None;
+                    cx.notify();
+                }
+                OnlyHereEvent::Open(path) => {
+                    this.only_here_handle.close(window, cx);
+                    this.only_here = None;
+                    this.open_paths(std::slice::from_ref(path), cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.only_here = Some((dialog, events));
+        self.only_here_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn only_here_dialog(&self) -> Option<&Entity<OnlyHereDialog>> {
+        self.only_here.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_only_here(
+        &mut self,
+        _: &commands::OnlyHere,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_only_here(window, cx);
+    }
+
+    fn render_only_here(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.only-here.popup", "What's Only on This Mac", cx)
+            .max_w(px(620.))
+            .when_some(
+                self.only_here.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.only-here",
+            &self.only_here_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.only_here = None;
                 cx.notify();
             });
             true
@@ -7060,6 +7146,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_remove_ignored))
             .on_action(cx.listener(Self::on_restore_deleted))
             .on_action(cx.listener(Self::on_lost_files))
+            .on_action(cx.listener(Self::on_only_here))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
             .on_action(cx.listener(Self::on_check))
@@ -7145,6 +7232,7 @@ impl Render for Workspace {
             .child(self.render_remove_ignored(window, cx))
             .child(self.render_restore_deleted(window, cx))
             .child(self.render_lost_files(window, cx))
+            .child(self.render_only_here(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))
             .child(self.render_check(window, cx))

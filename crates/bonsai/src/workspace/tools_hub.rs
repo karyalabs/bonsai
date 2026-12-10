@@ -279,6 +279,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
         "Collaborate",
         "Work with GitHub, GitLab, Bitbucket, Gitea and Azure DevOps.",
         &[
+            tool(
+                "app.only-here",
+                "What's Only on This Mac",
+                "Commits, stashes and changes in your repositories that no remote has yet.",
+                LucideIcon::Laptop,
+            ),
             hosted(
                 "repository.create-pull-request",
                 "New Pull Request",
