@@ -3,7 +3,9 @@
 //! Repository settings).
 
 use bonsai_git::{LfsLock, RepoSettings, RepoSettingsEdit, SigningChoice, SparseCheckout};
-use gpui_icons::LucideIcon;
+use std::collections::{HashMap, HashSet};
+
+use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
@@ -66,11 +68,16 @@ pub struct RepoSettingsSheet {
     lfs_locks: LfsLocks,
     /// The working tree's sparse checkout, as last applied.
     sparse: SparseCheckout,
-    /// The folders a sparse checkout can choose: the top-level ones, then
-    /// any deeper ones already chosen.
+    /// The folders a sparse checkout can choose: the top-level ones.
     sparse_choices: Vec<String>,
+    /// The folders inside each folder read so far, by its path.
+    sparse_children: HashMap<String, Vec<String>>,
+    /// Folders shown open, with their subfolders listed.
+    sparse_open: HashSet<String>,
     /// The folders picked to check out, applied with Apply.
     sparse_chosen: Vec<String>,
+    /// Whether Apply turns the sparse index on.
+    sparse_index_chosen: bool,
     error: Option<SharedString>,
     /// Until the repository has been read, Save would write empty fields.
     loading: bool,
@@ -93,16 +100,26 @@ struct Loaded {
     lfs_not_stored: Vec<std::path::PathBuf>,
     sparse: SparseCheckout,
     sparse_choices: Vec<String>,
+    /// The subfolders along the way to each chosen nested folder, so they
+    /// can be shown open.
+    sparse_children: HashMap<String, Vec<String>>,
     remembered: usize,
 }
 
 impl Loaded {
     fn read(repository: &bonsai_git::Repository) -> Self {
         let sparse = repository.sparse_checkout().unwrap_or_default();
-        let mut sparse_choices = repository.top_level_folders().unwrap_or_default();
-        for folder in &sparse.folders {
-            if !sparse_choices.contains(folder) {
-                sparse_choices.push(folder.clone());
+        let sparse_choices = repository.top_level_folders().unwrap_or_default();
+        let mut sparse_children = HashMap::new();
+        if sparse.cone {
+            for folder in &sparse.folders {
+                for parent in ancestors(folder) {
+                    if !sparse_children.contains_key(&parent)
+                        && let Ok(children) = repository.subfolders(&parent)
+                    {
+                        sparse_children.insert(parent, children);
+                    }
+                }
             }
         }
         let lfs_version = repository.lfs_version();
@@ -121,6 +138,7 @@ impl Loaded {
             lfs_not_stored,
             sparse,
             sparse_choices,
+            sparse_children,
             remembered: repository.remembered_resolution_count().unwrap_or(0),
         }
     }
@@ -161,7 +179,10 @@ impl RepoSettingsSheet {
             lfs_not_stored: Vec::new(),
             sparse: SparseCheckout::default(),
             sparse_choices: Vec::new(),
+            sparse_children: HashMap::new(),
+            sparse_open: HashSet::new(),
             sparse_chosen: Vec::new(),
+            sparse_index_chosen: false,
             error: None,
             lfs_locks: LfsLocks::Unused,
             loading: true,
@@ -227,6 +248,10 @@ impl RepoSettingsSheet {
         } else {
             loaded.sparse_choices.clone()
         };
+        self.sparse_index_chosen = loaded.sparse.sparse_index;
+        // Open the way to every chosen nested folder.
+        self.sparse_open = loaded.sparse_children.keys().cloned().collect();
+        self.sparse_children = loaded.sparse_children;
         self.sparse = loaded.sparse;
         self.sparse_choices = loaded.sparse_choices;
         self.loading = false;
@@ -293,45 +318,151 @@ impl RepoSettingsSheet {
         &self.sparse_chosen
     }
 
+    /// Whether `folder` is checked out: chosen, or inside a chosen folder.
+    #[must_use]
+    pub fn sparse_checked(&self, folder: &str) -> bool {
+        self.sparse_chosen
+            .iter()
+            .any(|chosen| chosen == folder || is_inside(folder, chosen))
+    }
+
+    /// Whether only some of what's inside `folder` is checked out.
+    #[must_use]
+    pub fn sparse_partly(&self, folder: &str) -> bool {
+        !self.sparse_checked(folder)
+            && self
+                .sparse_chosen
+                .iter()
+                .any(|chosen| is_inside(chosen, folder))
+    }
+
     /// Picks a folder to check out, or leaves it out; Apply makes it so.
+    /// Leaving out a folder inside a chosen one keeps its siblings.
     pub fn choose_sparse_folder(&mut self, folder: &str, chosen: bool, cx: &mut Context<Self>) {
-        self.sparse_chosen.retain(|f| f != folder);
         if chosen {
-            self.sparse_chosen.push(folder.to_owned());
-            // Keep the list's order.
-            let order = &self.sparse_choices;
             self.sparse_chosen
-                .sort_by_key(|f| order.iter().position(|o| o == f).unwrap_or(usize::MAX));
+                .retain(|f| f != folder && !is_inside(f, folder));
+            self.sparse_chosen.push(folder.to_owned());
+            // Every folder inside a parent on again: that's the parent.
+            let mut level = folder.to_owned();
+            while let Some((parent, _)) = level.rsplit_once('/') {
+                let Some(children) = self.sparse_children.get(parent) else {
+                    break;
+                };
+                if !children
+                    .iter()
+                    .all(|child| self.sparse_chosen.contains(child))
+                {
+                    break;
+                }
+                self.sparse_chosen.retain(|f| !is_inside(f, parent));
+                self.sparse_chosen.push(parent.to_owned());
+                level = parent.to_owned();
+            }
+        } else if let Some(outer) = self
+            .sparse_chosen
+            .iter()
+            .find(|f| is_inside(folder, f))
+            .cloned()
+        {
+            // Swap the chosen folder for everything inside it on the way
+            // down, except `folder`.
+            self.sparse_chosen.retain(|f| *f != outer);
+            let mut level = outer;
+            while level != folder {
+                let Some(children) = self.sparse_children.get(&level) else {
+                    break;
+                };
+                let mut next = None;
+                for child in children {
+                    if child == folder || is_inside(folder, child) {
+                        next = Some(child.clone());
+                    } else {
+                        self.sparse_chosen.push(child.clone());
+                    }
+                }
+                let Some(next) = next else { break };
+                level = next;
+            }
+        } else {
+            self.sparse_chosen
+                .retain(|f| f != folder && !is_inside(f, folder));
         }
+        self.sparse_chosen.sort();
+        cx.notify();
+    }
+
+    /// Shows or hides the folders inside `folder`, reading them the first
+    /// time.
+    pub fn toggle_sparse_folder(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if !self.sparse_open.remove(folder) {
+            self.sparse_open.insert(folder.to_owned());
+            if !self.sparse_children.contains_key(folder) {
+                let repository = self.model.read(cx).repository().clone();
+                let path = folder.to_owned();
+                let read = cx.background_spawn(async move { repository.subfolders(&path) });
+                let folder = folder.to_owned();
+                cx.spawn(async move |this, cx| {
+                    let children = read.await.unwrap_or_default();
+                    let _ = this.update(cx, |this, cx| {
+                        this.sparse_children.insert(folder, children);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn choose_sparse_index(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.sparse_index_chosen = on;
         cx.notify();
     }
 
     /// Whether Apply would change the working tree.
     #[must_use]
     pub fn sparse_changed(&self) -> bool {
+        let chosen: HashSet<String> = bonsai_git::without_nested(&self.sparse_chosen)
+            .into_iter()
+            .collect();
         if self.sparse.enabled {
-            self.sparse_chosen != self.sparse.folders
+            let current: HashSet<String> = self.sparse.folders.iter().cloned().collect();
+            chosen != current || self.sparse_index_chosen != self.sparse.sparse_index
         } else {
-            self.sparse_chosen.len() != self.sparse_choices.len()
+            let everything: HashSet<String> = self.sparse_choices.iter().cloned().collect();
+            chosen != everything
         }
     }
 
     /// Checks out only the chosen folders, right away.
     pub fn apply_sparse(&mut self, cx: &mut Context<Self>) {
-        let folders = self.sparse_chosen.clone();
+        let folders = bonsai_git::without_nested(&self.sparse_chosen);
+        let sparse_index = self.sparse_index_chosen;
+        let name = if self.sparse.enabled && folders == self.sparse.folders {
+            if sparse_index {
+                "Turn on the sparse index".to_owned()
+            } else {
+                "Turn off the sparse index".to_owned()
+            }
+        } else {
+            match folders.len() {
+                0 => "Check out only top-level files".to_owned(),
+                1 => format!("Check out only {}", folders[0]),
+                n => format!("Check out only {n} folders"),
+            }
+        };
         self.sparse = SparseCheckout {
             enabled: true,
             folders: folders.clone(),
+            cone: true,
+            sparse_index,
         };
-        let name = match folders.len() {
-            0 => "Check out only top-level files".to_owned(),
-            1 => format!("Check out only {}", folders[0]),
-            n => format!("Check out only {n} folders"),
-        };
+        self.sparse_chosen.clone_from(&folders);
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
-                move |repository| repository.set_sparse_folders(&folders),
+                move |repository| repository.set_sparse_folders(&folders, Some(sparse_index)),
                 cx,
             );
         });
@@ -340,8 +471,12 @@ impl RepoSettingsSheet {
 
     /// Checks every folder out again, right away.
     pub fn check_out_everything(&mut self, cx: &mut Context<Self>) {
-        self.sparse = SparseCheckout::default();
+        self.sparse = SparseCheckout {
+            cone: true,
+            ..SparseCheckout::default()
+        };
         self.sparse_chosen = self.sparse_choices.clone();
+        self.sparse_index_chosen = false;
         self.model.update(cx, |model, cx| {
             model.run(
                 "Check out every folder",
@@ -361,26 +496,155 @@ impl RepoSettingsSheet {
                 .text_xs()
                 .text_color(c.muted_foreground)
                 .child(if self.sparse.enabled {
-                    "Only the folders turned on are in the working tree. Files at the top of the repository always are, and history keeps everything."
+                    "Only the folders turned on are in the working tree. Files at the top of the repository always are, a folder's own files come along with any folder inside it, and history keeps everything."
                 } else {
                     "Every folder is checked out. In a large repository, turn off the folders you don't work in and Apply to leave them out of the working tree."
                 }),
         ];
-        for (index, folder) in self.sparse_choices.iter().enumerate() {
-            let chosen = self.sparse_chosen.contains(folder);
-            let name = folder.clone();
+        if self.sparse.enabled && !self.sparse.cone {
+            rows[0] = div()
+                .px(px(14.))
+                .py(px(10.))
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child("This sparse checkout uses patterns rather than folders, so Bonsai shows them as they are. To choose folders instead, check out everything first.");
+            for pattern in &self.sparse.folders {
+                rows.push(
+                    div()
+                        .px(px(14.))
+                        .py(px(6.))
+                        .text_sm()
+                        .font_family(theme.fonts.mono.clone())
+                        .child(pattern.clone()),
+                );
+            }
+            rows.push(
+                div().flex().justify_end().px(px(14.)).py(px(10.)).child(
+                    Button::new("repo-settings.sparse.everything")
+                        .label("Check Out Everything")
+                        .variant(ButtonVariant::Outline)
+                        .on_click(cx.listener(|sheet, _, _, cx| sheet.check_out_everything(cx))),
+                ),
+            );
+            return rows;
+        }
+        let mut shown = Vec::new();
+        let mut stack: Vec<(String, usize)> = self
+            .sparse_choices
+            .iter()
+            .rev()
+            .map(|folder| (folder.clone(), 0))
+            .collect();
+        while let Some((folder, depth)) = stack.pop() {
+            if self.sparse_open.contains(&folder)
+                && let Some(children) = self.sparse_children.get(&folder)
+            {
+                stack.extend(
+                    children
+                        .iter()
+                        .rev()
+                        .map(|child| (child.clone(), depth + 1)),
+                );
+            }
+            shown.push((folder, depth));
+        }
+        for (index, (folder, depth)) in shown.into_iter().enumerate() {
+            let checked = self.sparse_checked(&folder);
+            let caption = if checked {
+                "Checked out"
+            } else if self.sparse_partly(&folder) {
+                "Partly checked out"
+            } else {
+                "Left out"
+            };
+            let open = self.sparse_open.contains(&folder);
+            let empty = self.sparse_children.get(&folder).is_some_and(Vec::is_empty);
+            let label = folder.rsplit('/').next().unwrap_or(&folder).to_owned();
+            let (toggle, choose) = (folder.clone(), folder.clone());
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(
+                        8. + 18. * f32::from(u8::try_from(depth).unwrap_or(u8::MAX))
+                    ))
+                    .pr(px(14.))
+                    .py(px(8.))
+                    .child(
+                        div()
+                            .id(("repo-settings.sparse.open", index))
+                            .flex_none()
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .when(!empty, |this| {
+                                this.cursor_pointer()
+                                    .hover(|this| this.bg(c.accent))
+                                    .on_click(cx.listener(move |sheet, _, _, cx| {
+                                        sheet.toggle_sparse_folder(&toggle, cx);
+                                    }))
+                                    .child(
+                                        lucide(if open {
+                                            LucideIcon::ChevronDown
+                                        } else {
+                                            LucideIcon::ChevronRight
+                                        })
+                                        .size(px(12.))
+                                        .text_color(c.muted_foreground),
+                                    )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().text_sm().child(format!("{label}/")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child(caption),
+                            ),
+                    )
+                    .child(
+                        div().flex_none().child(
+                            Switch::new(("repo-settings.sparse", index))
+                                .checked(checked)
+                                .aria_label(format!("Check out {folder}"))
+                                .on_change(cx.listener(move |sheet, checked: &bool, _, cx| {
+                                    sheet.choose_sparse_folder(&choose, *checked, cx);
+                                })),
+                        ),
+                    ),
+            );
+        }
+        let supported =
+            self.model.read(cx).repository().git().version() >= bonsai_git::SPARSE_INDEX_SINCE;
+        // Only matters once something is left out.
+        if self.sparse.enabled || self.sparse_changed() {
             rows.push(SettingsSheet::row(
-                format!("{folder}/"),
-                if chosen { "Checked out" } else { "Left out" },
-                None,
-                Switch::new(("repo-settings.sparse", index))
-                    .checked(chosen)
-                    .aria_label(format!("Check out {folder}"))
-                    .on_change(cx.listener(move |sheet, checked: &bool, _, cx| {
-                        sheet.choose_sparse_folder(&name, *checked, cx);
-                    })),
-                theme,
-            ));
+            "Sparse index",
+            if supported {
+                "Makes status and commits faster when much is left out. Git apps that don't know it may not open the repository."
+            } else {
+                "Needs Git 2.32 or later."
+            },
+            None,
+            Switch::new("repo-settings.sparse.index")
+                .checked(self.sparse_index_chosen)
+                .disabled(!supported)
+                .aria_label("Sparse index")
+                .on_change(cx.listener(|sheet, on: &bool, _, cx| {
+                    sheet.choose_sparse_index(*on, cx);
+                })),
+            theme,
+        ));
         }
         let changed = self.sparse_changed();
         rows.push(
@@ -1198,6 +1462,19 @@ impl RepoSettingsSheet {
     }
 }
 
+/// Whether `path` is inside `folder` (not the folder itself).
+fn is_inside(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The folders `path` is inside, outermost first: `a/b/c` gives `a`, `a/b`.
+fn ancestors(path: &str) -> Vec<String> {
+    path.match_indices('/')
+        .map(|(at, _)| path[..at].to_owned())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use bonsai_git::{Git, Repository};
@@ -1331,6 +1608,84 @@ mod tests {
         cx.run_until_parked();
         assert!(!repository.sparse_checkout().unwrap().enabled);
         assert!(root.join("docs/guide.md").exists());
+    }
+
+    #[gpui_kit::test]
+    fn leaves_out_a_folder_inside_a_chosen_one(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None)
+            .unwrap()
+            .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .with_env("GIT_CONFIG_NOSYSTEM", "1");
+        let root = dir.path();
+        let repository = Repository::init(&git, root, Some("main")).unwrap();
+        for path in [
+            "README.md",
+            "app/main.rs",
+            "libs/core/lib.rs",
+            "libs/net/lib.rs",
+            "libs/net/tls/lib.rs",
+            "libs/ui/lib.rs",
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "x\n").unwrap();
+        }
+        for args in [&["add", "."][..], &["commit", "-q", "-m", "Start"]] {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let model = cx.new(|cx| RepositoryModel::new(repository.clone(), false, cx));
+        let (sheet, cx) =
+            cx.add_window_view(|window, cx| RepoSettingsSheet::new(model.clone(), window, cx));
+        cx.run_until_parked();
+        sheet.update(cx, |sheet, cx| sheet.toggle_sparse_folder("libs", cx));
+        cx.run_until_parked();
+        sheet.update(cx, |sheet, cx| sheet.toggle_sparse_folder("libs/net", cx));
+        cx.run_until_parked();
+        sheet.update(cx, |sheet, cx| {
+            sheet.choose_sparse_folder("libs/net/tls", false, cx);
+            assert_eq!(sheet.sparse_chosen(), ["app", "libs/core", "libs/ui"]);
+            assert!(sheet.sparse_partly("libs"));
+            // Cone mode can't keep a folder's own files without one of its
+            // folders, and tls was the only one.
+            assert!(!sheet.sparse_checked("libs/net"));
+            assert!(!sheet.sparse_partly("libs/net"));
+            assert!(!sheet.sparse_checked("libs/net/tls"));
+            sheet.choose_sparse_folder("libs/net/tls", true, cx);
+            assert_eq!(
+                sheet.sparse_chosen(),
+                ["app", "libs"],
+                "back to the whole folder"
+            );
+            assert!(!sheet.sparse_changed());
+            sheet.choose_sparse_folder("libs/net", false, cx);
+            sheet.choose_sparse_index(true, cx);
+            sheet.apply_sparse(cx);
+        });
+        cx.run_until_parked();
+        let sparse = repository.sparse_checkout().unwrap();
+        assert_eq!(sparse.folders, ["app", "libs/core", "libs/ui"]);
+        assert!(sparse.sparse_index);
+        assert!(!root.join("libs/net/lib.rs").exists());
+        assert!(root.join("libs/ui/lib.rs").exists());
+
+        // Opened again, the way to the chosen folders is open.
+        let (again, cx) =
+            cx.add_window_view(|window, cx| RepoSettingsSheet::new(model.clone(), window, cx));
+        cx.run_until_parked();
+        again.read_with(cx, |sheet, _| {
+            assert!(sheet.sparse_open.contains("libs"));
+            assert!(sheet.sparse_partly("libs"));
+            assert!(sheet.sparse_index_chosen);
+            assert!(!sheet.sparse_changed());
+        });
     }
 
     #[gpui_kit::test]

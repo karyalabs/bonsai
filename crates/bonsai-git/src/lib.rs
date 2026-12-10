@@ -166,7 +166,7 @@ pub use snapshot::{
     Branch, Change, ChangeKind, ConflictKind, EntryStatus, FileModes, Head, InProgress, Oid,
     PushTarget, Remote, RemoteBranch, Snapshot, Stash, Summary, Tag, Tracking,
 };
-pub use sparse::{SparseCheckout, parse_sparse_list};
+pub use sparse::{SPARSE_INDEX_SINCE, SparseCheckout, parse_sparse_list, without_nested};
 pub use stash::{StashContents, StashOptions, stash_diff, stash_prefix, stash_title};
 pub use submodules::{
     Submodule, SubmoduleCommit, SubmoduleMove, SubmoduleState, parse_submodule_patch,
