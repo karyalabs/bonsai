@@ -10,6 +10,7 @@
 //! repositories; everything else reads it from the full name.
 
 mod collaboration;
+mod diff;
 mod inbox;
 mod readiness;
 mod timeline;
@@ -28,7 +29,7 @@ use crate::{
     NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page, PendingApproval,
     Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery,
     Request, Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow,
-    attachment_markdown, commit_title, path_on_host, percent_encode, remote_url,
+    attachment_markdown, commit_title, count_lines, path_on_host, percent_encode, remote_url,
     types::{image_bytes, image_request},
 };
 
@@ -1392,11 +1393,21 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                     format!("{pull}/iterations/{last}/changes?$top=100&{VERSION}"),
                 )
                 .await?;
-            Ok(changes
+            let (mut files, sides): (Vec<ChangedFile>, Vec<diff::Sides>) = changes
                 .change_entries
                 .into_iter()
                 .filter_map(Change::into_changed_file)
-                .collect())
+                .unzip();
+            // The list has no hunks: they are made from each file's two
+            // blobs.
+            let hunks = self.file_hunks(token, full_name, sides).await?;
+            for (file, hunks) in files.iter_mut().zip(hunks) {
+                if let Some(hunks) = &hunks {
+                    (file.additions, file.deletions) = count_lines(hunks);
+                }
+                file.patch = hunks;
+            }
+            Ok(files)
         })
     }
 
@@ -2697,8 +2708,17 @@ struct IterationChanges {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ChangeItem {
     path: Option<String>,
+    /// The file's blob after the change.
+    object_id: Option<String>,
+    /// Its blob before, at the commit the two branches share.
+    original_object_id: Option<String>,
+    /// `blob` for a file; a folder or a submodule has no lines.
+    git_object_type: Option<String>,
+    #[serde(default)]
+    is_folder: bool,
 }
 
 #[derive(Deserialize)]
@@ -2711,8 +2731,10 @@ struct Change {
 }
 
 impl Change {
-    fn into_changed_file(self) -> Option<ChangedFile> {
-        let path = self.item?.path?.trim_start_matches('/').to_owned();
+    /// The file as it is listed, and the blobs its lines are made from.
+    fn into_changed_file(self) -> Option<(ChangedFile, diff::Sides)> {
+        let item = self.item?;
+        let path = item.path?.trim_start_matches('/').to_owned();
         // `changeType` can name several changes, such as "edit, rename".
         let kinds: Vec<&str> = self.kind.split(',').map(str::trim).collect();
         let change = if kinds.contains(&"add") {
@@ -2724,17 +2746,51 @@ impl Change {
         } else {
             FileChange::Modified
         };
-        Some(ChangedFile {
-            old_path: self
-                .original_path
-                .map(|p| p.trim_start_matches('/').to_owned())
-                .filter(|_| change == FileChange::Renamed),
-            path,
-            change,
-            additions: 0,
-            deletions: 0,
-            patch: None,
-        })
+        let is_file = !item.is_folder
+            && item
+                .git_object_type
+                .as_deref()
+                .is_none_or(|kind| kind.eq_ignore_ascii_case("blob"));
+        let id = |id: Option<String>| id.filter(|id| is_file && !id.is_empty());
+        let sides = match change {
+            FileChange::Added => diff::Sides {
+                old: None,
+                new: id(item.object_id),
+            },
+            // A deleted file's one blob is the one it had.
+            FileChange::Removed => diff::Sides {
+                old: id(item.original_object_id.or(item.object_id)),
+                new: None,
+            },
+            // Without the blob before there is nothing to tell the
+            // changed lines by.
+            FileChange::Modified | FileChange::Renamed => {
+                match (id(item.original_object_id), id(item.object_id)) {
+                    (Some(old), Some(new)) => diff::Sides {
+                        old: Some(old),
+                        new: Some(new),
+                    },
+                    _ => diff::Sides {
+                        old: None,
+                        new: None,
+                    },
+                }
+            }
+        };
+        Some((
+            ChangedFile {
+                old_path: self
+                    .original_path
+                    .map(|p| p.trim_start_matches('/').to_owned())
+                    .filter(|_| change == FileChange::Renamed),
+                path,
+                change,
+                additions: 0,
+                deletions: 0,
+                patch: None,
+            },
+            sides,
+        ))
     }
 }
 

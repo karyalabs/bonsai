@@ -366,34 +366,77 @@ fn opens_completes_and_abandons() {
     assert!(client.finished());
 }
 
+/// A blob's bytes, as `$format=octetStream` answers.
+fn blob(text: &str) -> bonsai_providers::Response {
+    bonsai_providers::Response {
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+        body: text.as_bytes().to_vec(),
+    }
+}
+
+fn blob_url(id: &str) -> String {
+    api(&format!("/blobs/{id}?$format=octetStream&api-version=7.1"))
+}
+
+/// The iterations of pull request 22, and what its latest changes.
+fn iterations_and_changes(changes: &str) -> Vec<(Method, String, bonsai_providers::Response)> {
+    vec![
+        (
+            Method::Get,
+            api("/pullRequests/22/iterations?api-version=7.1"),
+            json(
+                200,
+                r#"{"value":[{"id":1,"sourceRefCommit":{"commitId":"aaa"}},{"id":2,"sourceRefCommit":{"commitId":"bbb"},"commonRefCommit":{"commitId":"000"}}],"count":2}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            api("/pullRequests/22/iterations/2/changes?$top=100&api-version=7.1"),
+            json(200, changes),
+        ),
+    ]
+}
+
+fn recorded(script: &[(Method, String, bonsai_providers::Response)]) -> Recorded {
+    Recorded::new(
+        script
+            .iter()
+            .map(|(method, url, response)| (*method, url.as_str(), response.clone()))
+            .collect(),
+    )
+}
+
 #[test]
 fn reads_changed_files_and_commits() {
-    let client = Recorded::new(vec![
+    // The list of changes has no hunks: each file's lines are made from
+    // its blob before and its blob after.
+    let mut script = iterations_and_changes(
+        r#"{"changeEntries":[{"changeTrackingId":1,"changeId":1,"item":{"objectId":"e21e56d1","path":"/new_feature.cpp"},"changeType":"add"},{"changeTrackingId":2,"changeId":2,"item":{"objectId":"5ec0f71f","originalObjectId":"ff93e64a","path":"/src/b.rs"},"changeType":"edit, rename","originalPath":"/src/a.rs"},{"changeTrackingId":3,"changeId":3,"item":{"originalObjectId":"0a1b2c3d","path":"/old.txt"},"changeType":"delete"},{"changeTrackingId":4,"changeId":4,"item":{"objectId":"77777777","originalObjectId":"77777777","path":"/moved.txt"},"changeType":"rename","originalPath":"/here.txt"}]}"#,
+    );
+    script.extend([
         (
             Method::Get,
-            &api("/pullRequests/22/iterations?api-version=7.1"),
-            json(
-                200,
-                r#"{"value":[{"id":1,"sourceRefCommit":{"commitId":"aaa"}},{"id":2,"sourceRefCommit":{"commitId":"bbb"}}],"count":2}"#,
-            ),
+            blob_url("e21e56d1"),
+            blob("int main() {\n}\n"),
         ),
         (
             Method::Get,
-            &api("/pullRequests/22/iterations/2/changes?$top=100&api-version=7.1"),
-            json(
-                200,
-                r#"{"changeEntries":[{"changeTrackingId":1,"changeId":1,"item":{"objectId":"e21e56d1","path":"/new_feature.cpp"},"changeType":"add"},{"changeTrackingId":2,"changeId":2,"item":{"objectId":"5ec0f71f","originalObjectId":"ff93e64a","path":"/src/b.rs"},"changeType":"edit, rename","originalPath":"/src/a.rs"},{"changeTrackingId":3,"changeId":3,"item":{"path":"/old.txt"},"changeType":"delete"}]}"#,
-            ),
+            blob_url("ff93e64a"),
+            blob("one\ntwo\nthree\n"),
         ),
+        (Method::Get, blob_url("5ec0f71f"), blob("one\n2\nthree\n")),
+        (Method::Get, blob_url("0a1b2c3d"), blob("gone\n")),
         (
             Method::Get,
-            &api("/pullRequests/22/commits?$top=100&api-version=7.1"),
+            api("/pullRequests/22/commits?$top=100&api-version=7.1"),
             json(
                 200,
                 r#"{"value":[{"commitId":"bbb","author":{"name":"Normal Paulk","email":"paulk@fabrikam.com","date":"2026-11-02T10:00:00Z"},"comment":"Second\n\nbody"},{"commitId":"aaa","author":{"name":"Normal Paulk","date":"2026-11-01T10:00:00Z"},"comment":"First"}],"count":2}"#,
             ),
         ),
     ]);
+    let client = recorded(&script);
     let azure = AzureDevOps::new(&client, "dev.azure.com");
     let files = block_on(azure.changed_files("pat", FULL, 22)).unwrap();
     let summary: Vec<_> = files
@@ -406,8 +449,27 @@ fn reads_changed_files_and_commits() {
             ("new_feature.cpp", FileChange::Added, None),
             ("src/b.rs", FileChange::Renamed, Some("src/a.rs")),
             ("old.txt", FileChange::Removed, None),
+            ("moved.txt", FileChange::Renamed, Some("here.txt")),
         ]
     );
+    let lines: Vec<_> = files
+        .iter()
+        .map(|f| (f.patch.as_deref(), f.additions, f.deletions))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (Some("@@ -0,0 +1,2 @@\n+int main() {\n+}"), 2, 0),
+            (Some("@@ -1,3 +1,3 @@\n one\n-two\n+2\n three"), 1, 1),
+            (Some("@@ -1,1 +0,0 @@\n-gone"), 0, 1),
+            // Moved alone: the same blob, which isn't read.
+            (None, 0, 0),
+        ]
+    );
+    // A blob is asked for as bytes, with the token.
+    let asked = &client.requests()[2];
+    assert_eq!(header(asked, "Accept"), Some("application/octet-stream"));
+    assert!(header(asked, "Authorization").is_some());
     let commits = block_on(azure.pull_commits("pat", FULL, 22)).unwrap();
     assert_eq!(commits[0].sha, "aaa");
     assert_eq!(commits[1].title, "Second");
@@ -416,6 +478,104 @@ fn reads_changed_files_and_commits() {
         Some("https://dev.azure.com/fabrikam/Fiber%20Cloud/_git/app/commit/bbb")
     );
     assert!(client.finished());
+}
+
+fn header<'a>(request: &'a bonsai_providers::Request, name: &str) -> Option<&'a str> {
+    request
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// Hunks made once aren't made again: a blob's id is its content's, and
+/// the files are read on every refresh.
+#[test]
+fn reads_a_files_blobs_once() {
+    let changes = r#"{"changeEntries":[{"changeTrackingId":1,"changeId":1,"item":{"objectId":"0nce0002","originalObjectId":"0nce0001","path":"/src/a.rs"},"changeType":"edit"}]}"#;
+    let mut script = iterations_and_changes(changes);
+    script.extend([
+        (Method::Get, blob_url("0nce0001"), blob("a\nb\n")),
+        (Method::Get, blob_url("0nce0002"), blob("a\nc\n")),
+    ]);
+    script.extend(iterations_and_changes(changes));
+    let client = recorded(&script);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let first = block_on(azure.changed_files("pat", FULL, 22)).unwrap();
+    assert_eq!(
+        first[0].patch.as_deref(),
+        Some("@@ -1,2 +1,2 @@\n a\n-b\n+c")
+    );
+    let again = block_on(AzureDevOps::new(&client, "dev.azure.com").changed_files("pat", FULL, 22))
+        .unwrap();
+    assert_eq!(again, first);
+    assert!(client.finished());
+}
+
+/// A file whose lines can't be had still lists: one the server won't give
+/// a blob of, a binary one, and one with no blob named for it.
+#[test]
+fn lists_a_file_without_lines_when_it_has_none_to_show() {
+    let mut script = iterations_and_changes(
+        r#"{"changeEntries":[{"changeTrackingId":1,"changeId":1,"item":{"objectId":"n0ne0002","originalObjectId":"n0ne0001","path":"/src/a.rs"},"changeType":"edit"},{"changeTrackingId":2,"changeId":2,"item":{"objectId":"n0ne0004","originalObjectId":"n0ne0003","path":"/logo.png"},"changeType":"edit"},{"changeTrackingId":3,"changeId":3,"item":{"path":"/src/c.rs"},"changeType":"edit"},{"changeTrackingId":4,"changeId":4,"item":{"objectId":"n0ne0005","path":"/vendor/lib","gitObjectType":"commit"},"changeType":"add"}]}"#,
+    );
+    script.extend([
+        (
+            Method::Get,
+            blob_url("n0ne0001"),
+            json(
+                404,
+                r#"{"message":"TF401174: The item could not be found."}"#,
+            ),
+        ),
+        (Method::Get, blob_url("n0ne0002"), blob("a\n")),
+        (Method::Get, blob_url("n0ne0003"), blob("\u{89}PNG\0\0")),
+        (Method::Get, blob_url("n0ne0004"), blob("\u{89}PNG\0\u{1}")),
+    ]);
+    let client = recorded(&script);
+    let files = block_on(AzureDevOps::new(&client, "dev.azure.com").changed_files("pat", FULL, 22))
+        .unwrap();
+    let shown: Vec<_> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.patch.as_deref()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("src/a.rs", None),
+            ("logo.png", None),
+            ("src/c.rs", None),
+            ("vendor/lib", None),
+        ]
+    );
+    assert!(client.finished());
+}
+
+/// A server that didn't answer for a blob hasn't said the file has no
+/// lines: the read fails, to be made again.
+#[test]
+fn a_blob_that_wasnt_answered_fails_the_files() {
+    for status in [0, 503] {
+        let mut script = iterations_and_changes(
+            r#"{"changeEntries":[{"changeTrackingId":1,"changeId":1,"item":{"objectId":"d0wn0002","originalObjectId":"d0wn0001","path":"/src/a.rs"},"changeType":"edit"}]}"#,
+        );
+        script.extend([
+            (
+                Method::Get,
+                blob_url("d0wn0001"),
+                if status == 0 {
+                    recorded::unreachable()
+                } else {
+                    json(status, "{}")
+                },
+            ),
+            (Method::Get, blob_url("d0wn0002"), blob("a\n")),
+        ]);
+        let client = recorded(&script);
+        let files =
+            block_on(AzureDevOps::new(&client, "dev.azure.com").changed_files("pat", FULL, 22));
+        assert!(files.is_err(), "{status}: {files:?}");
+    }
 }
 
 const REPO_BODY: &str = r#"{"id":"3411ebc1-d5aa-464f-9615-0b527bc66719","name":"app","project":{"id":"a7573007","name":"Fiber Cloud"},"defaultBranch":"refs/heads/main","remoteUrl":"https://fabrikam@dev.azure.com/fabrikam/Fiber%20Cloud/_git/app"}"#;
@@ -1517,4 +1677,42 @@ fn reads_one_pull_request_as_it_stands_now() {
     assert_eq!(pull.state, ItemState::Merged);
     assert_eq!(pull.head, "npaulk/my_work");
     assert!(client.finished());
+}
+
+/// Answers a blob's request the way the app's client does one longer
+/// than was asked for, and everything else from a script.
+struct TooLarge<'a>(&'a Recorded);
+
+impl bonsai_providers::HttpClient for TooLarge<'_> {
+    fn send(
+        &self,
+        request: bonsai_providers::Request,
+    ) -> bonsai_providers::BoxFuture<'_, Result<bonsai_providers::Response, String>> {
+        if request.url.contains("/blobs/b1g00001") {
+            assert_eq!(request.max_response, Some(1024 * 1024));
+            return Box::pin(async { Err("The response is too large.".to_owned()) });
+        }
+        bonsai_providers::HttpClient::send(&self.0, request)
+    }
+}
+
+/// A file too large to show lists without its lines, and the others
+/// keep theirs: its blob is given up on as it is read, not held.
+#[test]
+fn lists_a_file_too_large_to_show_without_lines() {
+    let mut script = iterations_and_changes(
+        r#"{"changeEntries":[{"changeTrackingId":1,"changeId":1,"item":{"objectId":"b1g00001","path":"/data.csv"},"changeType":"add"},{"changeTrackingId":2,"changeId":2,"item":{"objectId":"b1g00003","originalObjectId":"b1g00002","path":"/src/a.rs"},"changeType":"edit"}]}"#,
+    );
+    script.extend([
+        (Method::Get, blob_url("b1g00002"), blob("a\n")),
+        (Method::Get, blob_url("b1g00003"), blob("b\n")),
+    ]);
+    let script = recorded(&script);
+    let files = block_on(
+        AzureDevOps::new(TooLarge(&script), "dev.azure.com").changed_files("pat", FULL, 22),
+    )
+    .unwrap();
+    assert_eq!(files[0].patch, None);
+    assert_eq!(files[1].patch.as_deref(), Some("@@ -1,1 +1,1 @@\n-a\n+b"));
+    assert!(script.finished());
 }
