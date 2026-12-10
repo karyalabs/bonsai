@@ -19,6 +19,7 @@ use crate::{
     files::byte_size,
     repository::RepositoryModel,
     ui::{
+        CodeText as _,
         button::{Button, ButtonSize, ButtonVariant},
         dialog::{dialog_description, dialog_footer, dialog_title},
         input::{Input, InputEvent, InputState},
@@ -336,7 +337,7 @@ impl Render for LostFilesDialog {
                                                     .rounded(px(4.))
                                                     .bg(c.muted)
                                                     .text_xs()
-                                                    .font_family(theme.fonts.mono.clone())
+                                                    .code_font(&theme.fonts.mono)
                                                     .text_color(c.muted_foreground)
                                                     .max_h(px(64.))
                                                     .overflow_hidden()

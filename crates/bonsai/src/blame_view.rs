@@ -20,6 +20,7 @@ use crate::{
     avatar::avatar,
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
+        CodeText as _,
         button::{Button, ButtonSize, ButtonVariant},
         switch::Switch,
         theme::{ThemeMode, UiTheme},
@@ -806,7 +807,7 @@ impl BlameView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_xs()
-                            .font_family(theme.fonts.mono.clone())
+                            .code_font(&theme.fonts.mono)
                             .child(line.text.replace('\t', "    ")),
                     )
                     .children(self.render_fate(index, cx))

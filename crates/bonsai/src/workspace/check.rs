@@ -11,6 +11,7 @@ use gpui_kit::{
 use crate::{
     repository::RepositoryModel,
     ui::{
+        CodeText as _,
         button::{Button, ButtonVariant},
         dialog::{dialog_description, dialog_footer, dialog_title},
         theme::UiTheme,
@@ -97,7 +98,7 @@ impl Render for CheckDialog {
                 .py(px(6.))
                 .rounded(px(6.))
                 .bg(c.muted)
-                .font_family(theme.fonts.mono.clone())
+                .code_font(&theme.fonts.mono)
                 .text_xs()
                 .children(lines.iter().map(|line| div().child(line.clone())))
                 .when(more > 0, |this| this.child(format!("…and {more} more")))

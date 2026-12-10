@@ -16,6 +16,7 @@ use gpui_kit::{
 use crate::{
     job_log::{JobLog, LineKind, Match, SHOWN_BYTES, match_from, matches_in},
     ui::{
+        CodeText as _,
         button::{Button, ButtonSize, ButtonVariant},
         input::{Input, InputEvent, InputState},
         theme::UiTheme,
@@ -496,7 +497,7 @@ impl LogViewer {
         .track_scroll(&self.scroll)
         .size_full()
         .py(px(4.))
-        .font_family(mono)
+        .code_font(&mono)
         .text_xs()
     }
 }

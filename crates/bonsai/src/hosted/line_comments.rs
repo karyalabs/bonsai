@@ -13,6 +13,7 @@ use gpui_kit::{
 use crate::{
     accounts::account_provider,
     ui::{
+        CodeText as _,
         button::{Button, ButtonSize, ButtonVariant},
         menu::MenuItem,
         textarea::{Textarea, TextareaState},
@@ -963,7 +964,7 @@ fn line_comment_card(
                                         .px(px(8.))
                                         .py(px(6.))
                                         .bg(gpui_kit::Hsla::from(c.success).opacity(0.12))
-                                        .font_family(theme.fonts.mono.clone())
+                                        .code_font(&theme.fonts.mono)
                                         .text_sm()
                                         .whitespace_nowrap()
                                         .flex()
