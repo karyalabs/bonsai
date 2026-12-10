@@ -1391,9 +1391,13 @@ fn finds_a_file_a_reset_lost_and_saves_it(cx: &mut TestAppContext) {
     let saved = dir.path().join("saved.md");
     dialog.update(cx, |dialog, cx| dialog.save_to(&file, saved.clone(), cx));
     cx.run_until_parked();
-    workspace.read_with(cx, |workspace, _| {
-        assert!(workspace.lost_files_dialog().is_none());
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(
+            dialog.saved(&file),
+            Some(&super::lost_files::Saved::To(saved.clone()))
+        );
     });
+    assert!(workspace.read_with(cx, |workspace, _| workspace.lost_files_dialog().is_some()));
     assert_eq!(
         std::fs::read_to_string(&saved).unwrap(),
         "never committed\n"

@@ -142,7 +142,7 @@ pub use log::{
     CommitDetails, CommitInfo, FunctionAt, FunctionLines, LineRange, LogFilter, LogReader,
     LogScope, SignatureStatus,
 };
-pub use lost_files::LostFile;
+pub use lost_files::{LostFile, LostFiles};
 pub use mailmap::MailmapSeparated;
 pub use maintenance::{
     FreeHistoryBlocker, ObjectCheck, PathIndex, StorageStats, parse_count_objects, parse_fsck,

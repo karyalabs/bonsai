@@ -421,6 +421,37 @@ impl Repository {
         })
     }
 
+    /// Writes a tree naming backed-up blobs, which nothing points to, so
+    /// Recover Lost Files can name them once Undo has forgotten them. Best
+    /// effort: a backup works without it.
+    fn name_backups(&self, paths: &[&PathBuf], blobs: &[Oid]) {
+        if paths.len() != blobs.len() {
+            return;
+        }
+        let index = self
+            .git_dir()
+            .join(format!("bonsai-backup-index-{}", std::process::id()));
+        let mut info = Vec::new();
+        for (path, blob) in paths.iter().zip(blobs) {
+            info.extend_from_slice(format!("100644 {blob}\t").as_bytes());
+            info.extend_from_slice(path.to_string_lossy().as_bytes());
+            info.push(0);
+        }
+        let git = self.git().without_log();
+        let with_index = |args: &[&str]| {
+            git.command(args)
+                .cwd(self.root())
+                .env("GIT_INDEX_FILE", index.as_os_str())
+        };
+        if git
+            .run(&with_index(&["update-index", "-z", "--add", "--index-info"]).stdin(info))
+            .is_ok()
+        {
+            let _ = git.run(&with_index(&["write-tree"]));
+        }
+        let _ = std::fs::remove_file(&index);
+    }
+
     /// Saves the work tree contents of `paths` (files, or folders of them)
     /// as blobs, so [`UndoStep::RestoreFiles`] can write them back. A path
     /// that doesn't exist is recorded as absent.
@@ -459,6 +490,7 @@ impl Repository {
                 .lines()
                 .map(|line| Oid::new(line.trim()))
                 .collect();
+            self.name_backups(&existing, &blobs);
         }
         let mut blobs = blobs.into_iter();
         Ok(files

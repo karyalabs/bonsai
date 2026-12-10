@@ -2,10 +2,11 @@
 //! discard, but never committed, which a reset or checkout left behind.
 //! Each can be saved to a new file.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use bonsai_git::{CancelToken, LostFile};
+use bonsai_git::{CancelToken, LostFile, LostFiles};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
@@ -29,13 +30,21 @@ use crate::{
 const SHOWN: usize = 100;
 
 pub enum LostFilesEvent {
-    /// The user saved a file or dismissed the dialog.
+    /// The user dismissed the dialog.
     Done,
 }
 
 enum Status {
     Loading,
-    Ready(Vec<LostFile>),
+    Ready(LostFiles),
+    Failed(SharedString),
+}
+
+/// What happened to a file the user saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Saved {
+    Saving,
+    To(PathBuf),
     Failed(SharedString),
 }
 
@@ -43,6 +52,7 @@ pub struct LostFilesDialog {
     model: Entity<RepositoryModel>,
     filter: Entity<InputState>,
     status: Status,
+    saved: HashMap<String, Saved>,
     cancel: CancelToken,
     _subscriptions: Vec<Subscription>,
 }
@@ -70,6 +80,24 @@ pub fn matches_lost_filter(file: &LostFile, query: &str) -> bool {
         .all(|word| haystack.contains(&word.to_lowercase()))
 }
 
+/// An extension for an unnamed file, from how its text starts.
+fn guessed_extension(file: &LostFile) -> &'static str {
+    let start = file.preview.as_deref().unwrap_or_default().trim_start();
+    if file.binary {
+        "bin"
+    } else if start.starts_with('{') || start.starts_with('[') {
+        "json"
+    } else if start.starts_with("<?xml") {
+        "xml"
+    } else if start.to_lowercase().starts_with("<!doctype html") || start.starts_with("<html") {
+        "html"
+    } else if start.starts_with("#!") {
+        "sh"
+    } else {
+        "txt"
+    }
+}
+
 /// The name Save As suggests: the file's own, or one from its id.
 #[must_use]
 pub fn suggested_name(file: &LostFile) -> String {
@@ -77,10 +105,7 @@ pub fn suggested_name(file: &LostFile) -> String {
         .as_deref()
         .and_then(|name| Path::new(name).file_name())
         .map_or_else(
-            || {
-                let extension = if file.binary { "bin" } else { "txt" };
-                format!("lost-{}.{extension}", file.oid.short())
-            },
+            || format!("lost-{}.{}", file.oid.short(), guessed_extension(file)),
             |name| name.to_string_lossy().into_owned(),
         )
 }
@@ -92,7 +117,7 @@ impl LostFilesDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name or content"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name or first lines"));
         let subscriptions = vec![cx.subscribe_in(&filter, window, |_, _, event, _, cx| {
             if let InputEvent::Change = event {
                 cx.notify();
@@ -103,6 +128,7 @@ impl LostFilesDialog {
             model,
             filter,
             status: Status::Loading,
+            saved: HashMap::new(),
             cancel: CancelToken::new(),
             _subscriptions: subscriptions,
         };
@@ -130,7 +156,7 @@ impl LostFilesDialog {
     #[must_use]
     pub fn files(&self) -> &[LostFile] {
         match &self.status {
-            Status::Ready(files) => files,
+            Status::Ready(found) => &found.files,
             _ => &[],
         }
     }
@@ -145,23 +171,40 @@ impl LostFilesDialog {
             .collect()
     }
 
-    /// Writes `file`'s contents to `destination`, a new file, and closes.
+    /// What happened to `file` once saved.
+    #[must_use]
+    pub fn saved(&self, file: &LostFile) -> Option<&Saved> {
+        self.saved.get(file.oid.as_str())
+    }
+
+    /// Writes `file`'s contents to `destination`, which the user chose,
+    /// and keeps the dialog open for the rest.
     pub fn save_to(&mut self, file: &LostFile, destination: PathBuf, cx: &mut Context<Self>) {
+        let key = file.oid.as_str().to_owned();
+        self.saved.insert(key.clone(), Saved::Saving);
+        cx.notify();
+        let repository = self.model.read(cx).repository().clone();
         let oid = file.oid.clone();
-        let name = format!(
-            "Save Lost File as {}",
-            destination
-                .file_name()
-                .map_or_else(|| "a file".into(), |n| n.to_string_lossy())
-        );
-        self.model.update(cx, |model, cx| {
-            model.run_read_only(
-                name,
-                move |repository| repository.save_lost_file(&oid, &destination),
-                cx,
-            );
+        let name = file.name.clone();
+        let task = cx.background_spawn(async move {
+            repository
+                .save_lost_file(&oid, name.as_deref(), &destination)
+                .map(|()| destination)
         });
-        cx.emit(LostFilesEvent::Done);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.saved.insert(
+                    key,
+                    match result {
+                        Ok(path) => Saved::To(path),
+                        Err(error) => Saved::Failed(error.to_string().into()),
+                    },
+                );
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_as(&mut self, file: LostFile, cx: &mut Context<Self>) {
@@ -181,10 +224,10 @@ fn lost_when(file: &LostFile) -> String {
     file.time
         .and_then(|secs| u64::try_from(secs).ok())
         .map_or_else(
-            || "Lost before Git last packed objects".to_owned(),
+            || "Stored before Git last packed objects".to_owned(),
             |secs| {
                 format!(
-                    "Lost {}",
+                    "Stored {}",
                     ago(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
                 )
             },
@@ -209,10 +252,11 @@ impl Render for LostFilesDialog {
                 .text_color(c.destructive)
                 .child(error.clone())
                 .into_any_element(),
-            Status::Ready(files) if files.is_empty() => {
-                muted("No lost files. Everything you staged is in a commit, a stash or the index.")
+            Status::Ready(found) if found.files.is_empty() => {
+                muted("No lost files found. Git may already have cleaned up older ones.")
             }
-            Status::Ready(_) => {
+            Status::Ready(found) => {
+                let unlisted = found.total.saturating_sub(found.files.len());
                 let visible = self.visible(cx);
                 if visible.is_empty() {
                     muted("No lost files match the filter.")
@@ -236,8 +280,15 @@ impl Render for LostFilesDialog {
                             if file.binary {
                                 detail.push_str(" · Binary");
                             }
+                            if file.from_commit {
+                                detail.push_str(" · From a lost commit");
+                            }
+                            let saved = self.saved(&file).cloned();
                             let preview = file.preview.clone().filter(|p| !p.trim().is_empty());
-                            let label = SharedString::from(format!("Save {title} As"));
+                            let label = SharedString::from(format!(
+                                "Save {title} ({}) As",
+                                file.oid.short()
+                            ));
                             div()
                                 .flex()
                                 .items_start()
@@ -259,6 +310,23 @@ impl Render for LostFilesDialog {
                                                 .text_color(c.muted_foreground)
                                                 .child(detail),
                                         )
+                                        .when_some(saved, |column, saved| {
+                                            let (text, color) = match saved {
+                                                Saved::Saving => {
+                                                    ("Saving…".to_owned(), c.muted_foreground)
+                                                }
+                                                Saved::To(path) => (
+                                                    format!("Saved to {}", path.display()),
+                                                    c.success,
+                                                ),
+                                                Saved::Failed(error) => {
+                                                    (error.to_string(), c.destructive)
+                                                }
+                                            };
+                                            column.child(
+                                                div().text_xs().text_color(color).child(text),
+                                            )
+                                        })
                                         .when_some(preview, |column, preview| {
                                             column.child(
                                                 div()
@@ -301,6 +369,18 @@ impl Render for LostFilesDialog {
                                     .child(format!("{more} more; filter to find them.")),
                             )
                         })
+                        .when(unlisted > 0, |list| {
+                            list.child(
+                                div()
+                                    .py(px(6.))
+                                    .text_xs()
+                                    .text_color(c.muted_foreground)
+                                    .child(format!(
+                                        "Showing the newest {}; {unlisted} older ones aren't listed.",
+                                        found.files.len()
+                                    )),
+                            )
+                        })
                         .into_any_element()
                 }
             }
@@ -311,7 +391,7 @@ impl Render for LostFilesDialog {
             .gap(px(16.))
             .child(dialog_title("lost-files.title", cx).child("Recover Lost Files"))
             .child(dialog_description("lost-files.description", cx).child(
-                "Contents you staged but never committed, left behind by a reset, a discard or a checkout. Git keeps them until it next cleans up, usually for two weeks. Saving one writes it to a new file and changes nothing in the repository. Lost commits and dropped stashes are in Recover Lost Commits.",
+                "Files that are in no branch, stash or the index any more: changes staged and then reset or checked out, files Bonsai backed up when you discarded them, and files of commits nothing points to. Git keeps them for at least two weeks, until it next cleans up; Optimize Repository with pruning removes them at once. Saving one writes it to a file and changes nothing in the repository.",
             ))
             .child(Input::new(&self.filter).aria_label("Filter lost files"))
             .child(body)

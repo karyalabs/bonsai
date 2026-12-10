@@ -14,10 +14,11 @@ const LISTED: usize = 500;
 /// Files up to this size get a preview.
 const PREVIEW_UP_TO: u64 = 256 * 1024;
 
-/// How many lines a preview keeps.
+/// How many lines a preview keeps, and how many characters of each.
 const PREVIEW_LINES: usize = 8;
+const PREVIEW_WIDTH: usize = 200;
 
-/// How many unreachable trees are read for names.
+/// How many lost trees are read for names.
 const TREES_READ: usize = 200;
 
 /// A file's contents that nothing in the repository points to any more.
@@ -25,47 +26,84 @@ const TREES_READ: usize = 200;
 pub struct LostFile {
     pub oid: Oid,
     pub size: u64,
-    /// Seconds since the Unix epoch when Git stored it, for one not yet
-    /// packed.
+    /// Seconds since the Unix epoch when Git last stored it, for one not
+    /// yet packed.
     pub time: Option<i64>,
-    /// Its path, when a lost tree, such as one a stash or `write-tree`
-    /// left, names it.
+    /// Its path, when a lost tree or commit names it.
     pub name: Option<String>,
+    /// Whether it's part of a commit nothing points to, rather than only
+    /// staged or saved.
+    pub from_commit: bool,
     /// Its first lines, for text up to a size.
     pub preview: Option<String>,
     /// Whether it looks like binary data rather than text.
     pub binary: bool,
 }
 
+/// What [`Repository::lost_files`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LostFiles {
+    /// The newest, up to a limit.
+    pub files: Vec<LostFile>,
+    /// How many there are in all.
+    pub total: usize,
+}
+
+/// Keeps the longer of two names for one blob: a subtree of a lost tree
+/// names a file by its path in the subtree only.
+fn name_blob(names: &mut HashMap<String, String>, oid: &str, path: &str) {
+    let entry = names.entry(oid.to_owned()).or_default();
+    if path.len() > entry.len() {
+        path.clone_into(entry);
+    }
+}
+
+fn preview_of(content: &[u8]) -> (Option<String>, bool) {
+    let head = &content[..content.len().min(8000)];
+    if head.contains(&0) {
+        return (None, true);
+    }
+    let text = String::from_utf8_lossy(content);
+    let lines: Vec<String> = text
+        .lines()
+        .take(PREVIEW_LINES)
+        .map(|line| line.chars().take(PREVIEW_WIDTH).collect())
+        .collect();
+    (Some(lines.join("\n")), false)
+}
+
 impl Repository {
-    /// File contents that were staged or saved but are in no commit,
-    /// branch, stash, reflog or the index, newest first: the ones a
-    /// `reset --hard` or a discard left behind. Contents of lost commits
-    /// are left out; Recover Lost Commits finds those. Reads the whole
-    /// object store, so it can take a while.
+    /// File contents that are in no branch, tag, stash, reflog or the
+    /// index, newest first: what a `reset --hard`, a discard or a checkout
+    /// left behind, and the files of commits nothing points to. Reads the
+    /// whole object store, so it can take a while.
     ///
     /// # Errors
     /// When Git can't check the object store, or it's cancelled.
-    pub fn lost_files(&self, cancel: Option<&CancelToken>) -> Result<Vec<LostFile>> {
+    pub fn lost_files(&self, cancel: Option<&CancelToken>) -> Result<LostFiles> {
         let git = self.git().without_log();
+        // Lazy fetches in a partial clone would download what's missing,
+        // and fsck's words are translated.
         let command = |args: &[&str]| {
-            let command = git.command(args).cwd(self.root());
+            let command = git
+                .command(args)
+                .cwd(self.root())
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("LC_ALL", "C")
+                .env("LANGUAGE", "C");
             match cancel {
                 Some(token) => command.cancel(token.clone()),
                 None => command,
             }
         };
-        // Lazy fetches in a partial clone would download what's missing.
-        let fsck = git.run_unchecked(
-            &command(&[
-                "fsck",
-                "--unreachable",
-                "--no-progress",
-                "--connectivity-only",
-            ])
-            .env("GIT_NO_LAZY_FETCH", "1"),
-        )?;
-        if cancel.is_some_and(CancelToken::is_cancelled) {
+        let cancelled = || cancel.is_some_and(CancelToken::is_cancelled);
+        let fsck = git.run_unchecked(&command(&[
+            "fsck",
+            "--unreachable",
+            "--no-progress",
+            "--connectivity-only",
+        ]))?;
+        if cancelled() {
             return Err(Error::Cancelled);
         }
         if !fsck.status.success() && fsck.stdout.is_empty() {
@@ -96,41 +134,58 @@ impl Repository {
             }
         }
         if blobs.is_empty() && (!no_refs || trees.is_empty()) {
-            return Ok(Vec::new());
+            return Ok(LostFiles::default());
         }
-        // What lost commits hold is theirs: recovering the commit brings
-        // it back with its history.
-        let in_commits: HashSet<String> = if commits.is_empty() {
-            HashSet::new()
-        } else {
-            git.run(
-                &command(&["rev-list", "--objects", "--no-walk", "--stdin"])
-                    .env("GIT_NO_LAZY_FETCH", "1")
-                    .stdin(commits.join("\n") + "\n"),
-            )?
-            .stdout_lossy()
-            .lines()
-            .filter_map(|line| line.split(' ').next())
-            .map(str::to_owned)
-            .collect()
-        };
-        let mut blobs: Vec<String> = blobs
-            .into_iter()
-            .filter(|oid| !in_commits.contains(*oid))
-            .map(str::to_owned)
-            .collect();
-        // Lost trees that aren't a lost commit's, such as `write-tree`'s,
-        // name the files in them.
-        let mut names: HashMap<String, String> = HashMap::new();
-        for tree in trees
-            .iter()
-            .filter(|tree| !in_commits.contains(**tree))
-            .take(TREES_READ)
+        // The files of lost commits, named by their paths there. A missing
+        // object in a partial clone just leaves names out.
+        let mut in_commits: HashMap<String, String> = HashMap::new();
+        if !commits.is_empty()
+            && let Ok(listed) = git.run(
+                &command(&[
+                    "rev-list",
+                    "--objects",
+                    "--no-walk",
+                    "--missing=allow-any",
+                    "--stdin",
+                ])
+                .stdin(commits.join("\n") + "\n"),
+            )
         {
-            if cancel.is_some_and(CancelToken::is_cancelled) {
+            for line in listed.stdout_lossy().lines() {
+                if let Some((oid, path)) = line.split_once(' ') {
+                    in_commits.insert(oid.to_owned(), path.to_owned());
+                } else {
+                    in_commits.insert(line.trim().to_owned(), String::new());
+                }
+            }
+        }
+        // A conflicted merge's own result, conflict markers and all, isn't
+        // lost work.
+        let mut leftovers: HashSet<String> = HashSet::new();
+        if let Ok(listed) = git.run(&command(&["ls-tree", "-r", "-z", "AUTO_MERGE"])) {
+            for record in listed.stdout_lossy().split('\0') {
+                if let Some(oid) = record.split(['\t', ' ']).nth(2) {
+                    leftovers.insert(oid.to_owned());
+                }
+            }
+        }
+        // Lost trees that aren't a lost commit's, such as a stash's or
+        // `write-tree`'s, name the files in them.
+        let mut names: HashMap<String, String> = HashMap::new();
+        let mut subtrees: HashSet<String> = HashSet::new();
+        let mut read = 0;
+        for tree in &trees {
+            if read == TREES_READ {
+                break;
+            }
+            if in_commits.contains_key(*tree) || subtrees.contains(*tree) {
+                continue;
+            }
+            if cancelled() {
                 return Err(Error::Cancelled);
             }
-            let Ok(listed) = git.run(&command(&["ls-tree", "-r", "-z", tree])) else {
+            read += 1;
+            let Ok(listed) = git.run(&command(&["ls-tree", "-r", "-t", "-z", tree])) else {
                 continue;
             };
             for record in listed.stdout_lossy().split('\0') {
@@ -138,34 +193,43 @@ impl Repository {
                     continue;
                 };
                 let mut fields = meta.split(' ');
-                if let (Some(_), Some("blob"), Some(oid)) =
-                    (fields.next(), fields.next(), fields.next())
-                {
-                    names
-                        .entry(oid.to_owned())
-                        .or_insert_with(|| path.to_owned());
+                match (fields.next(), fields.next(), fields.next()) {
+                    (Some(_), Some("blob"), Some(oid)) => name_blob(&mut names, oid, path),
+                    (Some(_), Some("tree"), Some(oid)) => {
+                        subtrees.insert(oid.to_owned());
+                    }
+                    _ => {}
                 }
             }
         }
+        let mut blobs: Vec<String> = blobs.into_iter().map(str::to_owned).collect();
         if no_refs {
             // Nothing else reaches them, except the index.
             let staged: HashSet<String> = git
-                .run(&command(&["ls-files", "-s", "-z"]))?
-                .stdout_lossy()
-                .split('\0')
-                .filter_map(|record| record.split(' ').nth(1).map(str::to_owned))
-                .collect();
+                .run(&command(&["ls-files", "-s", "-z"]))
+                .map_or_default(|listed| {
+                    listed
+                        .stdout_lossy()
+                        .split('\0')
+                        .filter_map(|record| record.split(' ').nth(1).map(str::to_owned))
+                        .collect()
+                });
             let known: HashSet<String> = blobs.iter().cloned().collect();
             let mut more: Vec<String> = names
                 .keys()
-                .filter(|oid| !known.contains(*oid) && !staged.contains(*oid))
+                .filter(|oid| {
+                    !known.contains(*oid)
+                        && !staged.contains(*oid)
+                        && !in_commits.contains_key(*oid)
+                })
                 .cloned()
                 .collect();
             more.sort_unstable();
             blobs.extend(more);
         }
+        blobs.retain(|oid| !leftovers.contains(oid));
         if blobs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(LostFiles::default());
         }
         let sizes = git.run(
             &command(&["cat-file", "--batch-check=%(objectname) %(objectsize)"])
@@ -186,67 +250,111 @@ impl Repository {
                     let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
                     i64::try_from(since.as_secs()).ok()
                 });
+                let from_commit = in_commits.get(oid);
                 Some(LostFile {
                     oid: Oid::new(oid),
                     size,
                     time,
-                    name: names.get(oid).cloned(),
+                    name: names
+                        .get(oid)
+                        .or(from_commit)
+                        .filter(|name| !name.is_empty())
+                        .cloned(),
+                    from_commit: from_commit.is_some(),
                     preview: None,
                     binary: false,
                 })
             })
             .collect();
-        files.sort_by_key(|file| std::cmp::Reverse((file.time, file.size)));
+        files.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.name.cmp(&b.name)));
+        let total = files.len();
         files.truncate(LISTED);
-        for file in files.iter_mut().filter(|file| file.size <= PREVIEW_UP_TO) {
-            if cancel.is_some_and(CancelToken::is_cancelled) {
-                return Err(Error::Cancelled);
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // One read for every preview.
+        let previewed: Vec<&str> = files
+            .iter()
+            .filter(|file| file.size <= PREVIEW_UP_TO)
+            .map(|file| file.oid.as_str())
+            .collect();
+        if !previewed.is_empty() {
+            let output =
+                git.run(&command(&["cat-file", "--batch"]).stdin(previewed.join("\n") + "\n"))?;
+            let mut contents: HashMap<String, (Option<String>, bool)> = HashMap::new();
+            let mut rest: &[u8] = &output.stdout;
+            while let Some(end) = rest.iter().position(|&b| b == b'\n') {
+                let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+                rest = &rest[end + 1..];
+                let mut fields = header.split(' ');
+                let (Some(oid), Some(_), Some(size)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                let Ok(size) = size.parse::<usize>() else {
+                    continue;
+                };
+                let Some(content) = rest.get(..size) else {
+                    break;
+                };
+                contents.insert(oid.to_owned(), preview_of(content));
+                rest = rest.get(size + 1..).unwrap_or_default();
             }
-            let Ok(content) = git.run(&command(&["cat-file", "blob", file.oid.as_str()])) else {
-                continue;
-            };
-            let head = &content.stdout[..content.stdout.len().min(8000)];
-            file.binary = head.contains(&0);
-            if !file.binary {
-                let text = String::from_utf8_lossy(&content.stdout);
-                file.preview = Some(
-                    text.lines()
-                        .take(PREVIEW_LINES)
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
+            for file in &mut files {
+                if let Some((preview, binary)) = contents.remove(file.oid.as_str()) {
+                    file.preview = preview;
+                    file.binary = binary;
+                }
             }
         }
-        Ok(files)
+        Ok(LostFiles { files, total })
     }
 
-    /// Writes a lost file's contents to `destination`, a new file.
+    /// Writes a lost file's contents to `destination`, replacing what's
+    /// there. With its `name`, Git's filters for that path apply, so an
+    /// LFS file or one with line-ending conversion comes back as it was in
+    /// the working tree.
     ///
     /// # Errors
-    /// When `destination` exists already, the contents are gone, or the
+    /// When `oid` isn't a full object id, the contents are gone, or the
     /// file can't be written.
-    pub fn save_lost_file(&self, oid: &Oid, destination: &Path) -> Result<()> {
-        if !oid.as_str().chars().all(|c| c.is_ascii_hexdigit()) {
+    pub fn save_lost_file(&self, oid: &Oid, name: Option<&str>, destination: &Path) -> Result<()> {
+        let hex = oid.as_str();
+        if !matches!(hex.len(), 40 | 64) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(Error::Refused(format!("{oid} isn't a file Git stored.")));
         }
-        let content = self.git().run(
-            &self
-                .git()
-                .command(["cat-file", "blob", oid.as_str()])
-                .cwd(self.root())
-                .env("GIT_NO_LAZY_FETCH", "1"),
-        )?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)
-            .map_err(|source| Error::Io {
-                path: destination.to_owned(),
-                source,
-            })?;
-        std::io::Write::write_all(&mut file, &content.stdout).map_err(|source| Error::Io {
+        let git = self.git();
+        let read = |args: &[&str]| {
+            git.run(
+                &git.command(args)
+                    .cwd(self.root())
+                    .env("GIT_NO_LAZY_FETCH", "1"),
+            )
+        };
+        let filtered = name
+            .and_then(|name| read(&["cat-file", "--filters", &format!("--path={name}"), hex]).ok());
+        let content = match filtered {
+            Some(content) => content,
+            None => read(&["cat-file", "blob", hex])?,
+        };
+        let io = |source| Error::Io {
             path: destination.to_owned(),
             source,
-        })
+        };
+        // Written next to it first, so a failure leaves nothing half done.
+        let temporary = destination.with_file_name(format!(
+            ".{}.bonsai-{}",
+            destination
+                .file_name()
+                .map_or_else(|| "lost".into(), |n| n.to_string_lossy()),
+            std::process::id()
+        ));
+        let written = std::fs::write(&temporary, &content.stdout)
+            .and_then(|()| std::fs::rename(&temporary, destination));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        written.map_err(io)
     }
 }
