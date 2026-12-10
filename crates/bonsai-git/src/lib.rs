@@ -34,6 +34,7 @@ mod ignored;
 mod insights;
 mod integrate;
 mod join;
+mod last_change;
 mod lfs;
 mod line_endings;
 mod log;
@@ -124,6 +125,7 @@ pub use integrate::{
     UpstreamRewrite,
 };
 pub use join::{JoinPlan, Joined};
+pub use last_change::{LastChange, all_last_changes};
 pub use lfs::{
     LfsLock, LfsPointer, LfsPruneBlocker, LfsStorage, lfs_pattern_for, lfs_patterns,
     parse_lfs_locks, parse_lfs_patch, parse_lfs_pointer, parse_prune_dry_run,

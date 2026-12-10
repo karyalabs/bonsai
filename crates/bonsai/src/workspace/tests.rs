@@ -221,6 +221,72 @@ fn files_lists_tracked_files_shows_one_and_offers_its_actions(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn files_shows_the_last_change_of_each_file_and_folder(cx: &mut TestAppContext) {
+    use crate::files::FilesEvent;
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path(), "engine");
+    let git = |args: &[&str]| {
+        let git = Git::locate(None).unwrap();
+        let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+        full.extend_from_slice(args);
+        git.run(&git.command(full).cwd(&path)).unwrap();
+    };
+    std::fs::create_dir_all(path.join("src")).unwrap();
+    std::fs::write(path.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(path.join("README.md"), "hi\n").unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-qm", "Start the engine"]);
+    std::fs::write(path.join("README.md"), "hello\n").unwrap();
+    git(&["commit", "-qam", "Say hello"]);
+    let session = Session {
+        tabs: vec![path.clone()],
+        ..Session::default()
+    };
+    let (workspace, cx) = setup(cx, session, None);
+
+    cx.dispatch_action(commands::ShowFiles);
+    cx.run_until_parked();
+    let files = workspace.read_with(cx, |w, _| w.files_view().unwrap());
+    let commit = files.read_with(cx, |files, _| {
+        let summary = |p: &str| {
+            files
+                .last_change(std::path::Path::new(p))
+                .map(|change| change.summary.clone())
+        };
+        assert_eq!(summary("src/main.rs").as_deref(), Some("Start the engine"));
+        assert_eq!(summary("src/").as_deref(), Some("Start the engine"));
+        assert_eq!(summary("README.md").as_deref(), Some("Say hello"));
+        files
+            .last_change(std::path::Path::new("README.md"))
+            .unwrap()
+            .commit
+            .clone()
+    });
+
+    // A new commit: only it is walked, and the rest stay.
+    std::fs::write(path.join("src/main.rs"), "fn main() { go() }\n").unwrap();
+    git(&["commit", "-qam", "Go"]);
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.update(cx, crate::repository::RepositoryModel::refresh);
+    cx.run_until_parked();
+    files.read_with(cx, |files, _| {
+        let summary = |p: &str| {
+            files
+                .last_change(std::path::Path::new(p))
+                .map(|change| change.summary.clone())
+        };
+        assert_eq!(summary("src/main.rs").as_deref(), Some("Go"));
+        assert_eq!(summary("src/").as_deref(), Some("Go"));
+        assert_eq!(summary("README.md").as_deref(), Some("Say hello"));
+    });
+
+    // Clicking it shows the commit in History.
+    files.update(cx, |_, cx| cx.emit(FilesEvent::ShowCommit(commit)));
+    cx.run_until_parked();
+    workspace.read_with(cx, |w, _| assert_eq!(w.section(), Section::History));
+}
+
+#[gpui_kit::test]
 fn files_browses_a_commit_from_history(cx: &mut TestAppContext) {
     use crate::files::Content;
     let dir = tempfile::tempdir().unwrap();
