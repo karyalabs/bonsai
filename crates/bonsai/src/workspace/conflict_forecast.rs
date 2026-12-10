@@ -72,7 +72,12 @@ fn trunk(model: &RepositoryModel) -> Result<(Trunk, HashSet<String>), &'static s
         .collect();
     let trunk = match main.upstream.as_ref().filter(|upstream| !upstream.gone) {
         Some(upstream) => Trunk {
-            refname: format!("refs/remotes/{}", upstream.name),
+            // A local upstream keeps its full name.
+            refname: if upstream.name.starts_with("refs/") {
+                upstream.name.clone()
+            } else {
+                format!("refs/remotes/{}", upstream.name)
+            },
             shown: upstream.name.clone(),
             local: main.name.clone(),
             local_ahead: upstream.ahead,
@@ -111,13 +116,20 @@ fn file_list(files: &[String]) -> String {
     }
 }
 
-pub struct ConflictForecastDialog {
-    model: Entity<RepositoryModel>,
-    trunk: Option<Trunk>,
+/// A finished forecast, with what it was checked against.
+struct Shown {
+    trunk: Trunk,
     /// Branches whose remote branch was deleted, often after a merge.
     gone: HashSet<String>,
+    forecast: ConflictForecast,
+}
+
+pub struct ConflictForecastDialog {
+    model: Entity<RepositoryModel>,
+    /// What the running check is against.
+    checking: Option<String>,
     /// The last forecast, kept while checking again.
-    forecast: Option<Result<ConflictForecast, SharedString>>,
+    forecast: Option<Result<Shown, SharedString>>,
     running: bool,
     progress: Arc<Mutex<Option<ForecastProgress>>>,
     cancel: CancelToken,
@@ -130,8 +142,7 @@ impl ConflictForecastDialog {
     pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             model,
-            trunk: None,
-            gone: HashSet::new(),
+            checking: None,
             forecast: None,
             running: false,
             progress: Arc::new(Mutex::new(None)),
@@ -147,6 +158,7 @@ impl ConflictForecastDialog {
         self.forecast
             .as_ref()
             .and_then(|result| result.as_ref().ok())
+            .map(|shown| &shown.forecast)
     }
 
     #[must_use]
@@ -168,8 +180,7 @@ impl ConflictForecastDialog {
                 return;
             }
         };
-        self.trunk = Some(trunk.clone());
-        self.gone = gone;
+        self.checking = Some(trunk.shown.clone());
         self.running = true;
         if let Ok(mut slot) = self.progress.lock() {
             *slot = None;
@@ -178,17 +189,23 @@ impl ConflictForecastDialog {
         let progress = self.progress.clone();
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move {
-            repository.conflict_forecast(
-                &trunk.refname,
-                &trunk.local,
-                FORECAST_BRANCHES,
-                &|step| {
-                    if let Ok(mut slot) = progress.lock() {
-                        *slot = Some(step);
-                    }
-                },
-                &cancel,
-            )
+            repository
+                .conflict_forecast(
+                    &trunk.refname,
+                    &trunk.local,
+                    FORECAST_BRANCHES,
+                    &|step| {
+                        if let Ok(mut slot) = progress.lock() {
+                            *slot = Some(step);
+                        }
+                    },
+                    &cancel,
+                )
+                .map(|forecast| Shown {
+                    trunk,
+                    gone,
+                    forecast,
+                })
         });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -240,10 +257,14 @@ impl Render for ConflictForecastDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let shown = self
-            .trunk
-            .as_ref()
-            .map_or_else(|| "the main branch".to_owned(), |trunk| trunk.shown.clone());
+        let checking = self
+            .checking
+            .clone()
+            .unwrap_or_else(|| "the main branch".to_owned());
+        let shown = match &self.forecast {
+            Some(Ok(result)) => result.trunk.shown.clone(),
+            _ => checking.clone(),
+        };
         let heading = |text: &str, name: Option<&str>| {
             div()
                 .flex()
@@ -258,14 +279,16 @@ impl Render for ConflictForecastDialog {
         };
         // A row: names (one per line), a caption, the verdict, and Compare.
         let row = |id: (&'static str, usize),
+                   compare_id: &'static str,
                    names: Vec<String>,
                    caption: Option<String>,
                    verdict: String,
+                   tip: Option<String>,
                    tone: Tone,
                    compare: (String, String),
                    cx: &mut Context<Self>| {
             let label: SharedString = format!("Compare {}", names.join(" and ")).into();
-            let tip: SharedString = verdict.clone().into();
+            let tip: Option<SharedString> = tip.map(Into::into);
             div()
                 .flex()
                 .items_center()
@@ -306,11 +329,13 @@ impl Render for ConflictForecastDialog {
                             Tone::Bad => c.destructive,
                             Tone::Unsure => c.muted_foreground,
                         })
-                        .tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
+                        .when_some(tip, |this, tip| {
+                            this.tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
+                        })
                         .child(verdict),
                 )
                 .child(
-                    Button::new((id.0, id.1 + 10_000))
+                    Button::new((compare_id, id.1))
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
                         .label("Compare")
@@ -323,9 +348,9 @@ impl Render for ConflictForecastDialog {
         let progress = self.progress.lock().ok().and_then(|slot| *slot);
         let status = self.running.then(|| match progress {
             Some(ForecastProgress { done, total }) if total > 0 => {
-                format!("Trying merges into {shown}… {done} of {total}")
+                format!("Trying merges into {checking}… {done} of {total}")
             }
-            _ => format!("Trying merges into {shown}…"),
+            _ => format!("Trying merges into {checking}…"),
         });
         let body = match &self.forecast {
             None => div().into_any_element(),
@@ -334,16 +359,17 @@ impl Render for ConflictForecastDialog {
                 .text_color(c.destructive)
                 .child(error.clone())
                 .into_any_element(),
-            Some(Ok(forecast)) if forecast.branches.is_empty() => div()
+            Some(Ok(Shown { forecast, .. })) if forecast.branches.is_empty() => div()
                 .text_sm()
                 .text_color(c.muted_foreground)
                 .child(format!("Every other branch is already in {shown}."))
                 .into_any_element(),
-            Some(Ok(forecast)) => {
-                let trunk_ref = self
-                    .trunk
-                    .as_ref()
-                    .map_or_else(|| forecast.trunk.clone(), |trunk| trunk.shown.clone());
+            Some(Ok(Shown {
+                trunk,
+                gone,
+                forecast,
+            })) => {
+                let trunk_ref = trunk.shown.clone();
                 let branch_rows: Vec<_> = forecast
                     .branches
                     .iter()
@@ -356,7 +382,7 @@ impl Render for ConflictForecastDialog {
                             }
                             _ => String::new(),
                         };
-                        if self.gone.contains(&branch.name) {
+                        if gone.contains(&branch.name) {
                             if !caption.is_empty() {
                                 caption.push_str(". ");
                             }
@@ -364,20 +390,24 @@ impl Render for ConflictForecastDialog {
                                 "Its remote branch was deleted, so it may be merged already.",
                             );
                         }
-                        let (verdict, tone) = match &branch.onto_trunk {
-                            Forecast::Clean => ("Merges cleanly".to_owned(), Tone::Good),
-                            Forecast::Conflicts(files) => {
-                                (format!("Conflicts in {}", file_list(files)), Tone::Bad)
-                            }
+                        let (verdict, tip, tone) = match &branch.onto_trunk {
+                            Forecast::Clean => ("Merges cleanly".to_owned(), None, Tone::Good),
+                            Forecast::Conflicts(files) => (
+                                format!("Conflicts in {}", file_list(files)),
+                                Some(files.join("\n")),
+                                Tone::Bad,
+                            ),
                             Forecast::Unknown(why) => {
-                                (format!("Couldn't tell: {why}"), Tone::Unsure)
+                                ("Couldn't tell".to_owned(), Some(why.clone()), Tone::Unsure)
                             }
                         };
                         row(
                             ("conflict-forecast.branch", ix),
+                            "conflict-forecast.branch.compare",
                             vec![branch.name.clone()],
                             (!caption.is_empty()).then_some(caption),
                             verdict,
+                            tip,
                             tone,
                             (trunk_ref.clone(), branch.name.clone()),
                             cx,
@@ -395,9 +425,11 @@ impl Render for ConflictForecastDialog {
                         );
                         row(
                             ("conflict-forecast.pair", ix),
+                            "conflict-forecast.pair.compare",
                             vec![first.clone(), second.clone()],
                             None,
                             format!("Conflicts in {}", file_list(&pair.files)),
+                            Some(pair.files.join("\n")),
                             Tone::Bad,
                             (first, second),
                             cx,
@@ -409,7 +441,12 @@ impl Render for ConflictForecastDialog {
                     .iter()
                     .any(|branch| !matches!(branch.onto_trunk, Forecast::Clean));
                 let mut notes = Vec::new();
-                if forecast.pairs.is_empty() && forecast.pairs_unknown == 0 {
+                let clean = forecast
+                    .branches
+                    .iter()
+                    .filter(|branch| branch.onto_trunk == Forecast::Clean)
+                    .count();
+                if clean > 1 && forecast.pairs.is_empty() && forecast.pairs_unknown == 0 {
                     notes.push(format!(
                         "No two of these branches conflict once both are in {shown}."
                     ));
@@ -436,22 +473,18 @@ impl Render for ConflictForecastDialog {
                         )
                     }
                 });
-                let ahead = self
-                    .trunk
-                    .as_ref()
-                    .filter(|trunk| trunk.local_ahead > 0)
-                    .map(|trunk| {
-                        format!(
-                            "{} has {} not pushed to {}, so branches merged into it may show here.",
-                            trunk.local,
-                            if trunk.local_ahead == 1 {
-                                "1 commit".to_owned()
-                            } else {
-                                format!("{} commits", trunk.local_ahead)
-                            },
-                            trunk.shown
-                        )
-                    });
+                let ahead = (trunk.local_ahead > 0).then(|| {
+                    format!(
+                        "{} has {} not pushed to {}, so branches merged into it may show here.",
+                        trunk.local,
+                        if trunk.local_ahead == 1 {
+                            "1 commit".to_owned()
+                        } else {
+                            format!("{} commits", trunk.local_ahead)
+                        },
+                        trunk.shown
+                    )
+                });
                 div()
                     .flex()
                     .flex_col()
@@ -481,7 +514,7 @@ impl Render for ConflictForecastDialog {
             .child(dialog_title("conflict-forecast.title", cx).child("Conflict Forecast"))
             .child(
                 dialog_description("conflict-forecast.description", cx).child(format!(
-                    "Trial-merges each branch not yet in {shown} into it, and each two of them together, so you can see conflicts coming. Nothing is merged and no files change."
+                    "Trial-merges each branch not yet in {shown} into it, and checks whether any two that merge cleanly would conflict once both are in. Nothing is merged and no files change."
                 )),
             )
             .when_some(status, |this, status| {

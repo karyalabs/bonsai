@@ -8189,7 +8189,12 @@ fn forecasts_which_branches_conflict(cx: &mut TestAppContext) {
         });
     });
     cx.run_until_parked();
-    workspace.read_with(cx, |workspace, _| {
+    workspace.read_with(cx, |workspace, cx| {
         assert!(workspace.conflict_forecast_dialog().is_none());
+        assert_eq!(workspace.section(), Section::Compare);
+        let compare = workspace.compare_view().unwrap();
+        let compare = compare.read(cx);
+        assert_eq!(compare.base(), Some("main"));
+        assert_eq!(compare.head(), Some("left"));
     });
 }

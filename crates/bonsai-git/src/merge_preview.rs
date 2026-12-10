@@ -497,7 +497,7 @@ impl Repository {
         base: &str,
         head: &str,
     ) -> Result<Vec<String>> {
-        match self.trial_merge(scratch, base, head, None)? {
+        match self.trial_merge(self.git(), scratch, base, head, None)? {
             TrialMerge::Clean(_) => Ok(Vec::new()),
             TrialMerge::Conflicts(files) => Ok(files),
             TrialMerge::Failed(record) => Err(Error::Failed { record }),
@@ -509,12 +509,12 @@ impl Repository {
     /// or was cancelled; a merge Git couldn't do is [`TrialMerge::Failed`].
     pub(crate) fn trial_merge(
         &self,
+        git: &crate::Git,
         scratch: &ScratchObjects,
         base: &str,
         head: &str,
         cancel: Option<&crate::CancelToken>,
     ) -> Result<TrialMerge> {
-        let git = self.git();
         let mut command = scratch.apply(
             git.command([
                 "merge-tree",

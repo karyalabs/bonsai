@@ -159,20 +159,53 @@ fn branches_touching_different_files_are_not_paired() {
     branch(root, "one", "main", "a.txt", "one\n");
     branch(root, "two", "main", "b.txt", "two\n");
     run(root, &["switch", "-q", "main"]);
-    let mut steps = Vec::new();
+    let last = std::cell::Cell::new(None);
     let forecast = Repository::open(&git(), root)
         .unwrap()
         .conflict_forecast(
             "main",
             "main",
             10,
-            &|step| {
-                let _ = &step;
-            },
+            &|step| last.set(Some(step)),
             &CancelToken::new(),
         )
         .unwrap();
-    steps.push(forecast.branches.len());
     assert_eq!(forecast.pairs, Vec::<ForecastPair>::new());
     assert_eq!(forecast.pairs_unknown, 0);
+    // Two merges into main, and no pair tried.
+    let last = last.get().unwrap();
+    assert_eq!((last.done, last.total), (2, 2));
+}
+
+#[test]
+fn a_file_and_a_folder_of_the_same_name_are_paired() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    branch(root, "file", "main", "notes", "a file\n");
+    run(root, &["switch", "-qc", "folder", "main"]);
+    std::fs::create_dir(root.join("notes")).unwrap();
+    write(root, "notes/today.md", "a folder\n");
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "folder"]);
+    run(root, &["switch", "-q", "main"]);
+    let forecast = forecast(root, 10);
+    assert_eq!(forecast.pairs.len() + forecast.pairs_unknown, 1);
+}
+
+#[test]
+fn unrelated_history_is_unknown_not_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    run(root, &["switch", "-q", "--orphan", "pages"]);
+    write(root, "index.html", "hi\n");
+    run(root, &["add", "index.html"]);
+    run(root, &["commit", "-qm", "pages"]);
+    run(root, &["switch", "-q", "main"]);
+    let forecast = forecast(root, 10);
+    assert!(matches!(
+        forecast.branches[0].onto_trunk,
+        Forecast::Unknown(ref why) if !why.is_empty()
+    ));
 }

@@ -2,6 +2,8 @@
 //! main branch, and which would conflict with each other, from trial
 //! merges that move no branch and touch no file.
 
+use std::collections::HashSet;
+
 use crate::{
     CancelToken, Error, Repository, Result, merge_preview::TrialMerge,
     scratch_objects::ScratchObjects,
@@ -63,6 +65,24 @@ pub struct ForecastProgress {
     pub total: usize,
 }
 
+/// The paths a branch changes, with every folder above them (but not the
+/// top level), so a file and a folder of the same name, or a folder one
+/// branch moves while another adds to it, count as touching each other.
+fn touched<'a>(paths: impl Iterator<Item = std::borrow::Cow<'a, str>>) -> HashSet<String> {
+    let mut touched = HashSet::new();
+    for path in paths {
+        let mut folder = path.as_ref();
+        while let Some((parent, _)) = folder.rsplit_once('/') {
+            if !touched.insert(parent.to_owned()) {
+                break;
+            }
+            folder = parent;
+        }
+        touched.insert(path.into_owned());
+    }
+    touched
+}
+
 /// Git's reason a command failed: the first line it printed.
 fn reason(record: &crate::CommandRecord) -> String {
     record
@@ -116,20 +136,22 @@ impl Repository {
                 "for-each-ref",
                 "--sort=-committerdate",
                 &format!("--no-merged={trunk_oid}"),
-                "--format=%(refname)",
+                "--format=%(objectname) %(refname)",
                 "refs/heads/",
             ])
             .cwd(self.root()),
         )?;
-        let names: Vec<String> = listed
+        // Each branch's tip, read once so a branch moving meanwhile
+        // can't mix two states.
+        let names: Vec<(String, String)> = listed
             .stdout_lossy()
             .lines()
-            .filter_map(|line| line.strip_prefix("refs/heads/"))
-            .filter(|name| *name != skip)
-            .map(str::to_owned)
+            .filter_map(|line| line.split_once(" refs/heads/"))
+            .filter(|(_, name)| *name != skip)
+            .map(|(oid, name)| (oid.to_owned(), name.to_owned()))
             .collect();
         let more = names.len().saturating_sub(limit);
-        let names: Vec<String> = names.into_iter().take(limit).collect();
+        let names: Vec<(String, String)> = names.into_iter().take(limit).collect();
         let scratch = ScratchObjects::new(self, &git)?;
         let check = || {
             if cancel.is_cancelled() {
@@ -145,24 +167,25 @@ impl Repository {
         // Each branch's merged tree, when it merges cleanly, and the files
         // it changes (`None` when Git couldn't list them).
         let mut merged: Vec<Option<String>> = Vec::new();
-        let mut changed: Vec<Option<std::collections::HashSet<String>>> = Vec::new();
-        for name in names {
+        let mut changed: Vec<Option<HashSet<String>>> = Vec::new();
+        let mut tips = Vec::new();
+        for (head, name) in names {
             check()?;
-            let head = format!("refs/heads/{name}");
-            let onto_trunk = match self.trial_merge(&scratch, &trunk_oid, &head, Some(cancel))? {
-                TrialMerge::Clean(tree) => {
-                    merged.push(Some(tree));
-                    Forecast::Clean
-                }
-                TrialMerge::Conflicts(files) => {
-                    merged.push(None);
-                    Forecast::Conflicts(files)
-                }
-                TrialMerge::Failed(record) => {
-                    merged.push(None);
-                    Forecast::Unknown(reason(&record))
-                }
-            };
+            let onto_trunk =
+                match self.trial_merge(&git, &scratch, &trunk_oid, &head, Some(cancel))? {
+                    TrialMerge::Clean(tree) => {
+                        merged.push(Some(tree));
+                        Forecast::Clean
+                    }
+                    TrialMerge::Conflicts(files) => {
+                        merged.push(None);
+                        Forecast::Conflicts(files)
+                    }
+                    TrialMerge::Failed(record) => {
+                        merged.push(None);
+                        Forecast::Unknown(reason(&record))
+                    }
+                };
             let range = format!("{trunk_oid}...{head}");
             let counts = git.run_unchecked(
                 &git.command(["rev-list", "--left-right", "--count", &range])
@@ -185,13 +208,15 @@ impl Repository {
                     .cwd(self.root()),
             )?;
             changed.push(paths.status.success().then(|| {
-                paths
-                    .stdout
-                    .split(|&b| b == 0)
-                    .filter(|path| !path.is_empty())
-                    .map(|path| String::from_utf8_lossy(path).into_owned())
-                    .collect()
+                touched(
+                    paths
+                        .stdout
+                        .split(|&b| b == 0)
+                        .filter(|path| !path.is_empty())
+                        .map(String::from_utf8_lossy),
+                )
             }));
+            tips.push(head);
             branches.push(ForecastBranch {
                 name,
                 behind: counts.first().copied(),
@@ -201,7 +226,8 @@ impl Repository {
             done += 1;
             progress(ForecastProgress { done, total });
         }
-        // Pairs that both merge cleanly and touch a file in common.
+        // Pairs that both merge cleanly and touch a file or folder in
+        // common.
         let mut candidates = Vec::new();
         for first in 0..branches.len() {
             for second in first + 1..branches.len() {
@@ -209,8 +235,10 @@ impl Repository {
                     (Some(a), Some(b)) => a.iter().any(|path| b.contains(path)),
                     _ => true,
                 };
-                if merged[first].is_some() && merged[second].is_some() && overlap {
-                    candidates.push((first, second));
+                if let (Some(tree), Some(_)) = (&merged[first], &merged[second])
+                    && overlap
+                {
+                    candidates.push((first, second, tree.clone()));
                 }
             }
         }
@@ -218,14 +246,14 @@ impl Repository {
         progress(ForecastProgress { done, total });
         // Main with the first branch merged, as a commit in the scratch
         // store, made on first use.
-        let mut landed: Vec<Option<String>> = vec![None; branches.len()];
+        // `None` until made, `Some(None)` when Git couldn't make it.
+        let mut landed: Vec<Option<Option<String>>> = vec![None; branches.len()];
         let mut pairs = Vec::new();
         let mut pairs_unknown = 0;
-        for (first, second) in candidates {
+        for (first, second, tree) in candidates {
             check()?;
             if landed[first].is_none() {
-                let tree = merged[first].clone().unwrap_or_default();
-                let commit = git.run(
+                let commit = git.run_unchecked(
                     &scratch
                         .apply(git.command([
                             "commit-tree",
@@ -234,7 +262,7 @@ impl Repository {
                             "-p",
                             &trunk_oid,
                             "-p",
-                            &format!("refs/heads/{}", branches[first].name),
+                            &tips[first],
                             "-m",
                             "Conflict Forecast",
                         ]))
@@ -245,18 +273,27 @@ impl Repository {
                         .cancel(cancel.clone())
                         .cwd(self.root()),
                 )?;
-                landed[first] = Some(commit.stdout_lossy().trim().to_owned());
+                landed[first] = Some(
+                    commit
+                        .status
+                        .success()
+                        .then(|| commit.stdout_lossy().trim().to_owned()),
+                );
             }
-            let base = landed[first].clone().unwrap_or_default();
-            let head = format!("refs/heads/{}", branches[second].name);
-            match self.trial_merge(&scratch, &base, &head, Some(cancel))? {
-                TrialMerge::Clean(_) => {}
-                TrialMerge::Conflicts(files) => pairs.push(ForecastPair {
+            let result = match landed[first].clone().flatten() {
+                Some(base) => {
+                    Some(self.trial_merge(&git, &scratch, &base, &tips[second], Some(cancel))?)
+                }
+                None => None,
+            };
+            match result {
+                Some(TrialMerge::Clean(_)) => {}
+                Some(TrialMerge::Conflicts(files)) => pairs.push(ForecastPair {
                     first,
                     second,
                     files,
                 }),
-                TrialMerge::Failed(_) => pairs_unknown += 1,
+                Some(TrialMerge::Failed(_)) | None => pairs_unknown += 1,
             }
             done += 1;
             progress(ForecastProgress { done, total });
