@@ -171,15 +171,30 @@ pub fn lfs_pattern_for(path: &Path, all_of_type: bool) -> String {
 pub struct LfsStorage {
     pub files: usize,
     pub bytes: u64,
-    /// How many files `git lfs prune` would delete, and their size as it
-    /// says it, such as `400 KB`.
+    /// How many files a prune would delete, and about how many bytes.
     pub prunable: usize,
-    pub prunable_size: String,
+    pub prunable_bytes: u64,
+    /// Why nothing should be pruned here, when something stands in the way.
+    pub blocker: Option<LfsPruneBlocker>,
 }
 
-/// Reads `prune: 2 files would be pruned (400 KB), done.` from a dry run.
+/// What keeps Bonsai from pruning LFS files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LfsPruneBlocker {
+    /// `lfs.storage` points elsewhere, maybe a folder other repositories
+    /// share; Git LFS would take their files for unused ones.
+    SharedStorage(String),
+    /// The remote a prune checks against (`origin`, or
+    /// `lfs.pruneRemoteToCheck`) doesn't exist, so every file counts as
+    /// unpushed.
+    NoRemote(String),
+}
+
+/// Reads `prune: 2 files would be pruned (400 KB), done.` from a dry run:
+/// the count, and the size in bytes (Git LFS counts a KB as 1000 bytes and
+/// rounds, so this is close, not exact).
 #[must_use]
-pub fn parse_prune_dry_run(text: &str) -> (usize, String) {
+pub fn parse_prune_dry_run(text: &str) -> (usize, u64) {
     text.lines()
         .find_map(|line| {
             let rest = line.trim().strip_prefix("prune: ")?;
@@ -188,10 +203,34 @@ pub fn parse_prune_dry_run(text: &str) -> (usize, String) {
                 .strip_prefix("files would be pruned (")
                 .or_else(|| rest.strip_prefix("file would be pruned ("))?;
             let (size, _) = rest.split_once(')')?;
-            Some((count.parse().ok()?, size.to_owned()))
+            Some((count.parse().ok()?, parse_lfs_size(size).unwrap_or(0)))
         })
-        .unwrap_or((0, String::new()))
+        .unwrap_or((0, 0))
 }
+
+/// `400 KB`, `1.2 GB` or `12 B` in bytes.
+fn parse_lfs_size(text: &str) -> Option<u64> {
+    let (number, unit) = text.trim().split_once(' ')?;
+    let number: f64 = number.parse().ok()?;
+    let scale: f64 = match unit {
+        "B" => 1.0,
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        "PB" => 1e15,
+        _ => return None,
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some((number * scale).round() as u64)
+}
+
+/// Where a prune's pins keep commits only reflogs name, so Git LFS counts
+/// them as unpushed and keeps their files: Git LFS ignores reflogs, and
+/// Bonsai's undo can bring those commits back. One folder for the dry
+/// run and one for the prune, so neither clears the other's pins.
+const CHECK_PINS: &str = "refs/bonsai/lfs-keep-check/";
+const PRUNE_PINS: &str = "refs/bonsai/lfs-keep/";
 
 /// How many files a folder holds, at any depth, and their total size.
 fn dir_size(dir: &Path) -> (usize, u64) {
@@ -574,7 +613,7 @@ impl Repository {
     ///
     /// # Errors
     /// When Git LFS can't work out what to keep.
-    pub fn lfs_storage(&self) -> Result<Option<LfsStorage>> {
+    pub fn lfs_storage(&self, cancel: Option<crate::CancelToken>) -> Result<Option<LfsStorage>> {
         if self.lfs_version().is_none() {
             return Ok(None);
         }
@@ -591,42 +630,149 @@ impl Repository {
         if files == 0 {
             return Ok(None);
         }
-        // Only this computer: no asking the server, even when
-        // lfs.pruneVerifyRemoteAlways is set (Git LFS before 3.0 has no
-        // --no-verify-remote, and never asks unless told to).
-        let dry_run = |extra: &[&str]| {
-            let mut args = vec!["lfs", "prune", "--dry-run"];
-            args.extend_from_slice(extra);
-            self.git()
-                .run(&self.git().command(args).env("LC_ALL", "C").cwd(self.root()))
+        let blocker = self.lfs_prune_blocker()?;
+        let (prunable, prunable_bytes) = if blocker.is_some() {
+            (0, 0)
+        } else {
+            // Only this computer: no asking the server, even when
+            // lfs.pruneVerifyRemoteAlways is set.
+            let dry = self.with_reflog_pins(CHECK_PINS, || {
+                let mut command = self
+                    .git()
+                    .command(["lfs", "prune", "--dry-run", "--no-verify-remote"])
+                    .env("LC_ALL", "C")
+                    .env("LANGUAGE", "C")
+                    .cwd(self.root());
+                if let Some(cancel) = cancel.clone() {
+                    command = command.cancel(cancel);
+                }
+                self.git().run(&command)
+            })?;
+            parse_prune_dry_run(&dry.stdout_lossy())
         };
-        let dry = dry_run(&["--no-verify-remote"]).or_else(|_| dry_run(&[]))?;
-        let (prunable, prunable_size) = parse_prune_dry_run(&dry.stdout_lossy());
         Ok(Some(LfsStorage {
             files,
             bytes,
             prunable,
-            prunable_size,
+            prunable_bytes,
+            blocker,
         }))
+    }
+
+    fn lfs_config(&self, key: &str) -> Result<Option<String>> {
+        let git = self.git();
+        let output = git.run_unchecked(&git.command(["config", "--get", key]).cwd(self.root()))?;
+        let value = output.stdout_lossy().trim().to_owned();
+        Ok((output.status.success() && !value.is_empty()).then_some(value))
+    }
+
+    /// Why pruning would be unsafe or pointless here, if it would.
+    fn lfs_prune_blocker(&self) -> Result<Option<LfsPruneBlocker>> {
+        if let Some(storage) = self.lfs_config("lfs.storage")? {
+            return Ok(Some(LfsPruneBlocker::SharedStorage(storage)));
+        }
+        let remote = self
+            .lfs_config("lfs.pruneremotetocheck")?
+            .unwrap_or_else(|| "origin".to_owned());
+        let remotes = self.lfs_git(["remote"])?.stdout_lossy();
+        if !remotes.lines().any(|name| name == remote) {
+            return Ok(Some(LfsPruneBlocker::NoRemote(remote)));
+        }
+        Ok(None)
+    }
+
+    /// Runs `work` with every commit that only reflogs reach pinned under
+    /// `prefix`, then drops the pins, whatever `work` returned.
+    fn with_reflog_pins<T>(&self, prefix: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.drop_pins(prefix)?;
+        // Pinning the reflog entries among them is enough: each keeps its
+        // history.
+        let orphans = self.lfs_git(["rev-list", "--reflog", "--not", "--all"])?;
+        let orphans = orphans.stdout_lossy();
+        let orphans: std::collections::HashSet<&str> = orphans.lines().collect();
+        let mut input = String::new();
+        if !orphans.is_empty() {
+            let entries = self.lfs_git(["log", "-g", "--all", "--format=%H"])?;
+            let entries = entries.stdout_lossy();
+            let mut tips: Vec<&str> = entries
+                .lines()
+                .filter(|oid| orphans.contains(oid))
+                .collect();
+            tips.sort_unstable();
+            tips.dedup();
+            for (n, oid) in tips.into_iter().enumerate() {
+                let _ = writeln!(input, "update {prefix}{n} {oid}");
+            }
+        }
+        if !input.is_empty() {
+            self.git().run(
+                &self
+                    .git()
+                    .command(["update-ref", "--stdin"])
+                    .cwd(self.root())
+                    .stdin(input),
+            )?;
+        }
+        let result = work();
+        let dropped = self.drop_pins(prefix);
+        let value = result?;
+        dropped?;
+        Ok(value)
+    }
+
+    fn drop_pins(&self, prefix: &str) -> Result<()> {
+        let names = self.lfs_git(["for-each-ref", "--format=%(refname)", prefix])?;
+        let mut input = String::new();
+        for name in names.stdout_lossy().lines() {
+            let _ = writeln!(input, "delete {name}");
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        self.git()
+            .run(
+                &self
+                    .git()
+                    .command(["update-ref", "--stdin"])
+                    .cwd(self.root())
+                    .stdin(input),
+            )
+            .map(drop)
     }
 
     /// Deletes local copies of LFS files that only old, pushed commits
     /// use (`git lfs prune --verify-remote`): files of recent commits,
-    /// unpushed ones, stashes and other worktrees stay, and each file is
-    /// checked to be on the server first.
+    /// unpushed ones, stashes, other worktrees and commits only reflogs
+    /// (and so undo) still reach stay, and each file is checked to be on
+    /// the server first.
     ///
     /// # Errors
-    /// When the server can't be reached or lacks a file, in which case
-    /// nothing is deleted.
+    /// When pruning isn't safe here, or the server can't be reached or
+    /// lacks a file, in which case nothing is deleted.
     pub fn lfs_prune(&self, cancel: Option<crate::CancelToken>) -> Result<()> {
         self.require_lfs()?;
-        self.network(
-            ["lfs", "prune", "--verify-remote"]
-                .map(std::ffi::OsString::from)
-                .to_vec(),
-            None,
-            cancel,
-        )
+        match self.lfs_prune_blocker()? {
+            Some(LfsPruneBlocker::SharedStorage(dir)) => {
+                return Err(Error::Refused(format!(
+                    "Git LFS keeps this repository's files in {dir} (lfs.storage), which other repositories may share. Bonsai doesn't prune shared storage."
+                )));
+            }
+            Some(LfsPruneBlocker::NoRemote(remote)) => {
+                return Err(Error::Refused(format!(
+                    "There's no remote named {remote} to check the files against."
+                )));
+            }
+            None => {}
+        }
+        self.with_reflog_pins(PRUNE_PINS, || {
+            self.network(
+                ["lfs", "prune", "--verify-remote"]
+                    .map(std::ffi::OsString::from)
+                    .to_vec(),
+                None,
+                cancel,
+            )
+        })
     }
 
     /// Downloads the LFS files the checked-out commit needs.

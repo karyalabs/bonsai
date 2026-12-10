@@ -1,7 +1,7 @@
 //! Optimize Repository: how much room the repository's objects take, and
 //! packing them tighter with `git gc`.
 
-use bonsai_git::{CancelToken, LfsStorage, StorageStats};
+use bonsai_git::{CancelToken, LfsPruneBlocker, LfsStorage, StorageStats};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
@@ -66,6 +66,10 @@ pub struct OptimizeDialog {
     left_cancel: Option<CancelToken>,
     /// What Git LFS keeps here, for a repository that uses it.
     lfs: Option<LfsStorage>,
+    /// Why Git LFS couldn't be read last time, and stops that read when
+    /// the dialog closes.
+    lfs_error: Option<SharedString>,
+    lfs_cancel: Option<CancelToken>,
     /// While old LFS files are being deleted, and why it last failed.
     pruning: bool,
     prune_error: Option<SharedString>,
@@ -77,6 +81,9 @@ impl EventEmitter<OptimizeEvent> for OptimizeDialog {}
 impl Drop for OptimizeDialog {
     fn drop(&mut self) {
         if let Some(cancel) = self.left_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = self.lfs_cancel.take() {
             cancel.cancel();
         }
     }
@@ -128,6 +135,8 @@ impl OptimizeDialog {
             made_full: false,
             left_cancel: None,
             lfs: None,
+            lfs_error: None,
+            lfs_cancel: None,
             pruning: false,
             prune_error: None,
             _events: events,
@@ -201,14 +210,37 @@ impl OptimizeDialog {
     }
 
     /// Reads how much room Git LFS files take, and how much a prune frees.
+    /// Waits for a prune under way, which measures again when it ends.
     fn measure_lfs(&mut self, cx: &mut Context<Self>) {
+        if self.model.read(cx).is_pending(PRUNE_LFS) {
+            return;
+        }
+        if let Some(cancel) = self.lfs_cancel.take() {
+            cancel.cancel();
+        }
+        let cancel = CancelToken::new();
+        self.lfs_cancel = Some(cancel.clone());
         let repository = self.model.read(cx).repository().clone();
-        let task = cx.background_spawn(async move { repository.lfs_storage() });
+        let task = cx.background_spawn({
+            let cancel = cancel.clone();
+            async move { repository.lfs_storage(Some(cancel)) }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            // A newer read replaced this one, or the dialog closed.
+            if cancel.is_cancelled() {
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
-                // A repository Git LFS can't read just has no LFS row.
-                this.lfs = result.ok().flatten();
+                match result {
+                    Ok(lfs) => {
+                        this.lfs = lfs;
+                        this.lfs_error = None;
+                    }
+                    // Keep what was read before, and say why it's stale.
+                    Err(error) => this.lfs_error = Some(error.to_string().into()),
+                }
+                this.lfs_cancel = None;
                 cx.notify();
             });
         })
@@ -223,7 +255,7 @@ impl OptimizeDialog {
     /// Deletes local copies of old LFS files once the server confirms it
     /// has them.
     pub fn prune_lfs(&mut self, cx: &mut Context<Self>) {
-        if self.busy(cx) || !matches!(self.status, OptimizeStatus::Ready(_)) {
+        if !self.can_prune(cx) {
             return;
         }
         self.pruning = true;
@@ -241,6 +273,19 @@ impl OptimizeDialog {
     #[must_use]
     pub fn left_on_server(&self) -> Option<LeftOnServer> {
         self.left
+    }
+
+    /// Whether nothing else is running that a prune would get in the way of.
+    fn can_prune(&self, cx: &Context<Self>) -> bool {
+        !self.busy(cx)
+            && !matches!(
+                self.status,
+                OptimizeStatus::Measuring | OptimizeStatus::Optimizing(_)
+            )
+            && self
+                .lfs
+                .as_ref()
+                .is_some_and(|lfs| lfs.blocker.is_none() && lfs.prunable > 0)
     }
 
     /// Whether a download is under way, also one started before the
@@ -430,10 +475,23 @@ impl OptimizeDialog {
     fn lfs_row(&self, lfs: &LfsStorage, cx: &mut Context<Self>) -> gpui_kit::Div {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let ready = matches!(self.status, OptimizeStatus::Ready(_)) && !self.busy(cx);
+        let ready = self.can_prune(cx);
+        let pruning = self.pruning || self.model.read(cx).is_pending(PRUNE_LFS);
         let files = match lfs.files {
             1 => "1 file".to_owned(),
             n => format!("{n} files"),
+        };
+        let hint: SharedString = match &lfs.blocker {
+            Some(LfsPruneBlocker::SharedStorage(dir)) => format!(
+                "Git LFS keeps files in {dir} (lfs.storage), which other repositories may share, so Bonsai doesn't free space here."
+            )
+            .into(),
+            Some(LfsPruneBlocker::NoRemote(remote)) => format!(
+                "Old LFS files are freed once a remote named {remote} has them, and there's no such remote here."
+            )
+            .into(),
+            None if lfs.prunable == 0 => "Every LFS file here is still used by a recent or unpushed commit, a stash, another worktree or undo.".into(),
+            None => "Old versions only earlier, pushed commits use can go. Git LFS first checks the server has each one, and downloads it again, when you're online, if you need it. Files of recent and unpushed commits, stashes, other worktrees and undo stay.".into(),
         };
         div()
             .flex()
@@ -448,36 +506,36 @@ impl OptimizeDialog {
                     .child(div().text_color(c.muted_foreground).child("Git LFS files"))
                     .child(format!("{} in {files}", byte_size(lfs.bytes))),
             )
-            .child(div().text_xs().text_color(c.muted_foreground).child(
-                if lfs.prunable == 0 {
-                    "Every LFS file here is still used by a recent or unpushed commit, a stash or another worktree."
-                } else {
-                    "Old versions only earlier, pushed commits use can go: Git LFS checks the server has each one first, and downloads it again if you look at it. Files of recent and unpushed commits, stashes and other worktrees stay."
-                },
-            ))
+            .child(div().text_xs().text_color(c.muted_foreground).child(hint))
+            .when_some(self.lfs_error.clone(), |this, error| {
+                this.child(div().text_xs().text_color(c.destructive).child(error))
+            })
             .when_some(self.prune_error.clone(), |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
             })
-            .when(lfs.prunable > 0, |this| {
-                this.child(
-                    div().flex().child(
-                        Button::new("optimize.lfs.prune")
-                            .variant(ButtonVariant::Outline)
-                            .label(if self.pruning {
-                                "Checking with the server…".to_owned()
-                            } else {
-                                format!(
-                                    "Free {} ({} old {})",
-                                    lfs.prunable_size,
-                                    lfs.prunable,
-                                    if lfs.prunable == 1 { "file" } else { "files" }
-                                )
-                            })
-                            .disabled(!ready)
-                            .on_click(cx.listener(|this, _, _, cx| this.prune_lfs(cx))),
-                    ),
-                )
-            })
+            .when(
+                lfs.blocker.is_none() && (lfs.prunable > 0 || pruning),
+                |this| {
+                    this.child(
+                        div().flex().child(
+                            Button::new("optimize.lfs.prune")
+                                .variant(ButtonVariant::Outline)
+                                .label(if pruning {
+                                    "Checking with the server…".to_owned()
+                                } else {
+                                    format!(
+                                        "Free about {} ({} old {})",
+                                        byte_size(lfs.prunable_bytes),
+                                        lfs.prunable,
+                                        if lfs.prunable == 1 { "file" } else { "files" }
+                                    )
+                                })
+                                .disabled(!ready)
+                                .on_click(cx.listener(|this, _, _, cx| this.prune_lfs(cx))),
+                        ),
+                    )
+                },
+            )
     }
 }
 
