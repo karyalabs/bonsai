@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use bonsai_git::{Git, OfflinePlan, OfflineScope, Repository};
+use bonsai_git::{Git, OfflineLfs, OfflinePlan, OfflineScope, Repository};
 
 /// Git that may clone from a local folder, which Git refuses for
 /// submodules by default since 2.38.
@@ -72,11 +72,11 @@ fn a_full_clone_only_needs_new_commits() {
     assert_eq!(readiness.remotes, ["origin"]);
     assert!(!readiness.shallow);
     assert_eq!(readiness.files, None);
-    assert_eq!(readiness.lfs_missing, None);
-    assert!(readiness.submodules.is_empty());
+    assert_eq!(readiness.lfs, None);
+    assert_eq!(readiness.submodules, [] as [PathBuf; 0]);
 
     // A fetch is all there is to do, and it's remembered.
-    let plan = OfflinePlan::everything(&readiness);
+    let plan = OfflinePlan::needed(&readiness);
     assert_eq!(
         plan,
         OfflinePlan {
@@ -85,7 +85,10 @@ fn a_full_clone_only_needs_new_commits() {
         }
     );
     commit(&origin, "a.txt", "four");
-    repository.prepare_offline(plan, None, None).unwrap();
+    assert_eq!(
+        repository.prepare_offline(plan, None, None).unwrap().len(),
+        0
+    );
     let readiness = repository.offline_readiness(None).unwrap();
     assert!(readiness.last_fetch.is_some());
     assert_eq!(
@@ -120,18 +123,29 @@ fn downloads_a_partial_clones_files_for_the_branch_then_everything() {
         files: Some(OfflineScope::Branch),
         ..OfflinePlan::default()
     };
-    repository.prepare_offline(plan, None, None).unwrap();
+    assert_eq!(
+        repository.prepare_offline(plan, None, None).unwrap().len(),
+        0
+    );
     let readiness = repository.offline_readiness(None).unwrap();
     let files = readiness.files.clone().unwrap();
     assert_eq!((files.branch, files.all), (0, 1), "{files:?}");
 
-    repository
-        .prepare_offline(OfflinePlan::everything(&readiness), None, None)
-        .unwrap();
+    // The branch is ready; everything else waits to be asked for.
+    assert!(readiness.ready(), "{readiness:?}");
+    assert_eq!(OfflinePlan::needed(&readiness).files, None);
+    let plan = OfflinePlan {
+        files: Some(OfflineScope::All),
+        ..OfflinePlan::default()
+    };
+    assert_eq!(
+        repository.prepare_offline(plan, None, None).unwrap().len(),
+        0
+    );
     let readiness = repository.offline_readiness(None).unwrap();
     // Still a partial clone, with nothing left on the server.
     assert_eq!(readiness.files.unwrap().all, 0);
-    assert!(readiness.lfs_missing.is_none());
+    assert!(readiness.lfs.is_none());
 }
 
 #[test]
@@ -142,9 +156,12 @@ fn fetches_what_a_shallow_clone_left_out() {
     let readiness = repository.offline_readiness(None).unwrap();
     assert!(readiness.shallow);
     assert!(!readiness.ready());
-    let plan = OfflinePlan::everything(&readiness);
+    let plan = OfflinePlan::needed(&readiness);
     assert!(plan.full_history && plan.fetch, "{plan:?}");
-    repository.prepare_offline(plan, None, None).unwrap();
+    assert_eq!(
+        repository.prepare_offline(plan, None, None).unwrap().len(),
+        0
+    );
     let readiness = repository.offline_readiness(None).unwrap();
     assert!(!readiness.shallow);
     assert_eq!(
@@ -174,12 +191,15 @@ fn clones_submodules_that_arent_yet() {
     let repository = clone(dir.path(), &app, &[], "clone");
     let readiness = repository.offline_readiness(None).unwrap();
     assert_eq!(readiness.submodules, [PathBuf::from("vendor/library")]);
-    let plan = OfflinePlan::everything(&readiness);
+    let plan = OfflinePlan::needed(&readiness);
     assert!(plan.submodules);
-    repository.prepare_offline(plan, None, None).unwrap();
+    assert_eq!(
+        repository.prepare_offline(plan, None, None).unwrap().len(),
+        0
+    );
     assert!(repository.root().join("vendor/library/a.txt").exists());
     let readiness = repository.offline_readiness(None).unwrap();
-    assert!(readiness.submodules.is_empty());
+    assert_eq!(readiness.submodules, [] as [PathBuf; 0]);
     assert!(readiness.ready(), "{readiness:?}");
 }
 
@@ -202,13 +222,29 @@ fn downloads_the_checked_out_commits_lfs_files() {
     let repository = clone(dir.path(), &origin, &[], "clone");
     let readiness = repository.offline_readiness(None).unwrap();
     // Only the checked-out commit's two.
-    assert_eq!(readiness.lfs_missing, Some(2), "{readiness:?}");
+    assert_eq!(
+        readiness.lfs,
+        Some(OfflineLfs::Missing {
+            files: 2,
+            placeholders: 0
+        }),
+        "{readiness:?}"
+    );
     assert!(!readiness.ready());
-    let plan = OfflinePlan::everything(&readiness);
+    let plan = OfflinePlan::needed(&readiness);
     assert!(plan.lfs);
-    repository.prepare_offline(plan, None, None).unwrap();
+    assert_eq!(
+        repository.prepare_offline(plan, None, None).unwrap().len(),
+        0
+    );
     let readiness = repository.offline_readiness(None).unwrap();
-    assert_eq!(readiness.lfs_missing, Some(0));
+    assert_eq!(
+        readiness.lfs,
+        Some(OfflineLfs::Missing {
+            files: 0,
+            placeholders: 0
+        })
+    );
     assert!(readiness.ready(), "{readiness:?}");
 }
 
@@ -218,6 +254,109 @@ fn a_new_repository_has_nothing_to_download() {
     let repository = Repository::init(&git(), dir.path(), Some("main")).unwrap();
     let readiness = repository.offline_readiness(None).unwrap();
     assert!(readiness.ready());
-    assert!(readiness.remotes.is_empty());
-    assert!(OfflinePlan::everything(&readiness).is_empty());
+    assert_eq!(readiness.remotes, [] as [String; 0]);
+    assert!(OfflinePlan::needed(&readiness).is_empty());
+}
+
+#[test]
+fn clones_nested_submodules_and_leaves_moved_ones_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = origin(dir.path());
+    let url = |path: &Path| format!("file://{}", path.display());
+    // engine holds library; app holds engine and library again.
+    let engine = dir.path().join("engine");
+    std::fs::create_dir(&engine).unwrap();
+    run(&engine, &["init", "-q", "-b", "main"]);
+    run(&engine, &["submodule", "add", "-q", &url(&library), "lib"]);
+    run(&engine, &["commit", "-qm", "Add lib"]);
+    let app = dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    run(&app, &["init", "-q", "-b", "main"]);
+    run(&app, &["submodule", "add", "-q", &url(&engine), "engine"]);
+    run(&app, &["submodule", "add", "-q", &url(&library), "library"]);
+    run(&app, &["commit", "-qm", "Add both"]);
+
+    let repository = clone(dir.path(), &app, &[], "clone");
+    let root = repository.root().to_path_buf();
+    // library is cloned and moved to another commit; engine is cloned
+    // without its own submodule.
+    run(
+        &root,
+        &["submodule", "update", "--init", "--", "library", "engine"],
+    );
+    run(&root.join("library"), &["checkout", "-q", "HEAD~1"]);
+    let moved = run(&root.join("library"), &["rev-parse", "HEAD"]);
+
+    let readiness = repository.offline_readiness(None).unwrap();
+    assert_eq!(readiness.submodules, [PathBuf::from("engine/lib")]);
+    let plan = OfflinePlan {
+        submodules: true,
+        ..OfflinePlan::default()
+    };
+    assert_eq!(
+        repository.prepare_offline(plan, None, None).unwrap().len(),
+        0
+    );
+    assert!(root.join("engine/lib/a.txt").exists());
+    assert_eq!(run(&root.join("library"), &["rev-parse", "HEAD"]), moved);
+    assert_eq!(
+        repository.offline_readiness(None).unwrap().submodules,
+        [] as [PathBuf; 0]
+    );
+}
+
+#[test]
+fn a_remote_that_cant_be_reached_doesnt_stop_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = origin(dir.path());
+    let repository = clone(dir.path(), &origin, &["--depth=1"], "clone");
+    run(
+        repository.root(),
+        &[
+            "remote",
+            "add",
+            "gone",
+            &format!("file://{}/nowhere", dir.path().display()),
+        ],
+    );
+    let readiness = repository.offline_readiness(None).unwrap();
+    assert_eq!(readiness.remotes, ["gone", "origin"]);
+    let failures = repository
+        .prepare_offline(OfflinePlan::needed(&readiness), None, None)
+        .unwrap();
+    assert_eq!(
+        failures
+            .iter()
+            .map(|failure| failure.step)
+            .collect::<Vec<_>>(),
+        ["Fetch new commits"]
+    );
+    // The older history still came, from the branch's own remote.
+    assert!(!repository.offline_readiness(None).unwrap().shallow);
+}
+
+#[test]
+fn a_partial_shallow_clone_counts_only_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = origin(dir.path());
+    let repository = clone(
+        dir.path(),
+        &origin,
+        &["--filter=blob:none", "--depth=1", "--no-single-branch"],
+        "clone",
+    );
+    let readiness = repository.offline_readiness(None).unwrap();
+    assert!(readiness.shallow);
+    let files = readiness.files.clone().unwrap();
+    assert!(!files.complete, "{files:?}");
+    let plan = OfflinePlan::needed(&readiness);
+    assert_eq!(plan.files, Some(OfflineScope::Branch));
+    assert_eq!(
+        repository.prepare_offline(plan, None, None).unwrap().len(),
+        0
+    );
+    let readiness = repository.offline_readiness(None).unwrap();
+    assert!(!readiness.shallow);
+    assert_eq!(readiness.files.as_ref().unwrap().branch, 0);
+    assert!(readiness.ready());
 }

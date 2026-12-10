@@ -280,25 +280,25 @@ impl Repository {
         progress: Option<Progress>,
         cancel: Option<CancelToken>,
     ) -> Result<()> {
-        let version = self.git().version();
-        let head_only = revisions.len() == 1 && revisions[0] == "HEAD";
-        if version < BACKFILL_SINCE || (!head_only && version < BACKFILL_REVISIONS_SINCE) {
+        let Some(args) = backfill_args(self.git().version(), revisions) else {
             return Ok(());
-        }
+        };
         let remotes = self.promisor_remotes()?;
         if remotes.is_empty() || !self.filters_only_files(&remotes)? {
             return Ok(());
         }
-        // Every path, also outside a sparse checkout: the counts shown
-        // before downloading are for all of them.
-        let mut args: Vec<OsString> = vec!["backfill".into(), "--no-sparse".into()];
-        if revisions.is_empty() {
-            args.push("--all".into());
-        } else if !head_only {
-            args.extend(revisions.iter().map(OsString::from));
+        if let Some(progress) = &progress {
+            progress(crate::CloneProgress {
+                phase: "Downloading file versions by path".to_owned(),
+                percent: None,
+                done: None,
+                total: None,
+            });
         }
         let git = self.git();
         let command = with_progress(git.command(args).cwd(self.root()), progress, cancel);
+        // A failure is in the command log; the download by name that
+        // follows gets what it left.
         match git.run(&command) {
             Err(Error::Cancelled) => Err(Error::Cancelled),
             _ => Ok(()),
@@ -359,10 +359,68 @@ impl Repository {
     }
 }
 
+/// The `git backfill` arguments for downloading what `revisions` (all
+/// when empty) lack with this Git: `None` when it can't help. Before 2.55
+/// it only downloads `HEAD`'s, which still leaves less to fetch by name.
+fn backfill_args(version: crate::GitVersion, revisions: &[String]) -> Option<Vec<OsString>> {
+    if version < BACKFILL_SINCE {
+        return None;
+    }
+    // Every path, also outside a sparse checkout: the counts shown before
+    // downloading are for all of them.
+    let mut args: Vec<OsString> = vec!["backfill".into(), "--no-sparse".into()];
+    if version >= BACKFILL_REVISIONS_SINCE {
+        if revisions.is_empty() {
+            args.push("--all".into());
+        } else if revisions != ["HEAD"] {
+            args.extend(revisions.iter().map(OsString::from));
+        }
+        return Some(args);
+    }
+    revisions
+        .iter()
+        .any(|revision| revision == "HEAD")
+        .then_some(args)
+}
+
 /// Whether a config value means true, the way Git reads booleans.
 fn config_true(value: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
     // A key with no `=` at all is true.
     matches!(value.as_str(), "" | "true" | "yes" | "on")
         || value.parse::<i64>().is_ok_and(|number| number != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GitVersion;
+
+    fn args(minor: u32, revisions: &[&str]) -> Option<String> {
+        let revisions: Vec<String> = revisions.iter().map(|r| (*r).to_owned()).collect();
+        backfill_args(GitVersion::new(2, minor, 0), &revisions).map(|args| {
+            args.iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }
+
+    #[test]
+    fn backfills_what_each_git_can() {
+        assert_eq!(args(48, &["HEAD"]), None);
+        assert_eq!(args(49, &["HEAD"]).as_deref(), Some("backfill --no-sparse"));
+        // Only HEAD's before 2.55, then the rest by name.
+        assert_eq!(
+            args(54, &["HEAD", "refs/remotes/origin/main"]).as_deref(),
+            Some("backfill --no-sparse")
+        );
+        assert_eq!(args(54, &[]), None);
+        assert_eq!(args(54, &["refs/heads/side"]), None);
+        assert_eq!(
+            args(55, &["HEAD", "refs/remotes/origin/main"]).as_deref(),
+            Some("backfill --no-sparse HEAD refs/remotes/origin/main")
+        );
+        assert_eq!(args(55, &[]).as_deref(), Some("backfill --no-sparse --all"));
+    }
 }
