@@ -135,3 +135,109 @@ fn a_fresh_clone_lists_submodules_as_not_initialized() {
         SubmoduleState::UpToDate
     );
 }
+
+#[test]
+fn changes_a_submodules_url_and_branch_and_syncs_a_pulled_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    repo(&library);
+    run(&library, &["commit", "-q", "--allow-empty", "-m", "One"]);
+    let moved = dir.path().join("moved-library");
+    run(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            library.to_str().unwrap(),
+            moved.to_str().unwrap(),
+        ],
+    );
+
+    let app = dir.path().join("app");
+    let repository = repo(&app);
+    let url = library.to_string_lossy().into_owned();
+    repository.add_submodule(&url, Path::new("lib")).unwrap();
+    run(&app, &["commit", "-qm", "Add library"]);
+    let submodule_remote = || run(&app.join("lib"), &["remote", "get-url", "origin"]);
+
+    let new_url = moved.to_string_lossy().into_owned();
+    repository
+        .set_submodule_url(Path::new("lib"), &new_url)
+        .unwrap();
+    repository
+        .set_submodule_branch(Path::new("lib"), Some("main"))
+        .unwrap();
+    let submodule = &repository.submodules().unwrap()[0];
+    assert_eq!(submodule.url.as_deref(), Some(new_url.as_str()));
+    assert_eq!(submodule.branch.as_deref(), Some("main"));
+    assert_eq!(submodule_remote(), new_url);
+    repository
+        .set_submodule_branch(Path::new("lib"), None)
+        .unwrap();
+    assert_eq!(repository.submodules().unwrap()[0].branch, None);
+    run(&app, &["commit", "-qam", "Move library"]);
+
+    // Another clone pulls the move: syncing points it at the new URL.
+    let other = dir.path().join("other");
+    run(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            app.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    let other_repository = Repository::open(&git(), &other).unwrap();
+    other_repository.update_submodules(&[]).unwrap();
+    run(&other, &["config", "submodule.lib.url", &url]);
+    run(&other.join("lib"), &["remote", "set-url", "origin", &url]);
+    other_repository.sync_submodule_urls(&[]).unwrap();
+    assert_eq!(run(&other, &["config", "submodule.lib.url"]), new_url);
+    assert_eq!(
+        run(&other.join("lib"), &["remote", "get-url", "origin"]),
+        new_url
+    );
+}
+
+#[test]
+fn edits_a_submodule_named_apart_from_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    repo(&library);
+    run(&library, &["commit", "-q", "--allow-empty", "-m", "One"]);
+    let app = dir.path().join("app");
+    let repository = repo(&app);
+    run(
+        &app,
+        &[
+            "submodule",
+            "add",
+            "-q",
+            "--name",
+            "parser",
+            library.to_str().unwrap(),
+            "vendor/lib",
+        ],
+    );
+    run(&app, &["commit", "-qm", "Add library"]);
+    let path = Path::new("vendor/lib");
+    repository.set_submodule_url(path, "../elsewhere").unwrap();
+    repository.set_submodule_branch(path, Some("dev")).unwrap();
+    let submodule = &repository.submodules().unwrap()[0];
+    assert_eq!(submodule.name, "parser");
+    assert_eq!(submodule.url.as_deref(), Some("../elsewhere"));
+    assert_eq!(submodule.branch.as_deref(), Some("dev"));
+    repository.set_submodule_branch(path, None).unwrap();
+    repository.set_submodule_branch(path, None).unwrap();
+    assert_eq!(
+        run(
+            &app,
+            &["config", "-f", ".gitmodules", "--get-regexp", "submodule"]
+        )
+        .lines()
+        .count(),
+        2
+    );
+}
