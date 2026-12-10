@@ -8072,8 +8072,9 @@ fn learns_resolutions_from_past_merges_and_turns_rerere_on(cx: &mut TestAppConte
     assert_eq!(learned.learned, 1);
     assert_eq!(learned.conflicted, 1);
     assert!(
-        super::learn_resolutions::summary(&learned)
-            .starts_with("Git now remembers 1 new resolution from 1 merge.")
+        super::learn_resolutions::summary(&learned).starts_with(
+            "Git now remembers 1 new resolution from 1 merge, out of 1 merge looked at."
+        )
     );
     let model = workspace.read_with(cx, |workspace, _| {
         workspace.active_model().cloned().unwrap()

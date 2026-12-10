@@ -105,14 +105,25 @@ fn with_config(git: Git, config: &[(&str, OsString)]) -> Git {
     git
 }
 
-/// Whether the process with ID `pid` is still running.
+/// The file in a scratch worktree's admin folder that says Bonsai made it.
+const MARKER: &str = "bonsai-rerere-learn";
+
+/// Whether the process with ID `pid` may still be running: only a clear
+/// "no such process" says it isn't.
 fn alive(pid: u32) -> bool {
-    pid == std::process::id()
-        || std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+    if pid == std::process::id() {
+        return true;
+    }
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .output()
+        .map_or(true, |output| {
+            output.status.success()
+                || !String::from_utf8_lossy(&output.stderr)
+                    .to_ascii_lowercase()
+                    .contains("no such process")
+        })
 }
 
 /// How merging a merge's parents again went.
@@ -205,6 +216,10 @@ impl Scratch<'_> {
             source,
         };
         std::fs::create_dir_all(&info).map_err(io)?;
+        std::fs::write(admin.join(MARKER), b"").map_err(|source| Error::Io {
+            path: admin.join(MARKER),
+            source,
+        })?;
         // A pattern no path matches.
         std::fs::write(info.join("sparse-checkout"), "/.bonsai-no-files\n").map_err(io)
     }
@@ -261,6 +276,10 @@ impl Scratch<'_> {
         }
         for path in &paths {
             self.put_resolution(merge, path);
+        }
+        // A checkout cut short could be recorded as the resolution.
+        if self.cancel.is_cancelled() {
+            return None;
         }
         let recorded = self.run(&["rerere"]).ok();
         let learned = recorded.map_or(0, |output| {
@@ -331,30 +350,45 @@ impl Repository {
         let Ok(entries) = std::fs::read_dir(self.common_dir().join("worktrees")) else {
             return;
         };
+        let temp = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(pid) = name
+            // `<prefix>-<pid>-<n>-<nanos>`, and nothing else.
+            let fields: Vec<&str> = name
                 .strip_prefix(SCRATCH)
                 .and_then(|rest| rest.strip_prefix('-'))
-                .and_then(|rest| rest.split('-').next())
+                .map_or_default(|rest| rest.split('-').collect());
+            let Some(pid) = fields
+                .first()
                 .and_then(|pid| pid.parse::<u32>().ok())
+                .filter(|_| {
+                    fields.len() == 3
+                        && fields.iter().all(|f| f.bytes().all(|b| b.is_ascii_digit()))
+                })
             else {
                 continue;
             };
-            if alive(pid) {
+            // Bonsai's mark, and a folder in the temporary folder.
+            if !entry.path().join(MARKER).is_file() || alive(pid) {
                 continue;
             }
-            // `gitdir` names the worktree's `.git` file.
-            if let Some(place) = std::fs::read_to_string(entry.path().join("gitdir"))
+            let Some(place) = std::fs::read_to_string(entry.path().join("gitdir"))
                 .ok()
                 .and_then(|gitdir| Path::new(gitdir.trim()).parent().map(Path::to_path_buf))
-                .filter(|place| name_of(place).starts_with(SCRATCH))
-            {
-                let _ = std::fs::remove_dir_all(
-                    place.with_file_name(format!("{}-hooks", name_of(&place))),
-                );
-                let _ = std::fs::remove_dir_all(&place);
-            }
+                .filter(|place| {
+                    name_of(place) == name
+                        && place.parent().is_some_and(|parent| {
+                            parent.canonicalize().is_ok_and(|parent| parent == temp)
+                                || parent == std::env::temp_dir()
+                        })
+                })
+            else {
+                continue;
+            };
+            let _ = std::fs::remove_dir_all(place.with_file_name(format!("{name}-hooks")));
+            let _ = std::fs::remove_dir_all(&place);
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -385,7 +419,8 @@ impl Repository {
         if !head.status.success() {
             return Err(Error::Refused("This branch has no commits yet.".to_owned()));
         }
-        let _running = Running::claim(self.common_dir())?;
+        let common = self.common_dir();
+        let _running = Running::claim(common.canonicalize().unwrap_or(common))?;
         self.sweep_learn_worktrees();
         // Each merge, its tree and its parents.
         let listed = git.run(
@@ -393,6 +428,7 @@ impl Repository {
                 "log".to_owned(),
                 "--no-show-signature".to_owned(),
                 "--no-color".to_owned(),
+                "--encoding=UTF-8".to_owned(),
                 "--merges".to_owned(),
                 "--format=%H %T %P".to_owned(),
                 format!("--max-count={limit}"),
@@ -451,6 +487,7 @@ impl Repository {
             hooks,
             admin: None,
         };
+        let mut checked = 0;
         for (done, merge) in merges.iter().enumerate() {
             if cancel.is_cancelled() {
                 break;
@@ -494,6 +531,7 @@ impl Repository {
                     }
                 }
             }
+            checked = done + 1;
             progress(LearnProgress {
                 done: done + 1,
                 total: merges.len(),
@@ -501,6 +539,9 @@ impl Repository {
             });
         }
         learned.cancelled = cancel.is_cancelled();
+        if learned.cancelled {
+            learned.merges = checked;
+        }
         drop(scratch);
         drop(objects);
         Ok(learned)

@@ -339,6 +339,13 @@ fn sweeps_a_scratch_worktree_a_crashed_run_left() {
             .count(),
         2
     );
+    // Without Bonsai's mark, it isn't touched.
+    let admin = root.join(".git/worktrees").join(place.file_name().unwrap());
+    repository
+        .learn_resolutions(100, &|_| {}, &CancelToken::new())
+        .unwrap();
+    assert!(place.exists());
+    std::fs::write(admin.join("bonsai-rerere-learn"), "").unwrap();
     repository
         .learn_resolutions(100, &|_| {}, &CancelToken::new())
         .unwrap();

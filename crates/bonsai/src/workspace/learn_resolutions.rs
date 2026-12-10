@@ -46,6 +46,8 @@ pub struct LearnResolutionsDialog {
     /// Turn it on before learning.
     turn_on: bool,
     remembered: usize,
+    /// Why the setting couldn't be changed after learning.
+    config_error: Option<SharedString>,
     progress: Arc<Mutex<Option<LearnProgress>>>,
     cancel: CancelToken,
     tasks: Vec<Task<()>>,
@@ -73,16 +75,19 @@ pub fn summary(learned: &LearnedResolutions) -> String {
     let mut text = if learned.merges == 0 {
         "This branch has no merges to learn from.".to_owned()
     } else if learned.conflicted == 0 && learned.failed == 0 {
-        format!(
-            "None of the {} had conflicts, so there was nothing to learn.",
-            plural(learned.merges, "merge", "merges")
-        )
+        if learned.merges == 1 {
+            "The merge had no conflicts, so there was nothing to learn.".to_owned()
+        } else {
+            format!(
+                "None of the {} merges had conflicts, so there was nothing to learn.",
+                learned.merges
+            )
+        }
     } else if learned.learned > 0 {
         format!(
-            "Git now remembers {} from {}. {} of the {} looked at had conflicts.",
+            "Git now remembers {} from {}, out of {} looked at.",
             plural(learned.learned, "new resolution", "new resolutions"),
             plural(learned.taught_by, "merge", "merges"),
-            learned.conflicted,
             plural(learned.merges, "merge", "merges"),
         )
     } else if learned.already_known > 0 && learned.left_out == 0 && learned.failed == 0 {
@@ -90,7 +95,9 @@ pub fn summary(learned: &LearnedResolutions) -> String {
     } else {
         "Git learned no new resolutions.".to_owned()
     };
-    if learned.learned > 0 && learned.already_known > 0 {
+    if learned.already_known > 0
+        && (learned.learned > 0 || learned.left_out > 0 || learned.failed > 0)
+    {
         let _ = write!(
             text,
             " {} already remembered.",
@@ -142,6 +149,7 @@ impl LearnResolutionsDialog {
             enabled: false,
             turn_on: true,
             remembered: 0,
+            config_error: None,
             progress: Arc::new(Mutex::new(None)),
             cancel: CancelToken::new(),
             tasks: vec![load],
@@ -173,9 +181,7 @@ impl LearnResolutionsDialog {
         self.phase = Phase::Running;
         let repository = self.model.read(cx).repository().clone();
         let turn_on = self.turn_on && !self.enabled;
-        // With no setting, Git turns rerere on once it remembers anything,
-        // so leaving it off has to be said.
-        let keep_off = !self.turn_on && !self.enabled;
+        let was_off = !self.enabled;
         let progress = self.progress.clone();
         let cancel = self.cancel.clone();
         let run = cx.background_spawn(async move {
@@ -188,22 +194,34 @@ impl LearnResolutionsDialog {
                 },
                 &cancel,
             )?;
-            if turn_on {
+            let configured = if turn_on {
                 // A remembered resolution is staged too, as Repository
                 // Settings does.
-                repository.set_local_config("rerere.enabled", Some("true"))?;
-                repository.set_local_config("rerere.autoUpdate", Some("true"))?;
-            } else if keep_off {
-                repository.set_local_config("rerere.enabled", Some("false"))?;
-            }
-            Ok::<_, bonsai_git::Error>((learned, repository.rerere_enabled()))
+                repository
+                    .set_local_config("rerere.enabled", Some("true"))
+                    .and_then(|()| repository.set_local_config("rerere.autoUpdate", Some("true")))
+            } else if was_off && repository.rerere_enabled() {
+                // With no setting, Git turns rerere on once it remembers
+                // anything: it was asked to stay off.
+                repository.set_local_config("rerere.enabled", Some("false"))
+            } else {
+                Ok(())
+            };
+            Ok::<_, bonsai_git::Error>((
+                learned,
+                repository.rerere_enabled(),
+                configured
+                    .err()
+                    .map(|error| SharedString::from(error.to_string())),
+            ))
         });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = run.await;
             let _ = this.update(cx, |this, cx| {
                 this.phase = match result {
-                    Ok((learned, enabled)) => {
+                    Ok((learned, enabled, config_error)) => {
                         this.enabled = enabled;
+                        this.config_error = config_error;
                         Phase::Finished(learned)
                     }
                     Err(error) => Phase::Failed(error.to_string().into()),
@@ -273,7 +291,7 @@ impl Render for LearnResolutionsDialog {
                                 .child(
                                     Checkbox::new("learn-resolutions.turn-on")
                                         .checked(self.turn_on)
-                                        .aria_label("Remember conflict resolutions")
+                                        .aria_label("Remember conflict resolutions here")
                                         .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                             this.set_turn_on(*checked, cx);
                                         })),
@@ -319,7 +337,17 @@ impl Render for LearnResolutionsDialog {
                         " Turn on Remember conflict resolutions in Repository Settings to use them.",
                     );
                 }
-                div().text_sm().child(text).into_any_element()
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_sm().child(text))
+                    .when_some(self.config_error.clone(), |column, error| {
+                        column.child(div().text_xs().text_color(c.destructive).child(format!(
+                            "Couldn't change Remember conflict resolutions: {error}"
+                        )))
+                    })
+                    .into_any_element()
             }
             Phase::Failed(error) => div()
                 .text_sm()
