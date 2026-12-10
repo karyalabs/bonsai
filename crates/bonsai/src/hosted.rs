@@ -66,7 +66,7 @@ pub use detail::DetailSection;
 pub use display::{due_text, parse_time, pull_state_color, pull_state_icon, pull_state_label};
 pub(crate) use display::{label_color, not_updated, stale_note};
 pub use edit::{Editing, RepoLabels};
-pub use files::Files;
+pub use files::{Files, FilesShort};
 pub use lines::{SuggestedChange, line_numbers, line_text, range_target};
 pub use links::{closing_issues, link_references, link_work_items, reference_in};
 pub use list::{Involves, matches_query};
@@ -743,9 +743,15 @@ pub struct HostedView {
     /// line comment held back is written on that commit's lines, which may
     /// be older than the list's while newer files are still being read.
     files_head: std::collections::HashMap<u64, Option<String>>,
-    /// The pull requests that change more files than the ones shown: the
-    /// host lists no more, or Bonsai read as many as it reads.
-    files_more: std::collections::HashSet<u64>,
+    /// The pull requests whose files shown aren't all it changes, or
+    /// haven't all their lines, and why: see [`files::FilesShort`].
+    files_short: std::collections::HashMap<u64, files::FilesShort>,
+    /// The pull requests whose files couldn't be read at the last try:
+    /// read again as they next show after the list is.
+    files_failed: std::collections::HashSet<u64>,
+    /// Counts Reload, which reads a pull request's files again whatever
+    /// its head commit: see [`fresh::Stamp`].
+    reloads: u64,
     /// Counts the changes made from here to a conversation or to line
     /// comments, so an answer asked for before one doesn't undo it.
     edits: u64,
@@ -1035,7 +1041,9 @@ impl HostedView {
             read_for: std::collections::HashMap::new(),
             listed_at: None,
             files_head: std::collections::HashMap::new(),
-            files_more: std::collections::HashSet::new(),
+            files_short: std::collections::HashMap::new(),
+            files_failed: std::collections::HashSet::new(),
+            reloads: 0,
             edits: 0,
             kept_shown: None,
             editing: None,
@@ -1191,7 +1199,8 @@ impl HostedView {
             self.events.clear();
             self.files.clear();
             self.files_head.clear();
-            self.files_more.clear();
+            self.files_short.clear();
+            self.files_failed.clear();
             self.line_comments.clear();
             self.file_facts.clear();
             // Another repository has its own, and another account may

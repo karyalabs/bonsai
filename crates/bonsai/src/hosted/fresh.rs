@@ -1,10 +1,12 @@
 //! Keeping an opened pull request or issue up to date. Its conversation,
-//! files, line comments, commits and checks are read for the item as
-//! the list last had it (when it was updated, and a pull request's head
-//! commit) and for the list's last read: a newer item, a new push, Reload
-//! or coming back to the window after a while reads them again. What was
-//! shown stays until the new answer is in, so nothing flashes empty, and
-//! the selection, scrolling and anything being written stay as they were.
+//! line comments, commits and checks are read for the item as the list
+//! last had it (when it was updated, and a pull request's head commit)
+//! and for the list's last read: a newer item, a new push, Reload or
+//! coming back to the window after a while reads them again. A pull
+//! request's files are read again only for a new push, another base
+//! branch or Reload. What was shown stays until the new answer is in, so
+//! nothing flashes empty, and the selection, scrolling and anything being
+//! written stay as they were.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -110,9 +112,10 @@ impl HostedView {
     /// Reading a part of item `number` failed with `error`: keeps why,
     /// and when reading again may work (the network's trouble, the
     /// host's, or a rate limit) has `again` run once the wait is over.
-    /// `again` is told whether the item shows then; when it doesn't, the
-    /// part is due as the item next shows (see [`Retries::take_due`]).
-    /// Returns whether it will be read again.
+    /// `again` runs if the item shows then; when it doesn't, or the
+    /// window has long been behind others, the part is due as the item
+    /// next shows (see [`Retries::take_due`]). Returns whether it will
+    /// be read again.
     pub(super) fn part_failed(
         &mut self,
         retries: fn(&mut Self) -> &mut Retries,
@@ -181,6 +184,8 @@ pub(super) enum Part {
 /// read from the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Stamp {
+    /// When the item was last updated; for a pull request's files, the
+    /// branch it merges into (see [`HostedView::files_stamp`]).
     updated_at: String,
     head: Option<String>,
     freshness: u64,
@@ -193,6 +198,28 @@ impl HostedView {
             updated_at: item.updated_at.clone(),
             head: item.pull.as_ref().and_then(|p| p.head_sha.clone()),
             freshness: self.freshness,
+        }
+    }
+
+    /// What `item`'s changed files are read for: its head commit and
+    /// the branch it merges into, which between them say which files it
+    /// changes, and Reload. Not when it was last updated, nor the list's
+    /// last read: a comment, a label or coming back to the window used
+    /// to read every file of a large pull request again (on Azure
+    /// DevOps, two blobs a file), to show the same files. What shows
+    /// beside the files (the line comments, the viewed files, your last
+    /// review) is still read for [`Self::stamp`], on its own.
+    ///
+    /// A host that doesn't say the head commit leaves nothing to tell a
+    /// push by: its files are read as they were, for [`Self::stamp`].
+    pub(super) fn files_stamp(&self, item: &Item) -> Stamp {
+        match item.pull.as_ref() {
+            Some(pull) if pull.head_sha.is_some() => Stamp {
+                updated_at: pull.base.clone(),
+                head: pull.head_sha.clone(),
+                freshness: self.reloads,
+            },
+            _ => self.stamp(item),
         }
     }
 
@@ -274,5 +301,10 @@ impl HostedView {
     pub(super) fn listed(&mut self, at: Instant) {
         self.freshness += 1;
         self.listed_at = Some(at);
+        // Files that couldn't be read aren't the head commit's yet: they
+        // are tried again, as every part is after the list was read.
+        for number in std::mem::take(&mut self.files_failed) {
+            self.invalidate(number, Part::Files);
+        }
     }
 }

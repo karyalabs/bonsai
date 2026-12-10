@@ -92,6 +92,9 @@ struct Failing {
     writes_only: bool,
     /// Whether only GETs get it.
     reads_only: bool,
+    /// What the request's address must hold besides, such as a page of
+    /// its query.
+    holding: Option<&'static str>,
 }
 
 impl Host {
@@ -180,7 +183,23 @@ impl Host {
             body: None,
             writes_only: false,
             reads_only: false,
+            holding: None,
         });
+    }
+
+    /// [`Self::fail`] for the requests whose address also holds
+    /// `holding`, such as one page of a list.
+    pub(super) fn fail_holding(
+        &self,
+        path: &'static str,
+        holding: &'static str,
+        times: usize,
+        status: u16,
+    ) {
+        self.fail(path, times, status, &[]);
+        if let Some(failing) = self.failing.lock().unwrap().last_mut() {
+            failing.holding = Some(holding);
+        }
     }
 
     /// Answers every GET whose path ends with `path` with 404 from
@@ -197,6 +216,7 @@ impl Host {
                 body: Some(r#"{"message":"404 Not Found"}"#.to_owned()),
                 writes_only: false,
                 reads_only: true,
+                holding: None,
             });
         }
     }
@@ -212,6 +232,7 @@ impl Host {
             body: Some(body.to_owned()),
             writes_only: true,
             reads_only: false,
+            holding: None,
         });
     }
 
@@ -247,6 +268,7 @@ impl HttpClient for Host {
             let mut failing = self.failing.lock().unwrap();
             let found = failing.iter().position(|f| {
                 path.ends_with(f.path)
+                    && f.holding.is_none_or(|part| request.url.contains(part))
                     && !(f.writes_only && request.method == Method::Get)
                     && !(f.reads_only && request.method != Method::Get)
             });
