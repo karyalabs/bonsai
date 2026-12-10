@@ -557,9 +557,16 @@ pub enum EventKind {
     Assigned(String),
     Unassigned(String),
     ReviewRequested(String),
+    /// A review that approves, on hosts that list reviews with the events.
+    Approved,
+    /// A review that asks for changes.
+    ChangesRequested,
     Milestoned(String),
     Demilestoned(String),
-    Renamed { from: String, to: String },
+    Renamed {
+        from: String,
+        to: String,
+    },
     Closed,
     Reopened,
     Merged,
@@ -584,6 +591,8 @@ impl TimelineEvent {
             }
             EventKind::Unassigned(who) => format!("unassigned {who}"),
             EventKind::ReviewRequested(who) => format!("requested a review from {who}"),
+            EventKind::Approved => "approved this".to_owned(),
+            EventKind::ChangesRequested => "requested changes".to_owned(),
             EventKind::Milestoned(title) => format!("added this to the {title} milestone"),
             EventKind::Demilestoned(title) => {
                 format!("removed this from the {title} milestone")

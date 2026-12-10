@@ -1253,6 +1253,7 @@ mod hosted {
 
     mod detail_rows;
     mod flows;
+    mod list_keys;
     mod open_requests;
     mod open_screens;
     mod polls;
@@ -3393,6 +3394,181 @@ mod hosted {
             assert_eq!(tab.model.read(cx).repository().root(), engine.as_path());
         });
         assert_eq!(global.read_with(cx, |inbox, _| inbox.unread()), 1);
+    }
+
+    /// Every account's inbox, as `opens_notifications_from_every_repository`
+    /// reads it, for repositories at `root`, with the account added only
+    /// when `signed_in`.
+    fn everywhere_env(
+        cx: &mut TestAppContext,
+        root: &std::path::Path,
+        signed_in: bool,
+    ) -> (HostedEnv, Arc<dyn TokenStore>) {
+        use gpui_kit::AppContext as _;
+
+        use crate::global_inbox::GlobalInbox;
+        let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+        if signed_in {
+            ada(root, &store);
+        }
+        let inbox_json = r#"[
+  {"id":"31","reason":"review_requested","updated_at":"2026-12-08T10:00:00Z",
+   "repository":{"full_name":"ada/engine","html_url":"https://github.com/ada/engine"},
+   "subject":{"title":"Add the sync bar","url":"https://api.github.com/repos/ada/engine/pulls/42","type":"PullRequest"}},
+  {"id":"32","reason":"mention","updated_at":"2026-12-07T10:00:00Z",
+   "repository":{"full_name":"kernel/graph","html_url":"https://github.com/kernel/graph"},
+   "subject":{"title":"Crash on open","url":"https://api.github.com/repos/kernel/graph/issues/7","type":"Issue"}}
+]"#;
+        let env = HostedEnv {
+            accounts_path: accounts_path(root),
+            store: store.clone(),
+            client: Arc::new(Canned(vec![
+                ("/notifications/threads/", String::new()),
+                ("api.github.com/notifications?", inbox_json.to_owned()),
+                ("/repos/ada/engine/notifications", "[]".to_owned()),
+            ])),
+        };
+        let global = cx.update(|cx| {
+            let env = env.clone();
+            let inbox = cx.new(|_| GlobalInbox::new(env, Arc::new(std::time::Instant::now)));
+            crate::global_inbox::set(inbox.clone(), cx);
+            inbox
+        });
+        global.update(cx, GlobalInbox::tick);
+        (env, store)
+    }
+
+    /// The Inbox shows Everywhere's list in place of a repository's it
+    /// can't read, and its own once it can: the keyboard goes with the
+    /// list that draws. Before, it stayed on Everywhere's, no longer
+    /// drawn, and GPUI dropped every command from then on.
+    #[gpui_kit::test]
+    fn the_inbox_keyboard_follows_a_scope_that_changes_by_itself(cx: &mut TestAppContext) {
+        use crate::inbox_view::InboxScope;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let engine = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &engine, Some("main")).unwrap();
+        git(&engine, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(
+            &engine,
+            &["remote", "add", "origin", "git@github.com:ada/engine.git"],
+        );
+        // No account yet: the repository's inbox can't be read.
+        let (env, store) = everywhere_env(cx, &root, false);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(env, cx);
+            workspace.open_path(&engine, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowInbox);
+        cx.run_until_parked();
+        let inbox = workspace.read_with(cx, |w, _| w.inbox_view()).unwrap();
+        let everywhere = workspace.read_with(cx, |w, _| w.everywhere_view()).unwrap();
+        let scope = |cx: &mut gpui_kit::VisualTestContext| inbox.read_with(cx, |i, _| i.scope());
+        let on_everywhere = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| everywhere.read(cx).list_focused(window))
+        };
+        let on_own = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| inbox.read(cx).own_list_focused(window))
+        };
+        assert_eq!(scope(cx), InboxScope::Everywhere);
+        assert!(on_everywhere(cx));
+
+        // An account is connected: the repository's own list shows, and
+        // takes the keyboard.
+        ada(&root, &store);
+        // The Inbox reads again, and the workspace sees the accounts as
+        // they are.
+        let reload = |cx: &mut gpui_kit::VisualTestContext| {
+            inbox.update(cx, crate::inbox_view::InboxView::load);
+            workspace.update(cx, |w, cx| {
+                *w.connected.borrow_mut() = None;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        reload(cx);
+        assert_eq!(scope(cx), InboxScope::Repository);
+        assert!(on_own(cx));
+        assert!(!on_everywhere(cx));
+        // The app's commands still work.
+        let section =
+            |cx: &mut gpui_kit::VisualTestContext| workspace.read_with(cx, |w, _| w.section());
+        cx.dispatch_action(commands::ShowChanges);
+        cx.run_until_parked();
+        assert_eq!(section(cx), Section::Changes);
+        cx.dispatch_action(commands::ShowInbox);
+        cx.run_until_parked();
+        assert!(on_own(cx));
+
+        // And back: Everywhere's list draws in the Inbox's pane, and takes
+        // the keyboard from it, so the arrow keys move through it.
+        std::fs::remove_file(accounts_path(&root)).unwrap();
+        reload(cx);
+        assert_eq!(scope(cx), InboxScope::Everywhere);
+        assert!(on_everywhere(cx));
+        assert!(!on_own(cx));
+
+        // The app's commands still work.
+        cx.dispatch_action(commands::ShowChanges);
+        cx.run_until_parked();
+        assert_eq!(section(cx), Section::Changes);
+    }
+
+    /// Everywhere's list is one view every tab's Inbox shows: a tab
+    /// switched to that shows it keeps the keyboard on it.
+    #[gpui_kit::test]
+    fn everywhere_keeps_the_keyboard_from_tab_to_tab(cx: &mut TestAppContext) {
+        use crate::inbox_view::InboxScope;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let notes = root.join("notes");
+        let drafts = root.join("drafts");
+        for path in [&notes, &drafts] {
+            Repository::init(&Git::locate(None).unwrap(), path, Some("main")).unwrap();
+            git(path, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        }
+        let (env, _store) = everywhere_env(cx, &root, true);
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_hosted_env(env, cx);
+            workspace.open_path(&notes, true, cx).unwrap();
+            workspace.open_path(&drafts, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(commands::ShowInbox);
+        cx.run_until_parked();
+        let everywhere = workspace.read_with(cx, |w, _| w.everywhere_view()).unwrap();
+        let on_everywhere = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| everywhere.read(cx).list_focused(window))
+        };
+        assert!(on_everywhere(cx));
+        let active =
+            |cx: &mut gpui_kit::VisualTestContext| workspace.read_with(cx, |w, _| w.active);
+        let before = active(cx);
+        cx.dispatch_action(commands::NextTab);
+        cx.run_until_parked();
+        assert_ne!(active(cx), before);
+        workspace.read_with(cx, |w, cx| {
+            assert_eq!(w.section(), Section::Inbox);
+            let inbox = w.inbox_view().unwrap();
+            assert_eq!(inbox.read(cx).scope(), InboxScope::Everywhere);
+        });
+        assert!(on_everywhere(cx));
+        // So ↓ moves through it.
+        let item = |id: &str| ("github.com/ada".to_owned(), id.to_owned());
+        assert_eq!(
+            everywhere.read_with(cx, |view, _| view.selected_id().cloned()),
+            Some(item("31"))
+        );
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert_eq!(
+            everywhere.read_with(cx, |view, _| view.selected_id().cloned()),
+            Some(item("32"))
+        );
     }
 
     #[gpui_kit::test]

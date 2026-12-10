@@ -804,3 +804,69 @@ fn keeps_what_was_read_on_bitbucket_here_until_theres_news(cx: &mut TestAppConte
     h.inbox
         .read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 0));
 }
+
+#[gpui_kit::test]
+fn the_arrow_keys_move_through_every_repositorys_notifications(cx: &mut TestAppContext) {
+    use crate::{global_inbox_view::GlobalInboxView, list_keys::ListMove};
+    let h = harness(cx, &[(ProviderKind::GitHub, "github.com")]);
+    h.client.push(
+        "api.github.com/notifications",
+        ok(
+            &format!(
+                "[{},{},{}]",
+                thread(
+                    "1",
+                    "review_requested",
+                    "ada/engine",
+                    "PullRequest",
+                    42,
+                    "2026-12-08T10:00:00Z"
+                ),
+                thread(
+                    "2",
+                    "subscribed",
+                    "kernel/graph",
+                    "Issue",
+                    7,
+                    "2026-12-07T10:00:00Z"
+                ),
+                thread(
+                    "3",
+                    "mention",
+                    "ada/engine",
+                    "Issue",
+                    9,
+                    "2026-12-06T10:00:00Z"
+                ),
+            ),
+            &[("X-Poll-Interval", "60")],
+        ),
+    );
+    tick(cx, &h);
+    let view = cx.new(|cx| GlobalInboxView::new(h.inbox.clone(), cx));
+    let selected = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| view.selected_id().map(|(_, id)| id.clone()))
+    };
+    let press = |cx: &mut TestAppContext, to: ListMove| {
+        view.update(cx, |view, cx| view.move_selection(to, false, cx));
+    };
+    // In the order listed: ada/engine's two, newest first, then
+    // kernel/graph's, across the headings between them.
+    h.inbox.update(cx, |_, cx| cx.notify());
+    assert_eq!(selected(cx).as_deref(), Some("1"));
+    press(cx, ListMove::Down);
+    assert_eq!(selected(cx).as_deref(), Some("3"));
+    press(cx, ListMove::Down);
+    assert_eq!(selected(cx).as_deref(), Some("2"));
+    press(cx, ListMove::Down);
+    assert_eq!(selected(cx).as_deref(), Some("2"));
+    press(cx, ListMove::Up);
+    assert_eq!(selected(cx).as_deref(), Some("3"));
+    press(cx, ListMove::First);
+    assert_eq!(selected(cx).as_deref(), Some("1"));
+    press(cx, ListMove::Last);
+    assert_eq!(selected(cx).as_deref(), Some("2"));
+    // Nothing was marked read on the way.
+    h.inbox
+        .read_with(cx, |inbox, _| assert_eq!(inbox.unread(), 3));
+}

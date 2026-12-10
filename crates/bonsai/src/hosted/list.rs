@@ -18,6 +18,7 @@ use gpui_kit::{
 
 use crate::{
     accounts::account_provider,
+    list_keys::ListMove,
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
@@ -271,6 +272,8 @@ impl HostedView {
     /// issue under Open, has the list show every state to find it.
     pub fn select(&mut self, number: u64, cx: &mut Context<Self>) {
         self.selected = Some(number);
+        // Selected otherwise than by a held key: read as it shows.
+        self.list_keys.settled();
         self.readiness.remove(&number);
         self.reviewer_states.remove(&number);
         if self.dismissing.as_ref().is_some_and(|d| d.number != number) {
@@ -282,6 +285,50 @@ impl HostedView {
             self.seek(cx);
         }
         cx.notify();
+    }
+
+    /// Moves the selection through the rows shown, as a key in the list
+    /// asks; its row scrolls into view as the list next draws. While the
+    /// key is `held` the items passed aren't read from the host: only the
+    /// one the selection rests on.
+    pub(crate) fn move_selection(&mut self, to: ListMove, held: bool, cx: &mut Context<Self>) {
+        if self.list.stale {
+            self.relist();
+        }
+        let current = self.selected.and_then(|number| {
+            self.list
+                .shown
+                .iter()
+                .position(|&i| self.items[i].number == number)
+        });
+        let Some(number) = to
+            .from(current, self.list.shown.len())
+            .and_then(|at| self.list.shown.get(at))
+            .and_then(|&i| self.items.get(i))
+            .map(|item| item.number)
+        else {
+            return;
+        };
+        if self.selected == Some(number) {
+            return;
+        }
+        self.select(number, cx);
+        if held {
+            self.list_keys.settle(cx, |this, cx| {
+                this.list_keys.settled();
+                cx.notify();
+            });
+        }
+    }
+
+    /// Whether the keyboard is on the list.
+    pub(crate) fn list_focused(&self, window: &Window) -> bool {
+        self.list_keys.is_focused(window)
+    }
+
+    /// Gives the list the keyboard, so the arrow keys move through it.
+    pub fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_keys.focus(window, cx);
     }
 
     /// Shows a pull request or issue just opened from here: selected, and
@@ -653,6 +700,7 @@ impl HostedView {
         }
         div()
             .id(("hosted.row", item.number))
+            .debug_selector(move || format!("hosted.row.{number}"))
             // A row of the list is as wide as the pane, not its text.
             .w_full()
             .flex()
@@ -835,7 +883,10 @@ impl Render for HostedView {
         if self.list.stale {
             self.relist();
         }
-        self.load_conversation(cx);
+        // An item a held arrow key is passing isn't read: see `list_keys`.
+        if !self.list_keys.settling() {
+            self.load_conversation(cx);
+        }
         self.update_reviewers_menu(cx);
         self.update_reviewer_menus(cx);
         self.update_assignees_menu(cx);
@@ -1171,10 +1222,20 @@ impl Render for HostedView {
             .when_some(self.list_stale.clone().filter(|_| listed), |this, why| {
                 this.child(super::not_updated("hosted.list.stale", &why, cx))
             })
-            .child(match status {
-                Some(status) if !listed => status,
-                _ => list.into_any_element(),
-            })
+            // The list's pane takes the keyboard, so ↑ and ↓ move through
+            // the rows: see `list_keys`.
+            .child(
+                self.list_keys
+                    .pane(
+                        div().flex_1().min_h_0().flex().flex_col(),
+                        cx,
+                        Self::move_selection,
+                    )
+                    .child(match status {
+                        Some(status) if !listed => status,
+                        _ => list.into_any_element(),
+                    }),
+            )
     }
 }
 

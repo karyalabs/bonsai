@@ -445,6 +445,10 @@ pub struct DiffPane {
     rerun_error: Option<(String, SharedString)>,
     /// Commits whose checks are read again however fresh they are.
     checks_stale: std::collections::HashSet<String>,
+    /// The commit whose checks were started again from here and aren't
+    /// listed as running yet, and how many of the reads that follow them
+    /// have gone out since the first.
+    checks_restarted: Option<(String, usize)>,
     /// The shown commit's first release and the branches that contain it.
     reach: Option<(Oid, CommitReach)>,
     /// The pull requests that hold each commit, shared with History.
@@ -612,6 +616,7 @@ impl DiffPane {
             rerunning: None,
             rerun_error: None,
             checks_stale: std::collections::HashSet::new(),
+            checks_restarted: None,
             reach: None,
             commit_pulls: None,
             removable: false,
@@ -735,6 +740,14 @@ impl DiffPane {
             // Shown again while its read is out: that read is the watch's.
             self.checks_watched = Some(sha);
             return;
+        }
+        // Another commit's checks, started again, are no longer followed.
+        if self
+            .checks_restarted
+            .as_ref()
+            .is_some_and(|(restarted, _)| *restarted != sha)
+        {
+            self.checks_restarted = None;
         }
         let now = cx.background_executor().now();
         // Started again by hand: read now, however fresh.
@@ -877,8 +890,32 @@ impl DiffPane {
                         Some((Checks::Failed(_), _)) => true,
                         _ => false,
                     };
+                    // Started again from here, and not listed as running
+                    // yet: the host may queue them later than the first
+                    // read, and checks of which none runs aren't read
+                    // again by themselves.
+                    let awaited = this
+                        .checks_restarted
+                        .as_ref()
+                        .filter(|(restarted, _)| *restarted == sha)
+                        .and_then(|(_, read)| crate::hosted::RERUN_AGAIN.get(*read).copied());
+                    let running = matches!(
+                        this.checks.get(&sha),
+                        Some((Checks::Loaded(checks), _)) if any_running(checks)
+                    );
+                    if running || !target || awaited.is_none() {
+                        this.forget_restarted(&sha);
+                    }
                     if again && unsettled && target {
                         let wait = this.checks_watch.wait(CHECKS_POLL);
+                        this.poll_checks(sha, wait, cx);
+                    } else if again
+                        && target
+                        && let Some(wait) = awaited
+                    {
+                        if let Some((_, read)) = &mut this.checks_restarted {
+                            *read += 1;
+                        }
                         this.poll_checks(sha, wait, cx);
                     } else if again {
                         // Done, or another commit shows: read as it next
@@ -906,12 +943,22 @@ impl DiffPane {
                     matches!(&this.target, Some(DiffTarget::Commit(oid)) if oid.as_str() == sha);
                 if !target || !this.checks_watch.due(after) {
                     this.checks_watched = None;
+                    this.forget_restarted(&sha);
                     return;
                 }
                 this.checks_due = Some(sha);
                 cx.notify();
             });
         }));
+    }
+
+    /// Checks started again on commit `sha` are no longer followed until
+    /// the host lists them as running.
+    fn forget_restarted(&mut self, sha: &str) {
+        self.checks_restarted = self
+            .checks_restarted
+            .take()
+            .filter(|(restarted, _)| restarted != sha);
     }
 
     /// The pane is drawn: reads the shown commit's checks when their wait
@@ -924,6 +971,7 @@ impl DiffPane {
             self.fetch_checks(sha, cx);
         } else if self.checks_watched.as_deref() == Some(&sha) {
             self.checks_watched = None;
+            self.forget_restarted(&sha);
         }
     }
 
@@ -938,7 +986,8 @@ impl DiffPane {
     }
 
     /// Starts a commit's failed checks again, then reads them once the
-    /// host has queued them.
+    /// host has had time to queue them, and a few times more until it
+    /// lists some as running.
     pub(crate) fn rerun_failed_checks(&mut self, oid: &Oid, cx: &mut Context<Self>) {
         let sha = oid.as_str().to_owned();
         if self.rerunning.is_some() {
@@ -971,8 +1020,9 @@ impl DiffPane {
             }
             cx.background_executor().timer(RERUN_SETTLE).await;
             let _ = this.update(cx, |this, cx| {
-                this.checks_stale.insert(sha);
+                this.checks_stale.insert(sha.clone());
                 if this.target == Some(DiffTarget::Commit(shown.clone())) {
+                    this.checks_restarted = Some((sha, 0));
                     this.load_checks(&shown, cx);
                 }
             });

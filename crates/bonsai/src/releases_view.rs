@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::list_keys::{ListKeys, ListMove};
 use bonsai_providers::{AssetUpload, Provider, Release};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -106,6 +107,8 @@ pub struct ReleasesView {
     stale: Option<SharedString>,
     /// The selected release, by its tag.
     selected: Option<String>,
+    /// The keyboard in the list of releases.
+    list_keys: ListKeys,
     /// Asking whether to delete the selected release.
     confirming: bool,
     deleting: bool,
@@ -137,6 +140,7 @@ impl ReleasesView {
             read_at: None,
             stale: None,
             selected: None,
+            list_keys: ListKeys::default(),
             confirming: false,
             deleting: false,
             can_upload: false,
@@ -304,6 +308,32 @@ impl ReleasesView {
         }));
     }
 
+    /// Moves the selection through the releases as a key in the list
+    /// asks, and scrolls its row into view.
+    pub(crate) fn move_selection(&mut self, to: ListMove, _held: bool, cx: &mut Context<Self>) {
+        let current = self
+            .selected
+            .as_deref()
+            .and_then(|tag| self.releases.iter().position(|r| r.tag == tag));
+        let Some(at) = to.from(current, self.releases.len()) else {
+            return;
+        };
+        let tag = self.releases[at].tag.clone();
+        self.list_keys.reveal(at);
+        self.select(&tag, cx);
+    }
+
+    /// Whether the keyboard is on the list.
+    pub(crate) fn list_focused(&self, window: &Window) -> bool {
+        self.list_keys.is_focused(window)
+    }
+
+    /// Gives the list of releases the keyboard, so the arrow keys move
+    /// through it.
+    pub fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_keys.focus(window, cx);
+    }
+
     pub fn select(&mut self, tag: &str, cx: &mut Context<Self>) {
         if self.selected.as_deref() == Some(tag) {
             return;
@@ -323,7 +353,18 @@ impl ReleasesView {
             self.selected = Some(release.tag.clone());
             self.releases.insert(0, release);
         }
+        self.changed_here(cx);
         cx.notify();
+    }
+
+    /// The list was changed from here: a release published, edited or
+    /// deleted, a file attached. A read of the list under way then was
+    /// asked before the change, and its answer would undo it here until
+    /// the next read, so it is dropped and the list read again.
+    fn changed_here(&mut self, cx: &mut Context<Self>) {
+        if self.task.take().is_some() {
+            self.load(cx);
+        }
     }
 
     /// Asks the workspace to open Edit Release for the selected release.
@@ -430,6 +471,9 @@ impl ReleasesView {
                 if let Some(target) = this.releases.iter_mut().find(|r| r.tag == release.tag) {
                     target.assets.extend(attached);
                 }
+                if count > 0 {
+                    this.changed_here(cx);
+                }
                 this.notice = Some(match failure {
                     Some(failure) => (false, failure.into()),
                     None if count == 1 => {
@@ -456,6 +500,9 @@ impl ReleasesView {
         let Some(release) = self.selected().cloned() else {
             return;
         };
+        if self.deleting {
+            return;
+        }
         let Some((full_name, api, provider)) =
             read_session(self.model.read(cx).snapshot(), &self.env)
         else {
@@ -468,12 +515,26 @@ impl ReleasesView {
             let result = provider.delete_release(&api, &full_name, &release).await;
             let _ = this.update(cx, |this, cx| {
                 this.deleting = false;
-                this.confirming = false;
                 this.delete_task = None;
+                // Another release selected meanwhile stays selected, and
+                // what it was being asked stays asked.
+                let still_selected = this.selected.as_deref() == Some(release.tag.as_str());
+                if still_selected {
+                    this.confirming = false;
+                }
                 match result {
                     Ok(()) => {
+                        let at = this.releases.iter().position(|r| r.tag == release.tag);
                         this.releases.retain(|r| r.tag != release.tag);
-                        this.selected = this.releases.first().map(|r| r.tag.clone());
+                        if still_selected {
+                            // The one that took its place in the list.
+                            this.selected = at
+                                .and_then(|at| {
+                                    this.releases.get(at).or_else(|| this.releases.last())
+                                })
+                                .map(|r| r.tag.clone());
+                        }
+                        this.changed_here(cx);
                         this.notice = Some((
                             true,
                             format!(
@@ -1001,13 +1062,15 @@ impl Render for ReleasesView {
                 cx,
             ),
             _ => {
-                let mut list = div()
-                    .id("releases.list")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .py(px(4.));
+                let mut list = self.list_keys.scrolls(
+                    div()
+                        .id("releases.list")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .py(px(4.)),
+                );
                 for (index, release) in self.releases.iter().enumerate() {
                     let tag = release.tag.clone();
                     let is_selected = self.selected.as_deref() == Some(release.tag.as_str());
@@ -1147,7 +1210,12 @@ impl Render for ReleasesView {
                     .filter(|_| self.status == Status::Ready && !self.releases.is_empty()),
                 |this, why| this.child(crate::hosted::not_updated("releases.stale", &why, cx)),
             )
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                // The list's pane takes the keyboard: see `list_keys`.
+                self.list_keys
+                    .pane(div().flex_1().min_h_0(), cx, Self::move_selection)
+                    .child(body),
+            )
     }
 }
 

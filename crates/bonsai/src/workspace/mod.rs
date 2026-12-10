@@ -334,6 +334,9 @@ pub struct Workspace {
     /// it next draws if it was in one of that screen's boxes, which GPUI
     /// leaves it on though they no longer draw.
     refocus_from_hosted: bool,
+    /// A hosted screen was asked for by its command: its list takes the
+    /// keyboard as it next draws, so ↑ and ↓ move through it.
+    focus_hosted_list: bool,
     /// Whether the window is in front of others, for a hosted screen
     /// built while it isn't: see [`Self::ensure_runs`].
     in_front: bool,
@@ -463,6 +466,7 @@ impl Workspace {
             window_bounds: None,
             hosted_shown: None,
             refocus_from_hosted: false,
+            focus_hosted_list: false,
             in_front: window.is_window_active(),
             _window_activation: cx.observe_window_activation(
                 window,
@@ -3884,9 +3888,9 @@ impl Workspace {
         }
         let previous = self.section;
         self.section = section;
-        if previous.hosted().is_some() {
-            self.refocus_from_hosted = true;
-        }
+        // Any screen left may have had the keyboard: on a box of Pull
+        // Requests or Issues, or on a hosted screen's list.
+        self.refocus_from_hosted = true;
         if let Some(tab) = self.tabs.get(self.active) {
             if previous == Section::Reflog {
                 tab.reflog.update(cx, |reflog, _| reflog.deactivate());
@@ -4019,16 +4023,100 @@ impl Workspace {
             return;
         }
         let shown = (!self.welcome).then(|| self.hosted_view()).flatten();
-        let left = self.tabs.iter().any(|tab| {
+        // In one of its boxes, or on its list.
+        let showing = self.hosted_showing(cx);
+        // Everywhere's list is one view every tab's Inbox shares: it's
+        // left only when no tab shown draws it.
+        let everywhere_drawn = self.tabs.iter().any(|tab| {
+            showing == Some((tab.id, Section::Inbox))
+                && tab.inbox.read(cx).scope() == InboxScope::Everywhere
+        });
+        let everywhere_left = !everywhere_drawn
+            && self
+                .everywhere_view()
+                .is_some_and(|view| view.read(cx).list_focused(window));
+        let left = everywhere_left
+            || self.tabs.iter().any(|tab| {
+                let hidden = |section| showing != Some((tab.id, section));
+                [&tab.pulls, &tab.issues]
+                    .into_iter()
+                    .flatten()
+                    .any(|(view, _)| {
+                        let view_read = view.read(cx);
+                        Some(view) != shown.as_ref()
+                            && (view_read.has_focus(window, cx) || view_read.list_focused(window))
+                    })
+                    || tab.runs.as_ref().is_some_and(|(view, _)| {
+                        hidden(Section::Runs) && view.read(cx).list_focused(window)
+                    })
+                    || tab.releases.as_ref().is_some_and(|(view, _)| {
+                        hidden(Section::Releases) && view.read(cx).list_focused(window)
+                    })
+                    || (hidden(Section::Inbox) && tab.inbox.read(cx).own_list_focused(window))
+            });
+        // Or on nothing: what had it is gone with a tab that closed.
+        if left || window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// Whether the keyboard is on the list of one of the hosted screens,
+    /// on any tab.
+    fn hosted_list_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.tabs.iter().any(|tab| {
             [&tab.pulls, &tab.issues]
                 .into_iter()
                 .flatten()
-                .any(|(view, _)| {
-                    Some(view) != shown.as_ref() && view.read(cx).has_focus(window, cx)
-                })
-        });
-        if left {
-            window.focus(&self.focus, cx);
+                .any(|(view, _)| view.read(cx).list_focused(window))
+                || tab
+                    .runs
+                    .as_ref()
+                    .is_some_and(|(view, _)| view.read(cx).list_focused(window))
+                || tab
+                    .releases
+                    .as_ref()
+                    .is_some_and(|(view, _)| view.read(cx).list_focused(window))
+                || tab.inbox.read(cx).list_focused(window, cx)
+        })
+    }
+
+    /// Shows a hosted screen as its command asks: its list takes the
+    /// keyboard, so the arrow keys move through it right away. Not when
+    /// the screen already shows: what's being written there keeps it.
+    fn show_hosted_list(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.focus_hosted_list = self.section != section;
+        self.set_section(section, cx);
+        cx.notify();
+    }
+
+    /// Gives the keyboard to the list of the hosted screen a command just
+    /// asked for.
+    fn focus_shown_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.focus_hosted_list) || self.welcome {
+            return;
+        }
+        match self.section {
+            Section::PullRequests | Section::Issues => {
+                if let Some(view) = self.hosted_view() {
+                    view.update(cx, |view, cx| view.focus_list(window, cx));
+                }
+            }
+            Section::Runs => {
+                if let Some(view) = self.runs_view() {
+                    view.update(cx, |view, cx| view.focus_list(window, cx));
+                }
+            }
+            Section::Releases => {
+                if let Some(view) = self.releases_view() {
+                    view.update(cx, |view, cx| view.focus_list(window, cx));
+                }
+            }
+            Section::Inbox => {
+                if let Some(view) = self.inbox_view() {
+                    view.update(cx, |view, cx| view.focus_list(window, cx));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4434,23 +4522,23 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_section(Section::PullRequests, cx);
+        self.show_hosted_list(Section::PullRequests, cx);
     }
 
     fn on_issues(&mut self, _: &commands::ShowIssues, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_section(Section::Issues, cx);
+        self.show_hosted_list(Section::Issues, cx);
     }
 
     fn on_runs(&mut self, _: &commands::ShowRuns, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_section(Section::Runs, cx);
+        self.show_hosted_list(Section::Runs, cx);
     }
 
     fn on_inbox(&mut self, _: &commands::ShowInbox, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_section(Section::Inbox, cx);
+        self.show_hosted_list(Section::Inbox, cx);
     }
 
     fn on_releases(&mut self, _: &commands::ShowReleases, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_section(Section::Releases, cx);
+        self.show_hosted_list(Section::Releases, cx);
     }
 
     /// Opens the activity log at the command behind the error banner.
@@ -6240,6 +6328,7 @@ impl Render for Workspace {
         if !self.welcome {
             self.ensure_hosted(cx);
         }
+        self.focus_shown_list(window, cx);
         if self.welcome || self.tabs.is_empty() {
             self.ensure_remote_browser(window, cx);
         }
@@ -6269,6 +6358,9 @@ impl Render for Workspace {
         if model.is_none() || self.section == Section::Inbox {
             self.scan_inbox_clones(cx);
         }
+        // Whether the section's list gives way to something else: the
+        // repository isn't read yet, or its host needs an account.
+        let mut list_undrawn = false;
         let body = match model {
             None => self.render_welcome(cx).into_any_element(),
             Some(model) => {
@@ -6291,6 +6383,7 @@ impl Render for Workspace {
                 };
                 let signed_out = needed.is_some();
                 let loaded = snapshot.is_some();
+                list_undrawn = signed_out || !loaded;
                 let activity = (matches!(self.section, Section::Activity | Section::Tools)
                     && loaded)
                     || clean
@@ -6357,6 +6450,12 @@ impl Render for Workspace {
                 }
             }
         };
+
+        // A hosted screen's list that had the keyboard and isn't drawn
+        // gives it back: GPUI drops the app's commands otherwise.
+        if list_undrawn && self.hosted_list_focused(window, cx) {
+            window.focus(&self.focus, cx);
+        }
 
         div()
             .id("workspace")

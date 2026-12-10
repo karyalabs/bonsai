@@ -969,11 +969,13 @@ fn finished_checks_that_could_not_be_read_again_are_read_again(cx: &mut TestAppC
         unread(cx).as_deref(),
         Some("github.com answered with HTTP 502.")
     );
-    // Read again after twice the wait, and the strip goes; then nothing
-    // more, as all are done.
+    // Read again after twice the wait, and the strip goes; then the
+    // three reads that follow checks started again, as the host lists
+    // none as running, and nothing more.
     assert_eq!(commit_polls(cx, &host, 1, 21), 0);
     assert_eq!(commit_polls(cx, &host, 1, 20), 1);
     assert_eq!(unread(cx), None);
+    assert_eq!(commit_polls(cx, &host, 3, 21), 3);
     assert_eq!(commit_polls(cx, &host, 15, 21), 0);
 }
 
@@ -1006,6 +1008,59 @@ fn checks_started_again_during_a_read_are_read_after_it(cx: &mut TestAppContext)
     assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
     // And on, every 20 seconds, as one still runs.
     assert_eq!(commit_polls(cx, &host, 3, 21), 3);
+}
+
+#[gpui_kit::test]
+fn a_commits_checks_started_again_are_followed_until_they_run(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    host.set("/check-runs", failed_check(""));
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    let (diff, oid) = show_commit(&workspace, cx, &dir);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    diff.update(cx, |diff, cx| diff.rerun_failed_checks(&oid, cx));
+    settle(cx);
+    host.take();
+    // Three seconds on the host still lists the check as failed: it
+    // hasn't queued it yet.
+    assert_eq!(commit_reads(&after(cx, &host, 4)), 1);
+    // Before, that was the last read, as none was running: the check
+    // showed as failed while it ran, until another commit was selected
+    // and this one again. Now it's read 6 and 12 seconds on,
+    assert_eq!(commit_reads(&after(cx, &host, 7)), 1);
+    host.set(
+        "/check-runs",
+        r#"{"total_count":1,"check_runs":[{"name":"macos","status":"in_progress","conclusion":null,"html_url":"https://github.com/ada/engine/actions/runs/77/job/6"}]}"#.to_owned(),
+    );
+    assert_eq!(commit_reads(&after(cx, &host, 13)), 1);
+    assert!(diff.read_with(cx, |diff, _| matches!(
+        diff.commit_checks(&oid),
+        Some(Checks::Loaded(checks)) if checks[0].state == bonsai_providers::CheckState::Pending
+    )));
+    // and then every 20 seconds, as any running check is.
+    assert_eq!(commit_polls(cx, &host, 3, 21), 3);
+}
+
+#[gpui_kit::test]
+fn a_commits_checks_that_never_start_again_are_not_read_for_good(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    host.set("/check-runs", failed_check(""));
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    let (diff, oid) = show_commit(&workspace, cx, &dir);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    diff.update(cx, |diff, cx| diff.rerun_failed_checks(&oid, cx));
+    settle(cx);
+    host.take();
+    // Read 3 seconds on, then 6, 12 and 24 seconds after that, and no
+    // more.
+    assert_eq!(commit_polls(cx, &host, 46, 1), 4);
+    assert_eq!(commit_polls(cx, &host, 15, 21), 0);
+    // Started again later, they are followed anew.
+    diff.update(cx, |diff, cx| diff.rerun_failed_checks(&oid, cx));
+    settle(cx);
+    host.take();
+    assert_eq!(commit_polls(cx, &host, 46, 1), 4);
 }
 
 /// How many of `seen` ask GitHub's GraphQL about a pull request's merge.

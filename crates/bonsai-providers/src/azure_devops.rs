@@ -12,6 +12,7 @@
 mod collaboration;
 mod inbox;
 mod readiness;
+mod timeline;
 mod work_items;
 
 use std::{collections::BTreeMap, sync::Mutex};
@@ -26,8 +27,8 @@ use crate::{
     ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget, MergeOptions,
     NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page, PendingApproval,
     Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery,
-    Request, Response, Result, RunInputs, StateFilter, Verdict, Workflow, attachment_markdown,
-    commit_title, path_on_host, percent_encode, remote_url,
+    Request, Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow,
+    attachment_markdown, commit_title, path_on_host, percent_encode, remote_url,
     types::{image_bytes, image_request},
 };
 
@@ -1119,6 +1120,21 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
             comments.truncate(100);
             Ok(comments)
+        })
+    }
+
+    fn events<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<TimelineEvent>>> {
+        Box::pin(async move {
+            if kind == ItemKind::Issue {
+                return Ok(Vec::new());
+            }
+            self.pull_events(token, full_name, number).await
         })
     }
 
@@ -2582,6 +2598,9 @@ struct Thread {
     comments: Vec<ThreadComment>,
     /// Such as `CodeReviewThreadType` (`VoteUpdate` for a vote).
     properties: Option<serde_json::Value>,
+    /// The people the properties name, by the keys they use.
+    identities: Option<serde_json::Value>,
+    published_date: Option<String>,
     status: Option<String>,
     #[serde(rename = "threadContext")]
     context: Option<ThreadContext>,

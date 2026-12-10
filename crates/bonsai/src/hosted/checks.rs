@@ -28,7 +28,7 @@ pub(super) const RERUN_SETTLE: Duration = Duration::from_secs(3);
 /// How long after that read they are read again, and again, while the
 /// host still lists none as running: it may queue them later than that,
 /// and checks of which none runs aren't read again by themselves.
-const RERUN_AGAIN: [Duration; 3] = [
+pub(crate) const RERUN_AGAIN: [Duration; 3] = [
     Duration::from_secs(6),
     Duration::from_secs(12),
     Duration::from_secs(24),

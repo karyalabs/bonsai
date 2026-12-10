@@ -326,3 +326,196 @@ fn a_closed_job_log_stays_closed_as_runs_are_polled(cx: &mut TestAppContext) {
     assert!(polled.contains(&"GET /actions/runs/10/jobs 304".to_owned()));
     assert!(!polled.iter().any(|asked| asked.contains("/logs")));
 }
+
+/// A release of `ada/engine`, as GitHub lists it.
+fn release(id: u64, tag: &str) -> String {
+    format!(
+        r#"{{"id":{id},"tag_name":"{tag}","name":"Engine {tag}","body":"Faster","draft":false,"prerelease":false,"published_at":"2026-12-0{id}T10:00:00Z","author":{{"login":"ada"}},"html_url":"https://github.com/ada/engine/releases/tag/{tag}","assets":[]}}"#
+    )
+}
+
+#[gpui_kit::test]
+fn a_deleted_release_stays_gone_when_a_read_under_way_lists_it(cx: &mut TestAppContext) {
+    use crate::releases_view::ReleasesView;
+    let host = Host::new(vec![(
+        "/releases?",
+        format!("[{},{}]", release(2, "v1.1.0"), release(1, "v1.0.0")),
+    )]);
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowReleases);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.releases_view()).unwrap();
+    let tags = |cx: &mut gpui_kit::VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.releases()
+                .iter()
+                .map(|r| r.tag.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(tags(cx), ["v1.1.0", "v1.0.0"]);
+    // The list is being read again, slowly, when v1.1.0 is deleted: the
+    // host answers that read with the list as it was.
+    let slow = host.hold_once("/releases");
+    view.update(cx, ReleasesView::load);
+    settle(cx);
+    host.set("/releases?", format!("[{}]", release(1, "v1.0.0")));
+    host.take();
+    view.update(cx, ReleasesView::delete);
+    settle(cx);
+    assert_eq!(tags(cx), ["v1.0.0"]);
+    // The read under way is dropped, and the list read again.
+    assert_eq!(
+        asked(&host.take(), API),
+        ["GET /releases", "POST /releases/2"]
+    );
+    slow.send(()).unwrap_or_default();
+    settle(cx);
+    // Before, that read's answer put the deleted release back in the
+    // list, until the next read.
+    assert_eq!(tags(cx), ["v1.0.0"]);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.notice().map(str::to_owned))
+            .as_deref(),
+        Some("Deleted Engine v1.1.0. Tag v1.1.0 is still there.")
+    );
+}
+
+#[gpui_kit::test]
+fn deleting_a_release_keeps_another_selected_meanwhile(cx: &mut TestAppContext) {
+    use crate::releases_view::ReleasesView;
+    let host = Host::new(vec![(
+        "/releases?",
+        format!(
+            "[{},{},{}]",
+            release(3, "v1.2.0"),
+            release(2, "v1.1.0"),
+            release(1, "v1.0.0")
+        ),
+    )]);
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowReleases);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.releases_view()).unwrap();
+    view.update(cx, |view, cx| view.select("v1.1.0", cx));
+    // The host is slow to delete v1.1.0, and v1.0.0 is selected meanwhile.
+    let slow = host.hold_once("/releases/2");
+    view.update(cx, ReleasesView::delete);
+    settle(cx);
+    view.update(cx, |view, cx| view.select("v1.0.0", cx));
+    slow.send(()).unwrap();
+    settle(cx);
+    // Before, the selection jumped to the first release, v1.2.0.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected().map(|r| r.tag.clone()))
+            .as_deref(),
+        Some("v1.0.0")
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.releases().len()), 2);
+}
+
+/// A review request's notification, as GitHub lists it.
+fn review_request(id: u64, title: &str, at: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","reason":"review_requested","updated_at":"{at}","subject":{{"title":"{title}","url":"https://api.github.com/repos/ada/engine/pulls/4{id}","type":"PullRequest"}}}}"#
+    )
+}
+
+#[gpui_kit::test]
+fn a_notification_marked_read_stays_gone_while_the_host_still_lists_it(cx: &mut TestAppContext) {
+    let both = format!(
+        "[{},{}]",
+        review_request(2, "Add the sync bar", "2026-12-02T09:00:00Z"),
+        review_request(1, "Fix the spacing", "2026-12-01T09:00:00Z")
+    );
+    let host = Host::new(vec![("/notifications?", both)]);
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowInbox);
+    settle(cx);
+    let inbox = workspace.read_with(cx, |w, _| w.inbox_view()).unwrap();
+    let titles = |cx: &mut gpui_kit::VisualTestContext| {
+        inbox.read_with(cx, |inbox, _| {
+            inbox
+                .notifications()
+                .iter()
+                .map(|n| n.title.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(titles(cx), ["Add the sync bar", "Fix the spacing"]);
+    // The list is being read again, slowly, as after a fetch, when the
+    // first is marked read: that read's answer still lists it.
+    let slow = host.hold_once("/notifications");
+    inbox.update(cx, InboxView::load);
+    settle(cx);
+    inbox.update(cx, |inbox, cx| inbox.mark_read(vec!["2".to_owned()], cx));
+    settle(cx);
+    assert_eq!(titles(cx), ["Fix the spacing"]);
+    slow.send(()).unwrap();
+    settle(cx);
+    // Before, it was back in the list, unread, until the next read.
+    assert_eq!(titles(cx), ["Fix the spacing"]);
+    // So too when the host is slow to take it off its list.
+    inbox.update(cx, InboxView::load);
+    settle(cx);
+    assert_eq!(titles(cx), ["Fix the spacing"]);
+    // News on it shows it again.
+    host.set(
+        "/notifications?",
+        format!(
+            "[{},{}]",
+            review_request(2, "Add the sync bar", "2026-12-03T09:00:00Z"),
+            review_request(1, "Fix the spacing", "2026-12-01T09:00:00Z")
+        ),
+    );
+    inbox.update(cx, InboxView::load);
+    settle(cx);
+    assert_eq!(titles(cx), ["Add the sync bar", "Fix the spacing"]);
+}
+
+#[gpui_kit::test]
+fn an_inbox_that_could_not_be_read_again_keeps_its_list(cx: &mut TestAppContext) {
+    let host = Host::new(vec![(
+        "/notifications?",
+        format!(
+            "[{},{}]",
+            review_request(2, "Add the sync bar", "2026-12-02T09:00:00Z"),
+            review_request(1, "Fix the spacing", "2026-12-01T09:00:00Z")
+        ),
+    )]);
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowInbox);
+    settle(cx);
+    let inbox = workspace.read_with(cx, |w, _| w.inbox_view()).unwrap();
+    let shown = |cx: &mut gpui_kit::VisualTestContext| {
+        inbox.read_with(cx, |inbox, _| {
+            (
+                inbox.notifications().len(),
+                inbox.selected().map(|n| n.title.clone()),
+                inbox.stale().map(str::to_owned),
+            )
+        })
+    };
+    inbox.update(cx, |inbox, cx| inbox.select("1", cx));
+    // Read again, as after every fetch, and the host fails. Before, the
+    // list gave way to "Bonsai could not read your notifications" until
+    // a read worked.
+    host.fail_once("/notifications");
+    inbox.update(cx, InboxView::load);
+    settle(cx);
+    assert!(cx.debug_bounds("inbox.list").is_some());
+    assert_eq!(
+        shown(cx),
+        (
+            2,
+            Some("Fix the spacing".to_owned()),
+            Some("github.com answered with HTTP 500.".to_owned())
+        )
+    );
+    assert!(cx.debug_bounds("inbox.stale").is_some());
+    // The next read that works says so no more.
+    inbox.update(cx, InboxView::load);
+    settle(cx);
+    assert_eq!(shown(cx), (2, Some("Fix the spacing".to_owned()), None));
+    assert!(cx.debug_bounds("inbox.stale").is_none());
+}
