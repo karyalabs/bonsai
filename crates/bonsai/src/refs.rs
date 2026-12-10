@@ -784,6 +784,14 @@ pub struct RefsPanel {
     /// For a rebase in the Integrate dialog: the branch's merges, for the
     /// revision they were counted against, and whether to keep them.
     branch_merges: Option<(String, bonsai_git::BranchMerges)>,
+    /// For the same revision: whether it was rewritten since the current
+    /// branch started from it, read with the merges.
+    upstream_rewrite: Option<bonsai_git::UpstreamRewrite>,
+    /// Whether a rebase onto a rewritten revision leaves out the old
+    /// copies of its commits.
+    leave_out_rewritten: bool,
+    /// A menu Rebase is checking whether its base was rewritten.
+    checking_rewrite: bool,
     /// For Sync Tags: how the tags differ from the remote's, once asked.
     tag_sync: Option<(String, Result<bonsai_git::TagSync, String>)>,
     /// Bumped on each Sync Tags load, so a slow answer for a dialog that
@@ -956,6 +964,9 @@ impl RefsPanel {
             remote_tag: None,
             unrelated: Arc::default(),
             branch_merges: None,
+            upstream_rewrite: None,
+            leave_out_rewritten: true,
+            checking_rewrite: false,
             tag_sync: None,
             tag_sync_load: 0,
             keep_merges: false,
@@ -1306,8 +1317,13 @@ impl RefsPanel {
         let repository = self.model.read(cx).repository().clone();
         cx.spawn(async move |this, cx| {
             let counted = revision.clone();
-            let merges = cx
-                .background_spawn(async move { repository.branch_merges(&counted) })
+            let (merges, rewrite) = cx
+                .background_spawn(async move {
+                    (
+                        repository.branch_merges(&counted),
+                        repository.upstream_rewrite(&counted).ok().flatten(),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.counting_merges.as_ref() != Some(&revision) {
@@ -1319,6 +1335,10 @@ impl RefsPanel {
                 };
                 this.keep_merges = merges.keep_by_default();
                 this.branch_merges = Some((revision, merges));
+                // Left out by default only when the base has new copies:
+                // otherwise they may be this branch's own work.
+                this.leave_out_rewritten = rewrite.as_ref().is_some_and(|r| r.rewritten);
+                this.upstream_rewrite = rewrite;
                 cx.notify();
             });
         })
@@ -1343,6 +1363,38 @@ impl RefsPanel {
             self.load_merge_preview(revision.clone(), revision.clone(), cx);
             self.show(RefDialog::Integrate { revision }, cx);
         }
+    }
+
+    /// Rebases onto `revision`, unless it was rewritten since the current
+    /// branch started from it: then the Integrate dialog opens set to
+    /// rebase, to show the old commits it would leave out.
+    pub fn rebase_unless_rewritten(&mut self, revision: String, cx: &mut Context<Self>) {
+        if self.checking_rewrite {
+            return;
+        }
+        self.checking_rewrite = true;
+        let repository = self.model.read(cx).repository().clone();
+        let onto = revision.clone();
+        let task = cx.background_spawn(async move { repository.upstream_rewrite(&onto) });
+        cx.spawn(async move |this, cx| {
+            let rewritten = matches!(task.await, Ok(Some(_)));
+            let _ = this.update(cx, |this, cx| {
+                this.checking_rewrite = false;
+                // Something else was asked for meanwhile.
+                if this.dialog.is_some() || this.model.read(cx).running().is_some() {
+                    return;
+                }
+                if rewritten {
+                    this.integrate_mode = IntegrateMode::Merge;
+                    this.load_merge_preview(revision.clone(), revision.clone(), cx);
+                    this.show(RefDialog::Integrate { revision }, cx);
+                    this.set_integrate_mode(IntegrateMode::Rebase, cx);
+                } else {
+                    this.rebase(revision, None, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens the Integrate dialog for merging `revision`, its options
@@ -1949,6 +2001,88 @@ impl RefsPanel {
         cx.notify();
     }
 
+    /// Rebases the commits after `fork_point` onto `onto`, leaving out
+    /// the old copies of commits `onto` rewrote.
+    fn rebase_from_fork_point(
+        &mut self,
+        onto: String,
+        fork_point: String,
+        keep_merges: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let name = format!("Rebase onto {onto}");
+        self.run(
+            name,
+            move |repository| {
+                repository
+                    .rebase_from_fork_point(&onto, &fork_point, keep_merges.unwrap_or(false))
+                    .map(|_| ())
+            },
+            cx,
+        );
+    }
+
+    /// Whether `revision`, once read for the Integrate dialog, was
+    /// rewritten since the current branch started from it.
+    fn rewrite_for(&self, revision: &str) -> Option<bonsai_git::UpstreamRewrite> {
+        self.branch_merges
+            .as_ref()
+            .filter(|(counted, _)| counted == revision)
+            .and(self.upstream_rewrite.clone())
+    }
+
+    /// The Integrate dialog's choice to leave out what a rewritten
+    /// revision no longer has, with its hint, when it applies.
+    fn rewrite_choice(&self, open: &RefDialog) -> Option<(String, String, bool)> {
+        let RefDialog::Integrate { revision } = open else {
+            return None;
+        };
+        if self.integrate_mode != IntegrateMode::Rebase {
+            return None;
+        }
+        let rewrite = self.rewrite_for(revision)?;
+        let count = rewrite.left_out.len();
+        let label = match (count, rewrite.rewritten) {
+            (1, true) => format!("Leave out 1 old commit of {revision}"),
+            (_, true) => format!("Leave out {count} old commits of {revision}"),
+            (1, false) => format!("Leave out 1 commit {revision} no longer has"),
+            (_, false) => format!("Leave out {count} commits {revision} no longer has"),
+        };
+        let shown: Vec<String> = rewrite
+            .left_out
+            .iter()
+            .take(3)
+            .map(|summary| format!("\u{201c}{summary}\u{201d}"))
+            .collect();
+        let more = count.saturating_sub(shown.len());
+        let names = if more > 0 {
+            format!("{} and {more} more", shown.join(", "))
+        } else {
+            shown.join(", ")
+        };
+        let hint = if rewrite.rewritten {
+            format!(
+                "{revision} was rewritten since this branch started from it. {names} {} copies it no longer has; unchecked, they're replayed as this branch's own.",
+                if count == 1 {
+                    "is an old copy"
+                } else {
+                    "are old"
+                }
+            )
+        } else {
+            let (object, subject) = if count == 1 {
+                ("it", "it's")
+            } else {
+                ("them", "they're")
+            };
+            format!(
+                "{names} {} on {revision} when this branch started from it, and {revision} has no new copy. Leave {object} out only if {revision} dropped {object} on purpose; keep {object} if {subject} this branch's own work.",
+                if count == 1 { "was" } else { "were" },
+            )
+        };
+        Some((label, hint, self.leave_out_rewritten))
+    }
+
     /// Rebases onto `onto`, keeping merges as `keep_merges` says, or as
     /// suits the branch when it's `None`.
     pub fn rebase(&mut self, onto: String, keep_merges: Option<bool>, cx: &mut Context<Self>) {
@@ -2097,7 +2231,7 @@ impl RefsPanel {
             )
             .on_click(with(&this, {
                 let rev = rev.clone();
-                move |view, _, cx| view.rebase(rev.clone(), None, cx)
+                move |view, _, cx| view.rebase_unless_rewritten(rev.clone(), cx)
             })),
         ];
         // The other way round, for a local branch: no checkout needed.
@@ -2669,7 +2803,15 @@ impl RefsPanel {
                 }
                 IntegrateMode::Rebase => {
                     let keep = self.keep_merges_for(&revision);
-                    self.rebase(revision, keep, cx);
+                    match self
+                        .rewrite_for(&revision)
+                        .filter(|_| self.leave_out_rewritten)
+                    {
+                        Some(rewrite) => {
+                            self.rebase_from_fork_point(revision, rewrite.fork_point, keep, cx);
+                        }
+                        None => self.rebase(revision, keep, cx),
+                    }
                 }
             },
             RefDialog::AddRemote => {
@@ -3775,6 +3917,13 @@ impl RefsPanel {
             return None;
         };
         let mode = self.integrate_mode;
+        // No preview knows a rebase that leaves old copies out.
+        if mode == IntegrateMode::Rebase
+            && self.leave_out_rewritten
+            && self.rewrite_for(revision).is_some()
+        {
+            return None;
+        }
         // Keeping merges replays them too, which the preview leaves out.
         if mode == IntegrateMode::Rebase
             && self.keep_merges_for(revision) != Some(true)
@@ -5178,6 +5327,37 @@ impl RefsPanel {
                                 ))
                             })
                             .child(row("refs.dialog.copy.tags", "Tags".to_owned(), tags, false)),
+                    )
+                },
+            )
+            .when_some(
+                self.rewrite_choice(&open),
+                |this, (label, hint, checked)| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_sm()
+                                    .child(
+                                        Checkbox::new("refs.dialog.leave-out-rewritten")
+                                            .checked(checked)
+                                            .aria_label(label.clone())
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    this.leave_out_rewritten = *checked;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .child(label),
+                            )
+                            .child(div().text_xs().text_color(c.muted_foreground).child(hint)),
                     )
                 },
             )
@@ -6708,6 +6888,60 @@ mod tests {
         model.read_with(cx, |model, _| {
             assert_eq!(model.snapshot().unwrap().changes.len(), 0);
         });
+    }
+
+    #[gpui_kit::test]
+    fn rebasing_onto_a_rewritten_branch_leaves_its_old_commits_out(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Bonsai"),
+            ("user.email", "bonsai@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        let commit = |file: &str, text: &str, message: &str| {
+            std::fs::write(root.join(file), text).unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", message]);
+        };
+        commit("a.txt", "a", "base");
+        commit("b.txt", "b", "B");
+        git(root, &["switch", "-qc", "feature"]);
+        commit("d.txt", "d", "D");
+        git(root, &["switch", "-q", "main"]);
+        git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+        git(root, &["cherry-pick", "feature~1"]);
+        std::fs::write(root.join("b.txt"), "b2").unwrap();
+        git(root, &["commit", "-qa", "--amend", "--no-edit"]);
+        git(root, &["switch", "-q", "feature"]);
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| RefsPanel::new(model.clone(), cx));
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| panel.drop_branch("main", "feature", cx));
+        panel.update(cx, |panel, cx| {
+            panel.set_integrate_mode(IntegrateMode::Rebase, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let open = panel.dialog().unwrap().clone();
+            let (label, hint, checked) = panel.rewrite_choice(&open).unwrap();
+            assert_eq!(label, "Leave out 1 old commit of main");
+            assert!(hint.contains("\u{201c}B\u{201d}"), "{hint}");
+            assert!(checked);
+        });
+        panel.update_in(cx, RefsPanel::confirm);
+        cx.run_until_parked();
+        let log = std::process::Command::new("git")
+            .args(["log", "--format=%s"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout), "D\nB\nbase\n");
     }
 
     #[gpui_kit::test]

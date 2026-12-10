@@ -1090,3 +1090,73 @@ fn cherry_picks_a_commit_made_empty_on_purpose() {
     );
     assert_eq!(subjects(root)[..2], ["add b", "Run CI again"]);
 }
+
+#[test]
+fn rebases_from_where_the_branch_started_when_its_base_was_rewritten() {
+    let (dir, upstream) = repo();
+    let up = dir.path();
+    commit(up, "b.txt", "b\n", "B");
+    commit(up, "c.txt", "c\n", "C");
+    let clone_dir = tempfile::tempdir().unwrap();
+    let here = clone_dir.path().join("here");
+    run(
+        up,
+        &[
+            "clone",
+            "-q",
+            &up.to_string_lossy(),
+            &here.to_string_lossy(),
+        ],
+    );
+    for (key, value) in [
+        ("user.name", "Ada"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(&here, &["config", key, value]);
+    }
+    let repository = Repository::open(&git(), &here).unwrap();
+    run(&here, &["switch", "-qc", "feature", "origin/main"]);
+    commit(&here, "d.txt", "d\n", "D");
+    assert_eq!(repository.upstream_rewrite("origin/main").unwrap(), None);
+
+    // Upstream rewrites B and C (an amend keeps their authors' dates),
+    // and the branch fetches that.
+    let old_b = run(up, &["rev-parse", "HEAD~1"]).trim().to_owned();
+    let old_c = run(up, &["rev-parse", "HEAD"]).trim().to_owned();
+    run(up, &["reset", "-q", "--hard", "HEAD~2"]);
+    for (old, file, text) in [(&old_b, "b.txt", "b2\n"), (&old_c, "c.txt", "c2\n")] {
+        run(up, &["cherry-pick", old]);
+        std::fs::write(up.join(file), text).unwrap();
+        run(up, &["commit", "-qa", "--amend", "--no-edit"]);
+    }
+    drop(upstream);
+    run(&here, &["fetch", "-q"]);
+
+    let rewrite = repository.upstream_rewrite("origin/main").unwrap().unwrap();
+    assert_eq!(rewrite.left_out, ["B", "C"]);
+    assert!(rewrite.rewritten);
+    let result = repository
+        .rebase_from_fork_point("origin/main", &rewrite.fork_point, false)
+        .unwrap();
+    assert_eq!(result, Integration::Completed);
+    assert_eq!(subjects(&here), ["D", "C", "B", "base"]);
+    assert_eq!(run(&here, &["show", "HEAD~1:c.txt"]), "c2\n");
+    assert_eq!(repository.upstream_rewrite("origin/main").unwrap(), None);
+}
+
+#[test]
+fn a_commit_taken_off_the_base_may_be_the_branchs_own() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    // Committed on main by mistake, moved to a branch, main put back.
+    commit(root, "x.txt", "x\n", "X");
+    run(root, &["switch", "-qc", "feature"]);
+    run(root, &["switch", "-q", "main"]);
+    run(root, &["reset", "-q", "--hard", "HEAD~1"]);
+    commit(root, "y.txt", "y\n", "Y");
+    run(root, &["switch", "-q", "feature"]);
+    let rewrite = repository.upstream_rewrite("main").unwrap().unwrap();
+    assert_eq!(rewrite.left_out, ["X"]);
+    assert!(!rewrite.rewritten);
+}

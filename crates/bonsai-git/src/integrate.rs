@@ -2,7 +2,7 @@
 //! aborting an operation that stopped (CONTEXT.md: Operation in progress).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -382,6 +382,117 @@ impl Repository {
                 onto.into(),
             ]
         };
+        self.integrate(args)
+    }
+
+    /// When `onto` was rewritten since the current branch started from it
+    /// (a force push, say): where the branch really started, and the
+    /// commits it would otherwise replay that `onto` no longer has, by
+    /// summary, oldest first. Read from `onto`'s reflog, as `git merge-base
+    /// --fork-point` does, so a fresh clone or an expired reflog finds
+    /// nothing. `None` when nothing was rewritten.
+    ///
+    /// # Errors
+    /// When Git fails listing the commits; a revision Git can't find a
+    /// fork point or merge base for gives `None`.
+    pub fn upstream_rewrite(&self, onto: &str) -> Result<Option<UpstreamRewrite>> {
+        if onto.starts_with('-') {
+            return Err(Error::Refused(format!("{onto} isn't a branch or commit.")));
+        }
+        let git = self.git();
+        let read = |args: &[&str]| -> Result<Option<String>> {
+            let output = git.run_unchecked(&git.command(args).cwd(self.root()))?;
+            Ok(output
+                .status
+                .success()
+                .then(|| output.stdout_lossy().trim().to_owned())
+                .filter(|oid| !oid.is_empty()))
+        };
+        let Some(fork_point) = read(&["merge-base", "--fork-point", onto, "HEAD"])? else {
+            return Ok(None);
+        };
+        let Some(base) = read(&["merge-base", onto, "HEAD"])? else {
+            return Ok(None);
+        };
+        if fork_point == base {
+            return Ok(None);
+        }
+        let listed = git.run(
+            &git.command([
+                "log",
+                "--reverse",
+                "--format=%s",
+                &format!("{base}..{fork_point}"),
+                "--",
+            ])
+            .cwd(self.root()),
+        )?;
+        let left_out: Vec<String> = listed.stdout_lossy().lines().map(str::to_owned).collect();
+        if left_out.is_empty() {
+            return Ok(None);
+        }
+        // A rewrite (a rebase, an amend of the content) keeps each
+        // commit's author, author date and summary; commits
+        // that were only taken away (committed there by mistake, a reset
+        // fast-forward, a push someone else overwrote) have no such copy.
+        let stamps = |range: String| -> Result<HashSet<String>> {
+            let output = git.run(
+                &git.command([
+                    "log",
+                    "--no-merges",
+                    "--format=%an%x00%ae%x00%at%x00%s",
+                    &range,
+                    "--",
+                ])
+                .cwd(self.root()),
+            )?;
+            Ok(output.stdout_lossy().lines().map(str::to_owned).collect())
+        };
+        let old = stamps(format!("{base}..{fork_point}"))?;
+        let new = stamps(format!("{base}..{onto}"))?;
+        let rewritten = !old.is_empty() && old.iter().all(|stamp| new.contains(stamp));
+        Ok(Some(UpstreamRewrite {
+            fork_point,
+            left_out,
+            rewritten,
+        }))
+    }
+
+    /// [`Self::rebase_keeping_merges`] for a branch whose base `onto` was
+    /// rewritten: only the commits after `fork_point` (from
+    /// [`Self::upstream_rewrite`]) move onto `onto`, leaving out the old
+    /// copies of commits `onto` rewrote.
+    ///
+    /// # Errors
+    /// When `fork_point` isn't on the current branch, or Git fails.
+    pub fn rebase_from_fork_point(
+        &self,
+        onto: &str,
+        fork_point: &str,
+        keep_merges: bool,
+    ) -> Result<Integration> {
+        if onto.starts_with('-') || fork_point.starts_with('-') {
+            return Err(Error::Refused(format!("{onto} isn't a branch or commit.")));
+        }
+        if !self.is_ancestor(fork_point, "HEAD") {
+            return Err(Error::Refused(
+                "Where this branch started isn't on it any more.".to_owned(),
+            ));
+        }
+        // Merges are kept only when they still make sense counted from
+        // where the branch really started: one that caught up with the old
+        // base would bring its old commits back.
+        let keep_merges = keep_merges && self.branch_merges(fork_point)?.keep_by_default();
+        let mut args: Vec<OsString> = if keep_merges {
+            vec!["rebase".into(), "--rebase-merges=no-rebase-cousins".into()]
+        } else {
+            vec![
+                "-c".into(),
+                "rebase.rebaseMerges=false".into(),
+                "rebase".into(),
+            ]
+        };
+        args.extend(["--onto".into(), onto.into(), fork_point.into()]);
         self.integrate(args)
     }
 
@@ -1011,6 +1122,20 @@ pub struct BranchMerges {
     /// Whether the branch's own line of commits starts where it forked
     /// from the new base, so keeping merges still moves all of it.
     pub from_fork_point: bool,
+}
+
+/// What [`Repository::upstream_rewrite`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamRewrite {
+    /// Where the branch started from the base, before it was rewritten.
+    pub fork_point: String,
+    /// The old commits of the base the branch still has, by summary,
+    /// oldest first: a plain rebase would replay them as its own.
+    pub left_out: Vec<String>,
+    /// Whether the base has a new copy of each of them (same author and
+    /// author date), so they were rewritten rather than taken away. When
+    /// not, they may be the branch's own work.
+    pub rewritten: bool,
 }
 
 impl BranchMerges {

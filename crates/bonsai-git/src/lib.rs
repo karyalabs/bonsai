@@ -103,6 +103,7 @@ pub use insights::{
 pub use integrate::{
     BranchMerges, CherryPick, Integration, MergeMode, MergeOptions, OCTOPUS_CONFLICT,
     OperationAction, ResetMode, Side, UNRELATED_HISTORIES, UNRELATED_IN_SEVERAL, UPDATE_REFS_SINCE,
+    UpstreamRewrite,
 };
 pub use join::{JoinPlan, Joined};
 pub use lfs::{
