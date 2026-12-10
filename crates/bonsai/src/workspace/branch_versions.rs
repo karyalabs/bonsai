@@ -1,6 +1,7 @@
 //! Compare Branch Versions: the current branch against itself before a
 //! rebase, amend or reset, or against its diverged upstream, commit by
-//! commit (CONTEXT.md: Branch version).
+//! commit (CONTEXT.md: Branch version). The same dialog reviews a remote
+//! branch since you last looked at it, or since an earlier fetch.
 
 use std::time::{Duration, SystemTime};
 
@@ -40,6 +41,13 @@ enum Status<T> {
 pub struct BranchVersionsDialog {
     model: Entity<RepositoryModel>,
     branch: Option<String>,
+    /// Set when reviewing a remote branch (`branch` is then its name,
+    /// such as `origin/feature`) rather than the current branch.
+    remote: bool,
+    /// What reading the remote branch's versions found.
+    seen: Option<Seen>,
+    /// A comparison has been shown, so Done can remember it as reviewed.
+    shown: bool,
     /// Where both versions branched off, such as `origin/main`.
     onto: Option<String>,
     versions: Status<Vec<BranchVersion>>,
@@ -49,6 +57,17 @@ pub struct BranchVersionsDialog {
     expanded: Option<usize>,
     menu: Entity<MenuState>,
     load: Option<Task<()>>,
+}
+
+/// What reading a remote branch's versions found.
+struct Seen {
+    /// Its tip then: what the versions are compared with, and what Done
+    /// remembers as looked at.
+    tip: bonsai_git::Oid,
+    /// You last looked at it where it is now.
+    nothing_new: bool,
+    /// You looked at it before, wherever it was.
+    looked_before: bool,
 }
 
 impl EventEmitter<BranchVersionsEvent> for BranchVersionsDialog {}
@@ -98,6 +117,9 @@ impl BranchVersionsDialog {
         let mut this = Self {
             model,
             branch,
+            remote: false,
+            seen: None,
+            shown: false,
             onto,
             versions: Status::Loading,
             chosen: 0,
@@ -110,24 +132,136 @@ impl BranchVersionsDialog {
         this
     }
 
+    /// Reviews `remote_branch` (such as `origin/feature`) against where it
+    /// was when you last looked, or an earlier fetch.
+    pub fn for_remote(
+        model: Entity<RepositoryModel>,
+        remote_branch: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let onto = model.read(cx).snapshot().and_then(|snapshot| {
+            let (remote, name) = snapshot
+                .remote_branches
+                .iter()
+                .find(|r| format!("{}/{}", r.remote, r.name) == remote_branch)
+                .map(|r| (r.remote.as_str(), r.name.as_str()))
+                // Not in the snapshot yet: just fetched.
+                .or_else(|| remote_branch.split_once('/'))?;
+            // Without a local main, the remote's default branch.
+            main_base(snapshot, name)
+                .or_else(|| {
+                    snapshot
+                        .remote_heads
+                        .get(remote)
+                        .map(|head| format!("{remote}/{head}"))
+                })
+                .filter(|base| *base != remote_branch)
+        });
+        let mut this = Self {
+            model,
+            branch: Some(remote_branch),
+            remote: true,
+            seen: None,
+            shown: false,
+            onto,
+            versions: Status::Loading,
+            chosen: 0,
+            commits: Status::Loading,
+            expanded: None,
+            menu: cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(320.))),
+            load: None,
+        };
+        this.load_versions(None, cx);
+        this
+    }
+
+    /// The remote branch being reviewed, such as `origin/feature`.
+    #[must_use]
+    pub fn remote_branch(&self) -> Option<&str> {
+        self.branch.as_deref().filter(|_| self.remote)
+    }
+
+    /// Whether you last looked at the remote branch where it is now.
+    #[must_use]
+    pub fn nothing_new(&self) -> bool {
+        self.seen.as_ref().is_some_and(|seen| seen.nothing_new)
+    }
+
+    /// The branch being compared, as a full ref.
+    fn full_ref(&self) -> Option<String> {
+        let branch = self.branch.as_ref()?;
+        Some(if self.remote {
+            self.seen.as_ref().map(|seen| &seen.tip).map_or_else(
+                || format!("refs/remotes/{branch}"),
+                |tip| tip.as_str().to_owned(),
+            )
+        } else {
+            format!("refs/heads/{branch}")
+        })
+    }
+
+    /// Closes the dialog; a reviewed remote branch is remembered as looked
+    /// at where it was shown.
+    pub fn done(&mut self, cx: &mut Context<Self>) {
+        // Only what was actually shown counts as looked at.
+        let shown = match &self.versions {
+            Status::Ready(versions) => versions.is_empty() || self.nothing_new() || self.shown,
+            _ => false,
+        };
+        if shown
+            && let (Some(branch), Some(tip)) = (
+                self.remote_branch(),
+                self.seen.as_ref().map(|seen| seen.tip.clone()),
+            )
+        {
+            let branch = branch.to_owned();
+            let repository = self.model.read(cx).repository().clone();
+            cx.background_spawn(async move {
+                // Not remembering only means the next review starts from an
+                // earlier fetch.
+                let _ = repository.mark_looked(&branch, &tip);
+            })
+            .detach();
+        }
+        cx.emit(BranchVersionsEvent::Done);
+    }
+
     fn load_versions(&mut self, upstream: Option<String>, cx: &mut Context<Self>) {
         let Some(branch) = self.branch.clone() else {
             self.versions = Status::Failed("Switch to a branch to compare its versions.".into());
             return;
         };
         let repository = self.model.read(cx).repository().clone();
-        let task =
-            cx.background_spawn(
-                async move { repository.branch_versions(&branch, upstream.as_deref()) },
-            );
+        let remote = self.remote;
+        let task = cx.background_spawn(async move {
+            if remote {
+                repository.remote_branch_versions(&branch).map(|found| {
+                    let seen = Seen {
+                        tip: found.tip,
+                        nothing_new: found.nothing_new,
+                        looked_before: found.looked_before,
+                    };
+                    (found.versions, Some(seen))
+                })
+            } else {
+                repository
+                    .branch_versions(&branch, upstream.as_deref())
+                    .map(|versions| (versions, None))
+            }
+        });
         self.load = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(versions) => {
+                    Ok((versions, seen)) => {
+                        if seen.is_some() {
+                            this.seen = seen;
+                        }
                         this.versions = Status::Ready(versions);
                         this.rebuild_menu(cx);
-                        this.choose(0, cx);
+                        if !this.nothing_new() {
+                            this.choose(0, cx);
+                        }
                     }
                     Err(error) => this.versions = Status::Failed(error.to_string().into()),
                 }
@@ -154,11 +288,11 @@ impl BranchVersionsDialog {
 
     /// Compares the branch with its `index`th earlier version.
     pub fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
-        let (Some(old), Some(branch)) = (
+        let (Some(old), Some(new)) = (
             self.versions()
                 .get(index)
                 .map(|v| v.oid.as_str().to_owned()),
-            self.branch.clone(),
+            self.full_ref(),
         ) else {
             return;
         };
@@ -167,14 +301,16 @@ impl BranchVersionsDialog {
         self.commits = Status::Loading;
         let onto = self.onto.clone();
         let repository = self.model.read(cx).repository().clone();
-        let task = cx.background_spawn(async move {
-            repository.compare_versions(&old, &format!("refs/heads/{branch}"), onto.as_deref())
-        });
+        let task =
+            cx.background_spawn(
+                async move { repository.compare_versions(&old, &new, onto.as_deref()) },
+            );
         self.load = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.commits = match result {
                     Ok(commits) => {
+                        this.shown = true;
                         // Open the first changed commit.
                         this.expanded = commits
                             .iter()
@@ -377,6 +513,27 @@ impl Render for BranchVersionsDialog {
                 .child(error.clone())
                 .into_any_element(),
             (Status::Loading, _) => muted("Reading the branch's reflog…".into()),
+            (Status::Ready(_), _) if self.nothing_new() => muted(
+                format!(
+                    "Nothing new on {} since you last looked.",
+                    self.branch.as_deref().unwrap_or_default()
+                )
+                .into(),
+            ),
+            (Status::Ready(versions), _) if versions.is_empty() && self.seen.as_ref().is_some_and(|seen| seen.looked_before) => muted(
+                format!(
+                    "{} was rewritten or cleaned up since you last looked, so there's nothing left to compare with. Choose Done to start from here.",
+                    self.branch.as_deref().unwrap_or_default()
+                )
+                .into(),
+            ),
+            (Status::Ready(versions), _) if versions.is_empty() && self.remote => muted(
+                format!(
+                    "There's no earlier version of {} to compare with yet. Choose Done to start from here, and next time you'll see what changed since.",
+                    self.branch.as_deref().unwrap_or_default()
+                )
+                .into(),
+            ),
             (Status::Ready(versions), _) if versions.is_empty() => muted(
                 "This branch hasn't been rebased, amended or reset, and matches its upstream, so there's no other version to compare.".into(),
             ),
@@ -409,7 +566,10 @@ impl Render for BranchVersionsDialog {
                     .into_any_element()
             }
         };
-        let version = self.versions().get(self.chosen);
+        let version = self
+            .versions()
+            .get(self.chosen)
+            .filter(|_| !self.nothing_new());
         let picker = version.map(|version| {
             let style = theme.clone();
             div()
@@ -456,17 +616,23 @@ impl Render for BranchVersionsDialog {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(dialog_title("branch-versions.title", cx).child("Compare Branch Versions"))
-            .child(dialog_description("branch-versions.description", cx).child(
-                "How each commit changed since a rebase, amend or reset, or against the branch's upstream after a force-push. Open a changed commit to see what's different in it.",
-            ))
+            .child(dialog_title("branch-versions.title", cx).child(if self.remote {
+                "Review Since Last Look"
+            } else {
+                "Compare Branch Versions"
+            }))
+            .child(dialog_description("branch-versions.description", cx).child(if self.remote {
+                "What's new or rewritten on this branch since you last looked, or since an earlier fetch. Open a changed commit to see what's different in it. Done remembers this version as reviewed."
+            } else {
+                "How each commit changed since a rebase, amend or reset, or against the branch's upstream after a force-push. Open a changed commit to see what's different in it."
+            }))
             .when_some(picker, gpui_kit::ParentElement::child)
             .child(body)
             .child(
                 dialog_footer(cx).child(
                     Button::new("branch-versions.done")
                         .label("Done")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(BranchVersionsEvent::Done))),
+                        .on_click(cx.listener(|this, _, _, cx| this.done(cx))),
                 ),
             )
     }

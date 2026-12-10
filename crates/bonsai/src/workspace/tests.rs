@@ -564,6 +564,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.test-commits",
         "repository.find-duplicates",
         "repository.branch-versions",
+        "repository.since-last-look",
         "repository.optimize",
         "repository.check",
         "repository.git-flow",
@@ -8635,4 +8636,114 @@ fn copies_in_objects_a_shared_clone_borrows(cx: &mut TestAppContext) {
     dialog.read_with(cx, |dialog, _| assert_eq!(dialog.borrowed().len(), 0));
     std::fs::remove_dir_all(&source).unwrap();
     run(&shared, &["fsck", "--no-progress"]);
+}
+
+#[gpui_kit::test]
+fn reviews_the_upstream_since_you_last_looked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let git = Git::locate(None).unwrap();
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let mut full = vec![
+            "-c",
+            "user.name=Ada",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        full.extend(args);
+        git.run(&git.command(full).cwd(cwd)).unwrap();
+    };
+    let theirs = dir.path().join("theirs");
+    std::fs::create_dir(&theirs).unwrap();
+    run(&theirs, &["init", "-q", "-b", "main"]);
+    let lines: String = (0..20)
+        .map(|n| ["line ", &n.to_string(), "\n"].concat())
+        .collect();
+    std::fs::write(theirs.join("mill.txt"), &lines).unwrap();
+    run(&theirs, &["add", "."]);
+    run(&theirs, &["commit", "-qm", "Start the mill"]);
+    run(
+        dir.path(),
+        &["clone", "-q", "--bare", "theirs", "server.git"],
+    );
+    run(&theirs, &["remote", "add", "origin", "../server.git"]);
+    run(&theirs, &["switch", "-q", "-c", "feature"]);
+    std::fs::write(theirs.join("mill.txt"), lines.replace("line 3", "sift")).unwrap();
+    run(&theirs, &["commit", "-qam", "Sift the flour"]);
+    run(&theirs, &["push", "-q", "origin", "feature"]);
+    run(
+        dir.path(),
+        &["clone", "-q", "-b", "feature", "server.git", "mine"],
+    );
+    let mine = dir.path().join("mine");
+    let first = git
+        .run(&git.command(["rev-parse", "origin/feature"]).cwd(&mine))
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_owned();
+    // They amend and force push; I fetch.
+    std::fs::write(
+        theirs.join("mill.txt"),
+        lines.replace("line 3", "sift finely"),
+    )
+    .unwrap();
+    run(&theirs, &["commit", "-qa", "--amend", "--no-edit"]);
+    run(&theirs, &["push", "-q", "-f", "origin", "feature"]);
+    run(&mine, &["fetch", "-q"]);
+
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&mine), cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(commands::ReviewSinceLastLook);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.branch_versions_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.remote_branch(), Some("origin/feature"));
+        assert_eq!(dialog.versions().len(), 1);
+        assert_eq!(dialog.versions()[0].label, "Before the fetch");
+        assert_eq!(dialog.versions()[0].oid.as_str(), first);
+        let commits = dialog.commits();
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        assert_eq!(commits[0].change, bonsai_git::VersionChange::Changed);
+        assert!(
+            commits[0].interdiff.contains("+sift finely"),
+            "{}",
+            commits[0].interdiff
+        );
+    });
+    dialog.update(cx, super::branch_versions::BranchVersionsDialog::done);
+    cx.run_until_parked();
+    let repository = Repository::open(&git, &mine).unwrap();
+    let tip = git
+        .run(&git.command(["rev-parse", "origin/feature"]).cwd(&mine))
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_owned();
+    assert_eq!(
+        repository
+            .last_looked("origin/feature")
+            .map(|(oid, _)| oid.as_str().to_owned()),
+        Some(tip)
+    );
+    assert!(workspace.read_with(cx, |workspace, _| {
+        workspace.branch_versions_dialog().is_none()
+    }));
+
+    // Nothing new until the next fetch changes it.
+    cx.dispatch_action(commands::ReviewSinceLastLook);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.branch_versions_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        assert!(dialog.nothing_new());
+        assert_eq!(dialog.commits(), []);
+    });
 }

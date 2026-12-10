@@ -150,6 +150,8 @@ enum SheetRequest {
     Connection(Option<String>),
     /// Save as Patch Series, for these commits, newest first.
     PatchSeries(Vec<bonsai_git::Oid>),
+    /// Review Since Last Look, for this remote branch.
+    SinceLastLook(String),
 }
 
 impl Section {
@@ -986,6 +988,11 @@ impl Workspace {
                         }
                         RefsEvent::Compare { base, head } => {
                             this.compare(base.clone(), head.clone(), cx);
+                        }
+                        RefsEvent::ReviewSinceLastLook(remote_branch) => {
+                            this.sheet_request =
+                                Some(SheetRequest::SinceLastLook(remote_branch.clone()));
+                            cx.notify();
                         }
                         RefsEvent::ShowReflog(target) => {
                             if let Some(reflog) = this
@@ -3167,6 +3174,57 @@ impl Workspace {
             return;
         };
         let dialog = cx.new(|cx| BranchVersionsDialog::new(model, cx));
+        self.open_branch_versions(dialog, window, cx);
+    }
+
+    /// Opens Review Since Last Look for a remote branch such as
+    /// `origin/feature`; without one, for the current branch's upstream.
+    pub fn show_since_last_look(
+        &mut self,
+        remote_branch: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let remote_branch = remote_branch.or_else(|| {
+            let snapshot = model.read(cx).snapshot()?;
+            let bonsai_git::Head::Branch { name, .. } = &snapshot.head else {
+                return None;
+            };
+            snapshot
+                .branches
+                .iter()
+                .find(|b| &b.name == name)?
+                .upstream
+                .as_ref()
+                .filter(|u| !u.gone)
+                // Not a local branch as upstream.
+                .filter(|u| {
+                    snapshot
+                        .remote_branches
+                        .iter()
+                        .any(|r| format!("{}/{}", r.remote, r.name) == u.name)
+                })
+                .map(|u| u.name.clone())
+        });
+        let Some(remote_branch) = remote_branch else {
+            self.message =
+                Some("Review Since Last Look needs a branch that tracks a remote branch.".into());
+            cx.notify();
+            return;
+        };
+        let dialog = cx.new(|cx| BranchVersionsDialog::for_remote(model, remote_branch, cx));
+        self.open_branch_versions(dialog, window, cx);
+    }
+
+    fn open_branch_versions(
+        &mut self,
+        dialog: Entity<BranchVersionsDialog>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let events = cx.subscribe_in(
             &dialog,
             window,
@@ -3186,6 +3244,15 @@ impl Workspace {
     #[must_use]
     pub fn branch_versions_dialog(&self) -> Option<&Entity<BranchVersionsDialog>> {
         self.branch_versions.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_since_last_look(
+        &mut self,
+        _: &commands::ReviewSinceLastLook,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_since_last_look(None, window, cx);
     }
 
     fn on_branch_versions(
@@ -7611,6 +7678,9 @@ impl Render for Workspace {
             Some(SheetRequest::NewIssue) => self.show_new_issue(window, cx),
             Some(SheetRequest::Connection(remote)) => self.show_connection(remote, window, cx),
             Some(SheetRequest::PatchSeries(commits)) => self.show_series(commits, window, cx),
+            Some(SheetRequest::SinceLastLook(remote_branch)) => {
+                self.show_since_last_look(Some(remote_branch), window, cx);
+            }
             None => {}
         }
         self.sync_hosted_shown(cx);
@@ -7809,6 +7879,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_find_duplicates))
             .on_action(cx.listener(Self::on_only_here))
             .on_action(cx.listener(Self::on_branch_versions))
+            .on_action(cx.listener(Self::on_since_last_look))
             .on_action(cx.listener(Self::on_optimize))
             .on_action(cx.listener(Self::on_check))
             .on_action(cx.listener(Self::on_git_flow))
