@@ -293,3 +293,79 @@ fn replaces_a_tag_on_the_remote() {
     repository.replace_remote_tag("origin", "v2", None).unwrap();
     assert_eq!(run(remote.path(), &["tag", "--list"]).trim(), "v1\nv2\nv3");
 }
+
+#[test]
+fn checks_a_commit_signature() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    let head = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let check = repository
+        .check_commit_signature(&bonsai_git::Oid::new(&head))
+        .unwrap();
+    assert_eq!(check.signature.status, SignatureStatus::Unsigned);
+    assert!(
+        check
+            .signature
+            .explanation
+            .contains("This commit isn't signed")
+    );
+    assert_eq!(check.committer, "Ada <ada@example.com>");
+
+    let key = root.join(".git/test-key");
+    let made = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+        .arg(&key)
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("ssh-keygen isn't available; skipping");
+        return;
+    }
+    let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    run(root, &["config", "gpg.format", "ssh"]);
+    run(root, &["config", "user.signingkey", key.to_str().unwrap()]);
+    run(
+        root,
+        &["commit", "-q", "-S", "--allow-empty", "-m", "signed"],
+    );
+    let head = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let check = repository
+        .check_commit_signature(&bonsai_git::Oid::new(&head))
+        .unwrap();
+    assert_eq!(
+        check.signature.status,
+        SignatureStatus::Unknown,
+        "{check:?}"
+    );
+    assert!(
+        check
+            .signature
+            .explanation
+            .contains("This commit has an SSH signature")
+    );
+
+    let signers = root.join(".git/allowed_signers");
+    run(
+        root,
+        &[
+            "config",
+            "gpg.ssh.allowedSignersFile",
+            signers.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(&signers, format!("ada@example.com {public}")).unwrap();
+    let check = repository
+        .check_commit_signature(&bonsai_git::Oid::new(&head))
+        .unwrap();
+    assert_eq!(check.signature.status, SignatureStatus::Good, "{check:?}");
+    assert_eq!(check.signature.signer.as_deref(), Some("ada@example.com"));
+    assert_eq!(check.notes, Vec::<String>::new());
+
+    std::fs::write(&signers, format!("bob@example.com {public}")).unwrap();
+    let check = repository
+        .check_commit_signature(&bonsai_git::Oid::new(&head))
+        .unwrap();
+    assert!(
+        check.notes.iter().any(|n| n.contains("bob@example.com")),
+        "{check:?}"
+    );
+}

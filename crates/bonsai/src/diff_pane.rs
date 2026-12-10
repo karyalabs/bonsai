@@ -9,11 +9,20 @@ use std::{
 };
 
 use bonsai_git::{
-    ApplyMode, CommitDetails, CommitReach, DiffOptions, DiffOutput, DiffTarget, FileVersion,
-    LfsPointer, LinePosition, LineSide, Oid, PatchHunks, SignatureStatus, SubmoduleCommit,
-    SubmoduleMove, Whitespace, format_bytes, parse_lfs_patch, parse_submodule_patch, partial_patch,
+    ApplyMode, CommitDetails, CommitReach, CommitSignatureCheck, DiffOptions, DiffOutput,
+    DiffTarget, FileVersion, LfsPointer, LinePosition, LineSide, Oid, PatchHunks, SignatureStatus,
+    SubmoduleCommit, SubmoduleMove, Whitespace, format_bytes, parse_lfs_patch,
+    parse_submodule_patch, partial_patch,
 };
 use bonsai_providers::WebRepository;
+
+/// A commit's signature check: the commit, the result once
+/// `git verify-commit` is done, and whether Git's own words are shown.
+type SignatureCheckState = (
+    Oid,
+    Option<Result<CommitSignatureCheck, SharedString>>,
+    bool,
+);
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Image, ImageFormat,
@@ -451,6 +460,9 @@ pub struct DiffPane {
     checks_restarted: Option<(String, usize)>,
     /// The shown commit's first release and the branches that contain it.
     reach: Option<(Oid, CommitReach)>,
+    /// A commit's signature, checked on request: `None` inside while
+    /// `git verify-commit` runs. With whether Git's own words are shown.
+    signature_check: Option<SignatureCheckState>,
     /// The pull requests that hold each commit, shared with History.
     commit_pulls: Option<(Entity<CommitPulls>, Subscription)>,
     /// Whether lines can be taken out of the shown commit: one on the
@@ -618,6 +630,7 @@ impl DiffPane {
             checks_stale: std::collections::HashSet::new(),
             checks_restarted: None,
             reach: None,
+            signature_check: None,
             commit_pulls: None,
             removable: false,
             note_editor: None,
@@ -1377,6 +1390,15 @@ impl DiffPane {
     /// Reads which release and branches contain `oid`, apart from the
     /// diff since `--contains` walks every ref.
     fn load_reach(&mut self, oid: Oid, generation: u64, cx: &mut Context<Self>) {
+        // A check of another commit is stale by the time it comes back
+        // into view: keys may have been added since.
+        if self
+            .signature_check
+            .as_ref()
+            .is_some_and(|(shown, _, _)| *shown != oid)
+        {
+            self.signature_check = None;
+        }
         if self.reach.as_ref().is_some_and(|(shown, _)| *shown == oid) {
             return;
         }
@@ -1398,6 +1420,156 @@ impl DiffPane {
             });
         })
         .detach();
+    }
+
+    /// Checks the shown commit's signature, which runs GPG or ssh-keygen,
+    /// or closes the check when it is already shown.
+    fn check_signature(&mut self, oid: Oid, cx: &mut Context<Self>) {
+        match &self.signature_check {
+            Some((shown, None, _)) if *shown == oid => return,
+            Some((shown, Some(_), _)) if *shown == oid => {
+                self.signature_check = None;
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        self.signature_check = Some((oid.clone(), None, false));
+        cx.notify();
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn({
+            let oid = oid.clone();
+            async move {
+                repository
+                    .check_commit_signature(&oid)
+                    .map_err(|error| SharedString::from(error.to_string()))
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((shown, slot, open)) = &mut this.signature_check
+                    && *shown == oid
+                {
+                    // When Git couldn't check it, its own words are the reason.
+                    *open = matches!(&result, Ok(check) if check.signature.status == SignatureStatus::Unknown);
+                    *slot = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The signature check under the commit's header, once asked for.
+    fn render_signature_check(
+        &self,
+        details: &CommitDetails,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let (oid, result, open) = self.signature_check.as_ref()?;
+        if *oid != details.oid {
+            return None;
+        }
+        let c = &theme.colors;
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c.border)
+            .text_xs();
+        let Some(result) = result else {
+            return Some(
+                card.text_color(c.muted_foreground)
+                    .child("Checking the signature…"),
+            );
+        };
+        let check = match result {
+            Ok(check) => check,
+            Err(error) => {
+                return Some(card.text_color(c.destructive).child(error.clone()));
+            }
+        };
+        let signature = &check.signature;
+        let (title, color) = match signature.status {
+            SignatureStatus::Good => ("Verified signature", c.success),
+            SignatureStatus::GoodUntrusted => ("Intact signature, not trusted", c.warning),
+            SignatureStatus::Bad => ("Bad signature", c.destructive),
+            SignatureStatus::Unknown => ("Unverified signature", c.muted_foreground),
+            SignatureStatus::Unsigned => ("Not signed", c.muted_foreground),
+        };
+        let open = *open;
+        let output = signature.output.clone();
+        Some(
+            card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(title),
+                    )
+                    .child(div().flex_1())
+                    .when(
+                        !output.is_empty() && signature.status != SignatureStatus::Unsigned,
+                        |row| {
+                            row.child(
+                                div()
+                                    .id("diff.signature.output")
+                                    .cursor_pointer()
+                                    .text_color(c.muted_foreground)
+                                    .hover(|this| this.text_color(c.foreground))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some((_, _, open)) = &mut this.signature_check {
+                                            *open = !*open;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(if open {
+                                        "Hide Git's Words"
+                                    } else {
+                                        "Show Git's Words"
+                                    }),
+                            )
+                        },
+                    ),
+            )
+            .when_some(signature.signer.clone(), |card, signer| {
+                card.child(format!(
+                    "Key trusted for {signer} · committed by {}",
+                    check.committer
+                ))
+            })
+            .child(
+                div()
+                    .text_color(c.muted_foreground)
+                    .child(signature.explanation.clone()),
+            )
+            .children(
+                check
+                    .notes
+                    .iter()
+                    .map(|note| div().text_color(c.warning).child(note.clone())),
+            )
+            .when(open, |card| {
+                card.child(
+                    div()
+                        .mt(px(4.))
+                        .p(px(6.))
+                        .rounded(px(4.))
+                        .bg(c.muted)
+                        .font_family(theme.fonts.mono.clone())
+                        .child(output),
+                )
+            }),
+        )
     }
 
     /// The shown commit's reach, once read.
@@ -2580,19 +2752,29 @@ impl DiffPane {
                 .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
                 .map_or_default(crate::activity_panel::ago)
         };
-        let (signature, signature_color, signature_icon) = match details.signature {
-            SignatureStatus::Unsigned => (None, c.muted_foreground, LucideIcon::Shield),
-            SignatureStatus::Good => (Some("Verified"), c.success, LucideIcon::ShieldCheck),
-            SignatureStatus::GoodUntrusted => (
-                Some("Untrusted key"),
-                c.warning,
-                LucideIcon::ShieldExclamationPoint,
-            ),
-            SignatureStatus::Bad => (Some("Bad signature"), c.destructive, LucideIcon::ShieldX),
-            SignatureStatus::Unknown => {
-                (Some("Unverified"), c.muted_foreground, LucideIcon::Shield)
-            }
+        // A check just made is newer than what History read.
+        let checked = match &self.signature_check {
+            Some((oid, Some(Ok(check)), _)) if *oid == details.oid => Some(check.signature.status),
+            _ => None,
         };
+        let card_shown = self
+            .signature_check
+            .as_ref()
+            .is_some_and(|(oid, result, _)| *oid == details.oid && result.is_some());
+        let (signature, signature_color, signature_icon) =
+            match checked.unwrap_or(details.signature) {
+                SignatureStatus::Unsigned => (None, c.muted_foreground, LucideIcon::Shield),
+                SignatureStatus::Good => (Some("Verified"), c.success, LucideIcon::ShieldCheck),
+                SignatureStatus::GoodUntrusted => (
+                    Some("Untrusted key"),
+                    c.warning,
+                    LucideIcon::ShieldExclamationPoint,
+                ),
+                SignatureStatus::Bad => (Some("Bad signature"), c.destructive, LucideIcon::ShieldX),
+                SignatureStatus::Unknown => {
+                    (Some("Unverified"), c.muted_foreground, LucideIcon::Shield)
+                }
+            };
         let (summary, body) = details
             .message
             .split_once('\n')
@@ -2618,6 +2800,7 @@ impl DiffPane {
         };
         let checks = self.render_checks(&details.oid, theme, cx);
         let reach = self.render_reach(theme, cx);
+        let signature_check = self.render_signature_check(details, theme, cx);
         let pulls = self.render_pulls(&details.oid, theme, cx);
         let can_add_note = details.notes.is_none()
             && self
@@ -2897,8 +3080,28 @@ impl DiffPane {
                             }))
                     }))
                     .when_some(signature, |this, signature| {
+                        let oid = details.oid.clone();
                         this.child(
                             div()
+                                .id("diff.commit.signature")
+                                .cursor_pointer()
+                                .px(px(4.))
+                                .rounded(px(4.))
+                                .hover(|this| this.bg(c.muted))
+                                .tooltip(move |_, cx| {
+                                    text_tooltip(
+                                        if card_shown {
+                                            "Hide Signature Check"
+                                        } else {
+                                            "Check Signature"
+                                        }
+                                        .into(),
+                                        cx,
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.check_signature(oid.clone(), cx);
+                                }))
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
@@ -2916,6 +3119,7 @@ impl DiffPane {
                         this.child(div().flex_1()).child(add_note)
                     }),
             )
+            .children(signature_check)
             .children(reach)
             .children(pulls)
             .children(checks)

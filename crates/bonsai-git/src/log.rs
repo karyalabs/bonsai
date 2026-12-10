@@ -794,6 +794,13 @@ impl Repository {
                 .parse()
                 .map_err(|_| Error::Parse(format!("bad commit time {value:?}")))
         };
+        let mut signature = SignatureStatus::parse(signature);
+        // Git says N for an SSH signature it has no allowed signers list
+        // for: it is signed, just not checked.
+        if signature == SignatureStatus::Unsigned && self.has_signature_header(oid).unwrap_or(false)
+        {
+            signature = SignatureStatus::Unknown;
+        }
         Ok(CommitDetails {
             oid: Oid::new(hash.trim()),
             parents: parents.split_whitespace().map(Oid::new).collect(),
@@ -804,9 +811,28 @@ impl Repository {
             committer_email: ce.to_owned(),
             committer_time: time(ct)?,
             message: message.trim_end().to_owned(),
-            signature: SignatureStatus::parse(signature),
+            signature,
             notes: Some(notes.trim().to_owned()).filter(|notes| !notes.is_empty()),
         })
+    }
+
+    /// Whether commit `oid` carries a signature header, checked or not.
+    pub(crate) fn has_signature_header(&self, oid: &Oid) -> Result<bool> {
+        let raw = self.git().run(
+            &self
+                .git()
+                .command(["cat-file", "commit", "--end-of-options", oid.as_str()])
+                .cwd(self.root()),
+        )?;
+        let raw = raw.stdout_lossy();
+        let headers = raw.split("\n\n").next().unwrap_or_default();
+        // The header for the repository's own hash: SHA-1 IDs are 40 digits.
+        let header = if oid.as_str().len() == 40 {
+            "gpgsig "
+        } else {
+            "gpgsig-sha256 "
+        };
+        Ok(headers.lines().any(|line| line.starts_with(header)))
     }
 
     /// Sets the note on a commit (`git notes`), replacing any it has. An
