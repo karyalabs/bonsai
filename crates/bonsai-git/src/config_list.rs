@@ -193,11 +193,23 @@ fn parse_entries(output: &[u8], root: &std::path::Path) -> Vec<ConfigEntry> {
         let origin = String::from_utf8_lossy(origin);
         let file = origin.strip_prefix("file:").map(|path| {
             let path = PathBuf::from(path);
-            if path.is_absolute() {
+            let path = if path.is_absolute() {
                 path
             } else {
                 root.join(path)
+            };
+            // `.git/../../shared.gitconfig` reads better without the dots.
+            let mut clean = PathBuf::new();
+            for part in path.components() {
+                match part {
+                    std::path::Component::ParentDir if clean.file_name().is_some() => {
+                        clean.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => clean.push(other),
+                }
             }
+            clean
         });
         let pair = String::from_utf8_lossy(pair);
         let (key, value) = match pair.split_once('\n') {
@@ -400,7 +412,7 @@ mod tests {
     #[test]
     fn parses_scopes_files_bare_names_and_later_lines() {
         let output = b"system\0file:/etc/gitconfig\0core.pager\nless\0\
-local\0file:.git/config\0core.bare\nfalse\0\
+local\0file:.git/../x/../.git/config\0core.bare\nfalse\0\
 local\0file:.git/config\0core.sparse\0\
 command\0command line:\0core.pager\ncat\0";
         let entries = parse_entries(output, std::path::Path::new("/repo"));

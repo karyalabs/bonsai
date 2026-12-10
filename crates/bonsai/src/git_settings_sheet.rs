@@ -394,7 +394,6 @@ impl GitSettingsSheet {
                                 this.child(
                                     div()
                                         .text_xs()
-                                        .font_family(theme.fonts.mono.clone())
                                         .text_color(c.muted_foreground)
                                         .truncate()
                                         .child(entry.shown_value()),
