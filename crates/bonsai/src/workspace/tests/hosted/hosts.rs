@@ -1,0 +1,726 @@
+//! A fake of each host Bonsai reads: GitHub, GitLab, Bitbucket, Gitea and
+//! Azure DevOps, each answering as its API does, for the same repository
+//! with the same pull request, so one flow can run against all five.
+
+use std::sync::{Arc, Mutex};
+
+use bonsai_keychain::{Secret, TokenStore};
+use bonsai_providers::{Account, ProviderKind, Request};
+use gpui_kit::{TestAppContext, VisualTestContext};
+
+use super::open_requests::{Host, open_repository_as, settle};
+use crate::{
+    accounts::{Accounts, Connected, SignInMethod, accounts_path},
+    commands,
+    hosted::HostedView,
+};
+
+/// The remote a repository on `kind` is cloned from.
+pub(super) fn remote(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::GitHub => "https://github.com/ada/engine.git",
+        ProviderKind::GitLab => "https://gitlab.com/ada/engine.git",
+        ProviderKind::Bitbucket => "https://bitbucket.org/ada/engine.git",
+        ProviderKind::Gitea => "https://codeberg.org/ada/engine.git",
+        ProviderKind::AzureDevOps => "https://dev.azure.com/fabrikam/Fiber/_git/engine",
+    }
+}
+
+/// Where `kind`'s API for that repository is, which [`asked`] leaves out.
+///
+/// [`asked`]: super::open_requests::asked
+pub(super) fn api(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::GitHub => "https://api.github.com/repos/ada/engine",
+        ProviderKind::GitLab => "https://gitlab.com/api/v4/projects/ada%2Fengine",
+        ProviderKind::Bitbucket => "https://api.bitbucket.org/2.0/repositories/ada/engine",
+        ProviderKind::Gitea => "https://codeberg.org/api/v1/repos/ada/engine",
+        ProviderKind::AzureDevOps => "https://dev.azure.com/fabrikam/Fiber/_apis",
+    }
+}
+
+/// Signs `ada` in to `kind`.
+pub(super) fn sign_in(kind: ProviderKind, root: &std::path::Path, store: &Arc<dyn TokenStore>) {
+    let (host, api_url, username) = match kind {
+        ProviderKind::GitHub => ("github.com", "https://api.github.com", "ada"),
+        ProviderKind::GitLab => ("gitlab.com", "https://gitlab.com/api/v4", "ada"),
+        ProviderKind::Bitbucket => ("bitbucket.org", "https://api.bitbucket.org/2.0", "ada"),
+        ProviderKind::Gitea => ("codeberg.org", "https://codeberg.org/api/v1", "ada"),
+        ProviderKind::AzureDevOps => (
+            "dev.azure.com",
+            "https://dev.azure.com/fabrikam",
+            "ada@fabrikam.com",
+        ),
+    };
+    let mut accounts = Accounts::load(accounts_path(root), store.clone());
+    accounts
+        .add(
+            Connected {
+                account: Account {
+                    kind,
+                    host: host.into(),
+                    api_url: api_url.into(),
+                    username: username.into(),
+                    display_name: None,
+                    avatar_url: None,
+                },
+                method: SignInMethod::Token,
+            },
+            &Secret::new("t"),
+        )
+        .unwrap();
+}
+
+/// A host of `kind` with nothing in it.
+pub(super) fn empty(kind: ProviderKind) -> Arc<Host> {
+    Host::with_empty(
+        Vec::new(),
+        match kind {
+            ProviderKind::Bitbucket => r#"{"values":[]}"#,
+            ProviderKind::AzureDevOps => r#"{"value":[],"count":0}"#,
+            _ => "[]",
+        },
+    )
+}
+
+/// Opens a repository on `kind` with `host` answering, and shows Pull
+/// Requests.
+pub(super) fn open_pulls<'a>(
+    cx: &'a mut TestAppContext,
+    kind: ProviderKind,
+    host: &Arc<Host>,
+) -> (
+    gpui_kit::Entity<crate::workspace::Workspace>,
+    gpui_kit::Entity<HostedView>,
+    &'a mut VisualTestContext,
+    tempfile::TempDir,
+) {
+    let (workspace, cx, dir) = open_repository_as(
+        cx,
+        remote(kind),
+        |root, store| sign_in(kind, root, store),
+        host,
+    );
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace
+        .read_with(cx, |w, _| w.hosted_view())
+        .unwrap_or_else(|| panic!("{kind:?}: Pull Requests shows"));
+    (workspace, view, cx, dir)
+}
+
+/// Pull request 1 as `kind` writes it: Grace's `feature` into `main`, at
+/// `abc1`, in `state` (`open`, `closed` or `merged`).
+pub(super) fn pull(kind: ProviderKind, state: &str) -> String {
+    match kind {
+        ProviderKind::GitHub => {
+            let (state, merged) = match state {
+                "merged" => ("closed", r#""2026-11-12T10:00:00Z""#),
+                state => (state, "null"),
+            };
+            format!(
+                r#"{{"number":1,"title":"Pull 1","body":"About **feature**.","user":{{"login":"grace"}},"state":"{state}","draft":false,"merged_at":{merged},"head":{{"ref":"feature","sha":"abc1","repo":{{"full_name":"ada/engine"}}}},"base":{{"ref":"main","repo":{{"full_name":"ada/engine"}}}},"labels":[],"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://github.com/ada/engine/pull/1"}}"#
+            )
+        }
+        ProviderKind::GitLab => {
+            let state = if state == "open" { "opened" } else { state };
+            format!(
+                r#"{{"iid":1,"title":"Pull 1","description":"About **feature**.","author":{{"username":"grace","name":"Grace","avatar_url":null}},"state":"{state}","draft":false,"source_branch":"feature","target_branch":"main","source_project_id":1,"target_project_id":1,"sha":"abc1","detailed_merge_status":"mergeable","labels":[],"user_notes_count":1,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","web_url":"https://gitlab.com/ada/engine/-/merge_requests/1"}}"#
+            )
+        }
+        ProviderKind::Bitbucket => {
+            let state = match state {
+                "open" => "OPEN",
+                "merged" => "MERGED",
+                _ => "DECLINED",
+            };
+            format!(
+                r#"{{"id":1,"title":"Pull 1","description":"About **feature**.","author":{{"display_name":"Grace","nickname":"grace","uuid":"{{g-2}}"}},"state":"{state}","source":{{"branch":{{"name":"feature"}},"commit":{{"hash":"abc1"}},"repository":{{"full_name":"ada/engine"}}}},"destination":{{"branch":{{"name":"main"}},"repository":{{"full_name":"ada/engine"}}}},"reviewers":[],"participants":[],"comment_count":1,"close_source_branch":false,"created_on":"2026-11-10T09:00:00.000000+00:00","updated_on":"2026-11-12T09:00:00.000000+00:00","links":{{"html":{{"href":"https://bitbucket.org/ada/engine/pull-requests/1"}}}}}}"#
+            )
+        }
+        ProviderKind::Gitea => {
+            let (state, merged) = match state {
+                "merged" => ("closed", true),
+                state => (state, false),
+            };
+            format!(
+                r#"{{"number":1,"title":"Pull 1","body":"About **feature**.","user":{{"id":2,"login":"grace","full_name":"Grace","avatar_url":null}},"state":"{state}","merged":{merged},"mergeable":true,"head":{{"ref":"feature","sha":"abc1","repo":{{"full_name":"ada/engine"}}}},"base":{{"ref":"main","repo":{{"full_name":"ada/engine"}}}},"labels":[],"comments":1,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","html_url":"https://codeberg.org/ada/engine/pulls/1"}}"#
+            )
+        }
+        ProviderKind::AzureDevOps => {
+            let state = match state {
+                "open" => "active",
+                "merged" => "completed",
+                _ => "abandoned",
+            };
+            format!(
+                r#"{{"repository":{{"id":"3411ebc1","name":"engine","project":{{"id":"a7573007","name":"Fiber"}}}},"pullRequestId":1,"codeReviewId":1,"status":"{state}","isDraft":false,"createdBy":{{"id":"19d9411e","displayName":"Grace","uniqueName":"grace@fabrikam.com"}},"creationDate":"2026-11-10T09:00:00Z","title":"Pull 1","description":"About **feature**.","sourceRefName":"refs/heads/feature","targetRefName":"refs/heads/main","mergeStatus":"succeeded","lastMergeSourceCommit":{{"commitId":"abc1"}},"reviewers":[],"labels":[],"url":"https://dev.azure.com/fabrikam/_apis/git/repositories/3411ebc1/pullRequests/1","supportsIterations":true}}"#
+            )
+        }
+    }
+}
+
+/// A list holding `items` as `kind` writes one.
+pub(super) fn list(kind: ProviderKind, items: &[String]) -> String {
+    let items = items.join(",");
+    match kind {
+        ProviderKind::Bitbucket => format!(r#"{{"values":[{items}]}}"#),
+        ProviderKind::AzureDevOps => format!(r#"{{"value":[{items}],"count":1}}"#),
+        _ => format!("[{items}]"),
+    }
+}
+
+/// What a fake host holds: pull request 1, its conversation, who
+/// approved it and its checks. What's written to the host changes it, and
+/// the host answers from it from then on, as a real one would.
+#[derive(Clone, Debug)]
+pub(super) struct World {
+    pub(super) kind: ProviderKind,
+    /// `open`, `closed` or `merged`.
+    pub(super) state: &'static str,
+    /// Each comment's author (`grace` or `ada`) and words, oldest first.
+    pub(super) comments: Vec<(&'static str, String)>,
+    /// Whether Ada approved it.
+    pub(super) approved: bool,
+    /// What Ada said as she approved, on the hosts that keep a review's
+    /// message with the review (GitHub and Gitea) and not as a comment.
+    pub(super) review_message: Option<String>,
+    /// What merging it sent, once it's merged.
+    pub(super) merged_with: Option<serde_json::Value>,
+    /// Where its `lint` check stands: `failure`, `pending` or `success`.
+    /// Its `core` check passed.
+    pub(super) lint: &'static str,
+}
+
+/// What a write to a fake host asks for.
+enum Write {
+    Comment(String),
+    /// With the review's message, where the host takes one with it.
+    Approve(String),
+    Merge,
+}
+
+impl World {
+    fn new(kind: ProviderKind) -> Self {
+        Self {
+            kind,
+            state: "open",
+            comments: vec![("grace", "Ready for a look".to_owned())],
+            approved: false,
+            review_message: None,
+            merged_with: None,
+            lint: "failure",
+        }
+    }
+
+    /// Who `who` is to this host: their name in the API and their name
+    /// for people.
+    fn person(&self, who: &str) -> (String, String) {
+        let display = if who == "ada" { "Ada" } else { "Grace" };
+        let username = match self.kind {
+            ProviderKind::AzureDevOps => format!("{who}@fabrikam.com"),
+            _ => who.to_owned(),
+        };
+        (username, display.to_owned())
+    }
+
+    /// Comment `index` as the host writes it.
+    fn comment(&self, index: usize) -> String {
+        let (who, body) = &self.comments[index];
+        let (username, display) = self.person(who);
+        let id = index + 1;
+        let at = format!("2026-11-12T1{index}:00:00Z");
+        let body = serde_json::Value::String(body.clone());
+        match self.kind {
+            ProviderKind::GitHub => format!(
+                r#"{{"id":{id},"user":{{"login":"{username}","type":"User"}},"body":{body},"created_at":"{at}"}}"#
+            ),
+            ProviderKind::GitLab => format!(
+                r#"{{"id":{id},"body":{body},"system":false,"author":{{"username":"{username}","name":"{display}"}},"created_at":"{at}"}}"#
+            ),
+            ProviderKind::Bitbucket => format!(
+                r#"{{"id":{id},"user":{{"display_name":"{display}","nickname":"{username}"}},"content":{{"raw":{body}}},"deleted":false,"created_on":"{at}"}}"#
+            ),
+            ProviderKind::Gitea => format!(
+                r#"{{"id":{id},"user":{{"id":{id},"login":"{username}","full_name":"{display}"}},"body":{body},"created_at":"{at}"}}"#
+            ),
+            ProviderKind::AzureDevOps => format!(
+                r#"{{"id":{id},"publishedDate":"{at}","comments":[{{"id":1,"parentCommentId":0,"author":{{"displayName":"{display}","uniqueName":"{username}"}},"content":{body},"publishedDate":"{at}","commentType":"text"}}],"status":"active","threadContext":null,"isDeleted":false}}"#
+            ),
+        }
+    }
+
+    /// The pull request as the host writes it now.
+    fn pull(&self) -> String {
+        let pull = pull(self.kind, self.state);
+        if !self.approved {
+            return pull;
+        }
+        // Bitbucket and Azure DevOps keep who approved in the pull
+        // request itself.
+        match self.kind {
+            ProviderKind::Bitbucket => pull.replace(
+                r#""participants":[]"#,
+                r#""participants":[{"user":{"uuid":"{a-1}","display_name":"Ada","nickname":"ada"},"role":"PARTICIPANT","approved":true,"state":"approved","participated_on":"2026-11-12T15:00:00Z"}]"#,
+            ),
+            ProviderKind::AzureDevOps => pull.replace(
+                r#""reviewers":[]"#,
+                r#""reviewers":[{"id":"d6245f20","vote":10,"displayName":"Ada","uniqueName":"ada@fabrikam.com"}]"#,
+            ),
+            _ => pull,
+        }
+    }
+
+    /// Has `host` answer with what this holds.
+    fn publish(&self, host: &Host) {
+        let kind = self.kind;
+        let all: Vec<usize> = (0..self.comments.len()).collect();
+        let comments = |order: &[usize]| {
+            let comments: Vec<String> = order.iter().map(|i| self.comment(*i)).collect();
+            list(kind, &comments)
+        };
+        let open: Vec<String> = (self.state == "open")
+            .then(|| self.pull())
+            .into_iter()
+            .collect();
+        let any = [self.pull()];
+        publish_runs(kind, host);
+        match kind {
+            ProviderKind::GitHub => {
+                host.set("/pulls?state=open", list(kind, &open));
+                host.set("/repos/ada/engine/pulls?", list(kind, &any));
+                host.set("/pulls/1", self.pull());
+                host.set("/issues/1/comments", comments(&all));
+                let message =
+                    serde_json::Value::String(self.review_message.clone().unwrap_or_default());
+                host.set(
+                    "/pulls/1/reviews",
+                    if self.approved {
+                        format!(
+                            r#"[{{"id":5,"user":{{"login":"ada","type":"User"}},"body":{message},"state":"APPROVED","commit_id":"abc1","submitted_at":"2026-11-12T15:00:00Z"}}]"#
+                        )
+                    } else {
+                        "[]".to_owned()
+                    },
+                );
+                host.set(
+                    "/commits/abc1/check-runs",
+                    format!(
+                        r#"{{"total_count":2,"check_runs":[{{"id":1,"name":"core","status":"completed","conclusion":"success","html_url":null}},{{"id":2,"name":"lint",{},"html_url":null}}]}}"#,
+                        match self.lint {
+                            "pending" => r#""status":"in_progress","conclusion":null"#.to_owned(),
+                            done => format!(r#""status":"completed","conclusion":"{done}""#),
+                        }
+                    ),
+                );
+                host.set(
+                    "/commits/abc1/status",
+                    r#"{"state":"success","statuses":[]}"#.to_owned(),
+                );
+                host.set(
+                    "/repos/ada/engine",
+                    r#"{"delete_branch_on_merge":false}"#.to_owned(),
+                );
+                host.set("/graphql", r#"{"data":{}}"#.to_owned());
+            }
+            ProviderKind::GitLab => {
+                host.set("/merge_requests?state=opened", list(kind, &open));
+                host.set("/merge_requests?", list(kind, &any));
+                host.set("/merge_requests/1", self.pull());
+                // Newest first, as they're asked for.
+                let newest: Vec<usize> = all.iter().rev().copied().collect();
+                host.set("/merge_requests/1/notes", comments(&newest));
+                host.set(
+                    "/merge_requests/1/approvals",
+                    if self.approved {
+                        r#"{"approvals_required":0,"approvals_left":0,"approved_by":[{"user":{"id":1,"username":"ada","name":"Ada","avatar_url":null}}]}"#
+                    } else {
+                        r#"{"approvals_required":0,"approvals_left":0,"approved_by":[]}"#
+                    }
+                    .to_owned(),
+                );
+                host.set(
+                    "/repository/commits/abc1/statuses",
+                    format!(
+                        r#"[{{"id":1,"name":"core","status":"success","target_url":null}},{{"id":2,"name":"lint","status":"{}","target_url":null}}]"#,
+                        match self.lint {
+                            "pending" => "running",
+                            "failure" => "failed",
+                            done => done,
+                        }
+                    ),
+                );
+            }
+            ProviderKind::Bitbucket => {
+                // Closed and All name the merged state; Open doesn't.
+                host.set("state=MERGED", list(kind, &any));
+                host.set("/pullrequests?", list(kind, &open));
+                host.set("/pullrequests/1", self.pull());
+                host.set("/pullrequests/1/comments", comments(&all));
+                host.set(
+                    "/commit/abc1/statuses",
+                    format!(
+                        r#"{{"values":[{{"key":"core","name":"core","state":"SUCCESSFUL"}},{{"key":"lint","name":"lint","state":"{}"}}]}}"#,
+                        match self.lint {
+                            "pending" => "INPROGRESS",
+                            "failure" => "FAILED",
+                            _ => "SUCCESSFUL",
+                        }
+                    ),
+                );
+                host.set(
+                    "/2.0/user",
+                    r#"{"type":"user","uuid":"{a-1}","username":"ada","nickname":"ada","display_name":"Ada","account_id":"5f"}"#
+                        .to_owned(),
+                );
+            }
+            ProviderKind::Gitea => {
+                host.set("/pulls?state=open", list(kind, &open));
+                host.set("/repos/ada/engine/pulls?", list(kind, &any));
+                host.set("/pulls/1", self.pull());
+                host.set("/issues/1/comments", comments(&all));
+                let message =
+                    serde_json::Value::String(self.review_message.clone().unwrap_or_default());
+                host.set(
+                    "/pulls/1/reviews",
+                    if self.approved {
+                        format!(
+                            r#"[{{"id":5,"user":{{"id":1,"login":"ada","full_name":"Ada"}},"body":{message},"state":"APPROVED","dismissed":false,"comments_count":0,"submitted_at":"2026-11-12T15:00:00Z"}}]"#
+                        )
+                    } else {
+                        "[]".to_owned()
+                    },
+                );
+                host.set(
+                    "/commits/abc1/status",
+                    format!(
+                        r#"{{"state":"{lint}","statuses":[{{"context":"core","status":"success","target_url":""}},{{"context":"lint","status":"{lint}","target_url":""}}]}}"#,
+                        lint = self.lint
+                    ),
+                );
+                host.set(
+                    "/repos/ada/engine",
+                    r#"{"full_name":"ada/engine","name":"engine","owner":{"login":"ada"},"private":false,"fork":false,"default_branch":"main","default_delete_branch_after_merge":false,"clone_url":"https://codeberg.org/ada/engine.git","ssh_url":"git@codeberg.org:ada/engine.git","html_url":"https://codeberg.org/ada/engine","updated_at":"2026-11-30T09:00:00Z","permissions":{"admin":true,"push":true,"pull":true}}"#
+                        .to_owned(),
+                );
+                host.set(
+                    "/branches/main",
+                    r#"{"name":"main","protected":false}"#.to_owned(),
+                );
+            }
+            ProviderKind::AzureDevOps => {
+                host.set("searchCriteria.status=active", list(kind, &open));
+                host.set("/pullrequests?", list(kind, &any));
+                host.set("/pullRequests/1", self.pull());
+                host.set("/pullRequests/1/threads", comments(&all));
+                host.set(
+                    "/git/repositories/engine",
+                    r#"{"id":"3411ebc1","name":"engine","project":{"id":"a7573007","name":"Fiber"},"defaultBranch":"refs/heads/main","remoteUrl":"https://fabrikam@dev.azure.com/fabrikam/Fiber/_git/engine"}"#
+                        .to_owned(),
+                );
+                // The pull request's validation builds, on its merge
+                // commit.
+                host.set(
+                    "branchName=refs%2Fpull%2F1%2Fmerge",
+                    format!(
+                        r#"{{"count":2,"value":[{{"id":411,"status":"completed","result":"succeeded","sourceBranch":"refs/pull/1/merge","sourceVersion":"m1","definition":{{"id":9,"name":"core"}}}},{{"id":412,{},"sourceBranch":"refs/pull/1/merge","sourceVersion":"m1","definition":{{"id":10,"name":"lint"}}}}]}}"#,
+                        match self.lint {
+                            "pending" => r#""status":"inProgress""#,
+                            "failure" => r#""status":"completed","result":"failed""#,
+                            _ => r#""status":"completed","result":"succeeded""#,
+                        }
+                    ),
+                );
+                host.set(
+                    "/connectionData",
+                    r#"{"authenticatedUser":{"id":"d6245f20","descriptor":"Microsoft.IdentityModel.Claims.ClaimsIdentity;ada@fabrikam.com","providerDisplayName":"Ada","isActive":true,"properties":{"Account":{"$type":"System.String","$value":"ada@fabrikam.com"}}},"instanceId":"e22ddea7","deploymentType":"hosted"}"#
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    /// What `request`, which isn't a GET, asks this host for.
+    fn write(&self, request: &Request) -> Option<Write> {
+        use bonsai_providers::Method;
+        let path = request.url.split('?').next().unwrap_or_default();
+        let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let text = |pointer: &str| {
+            sent.pointer(pointer)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let post = request.method == Method::Post;
+        let put = request.method == Method::Put;
+        match self.kind {
+            ProviderKind::GitHub => {
+                if post && path.ends_with("/issues/1/comments") {
+                    Some(Write::Comment(text("/body")))
+                } else if post && path.ends_with("/pulls/1/reviews") && text("/event") == "APPROVE"
+                {
+                    Some(Write::Approve(text("/body")))
+                } else if put && path.ends_with("/pulls/1/merge") {
+                    Some(Write::Merge)
+                } else {
+                    None
+                }
+            }
+            ProviderKind::GitLab => {
+                if post && path.ends_with("/merge_requests/1/notes") {
+                    Some(Write::Comment(text("/body")))
+                } else if post && path.ends_with("/merge_requests/1/approve") {
+                    Some(Write::Approve(String::new()))
+                } else if put && path.ends_with("/merge_requests/1/merge") {
+                    Some(Write::Merge)
+                } else {
+                    None
+                }
+            }
+            ProviderKind::Bitbucket => {
+                if post && path.ends_with("/pullrequests/1/comments") {
+                    Some(Write::Comment(text("/content/raw")))
+                } else if post && path.ends_with("/pullrequests/1/approve") {
+                    Some(Write::Approve(String::new()))
+                } else if post && path.ends_with("/pullrequests/1/merge") {
+                    Some(Write::Merge)
+                } else {
+                    None
+                }
+            }
+            ProviderKind::Gitea => {
+                if post && path.ends_with("/issues/1/comments") {
+                    Some(Write::Comment(text("/body")))
+                } else if post && path.ends_with("/pulls/1/reviews") && text("/event") == "APPROVED"
+                {
+                    Some(Write::Approve(text("/body")))
+                } else if post && path.ends_with("/pulls/1/merge") {
+                    Some(Write::Merge)
+                } else {
+                    None
+                }
+            }
+            ProviderKind::AzureDevOps => {
+                if post && path.ends_with("/pullRequests/1/threads") {
+                    Some(Write::Comment(text("/comments/0/content")))
+                } else if put
+                    && path.ends_with("/pullRequests/1/reviewers/d6245f20")
+                    && sent["vote"] == 10
+                {
+                    Some(Write::Approve(String::new()))
+                } else if request.method == Method::Patch
+                    && path.ends_with("/pullRequests/1")
+                    && text("/status") == "completed"
+                {
+                    Some(Write::Merge)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// A fake host of one kind, and what it holds.
+pub(super) struct Fake {
+    pub(super) host: Arc<Host>,
+    world: Arc<Mutex<World>>,
+}
+
+impl Fake {
+    /// A host of `kind` whose repository has pull request 1 open, with
+    /// one comment and two checks, one of them failed.
+    pub(super) fn new(kind: ProviderKind) -> Self {
+        let host = empty(kind);
+        let world = Arc::new(Mutex::new(World::new(kind)));
+        world.lock().unwrap().publish(&host);
+        let written = world.clone();
+        host.on_write(move |host, request| {
+            let mut world = written.lock().unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let answer = match world.write(request)? {
+                Write::Comment(body) => {
+                    world.comments.push(("ada", body));
+                    Some(world.comment(world.comments.len() - 1))
+                }
+                Write::Approve(message) => {
+                    world.approved = true;
+                    if !message.is_empty() {
+                        world.review_message = Some(message);
+                    }
+                    (world.kind == ProviderKind::GitHub)
+                        .then(|| r#"{"id":5,"state":"APPROVED"}"#.to_owned())
+                }
+                Write::Merge => {
+                    world.state = "merged";
+                    world.merged_with = Some(sent);
+                    match world.kind {
+                        ProviderKind::GitHub => Some(r#"{"merged":true,"sha":"fff"}"#.to_owned()),
+                        ProviderKind::Gitea => Some(String::new()),
+                        _ => Some(world.pull()),
+                    }
+                }
+            };
+            world.publish(host);
+            answer
+        });
+        Self { host, world }
+    }
+
+    /// What the host holds now.
+    pub(super) fn world(&self) -> World {
+        self.world.lock().unwrap().clone()
+    }
+
+    /// Changes what the host holds, as something done elsewhere would.
+    pub(super) fn change(&self, change: impl FnOnce(&mut World)) {
+        let mut world = self.world.lock().unwrap();
+        change(&mut world);
+        world.publish(&self.host);
+    }
+}
+
+/// Has `host` answer with two CI runs: 42, for `feature` at `abc1`, which
+/// failed in its `lint` job after `core` passed, and 41, for `main`,
+/// which passed.
+fn publish_runs(kind: ProviderKind, host: &Host) {
+    match kind {
+        ProviderKind::GitHub => {
+            let run = |id: u64, branch: &str, conclusion: &str| {
+                format!(
+                    r#"{{"id":{id},"name":"CI","display_title":"Run {id}","head_branch":"{branch}","head_sha":"abc{}","event":"push","status":"completed","conclusion":"{conclusion}","created_at":"2026-12-0{}T09:00:00Z","html_url":"https://github.com/ada/engine/actions/runs/{id}","actor":{{"login":"grace"}}}}"#,
+                    id - 41,
+                    id - 40
+                )
+            };
+            host.set(
+                "/actions/runs?",
+                format!(
+                    r#"{{"workflow_runs":[{},{}]}}"#,
+                    run(42, "feature", "failure"),
+                    run(41, "main", "success")
+                ),
+            );
+            host.set(
+                "/actions/runs/42/jobs",
+                r#"{"jobs":[{"id":21,"name":"core","status":"completed","conclusion":"success","html_url":null},{"id":22,"name":"lint","status":"completed","conclusion":"failure","html_url":null}]}"#
+                    .to_owned(),
+            );
+            host.set(
+                "/actions/runs/41/jobs",
+                r#"{"jobs":[{"id":19,"name":"core","status":"completed","conclusion":"success","html_url":null}]}"#
+                    .to_owned(),
+            );
+            for artifacts in ["/actions/runs/42/artifacts", "/actions/runs/41/artifacts"] {
+                host.set(artifacts, r#"{"total_count":0,"artifacts":[]}"#.to_owned());
+            }
+            host.set("/actions/workflows?", r#"{"workflows":[]}"#.to_owned());
+            host.set(
+                "/actions/jobs/22/logs",
+                "2026-12-02T09:00:03.0000000Z error: lint failed\n".to_owned(),
+            );
+        }
+        ProviderKind::GitLab => {
+            host.set(
+                "/pipelines?",
+                r#"[{"id":42,"iid":2,"status":"failed","ref":"feature","sha":"abc1","source":"push","created_at":"2026-12-02T09:00:00.000Z","web_url":"https://gitlab.com/ada/engine/-/pipelines/42","user":{"username":"grace"}},
+ {"id":41,"iid":1,"status":"success","ref":"main","sha":"abc0","source":"push","created_at":"2026-12-01T09:00:00.000Z","web_url":"https://gitlab.com/ada/engine/-/pipelines/41","user":{"username":"grace"}}]"#
+                    .to_owned(),
+            );
+            host.set(
+                "/pipelines/42/jobs",
+                r#"[{"id":22,"name":"lint","stage":"test","status":"failed","web_url":"https://gitlab.com/ada/engine/-/jobs/22"},{"id":21,"name":"core","stage":"test","status":"success","web_url":"https://gitlab.com/ada/engine/-/jobs/21"}]"#
+                    .to_owned(),
+            );
+            host.set(
+                "/pipelines/41/jobs",
+                r#"[{"id":19,"name":"core","stage":"test","status":"success","web_url":"https://gitlab.com/ada/engine/-/jobs/19"}]"#
+                    .to_owned(),
+            );
+            host.set("/jobs/22/trace", "$ lint\nerror: lint failed\n".to_owned());
+        }
+        ProviderKind::Bitbucket => {
+            host.set(
+                "/pipelines/",
+                r#"{"pagelen":30,"values":[
+ {"uuid":"{p-2}","build_number":42,"created_on":"2026-12-02T09:00:00Z","creator":{"display_name":"Grace","nickname":"grace"},"target":{"type":"pipeline_ref_target","ref_type":"branch","ref_name":"feature","commit":{"type":"commit","hash":"abc1"},"selector":{"type":"default"}},"trigger":{"name":"PUSH"},"state":{"name":"COMPLETED","result":{"name":"FAILED"}}},
+ {"uuid":"{p-1}","build_number":41,"created_on":"2026-12-01T09:00:00Z","creator":{"display_name":"Grace","nickname":"grace"},"target":{"type":"pipeline_ref_target","ref_type":"branch","ref_name":"main","commit":{"type":"commit","hash":"abc0"},"selector":{"type":"default"}},"trigger":{"name":"PUSH"},"state":{"name":"COMPLETED","result":{"name":"SUCCESSFUL"}}}]}"#
+                    .to_owned(),
+            );
+            host.set(
+                "/pipelines/%7Bp-2%7D/steps/",
+                r#"{"values":[{"uuid":"{s-1}","name":"core","state":{"name":"COMPLETED","result":{"name":"SUCCESSFUL"}}},{"uuid":"{s-2}","name":"lint","state":{"name":"COMPLETED","result":{"name":"FAILED"}}}]}"#
+                    .to_owned(),
+            );
+            host.set(
+                "/pipelines/%7Bp-1%7D/steps/",
+                r#"{"values":[{"uuid":"{s-0}","name":"core","state":{"name":"COMPLETED","result":{"name":"SUCCESSFUL"}}}]}"#
+                    .to_owned(),
+            );
+            host.set(
+                "/steps/%7Bs-2%7D/log",
+                "+ lint\nerror: lint failed\n".to_owned(),
+            );
+        }
+        ProviderKind::Gitea => {
+            let run = |id: u64, branch: &str, conclusion: &str| {
+                format!(
+                    r#"{{"id":{id},"url":"https://codeberg.org/api/v1/repos/ada/engine/actions/runs/{id}","html_url":"https://codeberg.org/ada/engine/actions/runs/{id}","display_title":"Run {id}","path":"ci.yml@refs/heads/{branch}","event":"push","run_attempt":1,"run_number":{id},"head_sha":"abc{}","head_branch":"{branch}","status":"completed","conclusion":"{conclusion}","actor":{{"id":2,"login":"grace","full_name":"Grace"}},"started_at":"2026-12-0{}T09:00:00Z","completed_at":"2026-12-0{}T09:03:00Z"}}"#,
+                    id - 41,
+                    id - 40,
+                    id - 40
+                )
+            };
+            host.set(
+                "/actions/runs?",
+                format!(
+                    r#"{{"total_count":2,"workflow_runs":[{},{}]}}"#,
+                    run(42, "feature", "failure"),
+                    run(41, "main", "success")
+                ),
+            );
+            host.set(
+                "/actions/runs/42/jobs",
+                r#"{"total_count":2,"jobs":[{"id":21,"run_id":42,"name":"core","status":"completed","conclusion":"success","html_url":"https://codeberg.org/ada/engine/actions/runs/42/jobs/0"},{"id":22,"run_id":42,"name":"lint","status":"completed","conclusion":"failure","html_url":"https://codeberg.org/ada/engine/actions/runs/42/jobs/1"}]}"#
+                    .to_owned(),
+            );
+            host.set(
+                "/actions/runs/41/jobs",
+                r#"{"total_count":1,"jobs":[{"id":19,"run_id":41,"name":"core","status":"completed","conclusion":"success","html_url":"https://codeberg.org/ada/engine/actions/runs/41/jobs/0"}]}"#
+                    .to_owned(),
+            );
+            host.set("/actions/workflows", r#"{"workflows":[]}"#.to_owned());
+            host.set(
+                "/actions/jobs/22/logs",
+                "2026-12-02T09:00:03.0000000Z error: lint failed\n".to_owned(),
+            );
+        }
+        ProviderKind::AzureDevOps => {
+            host.set(
+                "queryOrder=queueTimeDescending&$top=30",
+                r#"{"count":2,"value":[
+ {"id":42,"buildNumber":"20261202.1","status":"completed","result":"failed","queueTime":"2026-12-02T09:00:00Z","sourceBranch":"refs/heads/feature","sourceVersion":"abc1","definition":{"id":7,"name":"CI"},"reason":"individualCI","requestedFor":{"displayName":"Grace"}},
+ {"id":41,"buildNumber":"20261201.1","status":"completed","result":"succeeded","queueTime":"2026-12-01T09:00:00Z","sourceBranch":"refs/heads/main","sourceVersion":"abc0","definition":{"id":7,"name":"CI"},"reason":"individualCI","requestedFor":{"displayName":"Grace"}}]}"#
+                    .to_owned(),
+            );
+            host.set(
+                "/builds/42/timeline",
+                r#"{"id":"8f2e","changeId":12,"records":[{"id":"r2","parentId":"s1","type":"Job","name":"lint","state":"completed","result":"failed","order":2,"log":{"id":9}},{"id":"r1","parentId":"s1","type":"Job","name":"core","state":"completed","result":"succeeded","order":1,"log":{"id":5}}]}"#
+                    .to_owned(),
+            );
+            host.set(
+                "/builds/41/timeline",
+                r#"{"id":"8f2d","changeId":11,"records":[{"id":"r1","parentId":"s1","type":"Job","name":"core","state":"completed","result":"succeeded","order":1,"log":{"id":5}}]}"#
+                    .to_owned(),
+            );
+            host.set(
+                "/builds/42/logs/9",
+                "2026-12-02T09:01:00Z ##[error]lint failed".to_owned(),
+            );
+            host.set(
+                "/build/definitions?",
+                r#"{"count":0,"value":[]}"#.to_owned(),
+            );
+        }
+    }
+}

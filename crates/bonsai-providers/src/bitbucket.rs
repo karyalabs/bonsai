@@ -1624,35 +1624,54 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 reviewers,
                 participants,
             } = self.pull_reviewers(token, full_name, number).await?;
-            Ok(Some(
-                reviewers
-                    .into_iter()
-                    .map(|reviewer| {
-                        let took_part = participants.iter().find(|p| {
-                            let uuid = p.user.as_ref().and_then(|u| u.uuid.as_deref());
-                            uuid.is_some() && uuid == reviewer.uuid.as_deref()
-                        });
-                        let state = match took_part {
-                            Some(p) if p.state.as_deref() == Some("changes_requested") => {
-                                ReviewState::ChangesRequested
-                            }
-                            Some(p) if p.approved || p.state.as_deref() == Some("approved") => {
-                                ReviewState::Approved
-                            }
-                            Some(p) if p.participated_on.is_some() => ReviewState::Commented,
-                            _ => ReviewState::Requested,
-                        };
-                        let person = reviewer.into_person();
-                        ReviewerStatus {
-                            reviewer: Reviewer::Person(person.username),
-                            display_name: person.display_name,
-                            avatar_url: person.avatar_url,
-                            state,
-                            review_id: None,
-                        }
-                    })
-                    .collect(),
-            ))
+            let verdict = |p: &ReviewParticipant| match p.state.as_deref() {
+                Some("changes_requested") => Some(ReviewState::ChangesRequested),
+                Some("approved") => Some(ReviewState::Approved),
+                _ if p.approved => Some(ReviewState::Approved),
+                _ => None,
+            };
+            let entry = |person: Person, state| ReviewerStatus {
+                reviewer: Reviewer::Person(person.username),
+                display_name: person.display_name,
+                avatar_url: person.avatar_url,
+                state,
+                review_id: None,
+            };
+            let asked: Vec<Option<String>> = reviewers.iter().map(|r| r.uuid.clone()).collect();
+            let mut states: Vec<ReviewerStatus> = reviewers
+                .into_iter()
+                .map(|reviewer| {
+                    let took_part = participants.iter().find(|p| {
+                        let uuid = p.user.as_ref().and_then(|u| u.uuid.as_deref());
+                        uuid.is_some() && uuid == reviewer.uuid.as_deref()
+                    });
+                    let state = match took_part {
+                        Some(p) => verdict(p).unwrap_or(if p.participated_on.is_some() {
+                            ReviewState::Commented
+                        } else {
+                            ReviewState::Requested
+                        }),
+                        None => ReviewState::Requested,
+                    };
+                    entry(reviewer.into_person(), state)
+                })
+                .collect();
+            // Anyone can approve or ask for changes without having been
+            // asked to review: Bitbucket lists them as participants only.
+            // Those who only commented stay in the conversation.
+            for participant in participants {
+                let Some(state) = verdict(&participant) else {
+                    continue;
+                };
+                let Some(user) = participant.user else {
+                    continue;
+                };
+                if user.uuid.is_some() && asked.contains(&user.uuid) {
+                    continue;
+                }
+                states.push(entry(user.into_person(), state));
+            }
+            Ok(Some(states))
         })
     }
 

@@ -254,6 +254,19 @@ fn conversations_merges_and_new_issues_on_each_provider() {
                     {"user":{"login":"ci-bot","type":"Bot"},"body":"Coverage 90%","created_at":"2026-11-12T09:01:00Z"}]"#,
             ),
         ),
+        // What reviewers wrote with their reviews joins the conversation,
+        // where it was said: GitHub keeps it with the review.
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/pulls/7/reviews?per_page=100",
+            json(
+                200,
+                r#"[{"id":80,"user":{"login":"linus","type":"User"},"body":"Needs a test","state":"CHANGES_REQUESTED","submitted_at":"2026-11-12T08:00:00Z"},
+                    {"id":81,"user":{"login":"linus","type":"User"},"body":"","state":"APPROVED","submitted_at":"2026-11-12T10:00:00Z"},
+                    {"id":82,"user":{"login":"review-bot","type":"Bot"},"body":"Automated review","state":"COMMENTED","submitted_at":"2026-11-12T10:30:00Z"},
+                    {"id":83,"user":{"login":"ada","type":"User"},"body":"Not sent yet","state":"PENDING"}]"#,
+            ),
+        ),
         (
             Method::Put,
             "https://api.github.com/repos/ada/engine/pulls/7/merge",
@@ -271,8 +284,16 @@ fn conversations_merges_and_new_issues_on_each_provider() {
     ]);
     let github = GitHub::new(&github_client);
     let comments = block_on(github.comments("t", "ada/engine", ItemKind::PullRequest, 7)).unwrap();
-    assert_eq!(comments.len(), 1, "bots are left out");
-    assert_eq!(comments[0].author.username, "grace");
+    assert_eq!(
+        comments
+            .iter()
+            .map(|c| (c.author.username.as_str(), c.body.as_str()))
+            .collect::<Vec<_>>(),
+        [("linus", "Needs a test"), ("grace", "Looks good")],
+        "bots, reviews without words and ones not sent are left out"
+    );
+    // A review's message isn't a comment to edit, delete or react to.
+    assert_eq!(comments[0].id, "");
     block_on(github.merge_pull_request(
         "t",
         "ada/engine",
@@ -281,7 +302,7 @@ fn conversations_merges_and_new_issues_on_each_provider() {
     ))
     .unwrap();
     let sent: serde_json::Value =
-        serde_json::from_slice(&github_client.requests()[1].body).unwrap();
+        serde_json::from_slice(&github_client.requests()[2].body).unwrap();
     assert_eq!(sent["merge_method"], "squash");
     let created = block_on(github.create_issue("t", "ada/engine", &issue)).unwrap();
     assert_eq!(created.number, 10);
@@ -1324,6 +1345,11 @@ fn edits_and_deletes_comments() {
             ),
         ),
         (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/pulls/7/reviews?per_page=100",
+            json(200, "[]"),
+        ),
+        (
             Method::Patch,
             "https://api.github.com/repos/ada/engine/issues/comments/901",
             json(200, "{}"),
@@ -1352,7 +1378,7 @@ fn edits_and_deletes_comments() {
         .unwrap();
     block_on(github.delete_comment("t", "ada/engine", ItemKind::PullRequest, 7, "901")).unwrap();
     assert_eq!(
-        String::from_utf8_lossy(&github_client.requests()[1].body),
+        String::from_utf8_lossy(&github_client.requests()[2].body),
         r#"{"body":"Second"}"#
     );
     assert!(github.can_edit_line_comments());
@@ -1449,6 +1475,11 @@ fn reacts_to_comments_on_github() {
         ),
         (
             Method::Get,
+            "https://api.github.com/repos/ada/engine/pulls/7/reviews?per_page=100",
+            json(200, "[]"),
+        ),
+        (
+            Method::Get,
             "https://api.github.com/repos/ada/engine/issues/comments/901/reactions?content=%2B1&per_page=100",
             json(
                 200,
@@ -1505,7 +1536,7 @@ fn reacts_to_comments_on_github() {
         .unwrap()
     );
     assert_eq!(
-        String::from_utf8_lossy(&client.requests()[4].body),
+        String::from_utf8_lossy(&client.requests()[5].body),
         r#"{"content":"rocket"}"#
     );
     assert!(client.finished());
@@ -1656,6 +1687,17 @@ fn reacts_to_comments_on_gitea() {
                     {"id":402,"html_url":"https://codeberg.org/ada/engine/pulls/7#issuecomment-402","user":{"id":3,"login":"linus"},"body":"Wait","created_at":"2026-12-01T09:30:00Z","updated_at":"2026-12-01T09:30:00Z"}]"#,
             ),
         ),
+        // A review's message joins the conversation: Gitea's comments
+        // leave it out.
+        (
+            Method::Get,
+            &format!("{repo}/pulls/7/reviews?limit=50"),
+            json(
+                200,
+                r#"[{"id":9,"user":{"id":3,"login":"linus"},"body":"Looks right","state":"APPROVED","submitted_at":"2026-12-01T09:15:00Z"},
+                    {"id":10,"user":{"id":2,"login":"grace"},"body":"","state":"REQUEST_REVIEW","submitted_at":"2026-12-01T09:20:00Z"}]"#,
+            ),
+        ),
         (
             Method::Get,
             &reactions,
@@ -1697,7 +1739,19 @@ fn reacts_to_comments_on_gitea() {
         .map(|r| (r.content.as_str(), r.count))
         .collect();
     assert_eq!(counts, [("heart", 2), ("eyes", 1)]);
-    assert_eq!(comments[1].reactions.len(), 0);
+    // Linus's review, between the two comments, as he wrote it.
+    assert_eq!(
+        comments
+            .iter()
+            .map(|c| (c.author.username.as_str(), c.body.as_str(), c.id.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("grace", "Ship it", "401"),
+            ("linus", "Looks right", ""),
+            ("linus", "Wait", "402")
+        ]
+    );
+    assert_eq!(comments[2].reactions.len(), 0);
     let toggle = |content| {
         block_on(gitea.toggle_reaction(
             "t",
@@ -1715,15 +1769,15 @@ fn reacts_to_comments_on_gitea() {
     let sent = client.requests();
     // Gitea names the reaction to take back in the DELETE's body.
     assert_eq!(
-        String::from_utf8_lossy(&sent[4].body),
+        String::from_utf8_lossy(&sent[5].body),
         r#"{"content":"heart"}"#
     );
     assert_eq!(
-        sent[4].header_value("Content-Type"),
+        sent[5].header_value("Content-Type"),
         Some("application/json")
     );
     assert_eq!(
-        String::from_utf8_lossy(&sent[6].body),
+        String::from_utf8_lossy(&sent[7].body),
         r#"{"content":"+1"}"#
     );
     assert!(client.finished());

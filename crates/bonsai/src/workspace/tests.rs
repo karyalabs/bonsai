@@ -1347,9 +1347,11 @@ mod hosted {
 
     mod detail_rows;
     mod flows;
+    mod hosts;
     mod list_keys;
     mod open_requests;
     mod open_screens;
+    mod parity;
     mod polls;
 
     /// Answers each request with the first body whose key the URL contains.
@@ -4260,6 +4262,7 @@ mod hosted {
                     {"event":"review_requested","actor":{"login":"ada"},"created_at":"2026-11-11T11:00:00Z","requested_reviewer":{"login":"grace"}}]"#
                     .to_owned(),
             ),
+            ("/pulls/7/reviews", "[]".to_owned()),
         ]);
         let (workspace, cx) = setup(cx, Session::default(), None);
         workspace.update(cx, |workspace, cx| {
@@ -5476,6 +5479,7 @@ mod hosted {
                     "/issues/7/comments",
                     r#"[{"user":{"login":"grace","type":"User"},"body":"Ship it","created_at":"2026-11-12T09:00:00Z"}]"#.into(),
                 ),
+                (Method::Get, "/pulls/7/reviews", "[]".into()),
                 (Method::Put, "/pulls/7/merge", r#"{"merged":true}"#.into()),
                 (Method::Get, "/issues?", "[]".into()),
                 (
@@ -5847,6 +5851,7 @@ mod hosted {
                 ),
                 (Method::Patch, "/issues/7", r#"{"number":7}"#.into()),
                 (Method::Post, "/pulls/7/reviews", r#"{"id":1}"#.into()),
+                (Method::Get, "/pulls/7/reviews", "[]".into()),
                 (
                     Method::Post,
                     "/graphql",
@@ -6696,6 +6701,7 @@ mod hosted {
         client.set(Method::Get, "/pulls/7/commits", "[]".into());
         client.set(Method::Get, "/check-runs", r#"{"check_runs":[]}"#.into());
         client.set(Method::Post, "/pulls/7/reviews", "{}".into());
+        client.set(Method::Get, "/pulls/7/reviews", "[]".into());
         if client.asked("/issues/7/comments") == 0 {
             client.set(
                 Method::Get,

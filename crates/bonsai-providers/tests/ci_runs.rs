@@ -100,7 +100,9 @@ fn gitlab_lists_retries_and_cancels_pipelines() {
             "https://gitlab.com/api/v4/projects/team%2Fengine/pipelines/500/jobs?per_page=100",
             json(
                 200,
-                r#"[{"id":9,"name":"test","status":"canceled","web_url":"https://gitlab.com/team/engine/-/jobs/9"}]"#,
+                // Newest first, as GitLab lists them.
+                r#"[{"id":9,"name":"test","status":"canceled","web_url":"https://gitlab.com/team/engine/-/jobs/9"},
+                    {"id":8,"name":"build","status":"success","web_url":"https://gitlab.com/team/engine/-/jobs/8"}]"#,
             ),
         ),
         (
@@ -128,7 +130,11 @@ fn gitlab_lists_retries_and_cancels_pipelines() {
     assert_eq!(runs[1].state, CheckState::Skipped);
     assert_eq!(runs[1].actor.as_deref(), Some("ada"));
     let jobs = block_on(gitlab.ci_run_jobs("t", "team/engine", 500)).unwrap();
-    assert_eq!(jobs[0].name, "test");
+    // In the order they ran.
+    assert_eq!(
+        jobs.iter().map(|job| job.name.as_str()).collect::<Vec<_>>(),
+        ["build", "test"]
+    );
     let log = block_on(gitlab.ci_job_log("t", "team/engine", 500, "9")).unwrap();
     assert_eq!(log, "$ cargo test\nerror: 1 test failed\n");
     block_on(gitlab.rerun_ci_run("t", "team/engine", 500, false)).unwrap();

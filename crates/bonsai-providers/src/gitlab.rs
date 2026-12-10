@@ -264,7 +264,8 @@ impl<C: HttpClient> GitLab<C> {
                 host: self.host.clone(),
                 scopes: insufficient_scope(&response.body).unwrap_or_default(),
             },
-            400 | 403 | 409 | 422 => serde_json::from_slice::<Value>(&response.body)
+            // 405 and 406 are how GitLab refuses a merge.
+            400 | 403 | 405 | 406 | 409 | 422 => serde_json::from_slice::<Value>(&response.body)
                 .ok()
                 .and_then(|body| describe(&body))
                 .map_or_else(|| self.status(response.status), Error::Rejected),
@@ -383,6 +384,26 @@ fn head_moved(error: Error) -> Error {
         Error::Rejected(message) if message.contains("SHA does not match") => Error::HeadMoved,
         other => other,
     }
+}
+
+/// Why GitLab won't merge, in words: it answers `405 Method Not Allowed`
+/// for a merge request it can't merge as it is, and puts the status in
+/// front of what it says otherwise, as in `406 Branch cannot be merged`.
+fn merge_refusal(error: Error) -> Error {
+    let Error::Rejected(message) = error else {
+        return error;
+    };
+    let words = message
+        .split_once(' ')
+        .filter(|(status, _)| status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(message.as_str(), |(_, words)| words)
+        .trim();
+    Error::Rejected(if words.eq_ignore_ascii_case("Method Not Allowed") {
+        "GitLab won't merge this merge request as it is: it may be a draft, closed, still being checked, or waiting on its pipeline, approvals or conversations."
+            .to_owned()
+    } else {
+        words.to_owned()
+    })
 }
 
 /// The scopes, any one of them, that GitLab's `insufficient_scope` refusal
@@ -787,7 +808,8 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 Some(token),
             )
             .await
-            .map_err(head_moved)?;
+            .map_err(head_moved)
+            .map_err(merge_refusal)?;
             Ok(None)
         })
     }
@@ -1829,7 +1851,10 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 self.project_url(full_name)
             );
             let response = self.send(Request::get(url), Some(token)).await?;
-            let jobs: Vec<PipelineJob> = self.parse(&response.body)?;
+            let mut jobs: Vec<PipelineJob> = self.parse(&response.body)?;
+            // GitLab lists a pipeline's jobs newest first, the last
+            // stage's on top; they were made in the order they run.
+            jobs.sort_by_key(|job| job.id.unwrap_or(u64::MAX));
             Ok(jobs
                 .into_iter()
                 .map(|job| Check {
@@ -2158,14 +2183,46 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 "{}/merge_requests/{number}/reviewers",
                 self.project_url(full_name)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let reviewers: Vec<MergeReviewer> = self.parse(&response.body)?;
-            Ok(Some(
-                reviewers
-                    .into_iter()
-                    .map(MergeReviewer::into_status)
-                    .collect(),
-            ))
+            // Anyone who can may approve without having been asked to
+            // review, and GitLab lists those with the approvals only. A
+            // host that won't say who approved still has the reviewers.
+            let approvals = format!(
+                "{}/merge_requests/{number}/approvals",
+                self.project_url(full_name)
+            );
+            let (response, approvals) = futures::join!(
+                self.send(Request::get(url), Some(token)),
+                self.send(Request::get(approvals), Some(token)),
+            );
+            let reviewers: Vec<MergeReviewer> = self.parse(&response?.body)?;
+            let approved_by = match approvals {
+                Ok(response) => self
+                    .parse::<Approvers>(&response.body)
+                    .map_or_default(|a| a.approved_by),
+                Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
+                Err(_) => Vec::new(),
+            };
+            let mut states: Vec<ReviewerStatus> = reviewers
+                .into_iter()
+                .map(MergeReviewer::into_status)
+                .collect();
+            for approver in approved_by {
+                let person = approver.user.into_person();
+                if states
+                    .iter()
+                    .any(|s| s.reviewer.is_person(&person.username))
+                {
+                    continue;
+                }
+                states.push(ReviewerStatus {
+                    reviewer: Reviewer::Person(person.username),
+                    display_name: person.display_name,
+                    avatar_url: person.avatar_url,
+                    state: ReviewState::Approved,
+                    review_id: None,
+                });
+            }
+            Ok(Some(states))
         })
     }
 
@@ -3656,6 +3713,19 @@ struct MergeReviewer {
     user: User,
     #[serde(default)]
     state: String,
+}
+
+/// Who approved a merge request, from `GET
+/// /projects/:id/merge_requests/:iid/approvals`.
+#[derive(Deserialize)]
+struct Approvers {
+    #[serde(default)]
+    approved_by: Vec<Approver>,
+}
+
+#[derive(Deserialize)]
+struct Approver {
+    user: User,
 }
 
 impl MergeReviewer {

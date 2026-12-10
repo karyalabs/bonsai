@@ -15,7 +15,7 @@ const REMOTE: &str = "https://github.com/ada/engine.git";
 const API: &str = "https://api.github.com/repos/ada/engine";
 
 /// ⌘Enter on a Mac, Ctrl+Enter elsewhere.
-const SEND: &str = if cfg!(target_os = "macos") {
+pub(super) const SEND: &str = if cfg!(target_os = "macos") {
     "cmd-enter"
 } else {
     "ctrl-enter"

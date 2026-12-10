@@ -207,7 +207,9 @@ impl<C: HttpClient> GitHub<C> {
                 }
             }
             404 => Error::NotFound,
-            403 | 422 => match message {
+            // 405 is how GitHub refuses a merge, with why: the pull
+            // request isn't mergeable, or a rule on its base isn't met.
+            403 | 405 | 422 => match message {
                 Some(body) => Error::Rejected(body.describe()),
                 None => self.status(response.status),
             },
@@ -671,6 +673,29 @@ impl<C: HttpClient> GitHub<C> {
             .collect())
     }
 
+    /// The messages of pull request `number`'s reviews, as comments:
+    /// those with words in them, bots' left out as their comments are.
+    /// They have no id: a review's message isn't edited, deleted or
+    /// reacted to as a comment is.
+    async fn review_messages(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<Vec<Comment>> {
+        // As the reviewers' row asks, so both are one request.
+        let url = format!(
+            "{}/pulls/{number}/reviews?per_page=100",
+            self.repo_url(full_name)?
+        );
+        let mut messages = Vec::new();
+        for page in self.pages(token, url).await? {
+            let reviews: Vec<ReviewMessage> = self.parse(&page.body)?;
+            messages.extend(reviews.into_iter().filter_map(ReviewMessage::into_comment));
+        }
+        Ok(messages)
+    }
+
     async fn post_comment(
         &self,
         token: &str,
@@ -935,6 +960,42 @@ struct CommentBody {
     created_at: String,
     #[serde(default)]
     reactions: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// A review, for the message written with it.
+#[derive(Deserialize)]
+struct ReviewMessage {
+    user: Option<CommentUser>,
+    body: Option<String>,
+    #[serde(default)]
+    state: String,
+    submitted_at: Option<String>,
+}
+
+impl ReviewMessage {
+    /// The review's message as a comment; `None` for a review without
+    /// words, a bot's, or one still being written.
+    fn into_comment(self) -> Option<Comment> {
+        let body = self.body.filter(|body| !body.trim().is_empty())?;
+        if self.state == "PENDING" {
+            return None;
+        }
+        let user = self.user?;
+        if user.kind.as_deref() == Some("Bot") {
+            return None;
+        }
+        Some(Comment {
+            id: String::new(),
+            author: Person {
+                username: user.login,
+                display_name: None,
+                avatar_url: user.avatar_url,
+            },
+            body,
+            created_at: self.submitted_at?,
+            reactions: Vec::new(),
+        })
+    }
 }
 
 /// One person's reaction, as a comment's reaction list reports it.
@@ -1206,10 +1267,25 @@ impl<C: HttpClient> Provider for GitHub<C> {
         &'a self,
         token: &'a str,
         full_name: &'a str,
-        _: ItemKind,
+        kind: ItemKind,
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<Comment>>> {
-        Box::pin(self.list_comments(token, full_name, number))
+        Box::pin(async move {
+            if kind != ItemKind::PullRequest {
+                return self.list_comments(token, full_name, number).await;
+            }
+            // What a reviewer wrote as they approved, asked for changes or
+            // commented is kept with the review, not among the comments.
+            let (comments, messages) = futures::join!(
+                self.list_comments(token, full_name, number),
+                self.review_messages(token, full_name, number),
+            );
+            let mut comments = comments?;
+            comments.extend(messages?);
+            // Both are oldest first, in UTC.
+            comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            Ok(comments)
+        })
     }
 
     fn merge_pull_request<'a>(
