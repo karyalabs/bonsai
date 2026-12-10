@@ -1204,6 +1204,185 @@ fn azure_devops_commits_that_repeat_are_not_read_round_and_round() {
     assert_eq!(client.0.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
+// ----- More commits than are read -----
+
+/// `range` of a pull request's commits as GitHub and Gitea list them.
+fn github_commits(range: std::ops::Range<usize>) -> Response {
+    json(
+        200,
+        &list(range, |n| {
+            format!(
+                r#"{{"sha":"c{n}","html_url":null,"commit":{{"message":"Commit {n}","author":{{"name":"Ada","date":"2026-11-01T10:00:00Z"}}}},"author":null}}"#
+            )
+        }),
+    )
+}
+
+/// A pull request with more commits than the ten pages read of them
+/// says so, on every host; one whose commits were all read doesn't.
+/// Before, the list was cut without a word.
+#[test]
+fn says_when_a_pull_request_has_more_commits_than_were_read() {
+    // GitHub: the first page and the newest nine, of twelve.
+    let url = |page: usize| format!("{GITHUB}/commits?per_page=100&page={page}");
+    let first = format!("{GITHUB}/commits?per_page=100");
+    let mut script = vec![get(
+        first.clone(),
+        with_header(
+            github_commits(0..100),
+            "Link",
+            &format!(r#"<{}>; rel="next", <{}>; rel="last""#, url(2), url(12)),
+        ),
+    )];
+    script
+        .extend((4..=12).map(|page| get(url(page), github_commits(page * 100..page * 100 + 100))));
+    let client = recorded(&script);
+    let listed = block_on(GitHub::new(&client).pull_commit_list("t", "ada/engine", 7)).unwrap();
+    assert_eq!((listed.commits.len(), listed.more), (1000, true), "github");
+    assert!(client.finished());
+    let script = vec![
+        get(first, next(github_commits(0..100), &url(2))),
+        get(url(2), github_commits(100..130)),
+    ];
+    let client = recorded(&script);
+    let listed = block_on(GitHub::new(&client).pull_commit_list("t", "ada/engine", 7)).unwrap();
+    assert_eq!((listed.commits.len(), listed.more), (130, false), "github");
+
+    // Gitea, a page after another: ten, with an eleventh named.
+    let url = |page: usize| {
+        if page == 1 {
+            format!("{GITEA}/commits?limit=50")
+        } else {
+            format!("{GITEA}/commits?limit=50&page={page}")
+        }
+    };
+    let script: Script = (1..=10)
+        .map(|page| {
+            get(
+                url(page),
+                next(github_commits(page * 50..page * 50 + 50), &url(page + 1)),
+            )
+        })
+        .collect();
+    let client = recorded(&script);
+    let gitea = Gitea::new(&client, "codeberg.org");
+    let listed = block_on(gitea.pull_commit_list("t", "ada/engine", 1)).unwrap();
+    assert_eq!((listed.commits.len(), listed.more), (500, true), "gitea");
+    assert!(client.finished());
+
+    // GitLab.
+    let commits = |range: std::ops::Range<usize>| {
+        json(
+            200,
+            &list(range, |n| {
+                format!(
+                    r#"{{"id":"c{n}","title":"Commit {n}","message":"Commit {n}","author_name":"Ada","authored_date":"2026-11-01T10:00:00Z","web_url":null}}"#
+                )
+            }),
+        )
+    };
+    let url = |page: usize| {
+        if page == 1 {
+            format!("{GITLAB}/commits?per_page=100")
+        } else {
+            format!("{GITLAB}/commits?per_page=100&page={page}")
+        }
+    };
+    let script: Script = (1..=10)
+        .map(|page| {
+            get(
+                url(page),
+                next(commits(page * 100..page * 100 + 100), &url(page + 1)),
+            )
+        })
+        .collect();
+    let client = recorded(&script);
+    let listed = block_on(GitLab::new(&client).pull_commit_list("t", "team/engine", 4)).unwrap();
+    assert_eq!((listed.commits.len(), listed.more), (1000, true), "gitlab");
+    let script = vec![get(url(1), commits(0..3))];
+    let client = recorded(&script);
+    let listed = block_on(GitLab::new(&client).pull_commit_list("t", "team/engine", 4)).unwrap();
+    assert_eq!((listed.commits.len(), listed.more), (3, false), "gitlab");
+
+    // Bitbucket.
+    let commits = |range: std::ops::Range<usize>, next: Option<String>| {
+        let values = list(range, |n| {
+            format!(
+                r#"{{"hash":"c{n}","message":"Commit {n}","date":"2026-11-01T10:00:00Z","author":{{"raw":"Ada <ada@example.com>"}}}}"#
+            )
+        });
+        let next = next.map_or_else(String::new, |url| format!(r#","next":"{url}""#));
+        json(200, &format!(r#"{{"values":{values}{next}}}"#))
+    };
+    let url = |page: usize| {
+        if page == 1 {
+            format!("{BITBUCKET}/commits?pagelen=100")
+        } else {
+            format!("{BITBUCKET}/commits?pagelen=100&page={page}")
+        }
+    };
+    let script: Script = (1..=10)
+        .map(|page| {
+            get(
+                url(page),
+                commits(page * 100..page * 100 + 100, Some(url(page + 1))),
+            )
+        })
+        .collect();
+    let client = recorded(&script);
+    let listed =
+        block_on(Bitbucket::new(&client).pull_commit_list("t", "analytical/engine", 12)).unwrap();
+    assert_eq!(
+        (listed.commits.len(), listed.more),
+        (1000, true),
+        "bitbucket"
+    );
+    let script = vec![get(url(1), commits(0..3, None))];
+    let client = recorded(&script);
+    let listed =
+        block_on(Bitbucket::new(&client).pull_commit_list("t", "analytical/engine", 12)).unwrap();
+    assert_eq!((listed.commits.len(), listed.more), (3, false), "bitbucket");
+
+    // Azure DevOps, by the token each page gives for the next.
+    let commits = |range: std::ops::Range<usize>| {
+        let value = list(range, |n| {
+            format!(
+                r#"{{"commitId":"c{n}","author":{{"name":"Ada","date":"2026-11-01T10:00:00Z"}},"comment":"Commit {n}"}}"#
+            )
+        });
+        json(200, &format!(r#"{{"value":{value}}}"#))
+    };
+    let first = format!("{AZURE}/pullRequests/22/commits?$top=100&api-version=7.1");
+    let url = |page: usize| {
+        if page == 1 {
+            first.clone()
+        } else {
+            format!("{first}&continuationToken=t{page}")
+        }
+    };
+    let script: Script = (1..=10)
+        .map(|page| {
+            get(
+                url(page),
+                with_header(
+                    commits(page * 100..page * 100 + 100),
+                    "x-ms-continuationtoken",
+                    &format!("t{}", page + 1),
+                ),
+            )
+        })
+        .collect();
+    let client = recorded(&script);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let listed = block_on(azure.pull_commit_list("pat", AZURE_FULL, 22)).unwrap();
+    assert_eq!((listed.commits.len(), listed.more), (1000, true), "azure");
+    let script = vec![get(url(1), commits(0..3))];
+    let client = recorded(&script);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let listed = block_on(azure.pull_commit_list("pat", AZURE_FULL, 22)).unwrap();
+    assert_eq!((listed.commits.len(), listed.more), (3, false), "azure");
+}
+
 // ----- Lines that read like a file's header -----
 
 /// A hunk that takes away `-- note` and `--- rule`, and adds `++i` and

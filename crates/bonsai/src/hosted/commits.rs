@@ -27,6 +27,13 @@ impl HostedView {
         self.commits.get(&number)
     }
 
+    /// Whether pull request `number` has more commits than the ones
+    /// read, which are all that show.
+    #[must_use]
+    pub fn has_more_commits(&self, number: u64) -> bool {
+        self.commits_more.contains(&number)
+    }
+
     pub(super) fn load_commits(&mut self, cx: &mut Context<Self>) {
         if self.section != DetailSection::Commits {
             return;
@@ -55,7 +62,9 @@ impl HostedView {
             self.commits.insert(number, Commits::Loading);
         }
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = provider.pull_commits(&api, &target.full_name, number).await;
+            let result = provider
+                .pull_commit_list(&api, &target.full_name, number)
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.is_fresh(number, fresh::Part::Commits, &stamp) {
                     return;
@@ -67,7 +76,14 @@ impl HostedView {
                 this.commits.insert(
                     number,
                     match result {
-                        Ok(commits) => Commits::Loaded(commits),
+                        Ok(listed) => {
+                            if listed.more {
+                                this.commits_more.insert(number);
+                            } else {
+                                this.commits_more.remove(&number);
+                            }
+                            Commits::Loaded(listed.commits)
+                        }
                         Err(error) => Commits::Failed(error.to_string().into()),
                     },
                 );
@@ -197,6 +213,32 @@ impl HostedView {
                     ),
             );
         }
-        list.into_any_element()
+        // The commits above aren't all the pull request has: as the
+        // files say when they aren't all it changes.
+        if !this.has_more_commits(number) {
+            return list.into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .child(super::stale_note(
+                "hosted.commits.more",
+                more_commits_note(commits.len()),
+                cx,
+            ))
+            .child(list)
+            .into_any_element()
     }
+}
+
+/// What says that a pull request has more commits than the `shown` ones
+/// that were read.
+fn more_commits_note(shown: usize) -> String {
+    let commits = if shown == 1 { "commit" } else { "commits" };
+    format!(
+        "Not all commits shown. This pull request has more than the {} {commits} here. Open in Browser to see the rest.",
+        crate::ui::grouped(shown)
+    )
 }

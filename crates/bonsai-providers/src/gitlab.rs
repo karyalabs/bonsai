@@ -13,10 +13,10 @@ use crate::{
     HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
     Label, LineComment, LineTarget, MergeMethod, MergeOptions, Method, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject,
-    Page, PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
-    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
-    Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent,
-    Verdict, Workflow, draft_title, form_encode,
+    Page, PendingApproval, Person, Provider, ProviderKind, PullCommit, PullCommits, PullRequest,
+    Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope,
+    Request, Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter,
+    TimelineEvent, Verdict, Workflow, draft_title, form_encode,
     github::next_link,
     oauth::Tokens,
     path_on_host, percent_encode,
@@ -279,6 +279,12 @@ impl<C: HttpClient> GitLab<C> {
     /// up to [`MAX_PAGES`] pages, and only while it stays on this account's
     /// API, so the token never goes to another host.
     async fn pages(&self, token: &str, first: String) -> Result<Vec<Response>> {
+        Ok(self.pages_and_more(token, first).await?.0)
+    }
+
+    /// [`Self::pages`], and whether the list goes on past the pages
+    /// read.
+    async fn pages_and_more(&self, token: &str, first: String) -> Result<(Vec<Response>, bool)> {
         let mut pages = Vec::new();
         let mut url = Some(first);
         while let Some(next) = url.take() {
@@ -292,7 +298,7 @@ impl<C: HttpClient> GitLab<C> {
                 break;
             }
         }
-        Ok(pages)
+        Ok((pages, url.is_some()))
     }
 
     /// An oldest-first list from `first`, read a page at a time: see
@@ -1695,12 +1701,12 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
-    fn pull_commits<'a>(
+    fn pull_commit_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+    ) -> BoxFuture<'a, Result<PullCommits>> {
         Box::pin(async move {
             let url = format!(
                 "{}/merge_requests/{number}/commits?per_page=100",
@@ -1709,10 +1715,11 @@ impl<C: HttpClient> Provider for GitLab<C> {
             // GitLab lists the newest first, so the pages read from the
             // start are the newest.
             let mut commits: Vec<MergeRequestCommit> = Vec::new();
-            for page in self.pages(token, url).await? {
+            let (pages, more) = self.pages_and_more(token, url).await?;
+            for page in pages {
                 commits.extend(self.parse::<Vec<MergeRequestCommit>>(&page.body)?);
             }
-            Ok(commits
+            let commits = commits
                 .into_iter()
                 .rev()
                 .map(|commit| PullCommit {
@@ -1726,7 +1733,8 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     web_url: commit.web_url,
                     sha: commit.id,
                 })
-                .collect())
+                .collect();
+            Ok(PullCommits { commits, more })
         })
     }
 

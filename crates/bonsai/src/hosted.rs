@@ -746,6 +746,9 @@ pub struct HostedView {
     /// The pull requests whose files shown aren't all it changes, or
     /// haven't all their lines, and why: see [`files::FilesShort`].
     files_short: std::collections::HashMap<u64, files::FilesShort>,
+    /// The pull requests with more commits than the ones shown, which
+    /// are as many as are read.
+    commits_more: std::collections::HashSet<u64>,
     /// The pull requests whose files couldn't be read at the last try:
     /// read again as they next show after the list is.
     files_failed: std::collections::HashSet<u64>,
@@ -1043,6 +1046,7 @@ impl HostedView {
             files_head: std::collections::HashMap::new(),
             files_short: std::collections::HashMap::new(),
             files_failed: std::collections::HashSet::new(),
+            commits_more: std::collections::HashSet::new(),
             reloads: 0,
             edits: 0,
             kept_shown: None,
@@ -1201,6 +1205,7 @@ impl HostedView {
             self.files_head.clear();
             self.files_short.clear();
             self.files_failed.clear();
+            self.commits_more.clear();
             self.line_comments.clear();
             self.file_facts.clear();
             // Another repository has its own, and another account may

@@ -14,7 +14,7 @@ use crate::{
     CheckState, CiRun, Comment, Error, EventKind, FileChange, HttpClient, InvolvedPull,
     Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
     LineTarget, MergeMethod, MergeOptions, NewIssue, NewPullRequest, NewRepository, Notification,
-    NotificationPoll, Page, Person, Provider, ProviderKind, PullCommit, PullRequest,
+    NotificationPoll, Page, Person, Provider, ProviderKind, PullCommit, PullCommits, PullRequest,
     RemoteRepository, RepositoryQuery, Request, Response, Result, ReviewState, Reviewer,
     ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow, form_encode,
     oauth::Tokens,
@@ -1616,12 +1616,12 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
-    fn pull_commits<'a>(
+    fn pull_commit_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+    ) -> BoxFuture<'a, Result<PullCommits>> {
         Box::pin(async move {
             let url = format!(
                 "{}/pullrequests/{number}/commits?pagelen=100",
@@ -1629,10 +1629,12 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             );
             // Bitbucket lists the newest first, so a pull request with
             // more commits than are read keeps its latest.
-            let (commits, _, _) = self
+            let (mut commits, more, _) = self
                 .every_page::<PullRequestCommit>(token, url, MOST_COMMITS)
                 .await?;
-            Ok(commits
+            let more = more || commits.len() > MOST_COMMITS;
+            commits.truncate(MOST_COMMITS);
+            let commits = commits
                 .into_iter()
                 .rev()
                 .map(|commit| PullCommit {
@@ -1648,7 +1650,8 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                         .map(|link| link.href),
                     sha: commit.hash,
                 })
-                .collect())
+                .collect();
+            Ok(PullCommits { commits, more })
         })
     }
 

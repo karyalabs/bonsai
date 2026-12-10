@@ -827,6 +827,16 @@ pub struct PullCommit {
     pub web_url: Option<String>,
 }
 
+/// A pull request's commits, as far as they were read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullCommits {
+    /// Oldest first.
+    pub commits: Vec<PullCommit>,
+    /// Whether the pull request has more commits than these: Bonsai
+    /// reads ten pages of them, 1,000 on most hosts.
+    pub more: bool,
+}
+
 /// The first line of a commit message.
 #[must_use]
 pub fn commit_title(message: &str) -> String {
@@ -2003,14 +2013,30 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// A pull request's commits, oldest first; a long list keeps its first
-    /// page and the newest.
+    /// A pull request's commits, oldest first, and whether there are
+    /// more than were read; a long list keeps its newest (on GitHub and
+    /// Gitea, its first page too).
+    fn pull_commit_list<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<PullCommits>>;
+
+    /// The commits of [`Self::pull_commit_list`] alone.
     fn pull_commits<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<PullCommit>>>;
+    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+        Box::pin(async move {
+            Ok(self
+                .pull_commit_list(token, full_name, number)
+                .await?
+                .commits)
+        })
+    }
 
     /// Whether [`Self::commit_pull_requests`] can find the pull requests
     /// that hold a commit. Every host can, Gitea and Forgejo only from the

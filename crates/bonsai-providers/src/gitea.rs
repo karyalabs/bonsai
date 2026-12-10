@@ -11,10 +11,10 @@ use crate::{
     HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
     Label, LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
     NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, ReviewState,
-    Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow,
-    attachment_markdown, count_lines, draft_title,
+    Provider, ProviderKind, PullCommit, PullCommits, PullRequest, Release, ReleaseAsset,
+    ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result,
+    ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict,
+    Workflow, attachment_markdown, count_lines, draft_title,
     github::next_link,
     path_on_host, percent_encode,
     types::{image_bytes, image_request},
@@ -143,8 +143,18 @@ impl<C: HttpClient> Gitea<C> {
         token: &str,
         first: String,
     ) -> Result<Vec<T>> {
+        Ok(self.newest_pages_and_more(token, first).await?.0)
+    }
+
+    /// [`Self::newest_pages`], and whether the list holds more than was
+    /// read of it.
+    async fn newest_pages_and_more<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        first: String,
+    ) -> Result<(Vec<T>, bool)> {
         let prefix = format!("{}/", self.api);
-        let pages = crate::http::newest_pages(first, &prefix, MAX_PAGES, |url| {
+        let (pages, more) = crate::http::newest_pages_and_more(first, &prefix, MAX_PAGES, |url| {
             self.send(Request::get(url), Some(token))
         })
         .await?;
@@ -156,7 +166,7 @@ impl<C: HttpClient> Gitea<C> {
                     .unwrap_or_default(),
             );
         }
-        Ok(items)
+        Ok((items, more))
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, token: &str, url: String) -> Result<T> {
@@ -1309,19 +1319,23 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
-    fn pull_commits<'a>(
+    fn pull_commit_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+    ) -> BoxFuture<'a, Result<PullCommits>> {
         Box::pin(async move {
             let url = format!(
                 "{}/pulls/{number}/commits?limit={PER_PAGE}",
                 self.repo_url(full_name)?
             );
-            let commits: Vec<HostCommit> = self.newest_pages(token, url).await?;
-            Ok(commits.into_iter().map(HostCommit::into_commit).collect())
+            let (commits, more): (Vec<HostCommit>, bool) =
+                self.newest_pages_and_more(token, url).await?;
+            Ok(PullCommits {
+                commits: commits.into_iter().map(HostCommit::into_commit).collect(),
+                more,
+            })
         })
     }
 

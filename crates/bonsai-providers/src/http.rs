@@ -399,8 +399,23 @@ pub(crate) async fn newest_pages<F, Fut, E>(
     first: String,
     prefix: &str,
     max: usize,
-    mut get: F,
+    get: F,
 ) -> Result<Vec<Response>, E>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<Response, E>>,
+{
+    Ok(newest_pages_and_more(first, prefix, max, get).await?.0)
+}
+
+/// [`newest_pages`], and whether the list holds more than the pages
+/// read: it runs past `max` of them.
+pub(crate) async fn newest_pages_and_more<F, Fut, E>(
+    first: String,
+    prefix: &str,
+    max: usize,
+    mut get: F,
+) -> Result<(Vec<Response>, bool), E>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<Response, E>>,
@@ -420,7 +435,7 @@ where
         for page in (count + 2 - max.max(2))..=count {
             pages.push(get(with_page(&last, page)).await?);
         }
-        return Ok(pages);
+        return Ok((pages, true));
     }
     let mut next = link
         .as_deref()
@@ -428,7 +443,7 @@ where
         .filter(on_host);
     while let Some(url) = next.take() {
         if pages.len() >= max {
-            break;
+            return Ok((pages, true));
         }
         let response = get(url).await?;
         next = response
@@ -437,7 +452,7 @@ where
             .filter(on_host);
         pages.push(response);
     }
-    Ok(pages)
+    Ok((pages, false))
 }
 
 /// Percent-encodes a URL query value or path segment.

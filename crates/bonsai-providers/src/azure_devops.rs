@@ -27,9 +27,10 @@ use crate::{
     CheckState, CiArtifact, CiRun, Comment, Error, FileChange, HttpClient, InvolvedPull,
     Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, Label, LineComment, LineTarget,
     MergeOptions, NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page,
-    PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository,
-    RepositoryQuery, Request, Response, Result, RunInputs, StateFilter, TimelineEvent, Verdict,
-    Workflow, attachment_markdown, commit_title, path_on_host, percent_encode, remote_url,
+    PendingApproval, Person, Provider, ProviderKind, PullCommit, PullCommits, PullRequest,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, RunInputs, StateFilter,
+    TimelineEvent, Verdict, Workflow, attachment_markdown, commit_title, path_on_host,
+    percent_encode, remote_url,
     types::{image_bytes, image_request},
 };
 
@@ -1696,12 +1697,12 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
         })
     }
 
-    fn pull_commits<'a>(
+    fn pull_commit_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+    ) -> BoxFuture<'a, Result<PullCommits>> {
         Box::pin(async move {
             // 100 a page, the next one by the token the answer's header
             // gives: Azure DevOps lists the newest first, so a pull
@@ -1749,7 +1750,11 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 })
                 .collect();
             commits.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-            Ok(commits)
+            // A page still named after the last one read: there are more.
+            Ok(PullCommits {
+                commits,
+                more: url.is_some(),
+            })
         })
     }
 

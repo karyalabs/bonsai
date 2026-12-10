@@ -410,3 +410,48 @@ fn files_that_failed_are_read_again_with_the_list(cx: &mut TestAppContext) {
         assert!(matches!(view.files(1), Some(Files::Loaded(_))));
     });
 }
+
+/// A pull request with more commits than are read says so over the
+/// ones that show, as its files do. Before, the list was cut at a
+/// thousand without a word.
+#[gpui_kit::test]
+fn says_when_not_all_commits_are_shown(cx: &mut TestAppContext) {
+    let kind = ProviderKind::GitLab;
+    let fake = Fake::new(kind);
+    let commits = |range: std::ops::Range<usize>| {
+        let commits: Vec<String> = range
+            .map(|n| {
+                format!(
+                    r#"{{"id":"c{n}","title":"Commit {n}","message":"Commit {n}","author_name":"Grace","authored_date":"2026-11-10T09:00:00Z","web_url":null}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", commits.join(","))
+    };
+    fake.host.set("/merge_requests/1/commits", commits(0..3));
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    view.update(cx, |view, cx| view.show_section(DetailSection::Commits, cx));
+    settle(cx);
+    assert_no_error(&view, cx);
+    assert!(!view.read_with(cx, |view, _| view.has_more_commits(1)));
+    assert!(cx.debug_bounds("hosted.commits.more").is_none());
+
+    // Every page says another follows it: ten are read.
+    fake.host.set("/merge_requests/1/commits", commits(0..100));
+    fake.host.link(
+        "/merge_requests/1/commits",
+        format!(
+            r#"<{}/merge_requests/1/commits?page=2&per_page=100>; rel="next""#,
+            api(kind)
+        ),
+    );
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    let shown = view.read_with(cx, |view, _| match view.commits(1) {
+        Some(crate::hosted::Commits::Loaded(commits)) => commits.len(),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(shown, 1000);
+    assert!(view.read_with(cx, |view, _| view.has_more_commits(1)));
+    assert!(cx.debug_bounds("hosted.commits.more").is_some());
+}
