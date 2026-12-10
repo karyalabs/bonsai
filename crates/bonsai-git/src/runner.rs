@@ -600,6 +600,20 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+/// Puts an interactive shell (`-i`) in its own process group, so cancelling
+/// stops what it started too, unless Bonsai has a terminal: a shell in a
+/// background group of a terminal stops itself as soon as it starts.
+pub fn shell_process_group(process: &mut std::process::Command) {
+    static HAS_TERMINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let has_terminal = *HAS_TERMINAL.get_or_init(|| std::fs::File::open("/dev/tty").is_ok());
+    #[cfg(unix)]
+    if !has_terminal {
+        std::os::unix::process::CommandExt::process_group(process, 0);
+    }
+    #[cfg(not(unix))]
+    let _ = (process, has_terminal);
+}
+
 /// Kills the process group `id` leads, when there is one.
 pub fn kill_group(id: u32) {
     #[cfg(unix)]

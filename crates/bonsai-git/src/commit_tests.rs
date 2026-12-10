@@ -661,8 +661,7 @@ fn run_test(
         process.env_remove(name);
     }
     // Its own process group, so a cancel stops what it started too.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut process, 0);
+    crate::runner::shell_process_group(&mut process);
     let started = Instant::now();
     let mut child = process.spawn().map_err(Error::Spawn)?;
     let mut shown = Instant::now();

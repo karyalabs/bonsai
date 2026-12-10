@@ -616,10 +616,19 @@ fn parse_push_default(bytes: &[u8]) -> Option<String> {
 fn git_commands(git: &crate::Git) -> &'static std::collections::HashSet<String> {
     static COMMANDS: std::sync::OnceLock<std::collections::HashSet<String>> =
         std::sync::OnceLock::new();
-    COMMANDS.get_or_init(|| {
-        git.run(&git.command(["--list-cmds=builtins,main,others"]))
-            .map_or_default(|output| output.stdout_lossy().lines().map(str::to_owned).collect())
-    })
+    if let Some(commands) = COMMANDS.get() {
+        return commands;
+    }
+    let commands: std::collections::HashSet<String> = git
+        .run(&git.command(["--list-cmds=builtins,main,others"]))
+        .map_or_default(|output| output.stdout_lossy().lines().map(str::to_owned).collect());
+    if commands.is_empty() {
+        // Ask again next time rather than keep a failure.
+        static NONE: std::sync::OnceLock<std::collections::HashSet<String>> =
+            std::sync::OnceLock::new();
+        return NONE.get_or_init(std::collections::HashSet::new);
+    }
+    COMMANDS.get_or_init(|| commands)
 }
 
 /// Git aliases from `git config -z --get-regexp` output, leaving out names

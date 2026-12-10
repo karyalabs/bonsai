@@ -212,7 +212,7 @@ impl Render for RunAliasDialog {
             let lines: Vec<&str> = captured.output.lines().collect();
             let cut = captured.truncated || lines.len() > SHOWN_LINES;
             let lines = &lines[lines.len().saturating_sub(SHOWN_LINES)..];
-            if captured.output.trim().is_empty() {
+            if captured.output.trim().is_empty() && !captured.truncated {
                 div()
                     .text_sm()
                     .text_color(c.muted_foreground)

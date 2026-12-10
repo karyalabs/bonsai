@@ -199,8 +199,7 @@ pub fn capture(
         process.env(key, value);
     }
     // Its own process group, so a cancel stops what it started too.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut process, 0);
+    bonsai_git::shell_process_group(&mut process);
     let status = process.spawn().and_then(|mut child| {
         loop {
             if cancel.is_some_and(bonsai_git::CancelToken::is_cancelled) {
@@ -257,8 +256,11 @@ fn read_tail(path: &Path, limit: u64) -> (String, bool) {
     if start == 0 {
         return (text.into_owned(), false);
     }
-    // The first line was cut, maybe mid-character.
-    let rest = text.split_once('\n').map_or("", |(_, rest)| rest);
+    // The first line was cut, maybe mid-character; one long line keeps
+    // what's left of it.
+    let rest = text
+        .split_once('\n')
+        .map_or_else(|| text.trim_start_matches('\u{fffd}'), |(_, rest)| rest);
     (rest.to_owned(), true)
 }
 
