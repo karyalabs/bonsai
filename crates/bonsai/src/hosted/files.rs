@@ -136,13 +136,16 @@ impl HostedView {
             self.files.insert(number, Files::Loading);
         }
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = provider
-                .changed_files(&api, &target.full_name, number)
-                .await;
-            // Hashing a large pull request's diffs takes milliseconds, so
-            // off the main thread.
+            // All of the read is off the main thread, which this is
+            // polled on: what a host answers is read there, and Azure
+            // DevOps's hunks are made from each file's two blobs, a diff
+            // of up to a megabyte a side. Hashing a large pull request's
+            // diffs takes milliseconds too.
             let (result, facts) = cx
                 .background_spawn(async move {
+                    let result = provider
+                        .changed_files(&api, &target.full_name, number)
+                        .await;
                     let facts = result.as_ref().map_or_default(|files| {
                         files.iter().map(FileFacts::new).collect::<Vec<_>>()
                     });

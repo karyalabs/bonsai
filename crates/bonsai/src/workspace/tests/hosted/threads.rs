@@ -178,6 +178,45 @@ fn writes(sent: &[String]) -> usize {
     sent.iter().filter(|s| s.starts_with("POST ")).count()
 }
 
+/// A pull request's files are read off the main thread, where what the
+/// host answers is made into what shows: on Azure DevOps each file's
+/// hunks are a diff of its two blobs, up to a megabyte a side. Before,
+/// the read was polled on the main thread, and the window stood still
+/// for as long as the diffs took.
+fn reads_the_files_off_the_main_thread(cx: &mut TestAppContext, kind: ProviderKind) {
+    let fake = Fake::new(kind);
+    let executor = cx.executor();
+    fake.host
+        .tell_main_thread(move || executor.is_main_thread());
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    fake.host.take();
+    view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
+    settle(cx);
+    assert_no_error(&view, cx);
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.files(1).cloned()),
+        Some(Files::Loaded(_))
+    ));
+    // What lists the files on each host, and on Azure DevOps the blobs
+    // their lines are made from.
+    let lists = match kind {
+        ProviderKind::GitHub | ProviderKind::Gitea => "/pulls/1/files",
+        ProviderKind::GitLab => "/merge_requests/1/diffs",
+        ProviderKind::Bitbucket => "/pullrequests/1/diff",
+        ProviderKind::AzureDevOps => "/changes?",
+    };
+    let asked = fake.host.take();
+    let files: Vec<_> = asked
+        .iter()
+        .filter(|seen| seen.url().contains(lists) || seen.url().contains("/blobs/"))
+        .collect();
+    assert!(!files.is_empty(), "{kind:?}: {asked:?}");
+    for seen in files {
+        assert!(!seen.on_main(), "{kind:?}: {seen:?}");
+    }
+}
+on_each_host!(reads_the_files_off_the_main_thread);
+
 fn reads_the_threads_on_a_diff(cx: &mut TestAppContext, kind: ProviderKind) {
     let fake = Fake::new(kind);
     let mut ids = (0, 0);
