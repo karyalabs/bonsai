@@ -63,11 +63,16 @@ pub struct GitSettingsSheet {
     error: Option<SharedString>,
     search: Entity<InputState>,
     filter: ScopeFilter,
-    /// The entry being changed, and its new value.
-    editing: Option<usize>,
+    /// The line being changed (kept by content: the list is read again
+    /// after every change), and its new value.
+    editing: Option<ConfigEntry>,
     edit_value: Entity<InputState>,
-    /// The entry whose Remove was pressed once.
-    confirm_remove: Option<usize>,
+    /// The line whose Remove was pressed once.
+    confirm_remove: Option<ConfigEntry>,
+    /// A change is being written; actions wait for it.
+    busy: bool,
+    /// Counts reads, so an older one landing late is dropped.
+    generation: u64,
     new_key: Entity<InputState>,
     new_value: Entity<InputState>,
     new_scope: NewSettingScope,
@@ -92,21 +97,29 @@ impl GitSettingsSheet {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&edit_value, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.save_edit(cx);
-                }
-            }),
+            cx.subscribe_in(
+                &edit_value,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.save_edit(window, cx);
+                    }
+                },
+            ),
             cx.subscribe(&new_key, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&new_value, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.add(cx);
-                }
-            }),
+            cx.subscribe_in(
+                &new_value,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.add(window, cx);
+                    }
+                },
+            ),
         ];
         let mut sheet = Self {
             model,
@@ -118,6 +131,8 @@ impl GitSettingsSheet {
             editing: None,
             edit_value,
             confirm_remove: None,
+            busy: false,
+            generation: 0,
             new_key,
             new_value,
             new_scope: NewSettingScope::Local,
@@ -132,14 +147,36 @@ impl GitSettingsSheet {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
         let repository = self.repository(cx);
         let read = cx.background_spawn(async move { repository.config_entries() });
         cx.spawn(async move |this, cx| {
             let entries = read.await;
             let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
                 this.loading = false;
                 match entries {
-                    Ok(entries) => this.entries = entries,
+                    Ok(entries) => {
+                        this.entries = entries;
+                        // A line that's gone can't be edited or removed.
+                        if this
+                            .editing
+                            .as_ref()
+                            .is_some_and(|e| !this.entries.contains(e))
+                        {
+                            this.editing = None;
+                        }
+                        if this
+                            .confirm_remove
+                            .as_ref()
+                            .is_some_and(|e| !this.entries.contains(e))
+                        {
+                            this.confirm_remove = None;
+                        }
+                    }
                     Err(error) => this.error = Some(error.to_string().into()),
                 }
                 cx.notify();
@@ -152,18 +189,28 @@ impl GitSettingsSheet {
     fn change(
         &mut self,
         change: impl FnOnce(&Repository) -> bonsai_git::Result<()> + Send + 'static,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
         let repository = self.repository(cx);
         let task = cx.background_spawn(async move { change(&repository) });
         self.error = None;
-        cx.spawn(async move |this, cx| {
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
                 match result {
                     Ok(()) => {
                         this.editing = None;
                         this.confirm_remove = None;
+                        for input in [&this.new_key, &this.new_value] {
+                            input.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
                     }
                     Err(error) => this.error = Some(error.to_string().into()),
                 }
@@ -208,40 +255,47 @@ impl GitSettingsSheet {
     }
 
     pub fn start_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.entries.get(index) else {
+        let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
         let value = entry.value.clone().unwrap_or_else(|| "true".to_owned());
-        self.edit_value
-            .update(cx, |input, cx| input.set_value(value, window, cx));
-        self.editing = Some(index);
+        self.edit_value.update(cx, |input, cx| {
+            input.set_value(value, window, cx);
+            input.focus(window, cx);
+        });
+        self.editing = Some(entry);
         self.confirm_remove = None;
         self.error = None;
         cx.notify();
     }
 
-    pub fn save_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.editing.and_then(|i| self.entries.get(i)).cloned() else {
+    pub fn save_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.editing.clone() else {
             return;
         };
         let value = self.edit_value.read(cx).value().to_string();
         self.change(
             move |repository| repository.change_config_entry(&entry, &value),
+            window,
             cx,
         );
     }
 
-    pub fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.confirm_remove != Some(index) {
-            self.confirm_remove = Some(index);
+    pub fn remove(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.entries.get(index).cloned() else {
+            return;
+        };
+        if self.confirm_remove.as_ref() != Some(&entry) {
+            self.confirm_remove = Some(entry);
             self.editing = None;
             cx.notify();
             return;
         }
-        let Some(entry) = self.entries.get(index).cloned() else {
-            return;
-        };
-        self.change(move |repository| repository.remove_config_entry(&entry), cx);
+        self.change(
+            move |repository| repository.remove_config_entry(&entry),
+            window,
+            cx,
+        );
     }
 
     pub fn set_new_scope(&mut self, scope: NewSettingScope, cx: &mut Context<Self>) {
@@ -249,7 +303,7 @@ impl GitSettingsSheet {
         cx.notify();
     }
 
-    pub fn add(&mut self, cx: &mut Context<Self>) {
+    pub fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.new_key.read(cx).value().trim().to_string();
         if key.is_empty() {
             return;
@@ -258,6 +312,7 @@ impl GitSettingsSheet {
         let scope = self.new_scope;
         self.change(
             move |repository| repository.add_config_entry(scope, &key, &value),
+            window,
             cx,
         );
     }
@@ -283,6 +338,13 @@ impl GitSettingsSheet {
         if entry.runs_program() {
             notes.push((LucideIcon::SquareTerminal, "Runs a program", c.warning));
         }
+        if entry.includes_file() {
+            notes.push((
+                LucideIcon::FileInput,
+                "Reads more settings from this file",
+                c.muted_foreground,
+            ));
+        }
         if entry.set_again {
             notes.push((
                 LucideIcon::Layers,
@@ -290,7 +352,7 @@ impl GitSettingsSheet {
                 c.muted_foreground,
             ));
         }
-        let editing = self.editing == Some(index);
+        let editing = self.editing.as_ref() == Some(entry);
         let row = div()
             .flex()
             .flex_col()
@@ -314,7 +376,7 @@ impl GitSettingsSheet {
                                     .text_sm()
                                     .font_family(theme.fonts.mono.clone())
                                     .truncate()
-                                    .child(entry.key.clone()),
+                                    .child(entry.shown_key()),
                             )
                             .when(!editing, |this| {
                                 this.child(
@@ -328,12 +390,13 @@ impl GitSettingsSheet {
                             }),
                     )
                     .when(editable && !editing, |this| {
-                        let confirming = self.confirm_remove == Some(index);
+                        let confirming = self.confirm_remove.as_ref() == Some(entry);
                         this.child(
                             Button::new(("git-settings.edit", index))
                                 .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::Sm)
                                 .label("Edit")
+                                .disabled(self.busy)
                                 .on_click(cx.listener(move |sheet, _, window, cx| {
                                     sheet.start_edit(index, window, cx);
                                 })),
@@ -347,9 +410,10 @@ impl GitSettingsSheet {
                                 })
                                 .size(ButtonSize::Sm)
                                 .label(if confirming { "Remove Line" } else { "Remove" })
-                                .on_click(
-                                    cx.listener(move |sheet, _, _, cx| sheet.remove(index, cx)),
-                                ),
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |sheet, _, window, cx| {
+                                    sheet.remove(index, window, cx);
+                                })),
                         )
                     }),
             )
@@ -378,7 +442,10 @@ impl GitSettingsSheet {
                             Button::new("git-settings.edit.save")
                                 .size(ButtonSize::Sm)
                                 .label("Save")
-                                .on_click(cx.listener(|sheet, _, _, cx| sheet.save_edit(cx))),
+                                .disabled(self.busy)
+                                .on_click(
+                                    cx.listener(|sheet, _, window, cx| sheet.save_edit(window, cx)),
+                                ),
                         ),
                 )
             });
@@ -484,50 +551,51 @@ impl GitSettingsSheet {
             Self::set_new_scope,
         );
         let warning = self.new_runs_program(cx);
-        let row =
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .px(px(14.))
-                .py(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .w(px(180.))
-                                .child(Input::new(&self.new_key).aria_label("Setting")),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&self.new_value).aria_label("Value")),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(scope)
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("git-settings.add")
-                                .size(ButtonSize::Sm)
-                                .variant(ButtonVariant::Outline)
-                                .label("Add Setting")
-                                .disabled(self.new_key.read(cx).value().trim().is_empty())
-                                .on_click(cx.listener(|sheet, _, _, cx| sheet.add(cx))),
-                        ),
-                )
-                .when(warning, |this| {
-                    this.child(div().text_xs().text_color(theme.colors.warning).child(
+        let row = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .child(Input::new(&self.new_key).aria_label("Setting")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.new_value).aria_label("Value")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(scope)
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("git-settings.add")
+                            .size(ButtonSize::Sm)
+                            .variant(ButtonVariant::Outline)
+                            .label("Add Setting")
+                            .disabled(self.busy || self.new_key.read(cx).value().trim().is_empty())
+                            .on_click(cx.listener(|sheet, _, window, cx| sheet.add(window, cx))),
+                    ),
+            )
+            .when(warning, |this| {
+                this.child(
+                    div().text_xs().text_color(theme.colors.warning).child(
                         "Git will run this value as a program. Add it only if you trust it.",
-                    ))
-                });
+                    ),
+                )
+            });
         SettingsSheet::section("Add a setting", LucideIcon::Plus, vec![row], theme)
     }
 }
@@ -698,7 +766,7 @@ mod tests {
         sheet.update_in(cx, |sheet, window, cx| sheet.start_edit(index, window, cx));
         let input = sheet.read_with(cx, |sheet, _| sheet.edit_value.clone());
         input.update_in(cx, |input, window, cx| input.set_value("Ada", window, cx));
-        sheet.update(cx, GitSettingsSheet::save_edit);
+        sheet.update_in(cx, GitSettingsSheet::save_edit);
         cx.run_until_parked();
         assert_eq!(
             repository.repo_settings().unwrap().name.local.as_deref(),
@@ -713,12 +781,12 @@ mod tests {
                 .unwrap()
         });
         // The first press asks; the second removes.
-        sheet.update(cx, |sheet, cx| sheet.remove(alias, cx));
+        sheet.update_in(cx, |sheet, window, cx| sheet.remove(alias, window, cx));
         cx.run_until_parked();
         assert!(sheet.read_with(cx, |sheet, _| {
             sheet.entries().iter().any(|e| e.key == "alias.up")
         }));
-        sheet.update(cx, |sheet, cx| sheet.remove(alias, cx));
+        sheet.update_in(cx, |sheet, window, cx| sheet.remove(alias, window, cx));
         cx.run_until_parked();
         assert!(!sheet.read_with(cx, |sheet, _| {
             sheet.entries().iter().any(|e| e.key == "alias.up")
@@ -731,7 +799,7 @@ mod tests {
             input.set_value("pull.rebase", window, cx);
         });
         value.update_in(cx, |input, window, cx| input.set_value("true", window, cx));
-        sheet.update(cx, GitSettingsSheet::add);
+        sheet.update_in(cx, GitSettingsSheet::add);
         cx.run_until_parked();
         assert!(sheet.read_with(cx, |sheet, _| {
             sheet

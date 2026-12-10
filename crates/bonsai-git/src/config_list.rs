@@ -63,10 +63,28 @@ impl ConfigEntry {
                 None => "***".to_owned(),
             };
         }
-        if name.contains("password") || name.contains("token") || name.contains("secret") {
+        if ["pass", "token", "secret", "apikey", "privatekey"]
+            .iter()
+            .any(|word| name.contains(word))
+        {
             return "***".to_owned();
         }
         crate::redact::redact(value)
+    }
+
+    /// The key as shown: a URL in a subsection (such as
+    /// `url.<base>.insteadOf`) can carry credentials.
+    #[must_use]
+    pub fn shown_key(&self) -> String {
+        crate::redact::redact(&self.key)
+    }
+
+    /// Whether this line pulls in another settings file.
+    #[must_use]
+    pub fn includes_file(&self) -> bool {
+        let key = self.key.as_str();
+        (key.starts_with("include.") || key.starts_with("includeif."))
+            && key.rsplit('.').next() == Some("path")
     }
 
     /// Whether Git runs this setting's value as a program or shell command.
@@ -76,43 +94,71 @@ impl ConfigEntry {
         let (section, rest) = key.split_once('.').unwrap_or((key, ""));
         let name = rest.rsplit('.').next().unwrap_or(rest);
         let value = self.value.as_deref().unwrap_or("");
+        let boolean = matches!(
+            value.to_ascii_lowercase().as_str(),
+            "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
+        );
         match section {
             "alias" => value.trim_start().starts_with('!'),
             "core" => {
                 matches!(
                     name,
-                    "sshcommand" | "pager" | "editor" | "askpass" | "hookspath"
-                ) || (name == "fsmonitor"
-                    && !matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
-                    ))
+                    "sshcommand"
+                        | "pager"
+                        | "editor"
+                        | "askpass"
+                        | "hookspath"
+                        | "gitproxy"
+                        | "alternaterefscommand"
+                ) || (name == "fsmonitor" && !boolean)
             }
             "credential" => name == "helper",
-            "diff" => matches!(name, "textconv" | "command"),
-            "difftool" | "mergetool" => matches!(name, "cmd" | "path"),
+            "diff" => matches!(name, "textconv" | "command" | "external"),
+            "difftool" | "mergetool" | "man" | "guitool" => matches!(name, "cmd" | "path"),
             "filter" => matches!(name, "clean" | "smudge" | "process"),
             "merge" => name == "driver",
-            "gpg" => name == "program",
+            "gpg" => matches!(name, "program" | "defaultkeycommand"),
             "sequence" => name == "editor",
-            "pager" | "browser" => true,
+            "pager" => !boolean,
+            "browser" | "instaweb" => matches!(name, "cmd" | "path" | "httpd" | "browser"),
             "uploadpack" => name == "packobjectshook",
-            "web" => name == "browser",
+            "interactive" => name == "difffilter",
+            "remote" => matches!(name, "uploadpack" | "receivepack" | "vcs"),
+            "sendemail" => matches!(
+                name,
+                "sendmailcmd" | "tocmd" | "cccmd" | "headercmd" | "smtpserver"
+            ),
+            "imap" => name == "tunnel",
+            "trailer" | "tar" => matches!(name, "command" | "cmd"),
+            "submodule" => name == "update" && value.trim_start().starts_with('!'),
+            "protocol" => key == "protocol.ext.allow" && value != "never",
             _ => false,
         }
     }
 
-    /// Whether Bonsai can change or remove this line: it's in a file, and
-    /// a bare `name` line is the only line for its key there.
+    /// Whether Bonsai can change or remove this line. It must be in a file,
+    /// on one line, and pick out just itself: Git edits every line of a
+    /// key with the same value at once, and can't match a bare `name` line
+    /// by value (`--fixed-value` crashes near one in git 2.43), so a bare
+    /// line must be its key's only one in the file.
     #[must_use]
     pub fn editable(&self, all: &[ConfigEntry]) -> bool {
-        self.file.is_some()
-            && (self.value.is_some()
-                || all
-                    .iter()
-                    .filter(|other| other.file == self.file && other.key == self.key)
-                    .count()
-                    == 1)
+        if self.file.is_none() || self.value.as_deref().is_some_and(|v| v.contains('\n')) {
+            return false;
+        }
+        let same_key: Vec<_> = all
+            .iter()
+            .filter(|other| other.file == self.file && other.key == self.key)
+            .collect();
+        if same_key.len() == 1 {
+            return true;
+        }
+        same_key.iter().all(|other| other.value.is_some())
+            && same_key
+                .iter()
+                .filter(|other| other.value == self.value)
+                .count()
+                == 1
     }
 }
 
@@ -164,6 +210,24 @@ fn parse_entries(output: &[u8], root: &std::path::Path) -> Vec<ConfigEntry> {
     entries
 }
 
+fn not_editable(entry: &ConfigEntry, file: &std::path::Path) -> Error {
+    Error::Refused(format!(
+        "Bonsai can't change just this line of {}: edit {} in a text editor.",
+        entry.shown_key(),
+        file.display()
+    ))
+}
+
+/// Why a `git config` write failed, from its output.
+fn failure(output: &crate::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if stderr.is_empty() {
+        "Git stopped unexpectedly.".to_owned()
+    } else {
+        stderr
+    }
+}
+
 /// Checks a key the way Git will want it: `section[.subsection].name`.
 fn check_key(key: &str) -> Result<()> {
     let refuse = |why: &str| {
@@ -175,7 +239,7 @@ fn check_key(key: &str) -> Result<()> {
         return refuse("it needs a section, a dot and a name, like core.editor");
     };
     let name = rest.rsplit('.').next().unwrap_or(rest);
-    if section.is_empty()
+    if !section.starts_with(|c: char| c.is_ascii_alphanumeric())
         || !section
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -201,23 +265,24 @@ impl Repository {
         let git = self.git();
         let output = git.run(
             &git.command(["config", "--list", "--show-origin", "--show-scope", "-z"])
-                .cwd(self.root()),
+                .cwd(self.root())
+                .private(),
         )?;
         Ok(parse_entries(&output.stdout, self.root()))
     }
 
     /// The line `entry` stands for, if it's still there.
-    fn still_there(&self, entry: &ConfigEntry) -> Result<()> {
+    fn still_there(&self, entry: &ConfigEntry) -> Result<Vec<ConfigEntry>> {
         let now = self.config_entries()?;
         if now
             .iter()
             .any(|e| e.file == entry.file && e.key == entry.key && e.value == entry.value)
         {
-            Ok(())
+            Ok(now)
         } else {
             Err(Error::Refused(format!(
                 "{} changed since Bonsai read it. Look again and retry.",
-                entry.key
+                entry.shown_key()
             )))
         }
     }
@@ -227,14 +292,14 @@ impl Repository {
         let mut all = vec!["config".to_owned(), "--file".to_owned()];
         all.push(file.to_string_lossy().into_owned());
         all.extend(args.iter().map(|s| (*s).to_owned()));
-        let output = git.run_unchecked(&git.command(all).cwd(self.root()))?;
+        let output = git.run_unchecked(&git.command(all).cwd(self.root()).private())?;
         if output.status.success() {
             Ok(())
         } else {
             Err(Error::Refused(format!(
                 "Git couldn't change {}: {}",
                 file.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
+                failure(&output)
             )))
         }
     }
@@ -249,23 +314,17 @@ impl Repository {
         if value.contains('\n') {
             return Err(Error::Refused("A setting's value can't span lines.".into()));
         }
-        self.still_there(entry)?;
+        let all = self.still_there(entry)?;
+        if !entry.editable(&all) {
+            return Err(not_editable(entry, file));
+        }
         match &entry.value {
             // `--fixed-value` replaces only lines with exactly this value.
             Some(old) => self.config_file_git(
                 file,
                 &["--fixed-value", "--replace-all", &entry.key, value, old],
             ),
-            // A bare `name` line has no value to match (and `--fixed-value`
-            // crashes on one in git 2.43), so it must be the key's only line.
-            None if entry.editable(&self.config_entries()?) => {
-                self.config_file_git(file, &["--replace-all", &entry.key, value])
-            }
-            None => Err(Error::Refused(format!(
-                "{} is set more than once in {}; change it there.",
-                entry.key,
-                file.display()
-            ))),
+            None => self.config_file_git(file, &["--replace-all", &entry.key, value]),
         }
     }
 
@@ -275,19 +334,15 @@ impl Repository {
             .file
             .as_deref()
             .ok_or_else(|| Error::Refused("This setting isn't kept in a file.".into()))?;
-        self.still_there(entry)?;
+        let all = self.still_there(entry)?;
+        if !entry.editable(&all) {
+            return Err(not_editable(entry, file));
+        }
         match &entry.value {
             Some(old) => {
                 self.config_file_git(file, &["--fixed-value", "--unset-all", &entry.key, old])
             }
-            None if entry.editable(&self.config_entries()?) => {
-                self.config_file_git(file, &["--unset-all", &entry.key])
-            }
-            None => Err(Error::Refused(format!(
-                "{} is set more than once in {}; change it there.",
-                entry.key,
-                file.display()
-            ))),
+            None => self.config_file_git(file, &["--unset-all", &entry.key]),
         }
     }
 
@@ -306,14 +361,16 @@ impl Repository {
         };
         let output = git.run_unchecked(
             &git.command(["config", scope, "--add", key, value])
-                .cwd(self.root()),
+                .cwd(self.root())
+                .private(),
         )?;
         if output.status.success() {
             Ok(())
         } else {
             Err(Error::Refused(format!(
-                "Git couldn't add {key}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                "Git couldn't add {}: {}",
+                crate::redact::redact(key),
+                failure(&output)
             )))
         }
     }
@@ -372,6 +429,38 @@ command\0command line:\0core.pager\ncat\0";
         assert!(entry("core.fsmonitor", "/usr/bin/watch").runs_program());
         assert!(entry("filter.lfs.smudge", "git-lfs smudge").runs_program());
         assert!(!entry("user.name", "Ada").runs_program());
+        assert!(!entry("pager.log", "false").runs_program());
+        assert!(entry("pager.log", "less -S").runs_program());
+        assert_eq!(entry("sendemail.smtppass", "x").shown_value(), "***");
+        assert_eq!(
+            entry("url.https://me:tok@x.com/.insteadof", "gh:").shown_key(),
+            "url.https://***@x.com/.insteadof"
+        );
+    }
+
+    #[test]
+    fn edits_only_lines_git_can_pick_out() {
+        let line = |key: &str, value: Option<&str>| ConfigEntry {
+            scope: ConfigScope::Local,
+            file: Some("/r/.git/config".into()),
+            key: key.into(),
+            value: value.map(Into::into),
+            set_again: false,
+        };
+        let all = vec![
+            line("d.k", None),
+            line("d.k", Some("1")),
+            line("e.v", Some("1")),
+            line("e.v", Some("1")),
+            line("f.x", Some("1")),
+            line("f.x", Some("2")),
+            line("g.m", Some("a\nb")),
+        ];
+        assert!(!all[0].editable(&all), "bare line beside another");
+        assert!(!all[1].editable(&all), "--fixed-value near a bare line");
+        assert!(!all[2].editable(&all), "identical lines change together");
+        assert!(all[4].editable(&all));
+        assert!(!all[6].editable(&all), "multi-line value");
     }
 
     #[test]
@@ -381,5 +470,6 @@ command\0command line:\0core.pager\ncat\0";
         assert!(check_key("editor").is_err());
         assert!(check_key("core.1x").is_err());
         assert!(check_key("co re.x").is_err());
+        assert!(check_key("-x.y").is_err());
     }
 }

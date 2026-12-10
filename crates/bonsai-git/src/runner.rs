@@ -276,6 +276,7 @@ impl Git {
             cancel: None,
             timeout: None,
             on_stderr: None,
+            private: false,
         }
     }
 
@@ -342,18 +343,39 @@ impl Git {
         let stderr = stderr_reader.join().unwrap_or_default();
 
         let record = CommandRecord {
-            args: command
-                .args
-                .iter()
-                .map(|arg| redact(&arg.to_string_lossy()))
-                .collect(),
+            args: if command.private {
+                let mut subcommand = false;
+                command
+                    .args
+                    .iter()
+                    .map(|arg| {
+                        let arg = arg.to_string_lossy();
+                        if arg.starts_with('-') || !subcommand {
+                            subcommand |= !arg.starts_with('-');
+                            redact(&arg)
+                        } else {
+                            "***".to_owned()
+                        }
+                    })
+                    .collect()
+            } else {
+                command
+                    .args
+                    .iter()
+                    .map(|arg| redact(&arg.to_string_lossy()))
+                    .collect()
+            },
             cwd: command.cwd.clone(),
             started_at,
             duration: started.elapsed(),
             exit_code: if cancelled { None } else { status.code() },
-            stdout: redact(&String::from_utf8_lossy(
-                &stdout[..stdout.len().min(RECORDED_STDOUT_LIMIT)],
-            )),
+            stdout: if command.private {
+                String::new()
+            } else {
+                redact(&String::from_utf8_lossy(
+                    &stdout[..stdout.len().min(RECORDED_STDOUT_LIMIT)],
+                ))
+            },
             stderr: redact(&String::from_utf8_lossy(&stderr)),
             cancelled,
         };
@@ -618,6 +640,8 @@ pub struct GitCommand {
     cancel: Option<CancelToken>,
     timeout: Option<Duration>,
     on_stderr: Option<LineSink>,
+    /// Keeps values and output out of the activity log.
+    private: bool,
 }
 
 impl GitCommand {
@@ -658,6 +682,15 @@ impl GitCommand {
     #[must_use]
     pub fn on_stderr(mut self, sink: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.on_stderr = Some(LineSink(Arc::new(sink)));
+        self
+    }
+
+    /// Records only the command's options and subcommand in the activity
+    /// log: its other arguments and its output may hold secrets, such as
+    /// settings read or written by `git config`.
+    #[must_use]
+    pub fn private(mut self) -> Self {
+        self.private = true;
         self
     }
 }
