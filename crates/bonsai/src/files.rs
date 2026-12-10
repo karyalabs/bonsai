@@ -2,12 +2,13 @@
 //! actions on a file (Blame, its History, Purge from History, Reveal).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
-use bonsai_git::{FileVersion, GrepQuery, GrepResults, Oid};
+use bonsai_git::{FileVersion, GrepQuery, GrepResults, LastChange, Oid};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::component::{ActiveTheme as _, Rope, highlighter::SyntaxHighlighter};
 use gpui_kit::{
@@ -19,7 +20,8 @@ use gpui_kit::{
 };
 
 use crate::{
-    blame_view::{BlameEvent, BlameView},
+    activity_panel::ago,
+    blame_view::{BlameEvent, BlameView, short_ago},
     file_icon::file_icon,
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
@@ -248,6 +250,12 @@ pub struct FilesView {
     tree_filter: Option<String>,
     /// A file to show once the list has loaded.
     pending_reveal: Option<PathBuf>,
+    /// The commit that last changed each file and folder, keyed as the
+    /// tree keys them, filled in as `git log` finds them.
+    last_changes: Arc<HashMap<String, Arc<LastChange>>>,
+    /// The commit `last_changes` is for, and the walk filling them in.
+    last_changes_at: Option<String>,
+    last_changes_cancel: Option<bonsai_git::CancelToken>,
     _events: Subscription,
 }
 
@@ -508,6 +516,9 @@ impl FilesView {
             tree_task: None,
             tree_filter: None,
             pending_reveal: None,
+            last_changes: Arc::default(),
+            last_changes_at: None,
+            last_changes_cancel: None,
             _events: events,
         }
     }
@@ -559,9 +570,10 @@ impl FilesView {
         let repository = self.model.read(cx).repository().clone();
         let rev = self.revision.as_ref().map(|r| r.spec.clone());
         let task = cx.background_spawn(async move {
+            let commit = repository.commit_of(rev.as_deref().unwrap_or("HEAD"));
             repository.files_at(rev.as_deref()).map(|paths| {
                 let collisions = bonsai_git::case_collisions(&paths);
-                (paths, collisions)
+                (paths, collisions, commit)
             })
         });
         cx.spawn(async move |this, cx| {
@@ -571,9 +583,10 @@ impl FilesView {
                     return;
                 }
                 match result {
-                    Ok((paths, collisions)) => {
+                    Ok((paths, collisions, commit)) => {
                         this.paths = Arc::new(paths);
                         this.collisions = collisions;
+                        this.load_last_changes(commit, cx);
                         this.status = ListStatus::Ready;
                         // A pending reveal waits for the tree.
                         this.sync(cx);
@@ -588,6 +601,57 @@ impl FilesView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Finds the commit that last changed each file and folder of
+    /// `commit`, unless they are already for it, showing them as found.
+    fn load_last_changes(&mut self, commit: Option<String>, cx: &mut Context<Self>) {
+        if commit == self.last_changes_at {
+            return;
+        }
+        if let Some(cancel) = self.last_changes_cancel.take() {
+            cancel.cancel();
+        }
+        self.last_changes = Arc::default();
+        self.last_changes_at.clone_from(&commit);
+        let Some(commit) = commit else {
+            return;
+        };
+        let cancel = bonsai_git::CancelToken::new();
+        self.last_changes_cancel = Some(cancel.clone());
+        let repository = self.model.read(cx).repository().clone();
+        let (sender, mut batches) = futures::channel::mpsc::unbounded();
+        cx.background_spawn({
+            let cancel = cancel.clone();
+            async move {
+                let _ = repository.last_changes(Some(&commit), &cancel, |batch| {
+                    let _ = sender.unbounded_send(batch);
+                });
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            while let Some(batch) = futures::StreamExt::next(&mut batches).await {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let updated = this.update(cx, |this, cx| {
+                    Arc::make_mut(&mut this.last_changes).extend(batch);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    cancel.cancel();
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The commit that last changed `path`, once found.
+    #[must_use]
+    pub fn last_change(&self, path: &Path) -> Option<&Arc<LastChange>> {
+        self.last_changes.get(path.to_string_lossy().as_ref())
     }
 
     /// Rebuilds the tree from the paths and the filter. With 100,000 paths
@@ -1517,6 +1581,7 @@ impl FilesView {
     fn render_tree(&self, theme: &UiTheme, cx: &mut Context<Self>) -> Tree {
         let row_theme = theme.clone();
         let view = cx.entity().downgrade();
+        let last_changes = self.last_changes.clone();
         Tree::new(
             "files.tree",
             "Files",
@@ -1529,18 +1594,32 @@ impl FilesView {
                 } else {
                     file_icon(Path::new(row.id.as_ref()))
                 };
+                let age = last_changes
+                    .get(row.id.as_ref())
+                    .map(|change| short_ago(&ago(epoch(change.time))));
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .min_w_0()
+                    .w_full()
                     .child(
                         lucide(icon)
                             .size(px(14.))
                             .flex_none()
                             .text_color(c.muted_foreground),
                     )
-                    .child(div().min_w_0().truncate().child(row.label.clone()))
+                    .child(div().flex_1().min_w_0().truncate().child(row.label.clone()))
+                    .when_some(age, |this, age| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .pr(px(8.))
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child(age),
+                        )
+                    })
                     .into_any_element()
             },
         )
@@ -1598,6 +1677,7 @@ impl FilesView {
                 .flex()
                 .flex_col()
                 .child(self.render_header(&path, &theme, cx))
+                .children(self.render_last_change(&path, &theme, cx))
                 .child(div().flex_1().min_h_0().child(blame.clone()))
                 .into_any_element();
         }
@@ -1668,8 +1748,69 @@ impl FilesView {
             .flex()
             .flex_col()
             .child(self.render_header(&path, &theme, cx))
+            .children(self.render_last_change(&path, &theme, cx))
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
+    }
+
+    /// The commit that last changed the file, under its header: clicking
+    /// it shows the commit in History.
+    fn render_last_change(
+        &self,
+        path: &Path,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let change = self.last_change(path)?.clone();
+        let c = &theme.colors;
+        let commit = change.commit.clone();
+        let when = ago(epoch(change.time));
+        Some(
+            div()
+                .id("files.last-change")
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(30.))
+                .px(px(12.))
+                .border_b_1()
+                .border_color(c.border)
+                .bg(c.muted.opacity(0.35))
+                .text_xs()
+                .cursor_pointer()
+                .hover(|this| this.bg(c.muted.opacity(0.6)))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(FilesEvent::ShowCommit(commit.clone()));
+                }))
+                .child(
+                    lucide(LucideIcon::GitCommitHorizontal)
+                        .size(px(13.))
+                        .flex_none()
+                        .text_color(c.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(c.foreground)
+                        .child(change.summary.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(c.muted_foreground)
+                        .child(format!("{} · {when}", change.author)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family("monospace")
+                        .text_color(c.muted_foreground)
+                        .child(change.commit.as_str().chars().take(7).collect::<String>()),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_header(
@@ -2189,6 +2330,11 @@ impl FilesView {
                 .into_any_element(),
         )
     }
+}
+
+/// Seconds since the Unix epoch as a time.
+fn epoch(seconds: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap_or_default())
 }
 
 #[cfg(test)]
