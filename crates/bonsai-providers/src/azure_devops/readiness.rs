@@ -38,7 +38,11 @@ impl<C: HttpClient> AzureDevOps<C> {
                 );
                 match self.get::<Evaluations>(token, url).await {
                     Ok(list) => list.into_vec(),
-                    Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
+                    // A project that won't list its policies (404, 403)
+                    // leaves what the pull request itself says. One that
+                    // couldn't be reached hasn't said there are none:
+                    // the read fails, to be made again.
+                    Err(error) if error.is_no_answer() => return Err(error),
                     Err(_) => Vec::new(),
                 }
             }

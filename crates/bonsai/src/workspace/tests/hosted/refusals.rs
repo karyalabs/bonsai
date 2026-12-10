@@ -2,6 +2,9 @@
 //! something the account may not do, such as merging into a branch it
 //! has no role for. Only the first is the sign-in's: Sign In Again is
 //! offered for it alone, and a refusal says what was refused.
+//!
+//! And its reads that fill in an answer (who approved, where a fork
+//! is): one that wasn't answered leaves what showed, to be asked again.
 
 use bonsai_providers::{ItemState, ProviderKind};
 use gpui_kit::TestAppContext;
@@ -99,4 +102,53 @@ fn a_list_gitlab_refuses_with_401_offers_sign_in_only_for_a_dead_token(cx: &mut 
         let error = view.error().expect("the list says why").to_string();
         assert!(error.contains("sign-in has expired"), "{error:?}");
     });
+}
+
+#[gpui_kit::test]
+fn a_fork_gitlab_didnt_answer_about_stays_a_fork(cx: &mut TestAppContext) {
+    let fake = Fake::new(KIND);
+    fake.change(|world| world.fork = Some(true));
+    let (_workspace, view, cx, _dir) = open_pulls(cx, KIND, &fake.host);
+    let fork = |cx: &mut gpui_kit::VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.merge_readiness(1)
+                .and_then(|readiness| readiness.fork.as_ref())
+                .map(|fork| fork.owner.clone())
+        })
+    };
+    assert_eq!(fork(cx), Some("grace".to_owned()));
+    // GitLab is down for the fork's project as the merge is asked about
+    // again: the branch is still Grace's fork's. Before, the read went
+    // through without the fork, and the branch read as one of the
+    // repository itself, to be checked out from the wrong remote.
+    fake.host.fail("/api/v4/projects/2", 1, 502, &[]);
+    fake.host.take();
+    view.update(cx, HostedView::reload);
+    // The merge is asked about a moment after the list.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    settle(cx);
+    let sent = asked(&fake.host.take(), api(KIND));
+    assert!(
+        sent.contains(&"GET https://gitlab.com/api/v4/projects/2".to_owned()),
+        "{sent:?}"
+    );
+    assert_eq!(fork(cx), Some("grace".to_owned()), "{sent:?}");
+    // And it is asked about again by itself.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(41));
+    settle(cx);
+    let sent = asked(&fake.host.take(), api(KIND));
+    assert!(
+        sent.contains(&"GET https://gitlab.com/api/v4/projects/2".to_owned()),
+        "{sent:?}"
+    );
+    assert_eq!(fork(cx), Some("grace".to_owned()));
+    // A fork that is gone since is said to be: the host answered.
+    fake.change(|world| world.fork_gone = true);
+    view.update(cx, HostedView::reload);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    settle(cx);
+    assert_eq!(fork(cx), None);
 }

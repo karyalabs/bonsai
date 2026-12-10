@@ -703,6 +703,14 @@ impl World {
                     "users?username=ada",
                     r#"[{"id":1,"username":"ada","name":"Ada"}]"#.to_owned(),
                 );
+                // Grace's fork, which the merge request names by its id,
+                // while there is one.
+                host.set(
+                    "/api/v4/projects/2",
+                    r#"{"id":2,"path":"engine","path_with_namespace":"grace/engine","namespace":{"id":5,"full_path":"grace"},"http_url_to_repo":"https://gitlab.com/grace/engine.git","ssh_url_to_repo":"git@gitlab.com:grace/engine.git","web_url":"https://gitlab.com/grace/engine"}"#
+                        .to_owned(),
+                );
+                host.set_missing("/api/v4/projects/2", self.fork.is_none() || self.fork_gone);
                 // Whose token it is: GitLab's 401s are told apart by it.
                 host.set(
                     "/api/v4/user",

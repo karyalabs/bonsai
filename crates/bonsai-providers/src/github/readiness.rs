@@ -41,13 +41,15 @@ impl<C: HttpClient> GitHub<C> {
         );
         let pull = repository.pull_request.ok_or(Error::NotFound)?;
         // Rulesets aren't in `refUpdateRule`; a host without them, or a
-        // token that can't read them, leaves the classic rules alone.
+        // token that can't read them, leaves the classic rules alone. A
+        // host that couldn't be reached hasn't said there are none: the
+        // read fails, to be made again.
         let rules = match self
             .branch_rules(token, full_name, &pull.base_ref_name)
             .await
         {
             Ok(rules) => rules,
-            Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
+            Err(error) if error.is_no_answer() => return Err(error),
             Err(_) => Vec::new(),
         };
         Ok(Some(readiness(pull, &rules, can_write)))

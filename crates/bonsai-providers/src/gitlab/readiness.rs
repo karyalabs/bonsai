@@ -21,8 +21,11 @@ impl<C: HttpClient> GitLab<C> {
     ) -> Result<Option<MergeReadiness>> {
         let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
         // Approvals and reviewers fill in who; a host that won't say
-        // still has the status. The approvals are asked with the merge
-        // request.
+        // (404, or 403 on a tier or for a role without them) still has
+        // the status. One that couldn't be reached hasn't said: the read
+        // fails, to be made again, rather than a merge request reading
+        // as one nobody approved or asked changes of. The approvals are
+        // asked with the merge request.
         let (response, approvals, project) = futures::join!(
             self.send(Request::get(url.clone()), Some(token)),
             self.send(Request::get(format!("{url}/approvals")), Some(token)),
@@ -47,7 +50,8 @@ impl<C: HttpClient> GitLab<C> {
         };
         let approvals = match approvals {
             Ok(response) => self.parse::<ApprovalState>(&response.body).ok(),
-            Err(_) => None,
+            Err(error) if absent(&error) => None,
+            Err(error) => return Err(error),
         };
         let reviewers = if merge.detailed_merge_status == "requested_changes" {
             match self
@@ -55,7 +59,8 @@ impl<C: HttpClient> GitLab<C> {
                 .await
             {
                 Ok(response) => self.parse::<Vec<ReviewerState>>(&response.body).ok(),
-                Err(_) => None,
+                Err(error) if absent(&error) => None,
+                Err(error) => return Err(error),
             }
         } else {
             None
@@ -224,7 +229,10 @@ impl<C: HttpClient> GitLab<C> {
     }
 
     /// The fork project `id` a merge request comes from, or `None` when it
-    /// can't be read, such as one that was deleted or is private.
+    /// can't be read, such as one that was deleted or is private. Trouble
+    /// reaching the host is said, so what was read before stays and is
+    /// asked for again: a fork's branch mustn't read as the repository's
+    /// own.
     async fn fork(
         &self,
         token: &str,
@@ -237,8 +245,8 @@ impl<C: HttpClient> GitLab<C> {
                 Ok(project) => project,
                 Err(_) => return Ok(None),
             },
-            Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
-            Err(_) => return Ok(None),
+            Err(error) if absent(&error) => return Ok(None),
+            Err(error) => return Err(error),
         };
         Ok(Some(ForkHead {
             owner: project.namespace.full_path,
@@ -253,14 +261,7 @@ impl<C: HttpClient> GitLab<C> {
 /// (404, or 403 for what the viewer may not see) or that what came back
 /// can't be read, and not that the host couldn't be reached.
 fn absent(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::NotFound
-            | Error::Rejected(_)
-            | Error::MissingScope { .. }
-            | Error::Status { status: 403, .. }
-            | Error::Parse { .. }
-    )
+    !error.is_no_answer()
 }
 
 /// Whether GitLab refused to put a merge request on its train with

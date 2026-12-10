@@ -26,6 +26,10 @@ use super::{
     rows::{Row, focused_of, hash_of},
 };
 
+/// How long after a read of the line comments failed they are read
+/// again, the first time: later after each further failure.
+const REVIEW_RETRY: std::time::Duration = std::time::Duration::from_secs(20);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Files {
     Loading,
@@ -184,9 +188,6 @@ impl HostedView {
                 views,
                 provider.last_review(&api, repo, number, username),
             );
-            // Without line comments the files still show.
-            let comments = comments.unwrap_or_default();
-            let review = review.ok().flatten();
             let _ = this.update(cx, |this, cx| {
                 if !this.is_fresh(number, fresh::Part::Review, &stamp) {
                     return;
@@ -201,16 +202,76 @@ impl HostedView {
                 if let Some(views) = views {
                     this.progress.set_host(number, views);
                 }
-                let reviewed_at = review
-                    .as_ref()
-                    .and_then(|r| r.submitted_at.as_deref())
-                    .and_then(parse_time);
-                this.progress.set_reviewed_at(number, reviewed_at);
-                this.load_since_review(number, review.map(|r| r.commit), head, cx);
-                this.line_comments.insert(number, comments);
+                // A review that couldn't be read leaves what was known
+                // of the last one.
+                if let Ok(review) = review {
+                    let reviewed_at = review
+                        .as_ref()
+                        .and_then(|r| r.submitted_at.as_deref())
+                        .and_then(parse_time);
+                    this.progress.set_reviewed_at(number, reviewed_at);
+                    this.load_since_review(number, review.map(|r| r.commit), head, cx);
+                }
+                match comments {
+                    Ok(comments) => {
+                        this.line_comments.insert(number, comments);
+                        this.review_stale.remove(&number);
+                        this.review_watch.succeeded();
+                        this.review_retry = None;
+                    }
+                    // The files still show, with the line comments as
+                    // they were last read and a line saying so. Before,
+                    // a read that failed took every thread off the
+                    // diff, as if none had been written.
+                    Err(error) => this.line_comments_failed(number, &error, cx),
+                }
                 cx.notify();
             });
         }));
+    }
+
+    /// Reading pull request `number`'s line comments failed with
+    /// `error`: says so over its files, and reads them again by itself
+    /// when that may work (the network's trouble, the host's, or a rate
+    /// limit), later each time, while its files still show.
+    fn line_comments_failed(
+        &mut self,
+        number: u64,
+        error: &bonsai_providers::Error,
+        cx: &mut Context<Self>,
+    ) {
+        self.review_stale.insert(number, error.to_string().into());
+        let now = cx.background_executor().now();
+        let again = self
+            .review_watch
+            .failed(error, REVIEW_RETRY, super::watch::epoch_now(), now);
+        if !again {
+            self.review_retry = None;
+            return;
+        }
+        let wait = self.review_watch.wait(REVIEW_RETRY);
+        self.review_retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                // Only what still shows, and wasn't read since.
+                if this.shown
+                    && this.selected == Some(number)
+                    && this.section == DetailSection::Files
+                    && this.review_stale.contains_key(&number)
+                {
+                    this.invalidate(number, fresh::Part::Review);
+                    this.load_files(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Why pull request `number`'s line comments are as they were last
+    /// read, when reading them again failed.
+    #[must_use]
+    pub fn line_comments_stale(&self, number: u64) -> Option<&str> {
+        self.review_stale.get(&number).map(SharedString::as_ref)
     }
 
     /// A pull request's line comments, once its files have loaded.
@@ -408,7 +469,32 @@ impl HostedView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .children(Self::render_review_bar(view, number, &theme, cx));
+            .children(Self::render_review_bar(view, number, &theme, cx))
+            // The line comments below are as they were last read.
+            .when_some(this.line_comments_stale(number), |list, why| {
+                list.child(
+                    div()
+                        .id("hosted.files.comments.stale")
+                        .debug_selector(|| "hosted.files.comments.stale".into())
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(
+                            div().pt(px(1.)).child(
+                                lucide(LucideIcon::TriangleExclamationPoint)
+                                    .size(px(12.))
+                                    .text_color(c.warning),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .child(format!("Line comments not updated. {why}")),
+                        ),
+                )
+            });
         if files.is_empty() {
             return list
                 .child(

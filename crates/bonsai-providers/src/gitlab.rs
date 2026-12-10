@@ -2285,7 +2285,9 @@ impl<C: HttpClient> Provider for GitLab<C> {
             );
             // Anyone who can may approve without having been asked to
             // review, and GitLab lists those with the approvals only. A
-            // host that won't say who approved still has the reviewers.
+            // host that won't say who approved (404, 403) still has the
+            // reviewers; one that couldn't be reached hasn't said, and
+            // the read fails rather than an approval going unshown.
             let approvals = format!(
                 "{}/merge_requests/{number}/approvals",
                 self.project_url(full_name)
@@ -2299,7 +2301,7 @@ impl<C: HttpClient> Provider for GitLab<C> {
                 Ok(response) => self
                     .parse::<Approvers>(&response.body)
                     .map_or_default(|a| a.approved_by),
-                Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
+                Err(error) if error.is_no_answer() => return Err(error),
                 Err(_) => Vec::new(),
             };
             let mut states: Vec<ReviewerStatus> = reviewers

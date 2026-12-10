@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use super::Gitea;
 use crate::{
-    CheckState, Error, ForkHead, HttpClient, MergeBlocker, MergeReadiness, Provider as _, Result,
+    CheckState, ForkHead, HttpClient, MergeBlocker, MergeReadiness, Provider as _, Result,
     percent_encode, readiness::glob_matches,
 };
 
@@ -30,20 +30,24 @@ impl<C: HttpClient> Gitea<C> {
         let branch: Option<Branch> =
             match self.get(token, format!("{repo}/branches/{branch}")).await {
                 Ok(branch) => Some(branch),
-                Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
+                // A branch that can't be read (404, 403) has no rules
+                // Bonsai can name. A host that couldn't be reached
+                // hasn't said so: the read fails, to be made again.
+                Err(error) if error.is_no_answer() => return Err(error),
                 Err(_) => None,
             };
         let protected = branch.as_ref().filter(|b| b.protected);
         let reviews: Vec<Review> = match protected {
-            Some(_) => self
-                .newest_pages(token, format!("{repo}/pulls/{number}/reviews?limit=50"))
-                .await
-                .unwrap_or_default(),
+            Some(_) => answered(
+                self.newest_pages(token, format!("{repo}/pulls/{number}/reviews?limit=50"))
+                    .await,
+            )?
+            .unwrap_or_default(),
             None => Vec::new(),
         };
         let checks = match (protected, pull.head.sha.as_deref()) {
             (Some(b), Some(sha)) if b.enable_status_check => {
-                self.checks(token, full_name, sha).await.unwrap_or_default()
+                answered(self.checks(token, full_name, sha).await)?.unwrap_or_default()
             }
             _ => Vec::new(),
         };
@@ -66,15 +70,30 @@ impl<C: HttpClient> Gitea<C> {
                     .map(percent_encode)
                     .collect::<Vec<_>>()
                     .join("/");
-                self.get::<Protection>(token, format!("{repo}/branch_protections/{rule}"))
-                    .await
-                    .is_ok_and(|p| p.block_on_rejected_reviews)
+                answered(
+                    self.get::<Protection>(token, format!("{repo}/branch_protections/{rule}"))
+                        .await,
+                )?
+                .is_some_and(|p| p.block_on_rejected_reviews)
             }
             None => false,
         };
         let mut readiness = readiness(&pull, protected, &reviews, &reported, blocks_on_rejection);
         readiness.fork = fork(pull, full_name);
         Ok(Some(readiness))
+    }
+}
+
+/// What a read that fills in the merge's rules answered: `None` when the
+/// host won't say (404, or 403 for what only an admin reads). A host
+/// that couldn't be reached hasn't said: that fails the whole read, so
+/// what showed before stays and is asked for again, rather than a
+/// request for changes or a failing check reading as none.
+fn answered<T>(read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(error) if error.is_no_answer() => Err(error),
+        Err(_) => Ok(None),
     }
 }
 

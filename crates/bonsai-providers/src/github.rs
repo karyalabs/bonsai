@@ -1563,18 +1563,22 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 self.repo_url(full_name)?
             );
             let comments: Vec<ReviewComment> = self.newest_pages(token, url).await?;
-            // Only GraphQL says which threads are resolved; without it they
-            // show as open.
+            // Only GraphQL says which threads are resolved; a host
+            // without it shows them as open. One that couldn't be
+            // reached fails the read: resolved threads mustn't come
+            // back as open ones.
             let resolved: std::collections::HashSet<u64> = if comments.is_empty() {
                 std::collections::HashSet::new()
             } else {
-                self.review_threads(token, full_name, number)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|t| t.resolved)
-                    .filter_map(|t| t.first_comment)
-                    .collect()
+                match self.review_threads(token, full_name, number).await {
+                    Ok(threads) => threads,
+                    Err(error) if error.is_no_answer() => return Err(error),
+                    Err(_) => Vec::new(),
+                }
+                .into_iter()
+                .filter(|t| t.resolved)
+                .filter_map(|t| t.first_comment)
+                .collect()
             };
             Ok(comments
                 .into_iter()
@@ -1813,8 +1817,10 @@ impl<C: HttpClient> Provider for GitHub<C> {
             // Commit statuses, the older API that many CI services still
             // use, are checks too: the combined status keeps each
             // context's newest. One a check run already names isn't
-            // listed twice. They're extra, so a failure to read them
-            // leaves the check runs. Both are asked at once.
+            // listed twice. They're extra, so a host that won't list
+            // them (404, 403) leaves the check runs; one that couldn't
+            // be reached fails the read, rather than a failed status
+            // going unshown. Both are asked at once.
             let (runs, statuses) = futures::join!(
                 self.send(
                     Request::get(format!("{repo}/commits/{sha}/check-runs?per_page=100")),
@@ -1836,7 +1842,12 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     url: run.html_url,
                 })
                 .collect();
-            if let Ok(response) = statuses
+            let statuses = match statuses {
+                Ok(response) => Some(response),
+                Err(error) if error.is_no_answer() => return Err(error),
+                Err(_) => None,
+            };
+            if let Some(response) = statuses
                 && let Ok(combined) = self.parse::<CombinedStatus>(&response.body)
             {
                 for status in combined.statuses {

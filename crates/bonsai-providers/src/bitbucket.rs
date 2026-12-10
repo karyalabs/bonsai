@@ -1201,10 +1201,15 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             let response = self.send(Request::get(url), Some(token)).await?;
             let page: Values<DiffStat> = parse(&response.body)?;
             // The hunks come from the unified diff, which redirects to the
-            // spec's diff. Without it the list still shows.
+            // spec's diff. Without it the list still shows: Bitbucket
+            // answers 555 for a diff too large to make. A host that
+            // couldn't be reached fails the read, rather than every file
+            // showing as one with no changes to read.
             let diff_url = format!("{}/pullrequests/{number}/diff", repo_url(full_name)?);
             let mut hunks_by_path = match self.send(Request::get(diff_url), Some(token)).await {
                 Ok(diff) => split_diff(&String::from_utf8_lossy(&diff.body)),
+                Err(Error::Status { status: 555, .. }) => Vec::new(),
+                Err(error) if error.is_no_answer() => return Err(error),
                 Err(_) => Vec::new(),
             };
             Ok(page
