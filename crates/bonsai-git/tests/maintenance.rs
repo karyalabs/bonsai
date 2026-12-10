@@ -63,6 +63,15 @@ fn packs_loose_objects() {
     // then has nothing left to do.
     assert_eq!(after.path_index, PathIndex::Built);
     assert!(!after.worth_optimizing());
+    // And a reachability bitmap, for exact, quick sizes.
+    let bitmaps = || {
+        std::fs::read_dir(root.join(".git/objects/pack"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "bitmap"))
+            .count()
+    };
+    assert_eq!(bitmaps(), 1);
 
     // A split commit-graph chain counts once every layer has them.
     let git = |args: &[&str]| {
@@ -109,6 +118,31 @@ fn packs_loose_objects() {
     let stats = repository.storage_stats().unwrap();
     assert_eq!(stats.path_index, PathIndex::Unavailable);
     assert!(!stats.worth_optimizing());
+
+    // A choice in the config stands, under either name.
+    for key in ["repack.writeBitmaps", "pack.writeBitmaps"] {
+        git(&["config", key, "false"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "Again"]);
+        repository.optimize(false).unwrap();
+        assert_eq!(bitmaps(), 0, "{key}");
+        git(&["config", "--unset", key]);
+        repository.optimize(false).unwrap();
+        assert_eq!(bitmaps(), 1, "{key}");
+    }
+    // A kept pack: Git would copy it into the new one.
+    let pack = std::fs::read_dir(root.join(".git/objects/pack"))
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.path().extension().is_some_and(|e| e == "pack"))
+        .unwrap()
+        .path();
+    std::fs::write(pack.with_extension("keep"), "").unwrap();
+    git(&["commit", "-q", "--allow-empty", "-m", "Kept"]);
+    repository.optimize(false).unwrap();
+    // Only the kept pack's own bitmap, none for the new one.
+    assert_eq!(bitmaps(), 1);
+    assert!(pack.with_extension("bitmap").exists());
+    std::fs::remove_file(pack.with_extension("keep")).unwrap();
 
     // A locked graph doesn't undo the packing.
     git(&["config", "--unset", "core.commitGraph"]);

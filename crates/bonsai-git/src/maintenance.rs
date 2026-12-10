@@ -305,7 +305,14 @@ impl Repository {
         let git = self.git();
         let prune = prune_before.map(|seconds| format!("--prune=@{seconds}"));
         // The graph is written below, with the filters, so not twice.
-        let mut args = vec!["-c", "gc.writeCommitGraph=false", "gc", "--quiet"];
+        let mut args = vec!["-c", "gc.writeCommitGraph=false"];
+        // A reachability bitmap makes Where the Room Goes exact and quick,
+        // and pushes count faster. Git writes one only for bare
+        // repositories unless told; a choice in the config stands.
+        if self.wants_bitmap() {
+            args.extend(["-c", "repack.writeBitmaps=true"]);
+        }
+        args.extend(["gc", "--quiet"]);
         if let Some(prune) = &prune {
             args.push(prune);
         }
@@ -321,6 +328,42 @@ impl Repository {
                 .cwd(self.root()),
         );
         Ok(())
+    }
+
+    /// Whether Optimize should write a reachability bitmap: nobody chose
+    /// either way (`repack.writeBitmaps`, or its old name
+    /// `pack.writeBitmaps`), every object is in this repository (no
+    /// alternates, not a partial or shallow clone), and no pack is kept
+    /// (`.keep`): told to write one, Git would copy kept packs' objects.
+    fn wants_bitmap(&self) -> bool {
+        let git = self.git();
+        let chosen = ["repack.writeBitmaps", "pack.writeBitmaps"]
+            .iter()
+            .any(|key| {
+                git.run_unchecked(&git.command(["config", "--get", key]).cwd(self.root()))
+                    .is_ok_and(|output| output.status.success())
+            });
+        let path = |name: &str| {
+            git.run(
+                &git.command(["rev-parse", "--git-path", name])
+                    .cwd(self.root()),
+            )
+            .ok()
+            .map(|output| self.root().join(output.stdout_lossy().trim()))
+        };
+        let alternates = path("objects/info/alternates").is_none_or(|path| path.exists());
+        let kept = path("objects/pack").is_none_or(|packs| {
+            std::fs::read_dir(packs).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.path().extension().is_some_and(|e| e == "keep"))
+            })
+        });
+        !chosen
+            && !alternates
+            && !kept
+            && !self.is_partial().unwrap_or(true)
+            && !self.is_shallow().unwrap_or(true)
     }
 
     /// Whether Git keeps no commit-graph here and writes none when asked,

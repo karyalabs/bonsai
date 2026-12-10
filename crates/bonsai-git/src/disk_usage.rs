@@ -7,13 +7,24 @@
 //! as its own. So each group's walk only gives candidates; one walk over
 //! every other ref then drops what those reach, objects two groups share
 //! are dropped too, and `cat-file` sizes the rest.
+//!
+//! With a reachability bitmap (Optimize writes one), negatives are exact
+//! and cheap, so each group is one `rev-list --disk-usage` instead.
 
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
+    path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use crate::{CancelToken, Repository, Result};
+
+/// A bitmap that takes longer than this to size everything is too stale
+/// to beat the long way.
+const STALE_BITMAP: Duration = Duration::from_secs(1);
+/// And each further size may take this long on average.
+const STALE_BITMAP_EACH: Duration = Duration::from_millis(100);
 
 /// At most this many branches are measured, in name order.
 const MAX_BRANCHES: usize = 200;
@@ -74,6 +85,16 @@ impl Repository {
         only: Option<&[String]>,
         cancel: Option<&CancelToken>,
     ) -> Result<DiskUsage> {
+        self.disk_usage_using(only, cancel, true)
+    }
+
+    /// [`Self::disk_usage`], from a bitmap only when `bitmaps` allows.
+    fn disk_usage_using(
+        &self,
+        only: Option<&[String]>,
+        cancel: Option<&CancelToken>,
+        bitmaps: bool,
+    ) -> Result<DiskUsage> {
         let git = self.git();
         let heads = git.run(
             &git.command(["for-each-ref", "--format=%(HEAD)%(refname)", "refs/heads"])
@@ -106,6 +127,17 @@ impl Repository {
                 Vec::new()
             }
         };
+        if bitmaps && self.has_bitmap() {
+            match self.disk_usage_from_bitmap(&branches, &stashes, only.is_none(), cancel) {
+                Ok(mut usage) => {
+                    usage.unmeasured = unmeasured;
+                    return Ok(usage);
+                }
+                Err(crate::Error::Cancelled) => return Err(crate::Error::Cancelled),
+                // Walked the long way instead.
+                Err(_) => {}
+            }
+        }
         let walk = |positive: Vec<OsString>, negative: Vec<OsString>| -> Vec<OsString> {
             let mut args: Vec<OsString> = [
                 "rev-list",
@@ -274,5 +306,277 @@ impl Repository {
             .branches
             .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
         Ok(usage)
+    }
+
+    /// Whether a reachability bitmap can answer: one in this repository's
+    /// own packs, and no objects borrowed from elsewhere (alternates) or
+    /// left on a server (a partial clone), which it wouldn't cover.
+    fn has_bitmap(&self) -> bool {
+        let git = self.git();
+        let path = |name: &str| {
+            git.run(
+                &git.command(["rev-parse", "--git-path", name])
+                    .cwd(self.root()),
+            )
+            .ok()
+            .map(|output| self.root().join(output.stdout_lossy().trim()))
+        };
+        let Some(packs) = path("objects/pack") else {
+            return false;
+        };
+        // Sizes of objects outside the bitmap's pack come from whichever
+        // copy Git finds first, which can differ between two runs when two
+        // other packs both hold them: so at most one other pack (such as
+        // the cruft pack Optimize leaves).
+        let Ok(entries) = std::fs::read_dir(&packs) else {
+            return false;
+        };
+        let files: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        let has =
+            |path: &PathBuf, extension: &str| path.extension().is_some_and(|e| e == extension);
+        let bitmaps = files.iter().filter(|path| has(path, "bitmap")).count();
+        let unmapped = files
+            .iter()
+            .filter(|path| has(path, "pack"))
+            .filter(|pack| !pack.with_extension("bitmap").exists())
+            .count();
+        bitmaps > 0
+            && unmapped <= 1
+            && path("objects/info/alternates").is_some_and(|alternates| !alternates.exists())
+            && !self.is_partial().unwrap_or(true)
+            // Git ignores bitmaps in a shallow clone.
+            && !self.is_shallow().unwrap_or(true)
+    }
+
+    /// [`Self::disk_usage`] from a bitmap: each group's room is what
+    /// everything reaches less what everything but the group reaches.
+    /// Sizes without negatives are exact however much the bitmap covers
+    /// (negatives without one only trim at the boundary); with it, each is
+    /// quick. As the long way, what the reflog shares with a branch or the
+    /// stashes stays theirs.
+    ///
+    /// # Errors
+    /// When the bitmap is too stale to be quick: the long way is cheaper.
+    fn disk_usage_from_bitmap(
+        &self,
+        branches: &[&str],
+        stashes: &[OsString],
+        reflog: bool,
+        cancel: Option<&CancelToken>,
+    ) -> Result<DiskUsage> {
+        let git = self.git();
+        let measure = |refs: Vec<OsString>, with_stashes: bool| -> Result<u64> {
+            let mut args: Vec<OsString> = [
+                "rev-list",
+                "--objects",
+                "--disk-usage",
+                "--use-bitmap-index",
+            ]
+            .map(OsString::from)
+            .to_vec();
+            args.extend(refs);
+            if with_stashes {
+                args.extend(stashes.iter().cloned());
+            }
+            let mut command = git
+                .command(args)
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .cwd(self.root());
+            if let Some(cancel) = cancel {
+                command = command.cancel(cancel.clone());
+            }
+            git.run(&command)?
+                .stdout_lossy()
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| crate::Error::Refused("Git didn't say how much room.".to_owned()))
+        };
+        let started = Instant::now();
+        let mut runs: u32 = 0;
+        // Gives up for the long way once the sizes take too long: a bitmap
+        // much older than the refs makes each one a walk.
+        let mut in_time = || {
+            runs += 1;
+            if started.elapsed() > STALE_BITMAP + STALE_BITMAP_EACH * runs {
+                Err(crate::Error::Refused(
+                    "The bitmap is too old to help.".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let total = measure(vec!["--all".into()], true)?;
+        in_time()?;
+        let mut usage = DiskUsage::default();
+        for name in branches {
+            in_time()?;
+            let bytes = match measure(
+                vec![format!("--exclude={name}").into(), "--all".into()],
+                true,
+            ) {
+                Ok(rest) => total.saturating_sub(rest),
+                Err(crate::Error::Cancelled) => return Err(crate::Error::Cancelled),
+                // Left out, as the long way leaves out a branch it can't walk.
+                Err(_) => continue,
+            };
+            if bytes > 0 {
+                usage.branches.push(BranchUsage {
+                    name: name.trim_start_matches("refs/heads/").to_owned(),
+                    bytes,
+                });
+            }
+        }
+        if !stashes.is_empty() {
+            // Without the stash ref and its older entries.
+            let rest = measure(vec!["--exclude=refs/stash".into(), "--all".into()], false)?;
+            usage.stashes = total.saturating_sub(rest);
+        }
+        if reflog {
+            usage.reflog_only =
+                measure(vec!["--reflog".into(), "--all".into()], true)?.saturating_sub(total);
+        }
+        usage
+            .branches
+            .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+        Ok(usage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::{Git, Repository};
+
+    fn git(root: &Path, args: &[&str]) {
+        let mut full = vec![
+            "-c",
+            "user.name=Ada",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ];
+        full.extend_from_slice(args);
+        let git = Git::locate(None).unwrap();
+        git.run(&git.command(full).cwd(root)).unwrap();
+    }
+
+    fn noise(seed: u8, len: usize) -> Vec<u8> {
+        let mut state = u64::from(seed) + 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    fn commit(root: &Path, name: &str, seed: u8, len: usize, message: &str) {
+        std::fs::write(root.join(name), noise(seed, len)).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", message]);
+    }
+
+    fn main_moves_on(root: &Path) {
+        commit(root, "main.bin", 9, 1_000, "Main moves on");
+    }
+
+    #[test]
+    fn a_bitmap_gives_what_the_long_way_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        commit(root, "a.bin", 1, 20_000, "Start");
+        git(root, &["switch", "-qc", "assets"]);
+        commit(root, "big.bin", 2, 90_000, "Assets");
+        // Built on assets: assets holds nothing alone.
+        git(root, &["switch", "-qc", "stack"]);
+        commit(root, "more.bin", 3, 30_000, "Stack");
+        git(root, &["switch", "-q", "main"]);
+        git(root, &["switch", "-qc", "picked"]);
+        commit(root, "shared.bin", 4, 40_000, "Shared");
+        git(root, &["switch", "-q", "main"]);
+        main_moves_on(root);
+        git(root, &["cherry-pick", "picked"]);
+        // Two stashes, and a commit only the reflog reaches.
+        std::fs::write(root.join("a.bin"), noise(5, 25_000)).unwrap();
+        git(root, &["stash", "-q"]);
+        std::fs::write(root.join("a.bin"), noise(6, 15_000)).unwrap();
+        git(root, &["stash", "-q"]);
+        commit(root, "drop.bin", 7, 35_000, "Oops");
+        git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+        git(
+            root,
+            &["-c", "repack.writeBitmaps=true", "gc", "-q", "--prune=now"],
+        );
+        // Something new since the bitmap was written.
+        git(root, &["switch", "-qc", "late"]);
+        commit(root, "late.bin", 8, 12_000, "Late");
+        git(root, &["switch", "-q", "main"]);
+        // Every ref moves on past the bitmap, and a branch brings back a
+        // file the bitmap holds: still exact.
+        for (branch, seed) in [("main", 10), ("assets", 11), ("stack", 12), ("picked", 13)] {
+            git(root, &["switch", "-q", branch]);
+            commit(root, "moved.bin", seed, 3_000, "Move on");
+        }
+        git(root, &["switch", "-q", "late"]);
+        // What only the reflog reached.
+        std::fs::write(root.join("drop.bin"), noise(7, 35_000)).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "Bring back the dropped file"]);
+        git(root, &["switch", "-q", "main"]);
+        std::fs::write(root.join("a.bin"), noise(14, 9_000)).unwrap();
+        git(root, &["stash", "-q"]);
+
+        let repository = Repository::open(&Git::locate(None).unwrap(), root).unwrap();
+        assert!(repository.has_bitmap());
+        let fast = repository.disk_usage_using(None, None, true).unwrap();
+        let slow = repository.disk_usage_using(None, None, false).unwrap();
+        assert_eq!(fast, slow);
+        assert_eq!(
+            fast.branches
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>(),
+            ["late", "stack", "picked", "assets"]
+        );
+        // The dropped file is on a branch again: only its commit is left.
+        assert!(
+            fast.stashes > 30_000 && fast.reflog_only < 1_000,
+            "{fast:?}"
+        );
+        // Two other packs holding the same objects: the long way.
+        for (level, tip) in [("0", "late\n"), ("9", "late~1\n")] {
+            let git_bin = Git::locate(None).unwrap();
+            git_bin
+                .run(
+                    &git_bin
+                        .command([
+                            "pack-objects",
+                            "-q",
+                            "--revs",
+                            &format!("--compression={level}"),
+                            ".git/objects/pack/pack",
+                        ])
+                        .cwd(root)
+                        .stdin(tip),
+                )
+                .unwrap();
+        }
+        assert!(!repository.has_bitmap());
+        let names = ["picked".to_owned()];
+        assert_eq!(
+            repository
+                .disk_usage_using(Some(&names), None, true)
+                .unwrap(),
+            repository
+                .disk_usage_using(Some(&names), None, false)
+                .unwrap()
+        );
     }
 }
