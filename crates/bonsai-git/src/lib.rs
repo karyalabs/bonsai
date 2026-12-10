@@ -144,7 +144,10 @@ pub use mailmap::MailmapSeparated;
 pub use maintenance::{
     FreeHistoryBlocker, ObjectCheck, PathIndex, StorageStats, parse_count_objects, parse_fsck,
 };
-pub use merge_preview::{MergePreview, REBASE_PREVIEW_SINCE, RebasePreview, RebaseStop};
+pub use merge_preview::{
+    BranchCommit, COPIES_CHECKED, CopyCheck, MergePreview, REBASE_PREVIEW_SINCE, RebasePreview,
+    RebaseStop, Replay,
+};
 pub use merge_rules::{MergeRule, MergeSetting};
 pub use mirror::CopyPlan;
 pub use moved::{MovedLines, moved_lines};
