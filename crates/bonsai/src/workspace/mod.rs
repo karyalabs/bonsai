@@ -1635,6 +1635,13 @@ impl Workspace {
                         )
                         .into(),
                     );
+                    if let Some(tab) = this
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.model.read(cx).repository().root() == path)
+                    {
+                        tab.bisect.update(cx, BisectBar::removal_failed);
+                    }
                     cx.notify();
                     return;
                 }

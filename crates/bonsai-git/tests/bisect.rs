@@ -521,3 +521,23 @@ fn leaves_a_bisect_where_it_was_when_it_cant_go_back() {
     );
     assert_eq!(repository.worktrees().unwrap().len(), 1);
 }
+
+#[test]
+fn removes_a_bisect_worktree_over_commits_no_branch_has() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = elsewhere.path().join("bisect");
+    run(root, &["checkout", "-q", "--detach"]);
+    run(root, &["branch", "-q", "-D", "main"]);
+    repository.bisect_start("HEAD", &[&commits[0]]).unwrap();
+    repository.move_bisect_to_worktree(&path).unwrap();
+    // A file renamed while testing is listed by its new name.
+    run(&path, &["mv", "value.txt", "renamed.txt"]);
+    let refused = repository.remove_bisect_worktree(&path).unwrap_err();
+    assert!(refused.to_string().contains("renamed.txt"), "{refused}");
+    assert!(!refused.to_string().contains("and 1 more"), "{refused}");
+    run(&path, &["mv", "renamed.txt", "value.txt"]);
+    repository.remove_bisect_worktree(&path).unwrap();
+    assert!(!path.exists());
+}

@@ -39,6 +39,8 @@ pub struct BisectBar {
     state: Option<BisectState>,
     /// For a worktree Bonsai made to bisect in, the one it came from.
     home: Option<std::path::PathBuf>,
+    /// Whether removing that worktree is under way.
+    removing: bool,
     /// The command field, once Run Command is chosen.
     command: Option<Entity<InputState>>,
     load: Option<Task<()>>,
@@ -75,6 +77,7 @@ impl BisectBar {
             model,
             state: None,
             home: None,
+            removing: false,
             command: None,
             load: None,
             subscriptions: vec![subscription],
@@ -181,6 +184,11 @@ impl BisectBar {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.command = None;
         if let Some(home) = self.home.clone() {
+            if self.removing {
+                return;
+            }
+            self.removing = true;
+            cx.notify();
             let path = self.model.read(cx).repository().root().to_path_buf();
             cx.emit(BisectEvent::RemoveWorktree { home, path });
             return;
@@ -267,7 +275,13 @@ impl BisectBar {
     }
 
     fn busy(&self, cx: &gpui_kit::App) -> bool {
-        self.model.read(cx).running().is_some()
+        self.removing || self.model.read(cx).running().is_some()
+    }
+
+    /// Removing this worktree failed: it can be tried again.
+    pub fn removal_failed(&mut self, cx: &mut Context<Self>) {
+        self.removing = false;
+        cx.notify();
     }
 }
 

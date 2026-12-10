@@ -680,11 +680,20 @@ impl Repository {
             Ok(git.run(&git.command(args).cwd(path))?.stdout_lossy())
         };
         let changed = there(&["status", "--porcelain", "-z", "--untracked-files=normal"])?;
-        let changed: Vec<&str> = changed
-            .split('\0')
-            .filter_map(|record| record.get(3..))
-            .filter(|name| !name.is_empty())
-            .collect();
+        let mut changed_names: Vec<&str> = Vec::new();
+        let mut records = changed.split('\0');
+        while let Some(record) = records.next() {
+            if let Some(name) = record.get(3..).filter(|name| !name.is_empty()) {
+                changed_names.push(name);
+            }
+            // A rename or copy is followed by its old name, with no status.
+            if record.starts_with(['R', 'C'])
+                || record.get(1..2).is_some_and(|y| y == "R" || y == "C")
+            {
+                records.next();
+            }
+        }
+        let changed = changed_names;
         if !changed.is_empty() {
             let shown = changed
                 .iter()
@@ -702,15 +711,31 @@ impl Repository {
                 }
             )));
         }
-        let unsaved = there(&[
-            "rev-list",
-            "--max-count=1",
-            "HEAD",
-            "--not",
-            "--branches",
-            "--tags",
-            "--remotes",
-        ])?;
+        // The commits the bisect tests are in its own refs, or where it
+        // started, even when no branch has them.
+        let mut keep = vec![
+            "rev-list".to_owned(),
+            "--max-count=1".to_owned(),
+            "HEAD".to_owned(),
+            "--not".to_owned(),
+            "--glob=refs/bisect/*".to_owned(),
+            "--branches".to_owned(),
+            "--tags".to_owned(),
+            "--remotes".to_owned(),
+        ];
+        if let Ok(start) = there(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "BISECT_START",
+        ]) && let Ok(start) = std::fs::read_to_string(start.trim())
+            && start.trim().len() >= 40
+            && start.trim().chars().all(|c| c.is_ascii_hexdigit())
+        {
+            keep.push(start.trim().to_owned());
+        }
+        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+        let unsaved = there(&keep)?;
         if !unsaved.trim().is_empty() {
             return Err(Error::Refused(
                 "It has commits no branch has. Make a branch for them there, then try again."
