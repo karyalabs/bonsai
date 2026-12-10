@@ -286,6 +286,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::FileArchive,
             ),
             tool(
+                "repository.test-commits",
+                "Test Every Commit",
+                "Run your build or tests on each commit of a branch before you push, so every commit works.",
+                LucideIcon::ListChecks,
+            ),
+            tool(
                 "repository.learn-resolutions",
                 "Learn Resolutions from Past Merges",
                 "Have Git remember how past merges resolved conflicts, so they resolve themselves next time.",

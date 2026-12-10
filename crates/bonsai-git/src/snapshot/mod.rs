@@ -489,7 +489,11 @@ impl Repository {
             push_default: parse_push_default(&remotes.stdout),
             hidden: parse_hidden(&remotes.stdout),
             stashes: parse_stashes(&stashes?.stdout_lossy()),
-            worktrees: crate::parse_worktrees(&worktrees?.stdout_lossy()),
+            // Bonsai's own place for testing commits isn't the person's.
+            worktrees: crate::parse_worktrees(&worktrees?.stdout_lossy())
+                .into_iter()
+                .filter(|worktree| worktree.locked.as_deref() != Some(crate::TEST_WORKTREE_REASON))
+                .collect(),
             // A submodule Git can't read shouldn't hide the repository.
             submodules: submodules.unwrap_or_default(),
             skipped: skipped.unwrap_or_default(),

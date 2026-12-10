@@ -55,7 +55,7 @@ const OUTPUT_BYTES: u64 = 16 * 1024;
 /// an interactive login shell, so it sees the PATH their terminal does
 /// (nvm, pyenv and Homebrew are often set up in .zshrc); anything else
 /// runs it with /bin/sh.
-fn shell() -> (std::ffi::OsString, &'static [&'static str]) {
+pub(crate) fn shell() -> (std::ffi::OsString, &'static [&'static str]) {
     let shell = std::env::var_os("SHELL").filter(|shell| !shell.is_empty());
     let name = shell
         .as_ref()

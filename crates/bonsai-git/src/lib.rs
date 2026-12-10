@@ -14,6 +14,7 @@ mod branch;
 mod clone;
 mod codeowners;
 mod commit;
+mod commit_tests;
 mod compare;
 mod config_list;
 mod conflict;
@@ -108,6 +109,10 @@ pub use clone::{
 };
 pub use codeowners::{CODEOWNERS_PATHS, CodeOwners};
 pub use commit::{CommitOptions, Signing};
+pub use commit_tests::{
+    MOST_COMMITS, TEST_WORKTREE_PREFIX, TEST_WORKTREE_REASON, TestCommit, TestEvent, TestOptions,
+    TestOutcome, TestRange, TestResult, plain_text,
+};
 pub use compare::Comparison;
 pub use config_list::{ConfigEntry, ConfigScope, NewSettingScope};
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};

@@ -601,7 +601,7 @@ fn kill_tree(child: &mut std::process::Child) {
 }
 
 /// Kills the process group `id` leads, when there is one.
-fn kill_group(id: u32) {
+pub(crate) fn kill_group(id: u32) {
     #[cfg(unix)]
     if let Some(group) = i32::try_from(id)
         .ok()
