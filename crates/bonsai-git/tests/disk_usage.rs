@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use bonsai_git::{Git, Repository};
+use bonsai_git::{DiskUsage, Git, Repository};
 
 fn git(root: &Path, args: &[&str]) -> String {
     let mut full = vec![
@@ -61,6 +61,16 @@ fn says_where_the_room_goes() {
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "Main moves on"]);
     git(root, &["cherry-pick", "picked"]);
+    // Two stacked branches sharing a big file: neither holds it alone.
+    git(root, &["switch", "-qc", "stack-1"]);
+    std::fs::write(root.join("stacked.bin"), noise(5, 120_000)).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "Stack 1"]);
+    git(root, &["switch", "-qc", "stack-2"]);
+    std::fs::write(root.join("stack.txt"), "2\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "Stack 2"]);
+    git(root, &["switch", "-q", "main"]);
     // A branch with nothing of its own.
     git(root, &["switch", "-q", "main"]);
     git(root, &["branch", "merged"]);
@@ -75,6 +85,21 @@ fn says_where_the_room_goes() {
 
     let repository = Repository::open(&Git::locate(None).unwrap(), root).unwrap();
     let usage = repository.disk_usage(None, None).unwrap();
+    assert!(
+        usage
+            .branches
+            .iter()
+            .all(|b| b.bytes < 1_000 || b.name == "assets"),
+        "{usage:?}"
+    );
+    let usage = DiskUsage {
+        branches: usage
+            .branches
+            .into_iter()
+            .filter(|b| !b.name.starts_with("stack"))
+            .collect(),
+        ..usage
+    };
     assert_eq!(usage.branches.len(), 2, "{usage:?}");
     assert_eq!(usage.branches[0].name, "assets");
     assert!(usage.branches[0].bytes > 190_000, "{usage:?}");

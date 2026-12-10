@@ -121,40 +121,49 @@ impl Repository {
             args
         };
 
+        // Every walk leaves out what refs outside the groups reach, so
+        // content two measured branches share shows up in both lists.
+        let mut outside: Vec<OsString> = branches
+            .iter()
+            .map(|name| OsString::from(format!("--exclude={name}")))
+            .collect();
+        if !stashes.is_empty() {
+            outside.push("--exclude=refs/stash".into());
+        }
+        outside.push("--all".into());
+
         // Candidates: what each group reaches that the others' boundaries
-        // don't. Over-lists, never under-lists.
+        // don't. Over-lists, never under-lists. Content in two groups is
+        // neither's alone, except that what the reflog shares with a branch
+        // or stash stays theirs: amend and rebase leftovers share files
+        // with the tip.
         let mut found: HashMap<String, Option<Group>> = HashMap::new();
         let mut add = |group: Group, list: &str| {
             for oid in list.lines() {
                 found
                     .entry(oid.to_owned())
                     .and_modify(|seen| {
-                        if *seen != Some(group) {
-                            *seen = None;
-                        }
+                        *seen = match (*seen, group) {
+                            (Some(Group::Reflog), group) => Some(group),
+                            (seen, Group::Reflog) => seen,
+                            (Some(seen), group) if seen == group => Some(seen),
+                            _ => None,
+                        };
                     })
                     .or_insert(Some(group));
             }
         };
+        let mut measured = vec![true; branches.len()];
         for (i, name) in branches.iter().enumerate() {
-            let args = walk(
-                vec![(*name).into()],
-                vec![format!("--exclude={name}").into(), "--all".into()],
-            );
-            match self.object_list(args, cancel) {
+            match self.object_list(walk(vec![(*name).into()], outside.clone()), cancel) {
                 Ok(list) => add(Group::Branch(i), &list),
                 Err(crate::Error::Cancelled) => return Err(crate::Error::Cancelled),
-                Err(_) => {}
+                // Left out, and so counted as any other ref below.
+                Err(_) => measured[i] = false,
             }
         }
         if !stashes.is_empty() {
-            let list = self.object_list(
-                walk(
-                    stashes.clone(),
-                    vec!["--exclude=refs/stash".into(), "--all".into()],
-                ),
-                cancel,
-            )?;
+            let list = self.object_list(walk(stashes.clone(), outside.clone()), cancel)?;
             add(Group::Stashes, &list);
         }
         if only.is_none() {
@@ -172,6 +181,7 @@ impl Repository {
         }
 
         // Every other ref: what it reaches isn't any group's alone.
+        // Streamed: a whole history's object list can be very long.
         let mut args: Vec<OsString> = [
             "rev-list",
             "--objects",
@@ -183,14 +193,35 @@ impl Repository {
         args.extend(
             branches
                 .iter()
-                .map(|name| OsString::from(format!("--exclude={name}"))),
+                .zip(&measured)
+                .filter(|(_, measured)| **measured)
+                .map(|(name, _)| OsString::from(format!("--exclude={name}"))),
         );
         if !stashes.is_empty() {
             args.push("--exclude=refs/stash".into());
         }
         args.push("--all".into());
-        for oid in self.object_list(args, cancel)?.lines() {
-            found.remove(oid);
+        {
+            let mut stream = git.stream(
+                &git.command(args)
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .cwd(self.root()),
+            )?;
+            while let Some(record) = stream.next_record(b'\n')? {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(crate::Error::Cancelled);
+                }
+                found.remove(String::from_utf8_lossy(&record).trim());
+                if found.is_empty() {
+                    break;
+                }
+            }
+        }
+        if found.is_empty() {
+            return Ok(DiskUsage {
+                unmeasured,
+                ..DiskUsage::default()
+            });
         }
 
         // What's left, sized as stored.
