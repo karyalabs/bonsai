@@ -584,6 +584,7 @@ impl Repository {
             }
             UndoStep::Rename { expect, target } => {
                 self.undo_git(["branch", "-m", expect.as_str(), target.as_str()])?;
+                let _ = self.move_series(expect.as_str(), target.as_str());
             }
             UndoStep::RestoreStash { oid, message } => {
                 self.undo_git(["stash", "store", "-m", message.as_str(), oid.as_str()])?;

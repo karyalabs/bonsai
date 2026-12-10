@@ -200,3 +200,83 @@ fn keeps_versions_with_the_branch() {
     repository.delete_branch("topic", true).unwrap();
     assert_eq!(git(&root, &["for-each-ref", "refs/bonsai/series/"]), "");
 }
+
+#[test]
+fn compares_with_an_older_version_and_ignores_format_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("gap");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    commit(&root, "start", "Start");
+    git(&root, &["checkout", "-qb", "topic"]);
+    let one = commit(&root, "one", "One");
+    let plan = repository.plan_series(&[&one], Some("topic")).unwrap();
+    let options = SeriesOptions {
+        version: 1,
+        prefix: "PATCH".into(),
+        ..SeriesOptions::default()
+    };
+    repository
+        .save_series(&[&one], &dir.path().join("v1"), &options, &plan)
+        .unwrap();
+    for (key, value) in [
+        ("format.to", "hidden@x.io"),
+        ("format.numbered", "true"),
+        ("format.headers", "Reply-To: hidden@x.io"),
+        ("diff.noprefix", "true"),
+    ] {
+        git(&root, &["config", key, value]);
+    }
+    git(&root, &["commit", "--amend", "-qm", "One, again"]);
+    let one = git(&root, &["rev-parse", "HEAD"]);
+    let plan = repository.plan_series(&[&one], Some("topic")).unwrap();
+    // v3 straight after v1: compared with v1, and labelled so.
+    let files = repository
+        .save_series(
+            &[&one],
+            &dir.path().join("v3"),
+            &SeriesOptions {
+                version: 3,
+                since_previous: true,
+                ..options
+            },
+            &plan,
+        )
+        .unwrap();
+    let patch = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(patch.contains("Subject: [PATCH v3] One, again"), "{patch}");
+    assert!(patch.contains("Range-diff against v1:"), "{patch}");
+    assert!(!patch.contains("hidden@x.io"), "{patch}");
+    assert!(patch.contains("--- a/notes.txt"), "{patch}");
+}
+
+#[test]
+fn a_rename_takes_the_place_of_stale_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("stale");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    let start = commit(&root, "start", "Start");
+    git(&root, &["checkout", "-qb", "topic"]);
+    let one = commit(&root, "one", "One");
+    // Left behind by a branch called `old`, deleted outside Bonsai.
+    git(&root, &["update-ref", "refs/bonsai/series/old/v4", &start]);
+    git(
+        &root,
+        &["update-ref", "refs/bonsai/series/old/v4-base", &start],
+    );
+    let plan = repository.plan_series(&[&one], Some("topic")).unwrap();
+    repository
+        .save_series(
+            &[&one],
+            &dir.path().join("v1"),
+            &SeriesOptions {
+                version: 1,
+                prefix: "PATCH".into(),
+                ..SeriesOptions::default()
+            },
+            &plan,
+        )
+        .unwrap();
+    repository.rename_branch("topic", "old").unwrap();
+    let plan = repository.plan_series(&[&one], Some("old")).unwrap();
+    assert_eq!(plan.next_version(), 2, "the stale v4 gave way");
+}

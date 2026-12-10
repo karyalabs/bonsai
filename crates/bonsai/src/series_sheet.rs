@@ -25,6 +25,17 @@ pub enum SeriesEvent {
     Dismissed,
 }
 
+/// Where a save is. The sheet stays open until it's done, so a failure
+/// keeps what was typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Save {
+    Idle,
+    /// The folder prompt is open.
+    Choosing,
+    /// Queued or running, by its operation's name.
+    Running(SharedString),
+}
+
 pub struct SeriesSheet {
     model: Entity<RepositoryModel>,
     /// Newest first, as History lists them.
@@ -39,9 +50,7 @@ pub struct SeriesSheet {
     body: Entity<TextareaState>,
     base: bool,
     since_previous: bool,
-    /// The save running, kept open until it's done so a failure keeps
-    /// what was typed.
-    saving: Option<SharedString>,
+    save: Save,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -105,9 +114,9 @@ impl SeriesSheet {
             .collect();
         subscriptions.push(cx.subscribe(&model, |this, _, event, cx| {
             if let RepositoryEvent::OperationFinished { name, error, .. } = event
-                && this.saving.as_ref() == Some(name)
+                && this.save == Save::Running(name.clone())
             {
-                this.saving = None;
+                this.save = Save::Idle;
                 match error {
                     Some(error) => {
                         this.error = Some(error.clone());
@@ -174,7 +183,7 @@ impl SeriesSheet {
             body,
             base: false,
             since_previous: false,
-            saving: None,
+            save: Save::Idle,
             error: None,
             _subscriptions: subscriptions,
         }
@@ -260,7 +269,7 @@ impl SeriesSheet {
         {
             return Some("The cover letter needs a subject.");
         }
-        if self.saving.is_some() {
+        if self.save != Save::Idle {
             return Some("");
         }
         if self.since_previous_applies(cx) && !self.cover && self.commits.len() > 1 {
@@ -331,9 +340,16 @@ impl SeriesSheet {
             v => format!("v{v}-{}-patches-to-{}", self.commits.len(), newest.short()),
         };
         let path = cx.prompt_for_new_path(&root, Some(&name));
+        self.save = Save::Choosing;
+        cx.notify();
         let oids = self.commits.clone();
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(folder))) = path.await else {
+            let chosen = path.await;
+            let _ = this.update(cx, |this, cx| {
+                this.save = Save::Idle;
+                cx.notify();
+            });
+            let Ok(Ok(Some(folder))) = chosen else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -341,7 +357,7 @@ impl SeriesSheet {
                 let name = this.model.update(cx, |model, cx| {
                     save_series(model, oids, folder, options, plan, cx)
                 });
-                this.saving = Some(name);
+                this.save = Save::Running(name);
                 cx.notify();
             });
         })
@@ -363,7 +379,13 @@ pub(crate) fn save_series(
         0 | 1 => String::new(),
         v => format!(" as v{v}"),
     };
-    let name = SharedString::from(format!("Save {count} commits as a patch series{version}"));
+    // The folder makes the name its own, for the sheet to find it.
+    let place = folder
+        .file_name()
+        .map_or_default(|name| format!(" to {}", name.to_string_lossy()));
+    let name = SharedString::from(format!(
+        "Save {count} commits as a patch series{version}{place}"
+    ));
     // It writes files and Bonsai's own refs, nothing to undo.
     model.run_read_only(
         name.clone(),
@@ -458,6 +480,11 @@ impl Render for SeriesSheet {
                 previous.version
             ),
             (Some(_), false) => not_in_a_row.to_owned(),
+            (None, _) if plan.as_ref().is_some_and(|p| !p.saved.is_empty()) => format!(
+                "No version before v{} was saved from this branch. Saving it replaces any saved v{} of the same number.",
+                self.version(cx).unwrap_or(1),
+                self.version(cx).unwrap_or(1)
+            ),
             (None, _) if !has_branch => "Bonsai remembers versions per branch: check out the branch these commits are on.".to_owned(),
             (None, _) => "Bonsai remembers each version saved from this branch. Save one, and the next can show what changed.".to_owned(),
         };
@@ -584,7 +611,11 @@ impl Render for SeriesSheet {
                     )
                     .child(
                         Button::new("series.save")
-                            .label(if self.saving.is_some() { "Saving…" } else { "Save…" })
+                            .label(if matches!(self.save, Save::Running(_)) {
+                                "Saving…"
+                            } else {
+                                "Save…"
+                            })
                             .disabled(problem.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),

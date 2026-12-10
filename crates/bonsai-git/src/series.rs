@@ -239,16 +239,35 @@ impl Repository {
     }
 
     /// Carries the versions saved from `old` over to `new` after a rename.
+    /// Pins left under `new` by a branch of that name deleted outside
+    /// Bonsai give way.
     pub(crate) fn move_series(&self, old: &str, new: &str) -> Result<()> {
-        let refs = self.series_refs(Some(old))?;
-        if refs.is_empty() {
+        let (from, to) = (series_dir(old), series_dir(new));
+        if from == to {
             return Ok(());
         }
-        let (from, to) = (series_dir(old), series_dir(new));
+        let output = self.git().run(
+            &self
+                .git()
+                .command(["for-each-ref", "--format=%(refname) %(objectname)", &from])
+                .cwd(self.root()),
+        )?;
+        let moving: Vec<(String, String)> = output
+            .stdout_lossy()
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(name, oid)| (name.to_owned(), oid.to_owned()))
+            .collect();
+        if moving.is_empty() {
+            return Ok(());
+        }
         let mut input = String::new();
-        for name in &refs {
+        for stale in self.series_refs(Some(new))? {
+            let _ = writeln!(input, "delete {stale}");
+        }
+        for (name, oid) in &moving {
             let rest = &name[from.len()..];
-            let _ = writeln!(input, "create {to}{rest} {name}\ndelete {name}");
+            let _ = writeln!(input, "update {to}{rest} {oid}\ndelete {name}");
         }
         self.git().run(
             &self
@@ -311,6 +330,11 @@ impl Repository {
             "--src-prefix=a/".into(),
             "--dst-prefix=b/".into(),
             "--cover-from-description=none".into(),
+            // Only what the sheet shows: no extra headers, attachments or
+            // threading from format.* settings.
+            "--no-add-header".into(),
+            "--no-attach".into(),
+            "--no-thread".into(),
             format!("--subject-prefix={}", options.prefix.trim()).into(),
         ];
         args.push(
@@ -377,53 +401,63 @@ impl Repository {
             .map(|line| self.root().join(line))
             .collect();
 
-        if let Some(first) = files.first()
-            && (options.cover.is_some() || previous.is_some())
-        {
-            let io = |source| Error::Io {
-                path: first.clone(),
-                source,
-            };
-            let mut text = std::fs::read_to_string(first).map_err(io)?;
-            if let Some(cover) = &options.cover {
-                // The blurb first: it's below the subject, so a subject
-                // that mentions it can't pull the body into the headers.
-                for (marker, value) in [
-                    ("*** BLURB HERE ***", cover.body.trim_end()),
-                    ("*** SUBJECT HERE ***", cover.subject.trim()),
-                ] {
-                    if !text.contains(marker) {
-                        return refuse(
-                            "Git wrote the cover letter in a way Bonsai didn't expect, so it was left as Git wrote it.",
-                        );
-                    }
-                    text = text.replacen(marker, value, 1);
-                }
-            }
-            // Git names the version before this one; the one compared with
-            // can be older.
-            if let Some(previous) = previous
-                && previous.version + 1 != options.version
+        // Files half finished are taken away, so the folder can be used again.
+        let finish = || -> Result<()> {
+            if let Some(first) = files.first()
+                && (options.cover.is_some() || previous.is_some())
             {
-                text = text.replacen(
-                    &format!("Range-diff against v{}:", options.version - 1),
-                    &format!("Range-diff against v{}:", previous.version),
-                    1,
-                );
+                let io = |source| Error::Io {
+                    path: first.clone(),
+                    source,
+                };
+                let mut text = std::fs::read_to_string(first).map_err(io)?;
+                if let Some(cover) = &options.cover {
+                    // The blurb first: it's below the subject, so a subject
+                    // that mentions it can't pull the body into the headers.
+                    for (marker, value) in [
+                        ("*** BLURB HERE ***", cover.body.trim_end()),
+                        ("*** SUBJECT HERE ***", cover.subject.trim()),
+                    ] {
+                        if !text.contains(marker) {
+                            return Err(Error::Refused(
+                                "Git wrote the cover letter in a way Bonsai didn't expect, so Bonsai took the files away again.".to_owned(),
+                            ));
+                        }
+                        text = text.replacen(marker, value, 1);
+                    }
+                }
+                // Git names the version before this one; the one compared with
+                // can be older.
+                if let Some(previous) = previous
+                    && previous.version + 1 != options.version
+                {
+                    text = text.replacen(
+                        &format!("Range-diff against v{}:", options.version - 1),
+                        &format!("Range-diff against v{}:", previous.version),
+                        1,
+                    );
+                }
+                std::fs::write(first, text).map_err(io)?;
             }
-            std::fs::write(first, text).map_err(io)?;
-        }
 
-        if let (Some(branch), Some((base, tip))) = (&plan.branch, &plan.range) {
-            let name = series_ref(branch, options.version);
-            let input = format!("update {name} {tip}\nupdate {name}-base {base}\n");
-            self.git().run(
-                &self
-                    .git()
-                    .command(["update-ref", "--stdin"])
-                    .cwd(self.root())
-                    .stdin(input.into_bytes()),
-            )?;
+            if let (Some(branch), Some((base, tip))) = (&plan.branch, &plan.range) {
+                let name = series_ref(branch, options.version);
+                let input = format!("update {name} {tip}\nupdate {name}-base {base}\n");
+                self.git().run(
+                    &self
+                        .git()
+                        .command(["update-ref", "--stdin"])
+                        .cwd(self.root())
+                        .stdin(input.into_bytes()),
+                )?;
+            }
+            Ok(())
+        };
+        if let Err(error) = finish() {
+            for file in &files {
+                let _ = std::fs::remove_file(file);
+            }
+            return Err(error);
         }
         Ok(files)
     }
