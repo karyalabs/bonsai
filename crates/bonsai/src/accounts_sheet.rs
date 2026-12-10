@@ -132,7 +132,7 @@ pub struct AccountsSheet {
     /// By key fingerprint and account.
     uploads: HashMap<(String, TokenKey), KeyUpload>,
     /// By host: `None` while checking.
-    connections: HashMap<String, Option<Result<SharedString, SharedString>>>,
+    connections: HashMap<String, Option<Result<SharedString, ssh_keys::ConnectionError>>>,
     tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -323,11 +323,33 @@ impl AccountsSheet {
         cx.notify();
         let probe = host.clone();
         let task = cx.background_spawn(async move { ssh_keys::test_connection(&probe) });
+        self.finish_connection(host, task, cx);
+    }
+
+    /// Remembers the keys `host` offered as trusted, then checks it again.
+    /// Only for keys the person was shown.
+    pub fn trust_host(&mut self, host: String, cx: &mut Context<Self>) {
+        let Some(Some(Err(ssh_keys::ConnectionError::UnknownHost(keys)))) =
+            self.connections.insert(host.clone(), None)
+        else {
+            return;
+        };
+        cx.notify();
+        let probe = host.clone();
+        let task = cx.background_spawn(async move { ssh_keys::trust_host(&probe, &keys) });
+        self.finish_connection(host, task, cx);
+    }
+
+    fn finish_connection(
+        &mut self,
+        host: String,
+        task: Task<Result<String, ssh_keys::ConnectionError>>,
+        cx: &mut Context<Self>,
+    ) {
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.connections
-                    .insert(host, Some(result.map(Into::into).map_err(Into::into)));
+                this.connections.insert(host, Some(result.map(Into::into)));
                 cx.notify();
             });
         }));
@@ -1341,9 +1363,18 @@ impl AccountsSheet {
                 None => ("Not checked".to_owned(), c.muted_foreground),
                 Some(None) => ("Connecting…".to_owned(), c.muted_foreground),
                 Some(Some(Ok(greeting))) => (greeting.to_string(), c.success),
+                Some(Some(Err(error @ ssh_keys::ConnectionError::UnknownHost(_)))) => {
+                    (error.to_string(), c.warning)
+                }
                 Some(Some(Err(error))) => (error.to_string(), c.destructive),
             };
             let probe = host.clone();
+            let trust = host.clone();
+            let new_host = matches!(
+                self.connections.get(&host),
+                Some(Some(Err(ssh_keys::ConnectionError::UnknownHost(keys)))) if !keys.is_empty()
+            );
+            let published = ssh_keys::published_fingerprints(&host).filter(|_| new_host);
             checks = checks.child(
                 div()
                     .flex()
@@ -1359,18 +1390,40 @@ impl AccountsSheet {
                             .flex()
                             .flex_col()
                             .child(div().text_sm().child(format!("git@{host}")))
-                            .child(div().text_xs().text_color(color).truncate().child(text)),
+                            .child(div().text_xs().text_color(color).child(text)),
                     )
-                    .child(
-                        Button::new(("accounts.key.test", h))
-                            .variant(ButtonVariant::Outline)
-                            .size(ButtonSize::Sm)
-                            .label("Test")
-                            .disabled(matches!(self.connections.get(&host), Some(None)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.test_connection(probe.clone(), cx);
-                            })),
-                    ),
+                    .when_some(published, |row, page| {
+                        row.child(
+                            Button::new(("accounts.key.published", h))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .label("Published Keys")
+                                .on_click(move |_, _, cx| cx.open_url(page)),
+                        )
+                    })
+                    .when(new_host, |row| {
+                        row.child(
+                            Button::new(("accounts.key.trust", h))
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .label("Trust Host")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trust_host(trust.clone(), cx);
+                                })),
+                        )
+                    })
+                    .when(!new_host, |row| {
+                        row.child(
+                            Button::new(("accounts.key.test", h))
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .label("Test")
+                                .disabled(matches!(self.connections.get(&host), Some(None)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.test_connection(probe.clone(), cx);
+                                })),
+                        )
+                    }),
             );
         }
         let section = |title: &'static str, icon: LucideIcon| {

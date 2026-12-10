@@ -1436,7 +1436,7 @@ impl Render for PurgeSheet {
             Phase::Running => {
                 let step = self.step.lock().ok().and_then(|s| *s);
                 let order = [
-                    (PurgeStep::Backup, "Save a backup of every branch and tag"),
+                    (PurgeStep::Backup, "Save a backup of every branch, tag and lost commit"),
                     (PurgeStep::Rewrite, "Rewrite history"),
                     (PurgeStep::Cleanup, "Expire reflogs and remove old objects"),
                     (PurgeStep::Verify, "Check nothing still has the files"),
