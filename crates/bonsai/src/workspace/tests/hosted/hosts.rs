@@ -206,7 +206,9 @@ pub(super) struct World {
     /// Whether that branch is in Grace's fork, `grace/engine`, and not
     /// in the repository itself, and then whether the fork lets
     /// maintainers push to it. Every fake's pull request says it is from
-    /// a fork; GitHub's alone answers the rest about one.
+    /// a fork; GitHub's answers the rest about one, and Azure DevOps's
+    /// says where the fork is while this is `Some(true)`: with
+    /// `Some(false)` its fork can't be read.
     pub(super) fork: Option<bool>,
     /// Whether the fork is gone since: deleted, with the pull request
     /// still open. The host then names no repository for its branch.
@@ -540,6 +542,14 @@ impl World {
                 host.set("/pullrequests?", list(kind, &any));
                 host.set("/pullRequests/1", self.pull());
                 host.set("/pullRequests/1/threads", comments(&all));
+                // Grace's fork, which the pull request names by its id,
+                // while it can be read.
+                host.set(
+                    "/git/repositories/f0f0a1b2",
+                    r#"{"id":"f0f0a1b2","name":"engine-fork","project":{"id":"a7573007","name":"Fiber"},"remoteUrl":"https://fabrikam@dev.azure.com/fabrikam/Fiber/_git/engine-fork","sshUrl":"git@ssh.dev.azure.com:v3/fabrikam/Fiber/engine-fork","isFork":true}"#
+                        .to_owned(),
+                );
+                host.set_missing("/git/repositories/f0f0a1b2", self.fork != Some(true));
                 host.set(
                     "/git/repositories/engine",
                     r#"{"id":"3411ebc1","name":"engine","project":{"id":"a7573007","name":"Fiber"},"defaultBranch":"refs/heads/main","remoteUrl":"https://fabrikam@dev.azure.com/fabrikam/Fiber/_git/engine"}"#

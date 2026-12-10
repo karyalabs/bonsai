@@ -1083,3 +1083,98 @@ fn gitlab_adds_a_merge_request_to_its_train_and_takes_it_off() {
     );
     assert_eq!(bodies[3], serde_json::json!({}));
 }
+
+#[test]
+fn azure_devops_reads_where_a_forks_branch_is() {
+    let pull = "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/git/repositories/app/pullRequests/22?api-version=7.1";
+    let evaluations = "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/policy/evaluations?artifactId=vstfs%3A%2F%2F%2FCodeReview%2FCodeReviewId%2Fa7573007%2F22&api-version=7.1-preview.1";
+    let body = r#"{"repository":{"id":"3411ebc1","name":"app","project":{"id":"a7573007","name":"Fiber Cloud"}},"pullRequestId":22,"status":"active","isDraft":false,"mergeStatus":"succeeded","sourceRefName":"refs/heads/fast","targetRefName":"refs/heads/main","forkSource":{"name":"refs/heads/fast","repository":{"id":"f0f0a1b2-0000-4000-8000-000000000001","name":"app.grace","project":{"id":"b1b1","name":"Sandbox"}}},"reviewers":[]}"#;
+    // The fork is asked for by its id, at the organization: it may be in
+    // another project.
+    let fork = "https://dev.azure.com/fabrikam/_apis/git/repositories/f0f0a1b2-0000-4000-8000-000000000001?api-version=7.1";
+    let client = Recorded::new(vec![
+        (Method::Get, pull, json(200, body)),
+        (
+            Method::Get,
+            evaluations,
+            json(200, r#"{"count":0,"value":[]}"#),
+        ),
+        (
+            Method::Get,
+            fork,
+            json(
+                200,
+                r#"{"id":"f0f0a1b2-0000-4000-8000-000000000001","name":"app.grace","project":{"id":"b1b1","name":"Sandbox"},"remoteUrl":"https://fabrikam@dev.azure.com/fabrikam/Sandbox/_git/app.grace","sshUrl":"git@ssh.dev.azure.com:v3/fabrikam/Sandbox/app.grace","webUrl":"https://dev.azure.com/fabrikam/Sandbox/_git/app.grace","isFork":true}"#,
+            ),
+        ),
+        // A fork that can't be read, such as one in a project the
+        // viewer can't see, is left unknown; the rest is still said.
+        (Method::Get, pull, json(200, body)),
+        (
+            Method::Get,
+            evaluations,
+            json(200, r#"{"count":0,"value":[]}"#),
+        ),
+        (
+            Method::Get,
+            fork,
+            json(
+                404,
+                r#"{"message":"TF401019: The Git repository does not exist."}"#,
+            ),
+        ),
+    ]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com/fabrikam");
+    let readiness = block_on(azure.merge_readiness("t", "fabrikam/Fiber Cloud/app", 22))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.fork,
+        Some(ForkHead {
+            owner: "app.grace".into(),
+            https_url: "https://fabrikam@dev.azure.com/fabrikam/Sandbox/_git/app.grace".into(),
+            ssh_url: Some("git@ssh.dev.azure.com:v3/fabrikam/Sandbox/app.grace".into()),
+            maintainers_can_push: None,
+        })
+    );
+    assert_eq!(readiness.blockers, Vec::new());
+    let readiness = block_on(azure.merge_readiness("t", "fabrikam/Fiber Cloud/app", 22))
+        .unwrap()
+        .unwrap();
+    assert_eq!(readiness.fork, None);
+    assert!(client.finished());
+}
+
+#[test]
+fn bitbucket_says_where_a_fork_is_from_its_name() {
+    // Nothing to ask: a fork is at its workspace and name.
+    let bitbucket = Bitbucket::new(Offline);
+    assert_eq!(
+        bitbucket.fork_named("grace/engine"),
+        Some(ForkHead {
+            owner: "grace".into(),
+            https_url: "https://bitbucket.org/grace/engine.git".into(),
+            ssh_url: Some("git@bitbucket.org:grace/engine.git".into()),
+            maintainers_can_push: None,
+        })
+    );
+    // Nothing that isn't a workspace and a repository's name becomes a
+    // URL handed to Git.
+    for odd in [
+        "",
+        "grace",
+        "grace/",
+        "/engine",
+        "a/b/c",
+        "grace/en gine",
+        "gr@ce/engine",
+        "-x/engine",
+        "grace/..",
+        "grace/engine.git:x",
+    ] {
+        assert_eq!(bitbucket.fork_named(odd), None, "{odd:?}");
+    }
+    // A host that says where forks are when asked has nothing to say
+    // from a name.
+    assert_eq!(GitHub::new(Offline).fork_named("grace/engine"), None);
+}

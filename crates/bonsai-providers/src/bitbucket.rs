@@ -718,6 +718,25 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         account.username.clone()
     }
 
+    fn fork_named(&self, fork: &str) -> Option<crate::ForkHead> {
+        // A workspace and a repository's slug, of the characters
+        // Bitbucket allows in them: what's made of it is handed to Git.
+        let (workspace, slug) = fork.split_once('/')?;
+        let plain = |part: &str| {
+            !part.is_empty()
+                && !part.starts_with(['-', '.'])
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        };
+        (plain(workspace) && plain(slug)).then(|| crate::ForkHead {
+            owner: workspace.to_owned(),
+            https_url: format!("https://{HOST}/{workspace}/{slug}.git"),
+            ssh_url: Some(format!("git@{HOST}:{workspace}/{slug}.git")),
+            maintainers_can_push: None,
+        })
+    }
+
     fn pull_request<'a>(
         &'a self,
         token: &'a str,

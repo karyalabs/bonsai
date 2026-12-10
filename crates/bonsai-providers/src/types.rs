@@ -2721,6 +2721,14 @@ pub trait Provider: Send + Sync {
         true
     }
 
+    /// Where the fork named `fork`, a pull request's
+    /// [`PullRequest::head_fork`], is, on a host where that follows from
+    /// its name with nothing to ask (Bitbucket). The others say with
+    /// [`Provider::merge_readiness`].
+    fn fork_named(&self, _fork: &str) -> Option<crate::ForkHead> {
+        None
+    }
+
     /// Whether a base branch on this host may take merges through a
     /// merge queue (GitHub) or merge train (GitLab), which
     /// [`Provider::merge_readiness`] then reports: until it has, a plain

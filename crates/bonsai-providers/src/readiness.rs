@@ -46,7 +46,8 @@ pub enum Bypass {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForkHead {
     /// Who owns the fork: a user or organization, or on GitLab a group's
-    /// path, such as `ada` or `team/web`.
+    /// path, such as `ada` or `team/web`. On Azure DevOps, where a fork
+    /// is a repository of its own in a project, the fork's name.
     pub owner: String,
     /// The fork's HTTPS clone URL.
     pub https_url: String,

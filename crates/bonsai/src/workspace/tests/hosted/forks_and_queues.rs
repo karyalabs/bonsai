@@ -17,6 +17,15 @@ const KIND: ProviderKind = ProviderKind::GitHub;
 /// repository's own remote has the pull request's ref for it. Returns
 /// the fork, the repository's remote, and her commit.
 fn a_fork(dir: &tempfile::TempDir, head: &str) -> (std::path::PathBuf, std::path::PathBuf, String) {
+    a_fork_at(dir, head, "https://github.com/grace/engine.git")
+}
+
+/// [`a_fork`], reached at `url`: where the host says the fork is.
+fn a_fork_at(
+    dir: &tempfile::TempDir,
+    head: &str,
+    url: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, String) {
     let root = dir.path().canonicalize().unwrap();
     let local = root.join("engine");
     let upstream = root.join("upstream.git");
@@ -48,11 +57,7 @@ fn a_fork(dir: &tempfile::TempDir, head: &str) -> (std::path::PathBuf, std::path
     super::git(&local, &["branch", "-q", "-D", "graces-work"]);
     super::git(
         &local,
-        &[
-            "config",
-            &format!("url.{fork_path}.insteadOf"),
-            "https://github.com/grace/engine.git",
-        ],
+        &["config", &format!("url.{fork_path}.insteadOf"), url],
     );
     (fork, upstream, commit)
 }
@@ -862,4 +867,185 @@ fn a_branch_known_to_have_no_queue_merges_without_waiting(cx: &mut TestAppContex
         let item = view.selected().cloned().unwrap();
         assert!(!view.merge_waits_for_host(&item));
     });
+}
+
+/// Where `kind`'s fake says Grace's fork is, and what its remote and the
+/// branch for its `feature` are called here.
+fn fork_of(kind: ProviderKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        ProviderKind::Bitbucket => (
+            "https://bitbucket.org/grace/engine.git",
+            "grace",
+            "grace-feature",
+        ),
+        ProviderKind::AzureDevOps => (
+            "https://fabrikam@dev.azure.com/fabrikam/Fiber/_git/engine-fork",
+            "engine-fork",
+            "engine-fork-feature",
+        ),
+        other => panic!("{other:?} has a ref for a fork's pull request"),
+    }
+}
+
+/// Bitbucket and Azure DevOps publish no ref for a pull request, so one
+/// from a fork couldn't be checked out at all: Check Out was off. It is
+/// fetched from the fork itself, on a branch that follows the fork's, as
+/// on GitHub.
+fn a_forks_pull_request_checks_out_from_the_fork_itself(
+    cx: &mut TestAppContext,
+    kind: ProviderKind,
+) {
+    let (url, remote, local_branch) = fork_of(kind);
+    let fake = Fake::new(kind);
+    fake.change(|world| world.fork = Some(true));
+    let (_workspace, view, cx, dir) = open_pulls(cx, kind, &fake.host);
+    let (fork, upstream, graces) = a_fork_at(&dir, "feature", url);
+    let local = dir.path().canonicalize().unwrap().join("engine");
+    view.read_with(cx, |view, _| {
+        let item = view.selected().cloned().unwrap();
+        assert!(item.pull.as_ref().unwrap().head_fork.is_some());
+        assert_eq!(view.action_error(1), None);
+    });
+    view.update(cx, HostedView::check_out);
+    finish(cx);
+    view.read_with(cx, |view, _| assert_eq!(view.action_error(1), None));
+    assert_eq!(super::git(&local, &["rev-parse", "HEAD"]), graces);
+    assert_eq!(branch(&dir), local_branch);
+    assert_eq!(
+        super::git(&local, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        format!("{remote}/feature")
+    );
+    assert_eq!(
+        super::git(&local, &["config", &format!("remote.{remote}.url")]),
+        url,
+        "the remote is the fork's, as the host gave it"
+    );
+    // A fix pushed from it goes to her branch, not to the repository.
+    super::git(&local, &["commit", "-q", "--allow-empty", "-m", "A fix"]);
+    let fix = super::git(&local, &["rev-parse", "HEAD"]);
+    cx.dispatch_action(commands::Push);
+    finish(cx);
+    assert_eq!(super::git(&fork, &["rev-parse", "feature"]), fix);
+    assert_eq!(branches(&upstream), ["main"]);
+    // In a worktree too, from the repository's own branch.
+    super::git(&local, &["switch", "-q", "main"]);
+    super::git(&local, &["branch", "-q", "-D", local_branch]);
+    reread(cx);
+    view.update(cx, HostedView::check_out_in_worktree);
+    finish(cx);
+    assert_eq!(linked_worktrees(&dir), [local_branch]);
+    assert_eq!(super::git(&local, &["rev-parse", local_branch]), fix);
+    assert_eq!(
+        super::git(
+            &local,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                &format!("{local_branch}@{{upstream}}")
+            ]
+        ),
+        format!("{remote}/feature")
+    );
+}
+
+#[gpui_kit::test]
+fn a_forks_pull_request_checks_out_from_the_fork_on_bitbucket(cx: &mut TestAppContext) {
+    a_forks_pull_request_checks_out_from_the_fork_itself(cx, ProviderKind::Bitbucket);
+}
+
+#[gpui_kit::test]
+fn a_forks_pull_request_checks_out_from_the_fork_on_azure_devops(cx: &mut TestAppContext) {
+    a_forks_pull_request_checks_out_from_the_fork_itself(cx, ProviderKind::AzureDevOps);
+}
+
+/// With no ref of the host's to fall back on, a fork that can't be
+/// fetched says so, and leaves nothing behind.
+fn a_fork_that_cant_be_fetched_says_so(cx: &mut TestAppContext, kind: ProviderKind) {
+    let (url, _, _) = fork_of(kind);
+    let fake = Fake::new(kind);
+    fake.change(|world| world.fork = Some(true));
+    let (workspace, view, cx, dir) = open_pulls(cx, kind, &fake.host);
+    let (fork, _upstream, _graces) = a_fork_at(&dir, "feature", url);
+    let local = dir.path().canonicalize().unwrap().join("engine");
+    // The fork is private, or gone.
+    std::fs::remove_dir_all(&fork).unwrap();
+    for worktree in [false, true] {
+        if worktree {
+            view.update(cx, HostedView::check_out_in_worktree);
+        } else {
+            view.update(cx, HostedView::check_out);
+        }
+        finish(cx);
+        assert_eq!(branch(&dir), "main");
+        assert_eq!(super::git(&local, &["remote"]), "origin");
+        assert_eq!(linked_worktrees(&dir), Vec::<String>::new());
+        let failed = workspace
+            .read_with(cx, |w, _| w.message.as_ref().map(ToString::to_string))
+            .expect("the failure shows");
+        assert!(
+            failed.contains("feature") && failed.contains("fork"),
+            "{failed}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_fork_that_cant_be_fetched_says_so_on_bitbucket(cx: &mut TestAppContext) {
+    a_fork_that_cant_be_fetched_says_so(cx, ProviderKind::Bitbucket);
+}
+
+#[gpui_kit::test]
+fn a_fork_that_cant_be_fetched_says_so_on_azure_devops(cx: &mut TestAppContext) {
+    a_fork_that_cant_be_fetched_says_so(cx, ProviderKind::AzureDevOps);
+}
+
+#[gpui_kit::test]
+fn a_fork_the_host_cant_place_says_why_it_isnt_checked_out(cx: &mut TestAppContext) {
+    // Azure DevOps names the fork, and can't read it: in a project this
+    // account can't see, say.
+    let kind = ProviderKind::AzureDevOps;
+    let fake = Fake::new(kind);
+    fake.change(|world| world.fork = Some(false));
+    let (_workspace, view, cx, dir) = open_pulls(cx, kind, &fake.host);
+    view.update(cx, HostedView::check_out);
+    finish(cx);
+    assert_eq!(branch(&dir), "main");
+    view.read_with(cx, |view, _| {
+        let error = view.action_error(1).expect("it says why");
+        assert!(error.contains("fork"), "{error}");
+    });
+    // A fork that is gone has nothing to check out: the buttons are off.
+    let kind = ProviderKind::Bitbucket;
+    let fake = Fake::new(kind);
+    fake.change(|world| {
+        world.fork = Some(false);
+        world.fork_gone = true;
+    });
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    view.read_with(cx, |view, _| {
+        let item = view.selected().cloned().unwrap();
+        assert!(!view.can_check_out_item(&item));
+    });
+}
+
+#[gpui_kit::test]
+fn a_forks_pull_request_says_whose_fork_it_is_on_bitbucket_and_azure_devops(
+    cx: &mut TestAppContext,
+) {
+    for (kind, says) in [
+        (ProviderKind::Bitbucket, "From grace's fork."),
+        (ProviderKind::AzureDevOps, "From the fork engine-fork."),
+    ] {
+        let fake = Fake::new(kind);
+        fake.change(|world| world.fork = Some(true));
+        let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+        view.read_with(cx, |view, _| {
+            let item = view.selected().cloned().unwrap();
+            assert_eq!(
+                view.fork_push_note(&item).as_deref(),
+                Some(says),
+                "{kind:?}"
+            );
+        });
+    }
 }

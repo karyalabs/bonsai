@@ -144,6 +144,12 @@ impl HostedView {
         };
         self.readiness_asked = Some((number, cx.background_executor().now()));
         let gitea = target.connected.account.kind == ProviderKind::Gitea;
+        // Where its fork is, on a host where the fork's name says.
+        let named_fork = self
+            .item(number)
+            .and_then(|item| item.pull.as_ref())
+            .and_then(super::PullInfo::known_fork)
+            .and_then(|fork| provider.fork_named(fork));
         self.tasks.push(cx.spawn(async move |this, cx| {
             // A host that can't say leaves the merge box as it was.
             let (mut result, error) = match provider
@@ -153,6 +159,11 @@ impl HostedView {
                 Ok(result) => (result, None),
                 Err(error) => (None, Some(error)),
             };
+            if let (Some(fork), None) = (named_fork, &error)
+                && result.as_ref().is_none_or(|r| r.fork.is_none())
+            {
+                result.get_or_insert_default().fork = Some(fork);
+            }
             let checking = this
                 .update(cx, |this, cx| {
                     let again = if let Some(error) = &error {
@@ -370,10 +381,21 @@ impl HostedView {
     pub fn fork_push_note(&self, item: &Item) -> Option<String> {
         item.pull.as_ref()?.head_fork.as_ref()?;
         let fork = self.merge_readiness(item.number)?.fork.as_ref()?;
+        if self.forks_are_named() {
+            return Some(format!("From the fork {}.", fork.owner));
+        }
         let mine = self
             .me()
             .is_some_and(|me| me.eq_ignore_ascii_case(&fork.owner));
         Some(fork_push_note(fork, mine))
+    }
+
+    /// Whether a fork on this host is a repository with a name of its
+    /// own (Azure DevOps), where [`ForkHead::owner`] is that name and not
+    /// a person's or a group's.
+    fn forks_are_named(&self) -> bool {
+        matches!(&self.availability, Availability::Ready(target)
+            if target.connected.account.kind == ProviderKind::AzureDevOps)
     }
 
     /// The merge box's queue button and note for pull request `number`:
@@ -1239,6 +1261,15 @@ pub fn render(view: &Entity<HostedView>, item: &Item, cx: &App) -> Option<AnyEle
         .as_ref()
         .filter(|_| pull.head_fork.is_some())
         .map(|fork| {
+            if this.forks_are_named() {
+                return (
+                    format!(
+                        "Its branch is in the fork {}. Pushing the resolution needs permission to push to that fork.",
+                        fork.owner
+                    ),
+                    false,
+                );
+            }
             let mine = this
                 .me()
                 .is_some_and(|me| me.eq_ignore_ascii_case(&fork.owner));
