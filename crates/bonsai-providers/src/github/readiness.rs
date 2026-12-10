@@ -82,6 +82,8 @@ impl<C: HttpClient> GitHub<C> {
             return Ok(());
         };
         for _ in 0..MORE_THREAD_PAGES {
+            // More with nowhere said to read on from can't be read: the
+            // threads then stand as not all read.
             let Some(after) = threads.next_page() else {
                 return Ok(());
             };
@@ -315,11 +317,13 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
     }
 
     // Threads GitHub has that weren't read may be unresolved too: the
-    // count is then of some of them, and isn't given.
+    // count is then of some of them, and isn't given. Whether there are
+    // more is GitHub's `hasNextPage` alone: more with no cursor to read
+    // them from are as unread as those past the last page asked for.
     let all_read = pull
         .review_threads
         .as_ref()
-        .is_none_or(|threads| threads.next_page().is_none());
+        .is_none_or(|threads| !threads.has_more());
     let unresolved = pull.review_threads.map_or_default(|t| {
         t.nodes
             .into_iter()
@@ -327,7 +331,10 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
             .filter(|t| !t.is_resolved)
             .count()
     });
-    if resolve && unresolved > 0 {
+    // Where not all were read, the rule holds the merge back for all
+    // that is known, also when every thread read is resolved: saying
+    // nothing would hide the one unresolved thread after them.
+    if resolve && (unresolved > 0 || !all_read) {
         blockers.push(MergeBlocker::UnresolvedConversations(
             u32::try_from(unresolved).ok().filter(|_| all_read),
         ));
@@ -447,13 +454,22 @@ struct Threads {
 }
 
 impl Threads {
-    /// Where the threads after these start, when GitHub has more.
+    /// Whether GitHub has threads after these.
+    fn has_more(&self) -> bool {
+        self.page_info
+            .as_ref()
+            .is_some_and(|info| info.has_next_page)
+    }
+
+    /// Where the threads after these start, when GitHub has more and
+    /// says where.
     fn next_page(&self) -> Option<&str> {
         self.page_info
             .as_ref()
             .filter(|info| info.has_next_page)?
             .end_cursor
             .as_deref()
+            .filter(|cursor| !cursor.is_empty())
     }
 }
 

@@ -210,6 +210,93 @@ fn github_gives_no_count_of_threads_it_didnt_read_to_the_end() {
     assert!(client.finished());
 }
 
+/// The same when every thread that was read is resolved: the ones past
+/// the last page asked for may not be. Before, the pull request then
+/// read as having nothing unresolved, and nothing held the merge back.
+#[test]
+fn github_says_conversations_may_be_unresolved_past_the_last_page_read() {
+    let mut script = vec![
+        (
+            Method::Post,
+            GITHUB_GRAPHQL,
+            json(200, &github_threads(&[true; 100], Some("c"))),
+        ),
+        (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+    ];
+    let more = github_more_threads(&[true; 100], Some("c"));
+    script.extend((0..50).map(|_| (Method::Post, GITHUB_GRAPHQL, json(200, &more))));
+    let client = Recorded::new(script);
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.blockers,
+        vec![MergeBlocker::UnresolvedConversations(None)]
+    );
+    assert!(client.finished());
+}
+
+/// GitHub saying there are more threads is what says so, with or without
+/// a cursor to read them from. Before, more with no cursor read as none:
+/// the count was given as if it were of all of them, and with every
+/// thread read resolved nothing held the merge back.
+#[test]
+fn github_takes_more_threads_without_a_cursor_as_unread() {
+    for cursor in ["null", r#""""#] {
+        let no_cursor = |answer: String| {
+            answer.replace(
+                r#"{"hasNextPage":true,"endCursor":"gone"}"#,
+                &format!(r#"{{"hasNextPage":true,"endCursor":{cursor}}}"#),
+            )
+        };
+        // On the first page: one unresolved thread, of how many isn't
+        // known.
+        let client = Recorded::new(vec![
+            (
+                Method::Post,
+                GITHUB_GRAPHQL,
+                json(
+                    200,
+                    &no_cursor(github_threads(&[false, true], Some("gone"))),
+                ),
+            ),
+            (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+        ]);
+        let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            readiness.blockers,
+            vec![MergeBlocker::UnresolvedConversations(None)],
+            "{cursor}"
+        );
+        assert!(client.finished());
+        // On a later page, with every thread read resolved.
+        let client = Recorded::new(vec![
+            (
+                Method::Post,
+                GITHUB_GRAPHQL,
+                json(200, &github_threads(&[true; 100], Some("c100"))),
+            ),
+            (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+            (
+                Method::Post,
+                GITHUB_GRAPHQL,
+                json(200, &no_cursor(github_more_threads(&[true], Some("gone")))),
+            ),
+        ]);
+        let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            readiness.blockers,
+            vec![MergeBlocker::UnresolvedConversations(None)],
+            "{cursor}"
+        );
+        assert!(client.finished());
+    }
+}
+
 /// Where no rule asks for resolved conversations the count isn't shown,
 /// so the threads past the first page aren't read for it.
 #[test]
