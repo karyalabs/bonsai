@@ -815,6 +815,10 @@ fn clone_checks_the_url_and_clones_the_chosen_branch_alone(cx: &mut TestAppConte
         .unwrap()
         .stdout_lossy();
     assert_eq!(remotes.trim(), "origin/side");
+    // No bundle asked for, nothing to say about one.
+    workspace.read_with(cx, |w, cx| {
+        assert!(!w.toasts.read(cx).contains("workspace.clone-bundle-unused"));
+    });
 }
 
 #[gpui_kit::test]

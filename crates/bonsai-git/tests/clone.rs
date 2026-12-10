@@ -420,6 +420,7 @@ fn starts_from_a_bundle_and_fetches_only_whats_newer() {
     .unwrap();
     assert!(!repository.is_shallow().unwrap());
     assert!(repository.root().join("file19.txt").exists());
+    assert_eq!(bonsai_git::bundle_start_problem(&bundle), None);
     // Git used the bundle; its refs go.
     assert!(repository.forget_clone_bundle());
     let refs = git()
@@ -451,4 +452,60 @@ fn starts_from_a_bundle_and_fetches_only_whats_newer() {
     .unwrap();
     assert!(repository.root().join("file19.txt").exists());
     assert!(!repository.forget_clone_bundle());
+}
+
+#[test]
+fn says_why_a_clone_cant_start_from_a_bundle() {
+    use bonsai_git::bundle_start_problem;
+    let dir = tempfile::tempdir().unwrap();
+    let source = source(dir.path());
+    let file = |name: &str| dir.path().join(name);
+    // Only HEAD: Git starts from branches.
+    run(
+        &source,
+        &[
+            "bundle",
+            "create",
+            file("head.bundle").to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    assert_eq!(
+        bundle_start_problem(&file("head.bundle")),
+        Some("This bundle has no branches to start from.")
+    );
+    // Only what's after an earlier commit.
+    run(
+        &source,
+        &[
+            "bundle",
+            "create",
+            file("recent.bundle").to_str().unwrap(),
+            "main~3..main",
+        ],
+    );
+    assert!(
+        bundle_start_problem(&file("recent.bundle"))
+            .unwrap()
+            .contains("only adds to earlier history")
+    );
+    std::fs::write(file("notes.txt"), "not a bundle\n").unwrap();
+    assert_eq!(
+        bundle_start_problem(&file("notes.txt")),
+        Some("This file isn't a Git bundle.")
+    );
+    assert_eq!(
+        bundle_start_problem(&file("missing.bundle")),
+        Some("Bonsai can't read this file.")
+    );
+    run(
+        &source,
+        &[
+            "bundle",
+            "create",
+            file("all.bundle").to_str().unwrap(),
+            "--all",
+        ],
+    );
+    assert_eq!(bundle_start_problem(&file("all.bundle")), None);
 }

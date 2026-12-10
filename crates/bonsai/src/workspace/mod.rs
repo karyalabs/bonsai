@@ -3964,7 +3964,7 @@ impl Workspace {
                     this.toasts.update(cx, |toasts, cx| {
                         toasts.push(
                             "workspace.clone-bundle-unused",
-                            Notice::new("Git couldn't read the bundle")
+                            Notice::new("Git couldn't use the bundle")
                                 .description(
                                     "The clone downloaded everything from the server instead.",
                                 )

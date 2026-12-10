@@ -85,6 +85,8 @@ pub struct CloneDialog {
     /// Set once the user types a name, so the URL stops overwriting it.
     name_edited: bool,
     options: CloneOptions,
+    /// Why the bundle last picked to start from can't be used.
+    start_problem: Option<SharedString>,
     phase: Phase,
     check: Check,
     /// Stops the running `ls-remote` when the URL changes.
@@ -146,6 +148,7 @@ impl CloneDialog {
             parent,
             name_edited: false,
             options: CloneOptions::default(),
+            start_problem: None,
             phase: Phase::Editing,
             check: Check::Idle,
             check_cancel: None,
@@ -508,8 +511,14 @@ impl CloneDialog {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
                 _ => None,
             };
+            // Git would quietly download everything from a bundle it can't
+            // start from: say why now instead.
+            let problem = chosen.as_deref().and_then(bonsai_git::bundle_start_problem);
             let _ = this.update(cx, |this, cx| {
-                this.options.start_from = chosen.map(|path| path.to_string_lossy().into_owned());
+                this.start_problem = problem.map(SharedString::from);
+                this.options.start_from = chosen
+                    .filter(|_| problem.is_none())
+                    .map(|path| path.to_string_lossy().into_owned());
                 cx.notify();
             });
         })
@@ -748,11 +757,15 @@ impl Render for CloneDialog {
                                         this.choose_start_bundle(cx);
                                     } else {
                                         this.options.start_from = None;
+                                        this.start_problem = None;
                                         cx.notify();
                                     }
                                 })),
                             "Start from a bundle file",
                             match (&start_from, can_start_from_bundle) {
+                                (None, true) if self.start_problem.is_some() => {
+                                    self.start_problem.clone().unwrap_or_default().to_string()
+                                }
                                 (Some(bundle), _) => format!(
                                     "Reads history from {} first, then downloads only what's newer.",
                                     Path::new(bundle).file_name().map_or_else(
@@ -766,7 +779,11 @@ impl Render for CloneDialog {
                                 ),
                                 (None, false) => "Cloning from a bundle file already.".to_owned(),
                             },
-                            c.muted_foreground,
+                            if can_start_from_bundle && start_from.is_none() && self.start_problem.is_some() {
+                                c.destructive
+                            } else {
+                                c.muted_foreground
+                            },
                         )
                         .when(!can_start_from_bundle, |row| row.text_color(c.muted_foreground)),
                     ),

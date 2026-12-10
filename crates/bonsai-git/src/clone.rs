@@ -108,12 +108,59 @@ pub struct CloneOptions {
     /// Only the checked-out branch's history and remote branch
     /// (`--single-branch`).
     pub single_branch: bool,
-    /// A `.bundle` file (or its URL) to read history from first
+    /// A `.bundle` file, by its absolute path, to read history from first
     /// (`--bundle-uri`, Git 2.38 and later): only what's newer comes from
     /// the server. Git can't then make a shallow clone. If Git can't read
     /// it, the clone downloads everything: see
     /// [`Repository::forget_clone_bundle`].
     pub start_from: Option<String>,
+}
+
+/// Why a clone can't start from the bundle file at `path`, or `None` when
+/// it can: Git uses a bundle's branches (`refs/heads/*`) to start from,
+/// and only one that holds whole history (no prerequisite commits).
+#[must_use]
+pub fn bundle_start_problem(path: &Path) -> Option<&'static str> {
+    use std::io::{BufRead as _, Read as _};
+    const NOT_A_BUNDLE: &str = "This file isn't a Git bundle.";
+    let Ok(file) = std::fs::File::open(path) else {
+        return Some("Bonsai can't read this file.");
+    };
+    // The header is text up to a blank line; the pack follows.
+    let mut header = std::io::BufReader::new(file.take(1 << 20));
+    let mut line = Vec::new();
+    let mut first = true;
+    let mut branches = 0;
+    loop {
+        line.clear();
+        match header.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return Some(NOT_A_BUNDLE),
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end_matches('\n');
+        if std::mem::take(&mut first) {
+            if !matches!(text, "# v2 git bundle" | "# v3 git bundle") {
+                return Some(NOT_A_BUNDLE);
+            }
+            continue;
+        }
+        if text.is_empty() {
+            break;
+        }
+        if text.starts_with('-') {
+            return Some(
+                "This bundle only adds to earlier history, so a clone can't start from it.",
+            );
+        }
+        if text
+            .split_once(' ')
+            .is_some_and(|(_, name)| name.starts_with("refs/heads/"))
+        {
+            branches += 1;
+        }
+    }
+    (branches == 0).then_some("This bundle has no branches to start from.")
 }
 
 /// The first Git with `clone --bundle-uri`.
