@@ -202,6 +202,7 @@ impl Repository {
         let output = self.git_out([
             "log",
             "--exclude=refs/stash",
+            "--exclude=refs/bonsai/*",
             "--all",
             "--no-merges",
             "--no-renames",
@@ -609,6 +610,9 @@ impl Repository {
         for (index, _) in dropped.iter().rev() {
             self.git_out(["stash", "drop", "-q", &format!("stash@{{{index}}}")])?;
         }
+        // The last bundle's tips would keep the old history, and every
+        // commit is new now anyway.
+        self.forget_bundled()?;
         // ORIG_HEAD and FETCH_HEAD can still name old commits.
         let _ = self.git().run_unchecked(
             &self

@@ -270,6 +270,9 @@ pub struct Workspace {
     /// Repositories to open once the named operation in the given tab's
     /// repository succeeds.
     open_after: Vec<(gpui_kit::EntityId, SharedString, PathBuf)>,
+    /// A line to add to the done notice of the named operation in the
+    /// given tab's repository, filled in as it runs.
+    note_after: Vec<(gpui_kit::EntityId, SharedString, NoteSlot)>,
     /// A tag a release was asked for, opened on the next render.
     release_requested: Option<String>,
     /// A release the Releases view asked to edit.
@@ -401,6 +404,7 @@ impl Workspace {
             recent_summaries_at: None,
             purge_requested: None,
             open_after: Vec::new(),
+            note_after: Vec::new(),
             release_requested: None,
             release_edit_requested: None,
             release_handle: DialogHandle::new(false),
@@ -545,6 +549,8 @@ impl Workspace {
                         let id = model.entity_id();
                         this.open_after
                             .retain(|(waiting, operation, _)| *waiting != id || operation != name);
+                        this.note_after
+                            .retain(|(waiting, operation, _)| *waiting != id || operation != name);
                         this.message = Some(error.clone());
                         this.message_details = Some(error.clone());
                     }
@@ -560,6 +566,22 @@ impl Workspace {
                         }
                         let id = model.entity_id();
                         let mut notice = finished_notice(name, undo, &model, cx);
+                        if let Some(index) = this
+                            .note_after
+                            .iter()
+                            .position(|(waiting, operation, _)| *waiting == id && operation == name)
+                        {
+                            let (_, _, slot) = this.note_after.remove(index);
+                            let line = slot.lock().ok().and_then(|mut line| line.take());
+                            if let Some(line) = line {
+                                notice = Some(
+                                    notice
+                                        .unwrap_or_else(|| Notice::new(past_tense(name)))
+                                        .description(line)
+                                        .timeout(std::time::Duration::from_secs(12)),
+                                );
+                            }
+                        }
                         if let Some(index) = this
                             .open_after
                             .iter()
@@ -2110,6 +2132,74 @@ impl Workspace {
     }
 
     fn on_save_bundle(&mut self, _: &commands::SaveBundle, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_bundle(false, cx);
+    }
+
+    fn on_save_bundle_since(
+        &mut self,
+        _: &commands::SaveBundleSince,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_bundle(true, cx);
+    }
+
+    /// Fetch from Bundle: picks a bundle file and fetches its branches as
+    /// `bundle/…`, beside the remote branches.
+    fn on_fetch_bundle(
+        &mut self,
+        _: &commands::FetchBundle,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Fetch".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let file = path.file_name().map_or_else(
+                || "a bundle".to_owned(),
+                |file| file.to_string_lossy().into_owned(),
+            );
+            let name: SharedString = format!("Fetch {file}").into();
+            let slot = NoteSlot::default();
+            let note = slot.clone();
+            let _ = this.update(cx, |this, cx| {
+                this.note_after
+                    .push((model.entity_id(), name.clone(), slot));
+                model.update(cx, |model, cx| {
+                    model.run_network(
+                        name,
+                        move |repository, progress, cancel| {
+                            let fetched =
+                                repository.fetch_bundle(&path, Some(progress), Some(cancel))?;
+                            if let Ok(mut line) = note.lock() {
+                                *line = fetched.note();
+                            }
+                            Ok(())
+                        },
+                        cx,
+                    );
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where to save a bundle of the active repository: all of it, or
+    /// only what's new since the last one.
+    fn save_bundle(&mut self, since_last: bool, cx: &mut Context<Self>) {
         let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
             return;
         };
@@ -2121,23 +2211,48 @@ impl Workspace {
         let directory = root
             .parent()
             .map_or_else(|| root.clone(), Path::to_path_buf);
-        let path = cx.prompt_for_new_path(&directory, Some(&format!("{name}.bundle")));
-        cx.spawn(async move |_, cx| {
+        let suggested = if since_last {
+            format!("{name}-{}.bundle", bundle_stamp())
+        } else {
+            format!("{name}.bundle")
+        };
+        let path = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = path.await else {
                 return;
             };
-            model.update(cx, |model, cx| {
-                model.run(
-                    format!(
-                        "Save {name} as {}",
-                        path.file_name().map_or_else(
-                            || "a bundle".to_owned(),
-                            |file| file.to_string_lossy().into_owned()
-                        )
-                    ),
-                    move |repository| repository.save_bundle(&path),
-                    cx,
-                );
+            let operation: SharedString = format!(
+                "Save {name} as {}",
+                path.file_name().map_or_else(
+                    || "a bundle".to_owned(),
+                    |file| file.to_string_lossy().into_owned()
+                )
+            )
+            .into();
+            let slot = NoteSlot::default();
+            let note = slot.clone();
+            let _ = this.update(cx, |this, cx| {
+                if since_last {
+                    this.note_after
+                        .push((model.entity_id(), operation.clone(), slot));
+                }
+                model.update(cx, |model, cx| {
+                    model.run(
+                        operation,
+                        move |repository| {
+                            if since_last {
+                                let saved = repository.save_bundle_since_last(&path)?;
+                                if let Ok(mut line) = note.lock() {
+                                    *line = saved.note();
+                                }
+                                Ok(())
+                            } else {
+                                repository.save_bundle(&path)
+                            }
+                        },
+                        cx,
+                    );
+                });
             });
         })
         .detach();
@@ -5847,6 +5962,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_git_flow))
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_save_bundle))
+            .on_action(cx.listener(Self::on_save_bundle_since))
+            .on_action(cx.listener(Self::on_fetch_bundle))
             .on_action(cx.listener(Self::on_split_folder))
             .on_action(cx.listener(Self::on_show_last_pull))
             .on_action(cx.listener(Self::on_sync_tags))
@@ -6119,3 +6236,23 @@ fn recent_summary(summary: &Summary, c: &UiColors) -> impl IntoElement {
                 ),
         )
 }
+
+/// The date and time (UTC) for a bundle's suggested name, so bundles
+/// saved one after another sort in the order they must be fetched and a
+/// second one the same day doesn't offer to replace the first.
+fn bundle_stamp() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let days = i32::try_from(seconds / 86_400).unwrap_or_default();
+    let (year, month, day) = bonsai_git::civil_from_days(days);
+    let minutes = seconds % 86_400 / 60;
+    format!(
+        "{year:04}-{month:02}-{day:02}-{:02}{:02}",
+        minutes / 60,
+        minutes % 60
+    )
+}
+
+/// A line an operation leaves for its done notice.
+type NoteSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;

@@ -424,7 +424,19 @@ impl Repository {
         cancel: Option<CancelToken>,
     ) -> Result<()> {
         let mut args: Vec<OsString> = vec!["fetch".into(), "--progress".into()];
-        if prune {
+        // A bundle remote's file may hold only new commits: pruning would
+        // take away every branch an earlier bundle brought.
+        let bundle = remote.is_some_and(|remote| {
+            self.git()
+                .run(
+                    &self
+                        .git()
+                        .command(["config", "--bool", &format!("remote.{remote}.bonsaiBundle")])
+                        .cwd(self.root()),
+                )
+                .is_ok_and(|out| out.stdout_lossy().trim() == "true")
+        });
+        if prune && !bundle {
             args.push("--prune".into());
         }
         match remote {

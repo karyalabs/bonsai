@@ -295,7 +295,7 @@ impl Repository {
         }
         let mut args: Vec<&str> = vec!["rev-list"];
         args.extend(wanted.iter().map(|oid| oid.as_str()));
-        args.extend(["--not", "--all"]);
+        args.extend(["--not", "--exclude=refs/bonsai/*", "--all"]);
         let output = self.git().run(&self.git().command(args).cwd(self.root()))?;
         Ok(output
             .stdout_lossy()
