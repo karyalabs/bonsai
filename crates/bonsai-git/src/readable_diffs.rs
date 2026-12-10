@@ -25,6 +25,21 @@ pub struct ReadableKind {
     pub command: &'static str,
 }
 
+/// Runs a converter only on binary content: text passes through as it
+/// is, so its diff can still be staged line by line. An empty file is
+/// empty, and a file the converter can't read shows its checksum, so a
+/// bad file never stops a diff.
+macro_rules! readable_command {
+    ($convert:literal) => {
+        concat!(
+            "sh -c '[ -s \"$0\" ] || exit 0; ",
+            "LC_ALL=C tr -d \"\\000\" < \"$0\" | cmp -s - \"$0\" && exec cat \"$0\"; ",
+            $convert,
+            " 2>/dev/null || echo \"(Bonsai could not show this file as text. Checksum: $(cksum < \"$0\"))\"'"
+        )
+    };
+}
+
 /// Every kind, in the order shown.
 pub const READABLE_KINDS: &[ReadableKind] = &[
     ReadableKind {
@@ -33,23 +48,25 @@ pub const READABLE_KINDS: &[ReadableKind] = &[
         shows: "Binary .plist files as XML.",
         patterns: &["*.plist"],
         tool: "plutil",
-        command: "plutil -convert xml1 -o -",
+        command: readable_command!("plutil -convert xml1 -o - \"$0\""),
     },
     ReadableKind {
         id: "strings",
         name: "Localized strings",
-        shows: "UTF-16 and binary .strings and .stringsdict files as text.",
-        patterns: &["*.strings", "*.stringsdict"],
+        shows: "UTF-16 and binary .strings files as text.",
+        patterns: &["*.strings"],
         tool: "plutil",
-        command: "plutil -p",
+        command: readable_command!(
+            "{ if head -c 6 \"$0\" | grep -q bplist; then plutil -convert xml1 -o - \"$0\"; else iconv -f UTF-16 -t UTF-8 \"$0\"; fi; }"
+        ),
     },
     ReadableKind {
         id: "documents",
         name: "Documents",
-        shows: "The text of Word, RTF, OpenDocument and web archive files.",
-        patterns: &["*.docx", "*.doc", "*.rtf", "*.odt", "*.webarchive"],
+        shows: "The text of Word, RTF and OpenDocument files.",
+        patterns: &["*.docx", "*.doc", "*.rtf", "*.odt"],
         tool: "textutil",
-        command: "textutil -convert txt -stdout",
+        command: readable_command!("textutil -convert txt -stdout \"$0\""),
     },
     ReadableKind {
         id: "sqlite",
@@ -57,7 +74,7 @@ pub const READABLE_KINDS: &[ReadableKind] = &[
         shows: "The tables and rows of a database, as SQL.",
         patterns: &["*.sqlite", "*.sqlite3", "*.db3"],
         tool: "sqlite3",
-        command: "sh -c 'sqlite3 -readonly \"$0\" .dump'",
+        command: readable_command!("sqlite3 -readonly \"$0\" .dump"),
     },
 ];
 
@@ -103,9 +120,79 @@ pub struct ReadableState {
     pub available: bool,
     /// Tracked files it applies to.
     pub files: usize,
+    /// Of those, files in Git LFS: a converted diff downloads them first.
+    pub in_lfs: usize,
+    /// Of those, files whose diff the repository's own attributes already
+    /// set, such as `binary`: turning this on overrides that. Known only
+    /// while it's off.
+    pub set_by_repository: usize,
+}
+
+/// The `diff` and `filter` attributes of `paths`, as (name, value).
+fn attributes_of(repository: &Repository, paths: &[Vec<u8>]) -> Vec<(String, String)> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let git = repository.git();
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path);
+        input.push(0);
+    }
+    let Ok(output) = git.run(
+        &git.command(["check-attr", "-z", "--stdin", "diff", "filter"])
+            .stdin(input)
+            .cwd(repository.root()),
+    ) else {
+        return Vec::new();
+    };
+    let fields: Vec<&[u8]> = output.stdout.split(|&b| b == 0).collect();
+    fields
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|chunk| {
+            (
+                String::from_utf8_lossy(chunk[1]).into_owned(),
+                String::from_utf8_lossy(chunk[2]).into_owned(),
+            )
+        })
+        .collect()
 }
 
 impl Repository {
+    /// The local attributes file's text; none when it doesn't exist.
+    fn read_attributes(&self) -> Result<String> {
+        let file = self.attributes_file()?;
+        match std::fs::read_to_string(&file) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(source) => Err(Error::Io { path: file, source }),
+        }
+    }
+
+    /// Whether files of `id` are shown as text here.
+    #[must_use]
+    pub fn readable_diff_on(&self, id: &str) -> bool {
+        let git = self.git();
+        git.run_unchecked(
+            &git.command(["config", "--get", &format!("diff.bonsai-{id}.textconv")])
+                .cwd(self.root()),
+        )
+        .is_ok_and(|output| output.status.success())
+    }
+
+    /// Whether the object `oid` looks binary to Git (a NUL in its first
+    /// 8000 bytes); `None` when it can't be read.
+    #[must_use]
+    pub fn blob_is_binary(&self, oid: &str) -> Option<bool> {
+        let git = self.git().without_log();
+        let output = git
+            .run(&git.command(["cat-file", "blob", oid]).cwd(self.root()))
+            .ok()?;
+        Some(output.stdout.iter().take(8000).any(|&b| b == 0))
+    }
+
     fn attributes_file(&self) -> Result<std::path::PathBuf> {
         self.git_path("info/attributes")
     }
@@ -123,7 +210,7 @@ impl Repository {
                     .cwd(self.root()),
             )?
             .stdout_lossy();
-        let attributes = std::fs::read_to_string(self.attributes_file()?).unwrap_or_default();
+        let attributes = self.read_attributes()?;
         let mut states = Vec::new();
         for kind in READABLE_KINDS {
             let key = format!("diff.{}.textconv", driver(kind));
@@ -133,20 +220,36 @@ impl Repository {
                 && attributes.lines().any(|line| line == heading(kind));
             let mut args = vec!["ls-files".to_owned(), "-z".to_owned(), "--".to_owned()];
             args.extend(kind.patterns.iter().map(|p| format!(":(icase){p}")));
-            let files = git
+            let paths: Vec<Vec<u8>> = git
                 .run_unchecked(&git.command(args).cwd(self.root()))
-                .map_or(0, |output| {
+                .map_or_default(|output| {
                     output
                         .stdout
                         .split(|&b| b == 0)
                         .filter(|f| !f.is_empty())
-                        .count()
+                        .map(<[u8]>::to_vec)
+                        .collect()
                 });
+            let attributes = attributes_of(self, &paths);
+            let in_lfs = attributes
+                .iter()
+                .filter(|(name, value)| name == "filter" && value == "lfs")
+                .count();
+            let set_by_repository = if on {
+                0
+            } else {
+                attributes
+                    .iter()
+                    .filter(|(name, value)| name == "diff" && value != "unspecified")
+                    .count()
+            };
             states.push(ReadableState {
                 kind,
                 on,
                 available: tool_available(kind.tool),
-                files,
+                files: paths.len(),
+                in_lfs,
+                set_by_repository,
             });
         }
         Ok(states)
@@ -164,7 +267,7 @@ impl Repository {
             .ok_or_else(|| Error::Refused(format!("No readable diff called {id}.")))?;
         let driver = driver(kind);
         let file = self.attributes_file()?;
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let text = self.read_attributes()?;
         // Bonsai's block: its heading and the patterns after it.
         let mut kept: Vec<&str> = Vec::new();
         let mut skipping = false;
@@ -204,14 +307,19 @@ impl Repository {
                     source,
                 })?;
             }
-            std::fs::write(&file, out).map_err(|source| Error::Io {
-                path: file.clone(),
-                source,
-            })?;
+            // Whole or not at all.
+            let next = file.with_file_name("attributes.bonsai-new");
+            std::fs::write(&next, out)
+                .and_then(|()| std::fs::rename(&next, &file))
+                .map_err(|source| Error::Io {
+                    path: file.clone(),
+                    source,
+                })?;
         }
         if on {
+            // Not cached: Git's cache is a notes ref, which mirrors and
+            // backups would copy, converted text and all.
             self.set_local_config(&format!("diff.{driver}.textconv"), Some(kind.command))?;
-            self.set_local_config(&format!("diff.{driver}.cachetextconv"), Some("true"))?;
         } else {
             let git = self.git();
             // Gone already is fine.
@@ -235,5 +343,63 @@ impl Repository {
             )?;
         }
         Ok(())
+    }
+}
+
+impl Repository {
+    /// Whether turning on `path`'s kind would show it as text: the
+    /// repository doesn't already set its diff (such as `binary`), it
+    /// isn't in Git LFS, and Git matches its name to the kind's patterns
+    /// (names are case-sensitive unless `core.ignorecase` is on).
+    #[must_use]
+    pub fn can_show_as_text(&self, path: &Path, kind: &ReadableKind) -> bool {
+        let attributes = attributes_of(self, &[crate::diff::path_bytes(path)]);
+        let unset = attributes.iter().all(|(name, value)| match name.as_str() {
+            "diff" => value == "unspecified",
+            "filter" => value != "lfs",
+            _ => true,
+        });
+        let name = path
+            .file_name()
+            .map_or_default(|name| name.to_string_lossy().into_owned());
+        let ignore_case = {
+            let git = self.git();
+            git.run_unchecked(
+                &git.command(["config", "--type=bool", "--get", "core.ignorecase"])
+                    .cwd(self.root()),
+            )
+            .is_ok_and(|output| output.stdout_lossy().trim() == "true")
+        };
+        let matches = kind.patterns.iter().any(|pattern| {
+            pattern.strip_prefix('*').is_some_and(|suffix| {
+                if ignore_case {
+                    name.to_ascii_lowercase().ends_with(suffix)
+                } else {
+                    name.ends_with(suffix)
+                }
+            })
+        });
+        unset && matches
+    }
+
+    /// Whether `path` is text as stored on both sides of the change whose
+    /// `index` line is `index` (`<old>..<new>`): a readable-diff converter
+    /// passes such a file through unchanged, so its diff can be staged.
+    /// A side not in the object store yet is read from the work tree.
+    #[must_use]
+    pub fn text_as_stored(&self, path: &Path, index: &str) -> bool {
+        let Some((old, new)) = index.split_once("..") else {
+            return false;
+        };
+        [old, new].iter().all(|oid| {
+            if oid.bytes().all(|b| b == b'0') {
+                return true;
+            }
+            match self.blob_is_binary(oid) {
+                Some(binary) => !binary,
+                None => std::fs::read(self.root().join(path))
+                    .is_ok_and(|bytes| !bytes.iter().take(8000).any(|&b| b == 0)),
+            }
+        })
     }
 }

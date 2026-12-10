@@ -59,10 +59,9 @@ fn turns_readable_diffs_on_and_off_for_this_clone_only() {
         std::fs::read_to_string(root.join(".git/info/attributes")).unwrap(),
         "*.psd binary\n# Bonsai: readable diffs for plist\n*.plist diff=bonsai-plist\n"
     );
-    assert_eq!(
-        run(root, &["config", "diff.bonsai-plist.textconv"]).trim(),
-        "plutil -convert xml1 -o -"
-    );
+    assert!(run(root, &["config", "diff.bonsai-plist.textconv"]).contains("plutil -convert xml1"));
+    assert!(repository.readable_diff_on("plist"));
+    assert!(!repository.readable_diff_on("strings"));
     assert_eq!(
         run(root, &["check-attr", "diff", "--", "App/Info.plist"]).trim(),
         "App/Info.plist: diff: bonsai-plist"
@@ -100,9 +99,53 @@ fn matches_kinds_by_file_name() {
         Some("plist")
     );
     assert_eq!(
-        readable_kind_for(Path::new("x.stringsdict")).map(|k| k.id),
+        readable_kind_for(Path::new("x.strings")).map(|k| k.id),
         Some("strings")
     );
     assert_eq!(readable_kind_for(Path::new("plist")), None);
     assert_eq!(readable_kind_for(Path::new("a.png")), None);
+}
+
+#[test]
+fn never_stops_a_diff_and_passes_text_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    for (key, value) in [
+        ("user.name", "Ada"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    std::fs::write(root.join("Text.plist"), "<plist>\n<key>a</key>\n</plist>\n").unwrap();
+    std::fs::write(root.join("Binary.plist"), b"bplist00\x00\x01\x02").unwrap();
+    std::fs::write(root.join("Empty.plist"), b"").unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "start"]);
+    repository.set_readable_diff("plist", true).unwrap();
+    std::fs::write(root.join("Text.plist"), "<plist>\n<key>b</key>\n</plist>\n").unwrap();
+    std::fs::write(root.join("Binary.plist"), b"bplist00\x00\x01\x03").unwrap();
+    std::fs::write(root.join("Empty.plist"), b"").unwrap();
+    std::fs::remove_file(root.join("Empty.plist")).unwrap();
+    // A file no converter can read: this needs plutil, so on Linux it
+    // fails like a damaged file would, and shows a checksum instead.
+    let diff = run(root, &["diff"]);
+    assert!(diff.contains("-<key>a</key>\n+<key>b</key>"), "{diff}");
+    if !bonsai_git::tool_available("plutil") {
+        assert!(
+            diff.contains("Bonsai could not show this file as text"),
+            "{diff}"
+        );
+    }
+    assert!(diff.contains("Empty.plist"), "{diff}");
+    // Text plists stay text as stored.
+    assert_eq!(
+        repository.blob_is_binary(run(root, &["rev-parse", "HEAD:Text.plist"]).trim()),
+        Some(false)
+    );
+    assert_eq!(
+        repository.blob_is_binary(run(root, &["rev-parse", "HEAD:Binary.plist"]).trim()),
+        Some(true)
+    );
 }
