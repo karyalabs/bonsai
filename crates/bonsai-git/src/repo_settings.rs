@@ -373,13 +373,19 @@ impl Repository {
     /// Whether `hooks_dir` is outside this repository's Git folder, where
     /// changing a hook would reach other repositories or show up as a
     /// change to commit.
+    /// Also true for a hook file that is a link to somewhere else, and
+    /// when Git can't say where its folder is.
     fn hooks_shared(&self, hooks_dir: &Path) -> bool {
-        let Ok(common) =
-            self.config_git(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        else {
+        let common =
+            match self.config_git(["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
+                Ok(output) if output.status.success() => {
+                    PathBuf::from(output.stdout_lossy().trim())
+                }
+                _ => return true,
+            };
+        if common.as_os_str().is_empty() {
             return true;
-        };
-        let common = PathBuf::from(common.stdout_lossy().trim());
+        }
         let canonical =
             |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         !canonical(hooks_dir).starts_with(canonical(&common))
@@ -393,9 +399,10 @@ impl Repository {
             return Err(Error::Refused(format!("{name} isn't a Git hook.")));
         }
         let dir = self.hooks_dir()?;
-        if self.hooks_shared(&dir) {
+        // The file itself too: a hook can be a link to a tracked script.
+        if self.hooks_shared(&dir) || self.hooks_shared(&dir.join(name)) {
             return Err(Error::Refused(format!(
-                "Git runs hooks from {} (core.hooksPath), which other repositories or this one's own files share. Change them there.",
+                "This hook is kept outside this repository's Git folder, in {}, where other repositories or this one's own files share it. Change it there.",
                 dir.display()
             )));
         }

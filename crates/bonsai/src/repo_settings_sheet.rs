@@ -1355,8 +1355,12 @@ impl Render for RepoSettingsSheet {
                     let caption = match (hook.enabled, shared) {
                         (true, false) => "Runs",
                         (false, false) => "Off: not executable, so Git skips it",
-                        (true, true) => "Runs. Shared through core.hooksPath, so change it there",
-                        (false, true) => "Off. Shared through core.hooksPath, so change it there",
+                        (true, true) => {
+                            "Runs. Kept outside this repository's Git folder, so change it there"
+                        }
+                        (false, true) => {
+                            "Off. Kept outside this repository's Git folder, so change it there"
+                        }
                     };
                     SettingsSheet::row(
                         hook.name.clone(),

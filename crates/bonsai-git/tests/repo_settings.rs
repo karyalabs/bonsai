@@ -245,6 +245,23 @@ fn lists_hooks_and_turns_them_on_and_off() {
     );
     assert!(repository.set_hook_enabled("notes.txt", true).is_err());
     assert!(!settings.hooks_shared);
+    // A hook that links to a tracked script stays as it is too.
+    std::fs::write(dir.path().join("check.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        dir.path().join("check.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../../check.sh", hooks.join("pre-rebase")).unwrap();
+    assert!(repository.set_hook_enabled("pre-rebase", false).is_err());
+    assert_eq!(
+        std::fs::metadata(dir.path().join("check.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0o111
+    );
 
     // Hooks tracked in the repository through core.hooksPath stay as
     // they are: changing one would be a change to commit.
