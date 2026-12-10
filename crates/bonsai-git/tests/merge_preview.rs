@@ -100,9 +100,9 @@ fn replays_a_branch_commit_by_commit_to_find_where_a_rebase_stops() {
     let merged = repository.merge_preview("main", "feature").unwrap();
     assert_eq!(merged.conflicts, Vec::<String>::new());
     let preview = repository.rebase_preview("main", None).unwrap();
-    assert_eq!(preview.commits, 4);
-    assert!(preview.complete);
-    let stop = preview.stop.unwrap();
+    assert_eq!(preview.plain.commits, 4);
+    assert!(preview.plain.complete);
+    let stop = preview.plain.stop.unwrap();
     assert_eq!(stop.position, 2);
     assert_eq!(stop.summary, "feature");
     assert_eq!(stop.files, ["a"]);
@@ -116,8 +116,9 @@ fn replays_a_branch_commit_by_commit_to_find_where_a_rebase_stops() {
     run(root, &["switch", "-q", "clean"]);
     commit(root, "f", "f\n");
     let clean = repository.rebase_preview("main", None).unwrap();
-    assert_eq!(clean.commits, 1);
-    assert_eq!(clean.stop, None);
+    assert_eq!(clean.plain.commits, 1);
+    assert_eq!(clean.plain.stop, None);
+    assert_eq!(clean.with_copies, None);
     assert!(clean.behind > 0);
 
     // Already on main: nothing to replay onto.
@@ -128,8 +129,8 @@ fn replays_a_branch_commit_by_commit_to_find_where_a_rebase_stops() {
 }
 
 #[test]
-fn finds_the_commits_a_rebase_leaves_out_and_keeps_the_ones_the_target_undid() {
-    use bonsai_git::REBASE_PREVIEW_SINCE;
+fn finds_the_commits_a_rebase_leaves_out_and_replays_the_ones_the_target_undid() {
+    use bonsai_git::{CopyCheck, REBASE_PREVIEW_SINCE};
     if git().version() < REBASE_PREVIEW_SINCE {
         return;
     }
@@ -140,37 +141,81 @@ fn finds_the_commits_a_rebase_leaves_out_and_keeps_the_ones_the_target_undid() {
     run(root, &["switch", "-q", "-c", "feature"]);
     commit(root, "x", "x\n");
     commit(root, "y", "y\n");
+    commit(root, "v", "v\n");
+    commit(root, "z", "z\n");
+    // Needs y, which main undid.
+    commit(root, "y", "y\nmore\n");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m", "m\n");
+    // main takes copies of x, y and v, undoes y and changes v's lines; it
+    // also adds z along with something else, so that commit isn't a copy,
+    // but leaves nothing to change.
+    run(root, &["cherry-pick", "feature~4"]);
+    run(root, &["cherry-pick", "feature~3"]);
+    run(root, &["revert", "--no-edit", "HEAD"]);
+    run(root, &["cherry-pick", "feature~2"]);
+    commit(root, "v", "main's v\n");
+    std::fs::write(root.join("z"), "z\n").unwrap();
+    commit(root, "q", "q\n");
+    run(root, &["switch", "-q", "feature"]);
+
+    let preview = repository.rebase_preview("main", None).unwrap();
+    let copies: Vec<(&str, CopyCheck)> = preview
+        .copies
+        .iter()
+        .map(|c| (c.summary.as_str(), c.check))
+        .collect();
+    assert_eq!(
+        copies,
+        [
+            ("x", CopyCheck::Same),
+            ("y", CopyCheck::Changes),
+            ("v", CopyCheck::Conflicts)
+        ]
+    );
+    let names = |commits: &[bonsai_git::BranchCommit]| {
+        commits
+            .iter()
+            .map(|c| c.summary.clone())
+            .collect::<Vec<_>>()
+    };
+    // Left out, y is missing for the last commit.
+    assert_eq!(preview.plain.commits, 2);
+    // Commit messages read as one line.
+    assert_eq!(preview.plain.stop.as_ref().unwrap().summary, "y more");
+    // Replayed, x is dropped for being empty, y goes back in, and v stops.
+    let with_copies = preview.with_copies.as_ref().unwrap();
+    assert_eq!(with_copies.commits, 5);
+    assert_eq!(names(&with_copies.emptied), ["x"]);
+    assert_eq!(with_copies.stop.as_ref().unwrap().summary, "v");
+}
+
+#[test]
+fn rebasing_with_copies_keeps_only_what_the_target_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    run(root, &["config", "user.name", "Test"]);
+    run(root, &["config", "user.email", "test@example.com"]);
+    run(root, &["config", "commit.gpgsign", "false"]);
+    commit(root, "a", "one\n");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "x", "x\n");
+    commit(root, "y", "y\n");
     commit(root, "z", "z\n");
     commit(root, "w", "w\n");
     run(root, &["switch", "-q", "main"]);
     commit(root, "m", "m\n");
-    // main takes copies of x and y, then undoes y; it also adds z along
-    // with something else, so that commit isn't a copy, but leaves
-    // nothing to change.
     run(root, &["cherry-pick", "feature~3"]);
     run(root, &["cherry-pick", "feature~2"]);
     run(root, &["revert", "--no-edit", "HEAD"]);
     std::fs::write(root.join("z"), "z\n").unwrap();
     commit(root, "q", "q\n");
     run(root, &["switch", "-q", "feature"]);
-
-    let preview = repository.rebase_preview("main", None).unwrap();
-    let left_out: Vec<(&str, bool)> = preview
-        .left_out
-        .iter()
-        .map(|c| (c.summary.as_str(), c.still_changes))
-        .collect();
-    assert_eq!(left_out, [("x", false), ("y", true)]);
-    let emptied: Vec<&str> = preview.emptied.iter().map(|c| c.summary.as_str()).collect();
-    assert_eq!(emptied, ["z"]);
-    assert_eq!(preview.commits, 2);
-    assert_eq!(preview.stop, None);
+    assert!(repository.rebase_leaves_out_copies("main").unwrap());
 
     // A plain rebase loses y, which main undid; replaying copies keeps it,
     // and still leaves out x, whose changes main has.
-    run(root, &["config", "user.name", "Test"]);
-    run(root, &["config", "user.email", "test@example.com"]);
-    run(root, &["config", "commit.gpgsign", "false"]);
     run(root, &["branch", "plain"]);
     repository.rebase_with("main", false, true).unwrap();
     assert_eq!(std::fs::read_to_string(root.join("y")).unwrap(), "y\n");
@@ -188,4 +233,5 @@ fn finds_the_commits_a_rebase_leaves_out_and_keeps_the_ones_the_target_undid() {
     repository.rebase_with("main", false, false).unwrap();
     assert_eq!(log("main..HEAD"), ["w"]);
     assert!(!root.join("y").exists());
+    assert!(!repository.rebase_leaves_out_copies("main").unwrap());
 }

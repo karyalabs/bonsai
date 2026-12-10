@@ -392,7 +392,9 @@ impl Repository {
             ]
         };
         if reapply_copies {
-            args.push("--reapply-cherry-picks".into());
+            // Dropping what becomes empty is the default, but said here so
+            // copies the target has all of are still left out.
+            args.extend(["--reapply-cherry-picks".into(), "--empty=drop".into()]);
         }
         args.push(onto.into());
         self.integrate(args)
