@@ -2030,7 +2030,7 @@ impl HistoryView {
                 })),
             MenuItem::new(
                 "history.save-patches",
-                format!("Save {count} Commits as Patches…"),
+                format!("Save {count} Commits as Patch Series…"),
             )
             .icon(LucideIcon::FileDown)
             .disabled(has_merge)
